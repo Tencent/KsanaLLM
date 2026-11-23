@@ -96,6 +96,32 @@ endif()
 
 set(layers_test_common_DEPS layers runtime utils executor)
 
+option(KSANA_ENABLE_FOUR_GPU_INTEGRATION_TESTS "Enable four-GPU integration tests on dedicated devices" OFF)
+
+if(WITH_CUDA)
+  cpp_test(custom_all_reduce_sum_layer_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/tests/custom_all_reduce_sum_layer_test.cpp
+    DEPS ${layers_test_common_DEPS})
+  if(WITH_TESTING)
+    if(KSANA_ENABLE_FOUR_GPU_INTEGRATION_TESTS)
+      target_compile_definitions(custom_all_reduce_sum_layer_test PRIVATE KSANA_ENABLE_FOUR_GPU_INTEGRATION_TESTS=1)
+      add_test(NAME custom_all_reduce_ipc_test
+        COMMAND ${PYTHON_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/custom_all_reduce_ipc_launcher.py
+          --binary $<TARGET_FILE:custom_all_reduce_sum_layer_test>
+          --output-dir ${PROJECT_BINARY_DIR}/log/custom_all_reduce_ipc)
+      set_tests_properties(custom_all_reduce_ipc_test PROPERTIES
+        LABELS "cuda;integration;gpu4" PROCESSORS 4 RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 630)
+    endif()
+    # The CI runner expects each registered unit test to have a matching executable in build/bin.
+    add_executable(python_tooling_test ${PROJECT_SOURCE_DIR}/tests/python_tooling_test.cpp)
+    target_link_libraries(python_tooling_test PRIVATE gtest_main)
+    target_compile_definitions(python_tooling_test PRIVATE
+      KSANA_TEST_PYTHON_EXECUTABLE="${PYTHON_EXECUTABLE}"
+      KSANA_TEST_SCRIPT_DIR="${PROJECT_SOURCE_DIR}/tests")
+    add_test(NAME python_tooling_test COMMAND python_tooling_test)
+  endif()
+endif()
+
 if(WITH_DCU)
   cpp_test(hygon_unsupported_layers_test
     SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/hygon/unsupported_layers_stub_test.cpp

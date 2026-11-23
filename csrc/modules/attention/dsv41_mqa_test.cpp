@@ -485,6 +485,74 @@ class Dsv41MqaTest : public testing::Test {
   void CheckPrefillDecode(uint32_t ratio, DataType state_dtype = kCompressorStateType);
 };
 
+TEST(TensorBufferScopeTest, PreservesExclusiveOwnershipAndUnwindRelease) {
+  TensorBuffer buffer;
+  EXPECT_FALSE(buffer.IsInUse());
+  {
+    TensorBufferScope owner(&buffer);
+    EXPECT_TRUE(buffer.IsInUse());
+    EXPECT_THROW(TensorBufferScope competing(&buffer), std::runtime_error);
+    EXPECT_TRUE(buffer.IsInUse());
+  }
+  EXPECT_FALSE(buffer.IsInUse());
+  EXPECT_THROW(
+      {
+        TensorBufferScope compatible(&buffer, "direct caller");
+        EXPECT_TRUE(buffer.IsInUse());
+        throw std::runtime_error("unwind");
+      },
+      std::runtime_error);
+  EXPECT_FALSE(buffer.IsInUse());
+  CREATE_BUFFER_SCOPE(tensors, &buffer);
+  EXPECT_EQ(tensors.size(), 1u);
+  EXPECT_TRUE(buffer.IsInUse());
+}
+
+TEST(Dsv41IndexerScratchTest, AllocatesDedicatedQForLocalAndCpProfiles) {
+  int device_count = 0;
+  GetDeviceCount(&device_count);
+  if (device_count <= 0) GTEST_SKIP() << "Dedicated Q allocation needs a visible device";
+  SetDevice(0);
+  DeepSeekV41Config base;
+  base.hidden_units = 5120;
+  base.size_per_head = 128;
+  base.weight_data_type = TYPE_BF16;
+  base.dsv4_attn = &base.dsv4_attn_config;
+  base.dsv4_attn_config.q_lora_rank = 128;
+  base.dsa_config.index_n_heads = 32;
+  base.dsa_config.index_head_dim = 128;
+  base.dsa_config.index_topk = 512;
+  AttentionCreationConfig attention{};
+  attention.layer_info.base_cfg = &base;
+  attention.layer_info.dsa = &base.dsa_config;
+  attention.layer_info.tensor_para_size = 4;
+  attention.layer_info.head_num_per_tp = 8;
+  RuntimeConfig runtime{};
+  runtime.max_step_token_num = 17;
+  runtime.max_batch_size = 2;
+  runtime.inter_data_type = TYPE_BF16;
+  for (size_t cp_size : {size_t{1}, size_t{2}}) {
+    SCOPED_TRACE(cp_size);
+    attention.layer_info.cp_size = cp_size;
+    BufferManager manager;
+    manager.SetRank(0);
+    Dsv41AttnBuffer buffers{};
+    ASSERT_TRUE(Dsv41Mqa::CreateBuffers(&manager, attention, runtime, buffers).OK());
+    ASSERT_NE(buffers.q_indexer_buffer, nullptr);
+    const Tensor& q = buffers.q_indexer_buffer->PeekTensor();
+    const size_t rows =
+        cp_size == 1 ? runtime.max_step_token_num : buffers.cp_full_topk_indices_buffer->PeekTensor().shape[0];
+    ASSERT_GE(rows, runtime.max_step_token_num);
+    EXPECT_EQ(q.dtype, TYPE_BF16);
+    EXPECT_EQ(q.GetElementNumber(), rows * base.dsa_config.index_n_heads * base.dsa_config.index_head_dim);
+    ASSERT_NE(q.GetPtr<void>(false), nullptr);
+    EXPECT_NE(q.GetPtr<void>(false), buffers.kv_compressed_output_buffer->PeekTensor().GetPtr<void>(false));
+    if (cp_size > 1) {
+      EXPECT_NE(q.GetPtr<void>(false), buffers.cp_full_x_buffer->PeekTensor().GetPtr<void>(false));
+    }
+  }
+}
+
 void Dsv41MqaTest::CheckPrefillDecode(uint32_t ratio, DataType state_dtype) {
   InitWithRatio(ratio, state_dtype);
   ASSERT_FALSE(HasFatalFailure());

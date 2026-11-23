@@ -348,14 +348,11 @@ void TritonWrapper::InvokeTritonKernel(const std::string& kernel_base_name, void
     return;
   }
 
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
-  // The default stream has a NULL handle; dereferencing it for the per-stream
-  // cache key would segfault, so key it as 0 instead.
-  const int64_t stream_key = stream ? *reinterpret_cast<int64_t*>(stream) : 0;
-  const std::string kernel_stream_name = fmt::format("{}_Stream_{}", *kernel_name, stream_key);
-#else
-  const std::string kernel_stream_name = fmt::format("{}_Stream_{}", *kernel_name, *reinterpret_cast<int64_t*>(stream));
-#endif
+  // CUDA stream handles are opaque; default streams also need a device-specific module cache entry.
+  int device_id = 0;
+  CUDA_CHECK(cudaGetDevice(&device_id));
+  const uintptr_t stream_key = reinterpret_cast<uintptr_t>(stream);
+  const std::string kernel_stream_name = fmt::format("{}_Device_{}_Stream_{}", *kernel_name, device_id, stream_key);
   std::shared_ptr<TritonKernel> kernel;
   if (kernel_map_.find(kernel_stream_name) == kernel_map_.end()) {
     // All kernels are loaded from a single directory (kernels_dir_, chosen once

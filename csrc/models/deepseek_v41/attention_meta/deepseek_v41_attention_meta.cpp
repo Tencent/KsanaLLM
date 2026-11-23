@@ -242,6 +242,7 @@ void UploadTailVector(const std::vector<T>& host, Tensor& backing, Tensor& view,
 #ifndef ENABLE_KUNLUN
 // CUDA keeps its own tail indexer/attention metadata; Kunlun builds these in Dsv4IndexerMeta/Dsv41MqaMeta.
 void InitTailIndexer(IndexerSharedAttentionMeta& indexer, size_t capacity) {
+  indexer.chunk_capacity = capacity;
   indexer.cu_seq_len_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {capacity});
   indexer.cu_seq_len_k_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {capacity});
   indexer.cu_seq_len_k_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {capacity});
@@ -740,7 +741,7 @@ Status DeepSeekV41TailAttentionMetadata::GatherSourceRows(const Tensor& full_top
 #endif
 
 #ifndef ENABLE_KUNLUN
-void DeepSeekV41TailAttentionMetadata::RestoreRows(Tensor& rows, const Tensor& full_view, Tensor& workspace,
+void DeepSeekV41TailAttentionMetadata::RestoreRows(Tensor& rows, const Tensor& full_view, const Tensor& workspace,
                                                    Stream& compute_stream, Context* context) const {
   (void)context;
   KLLM_CHECK_WITH_INFO(rows.shape.size() == 2 && full_view.shape.size() == 2 &&
@@ -769,7 +770,7 @@ void DeepSeekV41TailAttentionMetadata::RestoreRows(Tensor& rows, const Tensor& f
 }
 
 #else
-void DeepSeekV41TailAttentionMetadata::RestoreRows(Tensor& rows, const Tensor& full_view, Tensor& workspace,
+void DeepSeekV41TailAttentionMetadata::RestoreRows(Tensor& rows, const Tensor& full_view, const Tensor& workspace,
                                                    Stream& compute_stream, Context* context) const {
   KLLM_CHECK_WITH_INFO(rows.shape.size() == 2 && full_view.shape.size() == 2 &&
                            rows.shape[0] == layout.total_tail_tokens + mixed_layout.decode_tokens &&

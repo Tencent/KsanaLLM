@@ -171,6 +171,33 @@ class BlockMetadataReservationTest : public testing::Test {
   Event cache_event_, rotary_event_;
 };
 
+TEST_F(BlockMetadataReservationTest, Dsv4SkipsLegacyKvPointerAllocationAndUpload) {
+  Dsv4AttnConfig dsv4_config{};
+  model_.dsv4_attn = &dsv4_config;
+  runtime_.eagle3_step_num = 0;
+  InitCreator();
+  ASSERT_TRUE(shared_.kv_list.shape.empty());
+  ASSERT_TRUE(shared_.kv_cache_offset.shape.empty());
+  ASSERT_EQ(shared_.kv_list.GetPtr<void>(false), nullptr);
+  ASSERT_EQ(shared_.kv_cache_offset.GetPtr<void>(false), nullptr);
+  // Match ModelInput's per-batch cursor reset without allocating legacy storage.
+  shared_.kv_list.shape = {0};
+  shared_.kv_cache_offset.shape = {0};
+
+  auto request = Request({1}, 0, 1, true);
+  StandardAttentionMeta meta;
+  meta.dp_reqs = {&request};
+  auto config = AttentionBuilderConfig{model_, runtime_, true, false, 0, 2, 64, cache_types_, layer_offsets_,
+                                       0, 0, context_, cache_event_, rotary_event_};
+  EXPECT_NO_THROW(attention_meta_builder_detail::PrepareKVCacheBlocks(meta, shared_, config));
+  EXPECT_EQ(shared_.kv_list.shape, std::vector<size_t>{0});
+  EXPECT_EQ(shared_.kv_cache_offset.shape, std::vector<size_t>{0});
+  EXPECT_TRUE(meta.kv_list.shape.empty());
+  EXPECT_TRUE(meta.kv_cache_offset.shape.empty());
+  EXPECT_EQ(meta.kv_list.GetPtr<void>(false), nullptr);
+  EXPECT_EQ(meta.kv_cache_offset.GetPtr<void>(false), nullptr);
+}
+
 TEST_F(BlockMetadataReservationTest, StaticLinearCapacityFitsBoundaryLookaheadAndPreservesSentinels) {
   // max_seq_len=64, block_token_num=16, spec_extra_kv_tokens=2 => ComputeMaxBlocksPerSeq = (64+16)/16 + 1 = 6 cols.
   // B=3 => static block_table_capacity = 18 (not B^2 * 6 = 54), expanded_block_table_capacity = 3 * 3 * 6 = 54.

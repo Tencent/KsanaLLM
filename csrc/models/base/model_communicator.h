@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <limits>
 #include <vector>
 
 #include "configure/context.h"
@@ -42,9 +43,16 @@ struct BKCLSubComm;  // Forward declaration from device/kunlun/bkcl_utils.h
 
 // The collective communicator library.
 class ModelCommunicator {
+  friend struct ModelCommunicatorTestPeer;
  public:
   ModelCommunicator(Tensor* input, int rank, const RuntimeConfig& runtime_config, std::shared_ptr<Context> context);
   ~ModelCommunicator();
+
+#ifdef ENABLE_CUDA
+  static size_t GetCustomAllReduceMessageLimit(bool select_by_size) {
+    return select_by_size ? kAllReduceThreshold : std::numeric_limits<size_t>::max();
+  }
+#endif
 
   // The all-gather reduce.
   Status AllGather(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);

@@ -5,6 +5,8 @@
 
 #include <cstdint>
 
+#include "layers/engram_kv_layout.h"
+
 namespace ksana_llm {
 
 // CUDA launchers for the Engram compute steps. They are implemented in nvidia/engram_compute.cu and called only by
@@ -43,5 +45,10 @@ void LaunchEngramCastF16ToBf16(const void* fp16_in, void* bf16_out, int64_t elem
 void LaunchEngramGate(const void* residual, const void* kv, const void* q_weight, const void* k_weight, void* out,
                       int token_num, int hc_mult, int hidden_dim, float eps, void* stream,
                       const int32_t* input_ids = nullptr, int32_t image_token_id = -1);
+
+// The caller validates geometry and storage through EngramLayer before using this internal launcher.
+void LaunchEngramGateWithLayout(const void* residual, const void* kv, const void* q_weight, const void* k_weight,
+                                void* out, int token_num, int hc_mult, int hidden_dim, float eps, void* stream,
+                                const int32_t* input_ids, int32_t image_token_id, EngramKvLayout layout);
 
 }  // namespace ksana_llm

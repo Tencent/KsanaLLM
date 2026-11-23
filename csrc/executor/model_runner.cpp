@@ -4,13 +4,13 @@
 
 #include "executor/model_runner.h"
 
-#include <exception>
 #include <mutex>
 #include <string>
 #include <utility>
 
 #include "configure/environment.h"
 #include "device/device_utils.h"
+#include "executor/execution_failure_guard.h"
 #include "executor/global_cache_put_worker.h"
 #include "executor/layer_progress_tracker.h"
 #include "executor/model_sampler.h"
@@ -24,20 +24,8 @@
 #include "utils/waiter.h"
 
 namespace ksana_llm {
-namespace {
-
-// These workers consume the returned failure and own batch cleanup. This
-// converts synchronous C++ exceptions, not asynchronous device errors.
-template <typename Work>
-Status ExecuteWithStatus(const char* operation, Work&& work) {
-  try {
-    return std::forward<Work>(work)();
-  } catch (const std::exception& error) {
-    return Status(RET_RUNTIME_FAILED, std::string(operation) + ": " + error.what());
-  }
-}
-
-}  // namespace
+using model_runner_detail::ExecuteWithFailurePolicy;
+using model_runner_detail::ExecuteWithStatus;
 
 ModelRunner::ModelRunner(std::shared_ptr<Context> context) {
   context_ = context;
@@ -307,11 +295,8 @@ Status ModelRunner::HandlePreprocess() {
         }
         return executor_runtime_->BuildModelInput(schedule_output, model_input);
       };
-      if (ShouldPropagateRequestFailure()) {
-        model_input->preparation_status = ExecuteWithStatus("model input", prepare_model_input);
-      } else {
-        prepare_model_input();
-      }
+      model_input->preparation_status = ExecuteWithFailurePolicy(
+          "model input", "Model input preparation", ShouldPropagateRequestFailure(), prepare_model_input);
     }
 
     model_input->slot_index = model_input_slot_id;
@@ -320,21 +305,20 @@ Status ModelRunner::HandlePreprocess() {
     // FastPath 在 Preprocess 线程完成 GPU input；双 slot 让下一拍 MM 与本拍 Forward 重叠。
     model_input->gpu_input_ready = false;
     if (fast_path_enabled && model_input->preparation_status.OK()) {
+      auto prepare_gpu_input = [&]() -> Status {
 #ifdef ENABLE_CUDA
-      if (model_input_consumed_events_initialized_) {
-        StreamWaitEvent(context_->device->GetH2DStreamForSlot(model_input_slot_id),
-                        model_input_consumed_events_[model_input_slot_id]);
-        // Attention/KV metadata still uses the shared H2D stream. Gate both
-        // writers before either can overwrite this slot.
-        StreamWaitEvent(context_->device->GetH2DStream(), model_input_consumed_events_[model_input_slot_id]);
-      }
+        if (model_input_consumed_events_initialized_) {
+          StreamWaitEvent(context_->device->GetH2DStreamForSlot(model_input_slot_id),
+                          model_input_consumed_events_[model_input_slot_id]);
+          // Attention/KV metadata still uses the shared H2D stream. Gate both
+          // writers before either can overwrite this slot.
+          StreamWaitEvent(context_->device->GetH2DStream(), model_input_consumed_events_[model_input_slot_id]);
+        }
 #endif
-      model_input->preparation_status = executor_runtime_->PrepareModelInputGpu(model_input);
-      if (!model_input->preparation_status.OK()) {
-        KLLM_LOG_ERROR << "PrepareModelInputGpu failed: " << model_input->preparation_status.ToString()
-                       << " schedule_id=" << schedule_output->schedule_id;
-        return model_input->preparation_status;
-      }
+        return executor_runtime_->PrepareModelInputGpu(model_input);
+      };
+      model_input->preparation_status = ExecuteWithFailurePolicy(
+          "model GPU input", "Model GPU input preparation", ShouldPropagateRequestFailure(), prepare_gpu_input);
     }
 
     model_input_queue_->Put(model_input);
@@ -451,12 +435,9 @@ Status ModelRunner::HandleExecute() {
 
     if (model_output->execution_status.OK()) {
       PROFILE_EVENT_SCOPE(execute_forward_launch, execute_forward_event_name);
-      if (propagate_request_failure) {
-        model_output->execution_status = ExecuteWithStatus(
-            "model forward", [&]() { return executor_runtime_->Forward(model_input, hidden_unit, model_output); });
-      } else {
-        executor_runtime_->Forward(model_input, hidden_unit, model_output);
-      }
+      model_output->execution_status = ExecuteWithFailurePolicy(
+          "model forward", "Model forward", propagate_request_failure,
+          [&]() { return executor_runtime_->Forward(model_input, hidden_unit, model_output); });
     }
     if (!model_output->execution_status.OK()) {
       DeviceSynchronize();

@@ -33,6 +33,7 @@ class InitCustomCommunicationRequest : public IpcRequest {
 
 #ifdef ENABLE_CUDA
   std::array<std::vector<cudaIpcMemHandle_t>, kCustomIpcHandleCount> ipc_handles{};
+  std::vector<size_t> signal_buffer_bytes;
 #endif
 };
 
@@ -44,6 +45,7 @@ class InitCustomCommunicationResponse : public IpcResponse {
 
 #ifdef ENABLE_CUDA
   std::array<cudaIpcMemHandle_t, kCustomIpcHandleCount> ipc_handles{};
+  size_t signal_buffer_bytes{0};
 #endif
 };
 
@@ -65,11 +67,13 @@ class InitCustomCommunicationCallback : public IpcCallback, public IpcWaiter {
 
 #ifdef ENABLE_CUDA
   void SetCustomCommunicationIpcHandles(std::vector<cudaIpcMemHandle_t>* ipc_handles);
+  void SetCustomCommunicationSignalSizes(std::vector<size_t>* signal_sizes) { signal_sizes_ = signal_sizes; }
 #endif
 
  private:
 #ifdef ENABLE_CUDA
   std::vector<cudaIpcMemHandle_t>* ipc_handles_;
+  std::vector<size_t>* signal_sizes_{nullptr};
 #endif
 };
 

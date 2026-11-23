@@ -31,9 +31,19 @@ Status MhcLayer::Init(const std::vector<std::any>& parameters, const RuntimeConf
   return Status();
 }
 
-size_t MhcLayer::GetMhcPreNumSplits(int token_num, int hc_hidden_dim) {
-  const int sm_count = llm_kernels::utils::GetSMCount();
-  const int sm_version = context_->device->ext->GetComputeCapacity();
+size_t MhcLayer::GetMhcPreNumSplits(size_t token_num, size_t hc_hidden_dim) {
+  KLLM_CHECK_WITH_INFO(token_num <= static_cast<size_t>(std::numeric_limits<int>::max() - 63),
+                       "mHC token count exceeds the split selector range");
+  KLLM_CHECK_WITH_INFO(hc_hidden_dim <= static_cast<size_t>(std::numeric_limits<int>::max() - 63),
+                       "mHC hidden width exceeds the split selector range");
+  return SelectMhcPreNumSplits(token_num, hc_hidden_dim, llm_kernels::utils::GetSMCount(),
+                               context_->device->ext->GetComputeCapacity());
+}
+
+size_t MhcLayer::SelectMhcPreNumSplits(int token_num, int hc_hidden_dim, int sm_count, int sm_version) {
+  KLLM_CHECK_WITH_INFO(token_num >= 0 && token_num <= std::numeric_limits<int>::max() - 63 && hc_hidden_dim > 0 &&
+                           hc_hidden_dim <= std::numeric_limits<int>::max() - 63 && sm_count > 0,
+                       "Invalid mHC split geometry");
   constexpr int block_m = 64, block_k = 64;
   const int grid_size = std::max(1, (token_num + block_m - 1) / block_m);
   const int num_block_k = (hc_hidden_dim + block_k - 1) / block_k;
@@ -44,6 +54,45 @@ size_t MhcLayer::GetMhcPreNumSplits(int token_num, int hc_hidden_dim) {
     return it == std::end(supported) ? supported[4] : *it;
   }
   return *std::prev(std::upper_bound(std::begin(supported), std::end(supported), target));
+}
+
+size_t MhcLayer::GetPreScratchRows(size_t max_tokens, size_t hc_hidden_dim,
+                                  const std::shared_ptr<Context>& context, int rank) {
+  KLLM_CHECK(max_tokens <= std::numeric_limits<size_t>::max() / kMaxNumSplits);
+  const size_t legacy_rows = kMaxNumSplits * max_tokens;
+  const int sm_version = context->device->ext->GetComputeCapacity();
+  // Only the SM90 prenorm output layout has been audited for tight allocation.
+  if (sm_version != 90) {
+    return legacy_rows;
+  }
+  int device = -1;
+  int device_sm_count = 0;
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaDeviceGetAttribute(&device_sm_count, cudaDevAttrMultiProcessorCount, device));
+  const int sm_count = llm_kernels::utils::GetSMCount();
+  if (device != rank || sm_count != device_sm_count) {
+    return legacy_rows;
+  }
+  KLLM_CHECK(max_tokens <= static_cast<size_t>(std::numeric_limits<int>::max() - 63));
+  KLLM_CHECK(hc_hidden_dim <= static_cast<size_t>(std::numeric_limits<int>::max() - 63));
+  size_t rows = 0;
+  for (size_t tokens = 1; tokens <= max_tokens; ++tokens) {
+    const size_t splits = SelectMhcPreNumSplits(tokens, hc_hidden_dim, sm_count, sm_version);
+    rows = std::max(rows, tokens * splits);
+  }
+  return rows;
+}
+
+void MhcLayer::CheckPreScratchCapacity(size_t tokens, size_t splits, size_t mix_width) const {
+  KLLM_CHECK_WITH_INFO(tokens <= max_token_num_,
+                       fmt::format("mHC token capacity exceeded: rank={}, tokens={}, capacity={}",
+                                   rank_, tokens, max_token_num_));
+  KLLM_CHECK_WITH_INFO(splits > 0 && tokens <= partial_rows_capacity_ / splits,
+                       fmt::format("mHC partial scratch capacity exceeded: rank={}, tokens={}, splits={}, rows={}",
+                                   rank_, tokens, splits, partial_rows_capacity_));
+  KLLM_CHECK_WITH_INFO(mix_width <= mix_width_capacity_,
+                       fmt::format("mHC width capacity exceeded: rank={}, width={}, capacity={}",
+                                   rank_, mix_width, mix_width_capacity_));
 }
 
 // PreForwardWithNormT: Down-project + fused RMSNorm
@@ -57,6 +106,7 @@ Status MhcLayer::PreForwardWithNormT(const Tensor& hidden, const Tensor& fn_w, c
 
   const size_t token_num = hidden.shape[0];
   const size_t num_splits = GetMhcPreNumSplits(token_num, hidden.shape[1]);
+  CheckPreScratchCapacity(token_num, num_splits, fn_w.shape[0]);
   mix_h.shape = {num_splits, token_num, fn_w.shape[0]};
   norm_buf.shape = {num_splits, token_num};
   auto wrapper = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
@@ -127,6 +177,7 @@ Status MhcLayer::FinalForwardT(const Tensor& hidden, const Tensor& fn_w, const T
     KLLM_CHECK(hidden.shape[1] == fn_w.shape[1]);
     KLLM_CHECK(fn_w.shape[0] == 2 * hc_mult_);
     const size_t num_splits = GetMhcPreNumSplits(token_num, hidden.shape[1]);
+    CheckPreScratchCapacity(token_num, num_splits, fn_w.shape[0]);
     mix_h.shape = {num_splits, token_num, fn_w.shape[0]};
     norm_buf.shape = {num_splits, token_num};
     auto wrapper = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
@@ -176,6 +227,7 @@ Status MhcLayer::PreShiftForwardT(const Tensor& hidden, const Tensor& fn_w, cons
 
   const size_t token_num = hidden.shape[0];
   const size_t num_splits = GetMhcPreNumSplits(token_num, hidden.shape[1]);
+  CheckPreScratchCapacity(token_num, num_splits, fn_w.shape[0]);
   mix_h.shape = {num_splits, token_num, fn_w.shape[0]};
   norm_buf.shape = {num_splits, token_num};
   auto wrapper = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();

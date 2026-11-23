@@ -27,6 +27,7 @@ Status InitCustomCommunicationRequest::Serialize(void* ptr, size_t* bytes) const
   for (size_t i = 0; i < kCustomIpcHandleCount; i++) {
     SerializeVector<cudaIpcMemHandle_t>(ipc_handles[i], ptr, *bytes);
   }
+  SerializeVector<size_t>(signal_buffer_bytes, ptr, *bytes);
 #endif
 
   return Status();
@@ -38,6 +39,7 @@ Status InitCustomCommunicationRequest::Deserialize(const void* ptr) {
   for (size_t i = 0; i < kCustomIpcHandleCount; i++) {
     DeserializeVector<cudaIpcMemHandle_t>(ipc_handles[i], ptr, offset);
   }
+  DeserializeVector<size_t>(signal_buffer_bytes, ptr, offset);
 #endif
 
   return Status();
@@ -49,6 +51,7 @@ Status InitCustomCommunicationResponse::Serialize(void* ptr, size_t* bytes) cons
   for (size_t i = 0; i < kCustomIpcHandleCount; i++) {
     SerializePod<cudaIpcMemHandle_t>(ipc_handles[i], ptr, *bytes);
   }
+  SerializePod<size_t>(signal_buffer_bytes, ptr, *bytes);
 #endif
 
   return Status();
@@ -60,6 +63,7 @@ Status InitCustomCommunicationResponse::Deserialize(const void* ptr) {
   for (size_t i = 0; i < kCustomIpcHandleCount; i++) {
     ipc_handles[i] = DeserializePod<cudaIpcMemHandle_t>(ptr, offset);
   }
+  signal_buffer_bytes = DeserializePod<size_t>(ptr, offset);
 #endif
 
   return Status();
@@ -79,6 +83,7 @@ Status InitCustomCommunicationCallable::Call(const IpcRequest* request, IpcRespo
   if (real_req->ipc_handles.front().empty()) {
     // Pull IPC handles from each executor via the response
     const int rank = context_->device->GetDeviceId();
+    real_rsp->signal_buffer_bytes = context_->device->ext->GetCustomAllReduceSignalSizes()[rank];
     std::array<void*, kCustomIpcHandleCount> pointers{
         context_->device->ext->GetCustomAllReduceSignals()[rank],
         context_->device->ext->GetCustomAllReduceInputs()[rank],
@@ -99,6 +104,15 @@ Status InitCustomCommunicationCallable::Call(const IpcRequest* request, IpcRespo
     }
   } else {
     // Push IPC handles to each executor via the request
+    KLLM_CHECK(real_req->signal_buffer_bytes.size() == static_cast<size_t>(node_device_num));
+    auto& signal_sizes = context_->device->ext->GetCustomAllReduceSignalSizes();
+    KLLM_CHECK(signal_sizes[context_->device->GetDeviceId()] ==
+               real_req->signal_buffer_bytes[context_->device->GetDeviceId()]);
+    for (const size_t bytes : real_req->signal_buffer_bytes) {
+      KLLM_CHECK_WITH_INFO(bytes == signal_sizes[context_->device->GetDeviceId()],
+                           "Custom AllReduce Signal capacities differ across ranks");
+    }
+    signal_sizes = real_req->signal_buffer_bytes;
     for (int rank = 0; rank < node_device_num; rank++) {
       if (rank != context_->device->GetDeviceId()) {
         std::array<void**, kCustomIpcHandleCount> pointers{
@@ -114,6 +128,9 @@ Status InitCustomCommunicationCallable::Call(const IpcRequest* request, IpcRespo
           if (VerifyIpcHandle(real_req->ipc_handles[i][rank])) {
             CUDA_CHECK(
                 cudaIpcOpenMemHandle(pointers[i], real_req->ipc_handles[i][rank], cudaIpcMemLazyEnablePeerAccess));
+            if (i == 1) {
+              context_->device->ext->GetCustomAllReduceInputsBackup()[rank] = *pointers[i];
+            }
           }
         }
       }
@@ -135,6 +152,9 @@ void InitCustomCommunicationCallback::SetCustomCommunicationIpcHandles(std::vect
 Status InitCustomCommunicationCallback::Call(const IpcResponse* response, IpcContext* context) {
 #ifdef ENABLE_CUDA
   const InitCustomCommunicationResponse* real_rsp = reinterpret_cast<const InitCustomCommunicationResponse*>(response);
+  if (signal_sizes_ != nullptr) {
+    (*signal_sizes_)[context->to_rank] = real_rsp->signal_buffer_bytes;
+  }
   for (size_t i = 0; i < kCustomIpcHandleCount; i++) {
     if (VerifyIpcHandle(real_rsp->ipc_handles[i])) {
       // Set ipc handle based on response

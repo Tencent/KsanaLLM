@@ -17,6 +17,7 @@
 #include "configure/environment.h"
 #include "device/device_context.h"
 #include "device/device_utils.h"
+#include "executor/execution_failure_guard.h"
 #include "executor/executor_runtime.h"
 #include "executor/model_executor.h"
 #include "executor/model_sampler.h"
@@ -39,6 +40,79 @@
 
 namespace ksana_llm {
 namespace {
+
+// The handler is process-global; cases using this guard must be serial within this process.
+class ScopedThrowingFatalHandler {
+ public:
+  ScopedThrowingFatalHandler() : previous_(loguru::get_fatal_handler()) {
+    loguru::set_fatal_handler([](const loguru::Message& message) { throw std::runtime_error(message.message); });
+  }
+  ~ScopedThrowingFatalHandler() { loguru::set_fatal_handler(previous_); }
+
+ private:
+  loguru::fatal_handler_t previous_;
+};
+
+constexpr std::pair<const char*, const char*> kFailureOperations[] = {
+    {"model input", "Model input preparation"},
+    {"model GPU input", "Model GPU input preparation"},
+    {"model forward", "Model forward"}};
+
+TEST(ModelRunnerFailurePolicyTest, HealthyOperationsRunExactlyOnce) {
+  for (const auto& operation : kFailureOperations) {
+    for (bool allow_request_failure : {false, true}) {
+      int calls = 0;
+      const Status status = model_runner_detail::ExecuteWithFailurePolicy(
+          operation.first, operation.second, allow_request_failure, [&]() {
+            ++calls;
+            return Status();
+          });
+      EXPECT_TRUE(status.OK());
+      EXPECT_EQ(calls, 1);
+    }
+  }
+}
+
+TEST(ModelRunnerFailurePolicyTest, RecoverableFailuresPreserveCodesAndConvertSynchronousExceptions) {
+  for (const auto& operation : kFailureOperations) {
+    const Status returned = model_runner_detail::ExecuteWithFailurePolicy(
+        operation.first, operation.second, true, []() { return Status(RET_INVALID_ARGUMENT, "injected status"); });
+    EXPECT_EQ(returned.GetCode(), RET_INVALID_ARGUMENT);
+    EXPECT_EQ(returned.GetMessage(), "injected status");
+    const Status thrown = model_runner_detail::ExecuteWithFailurePolicy(
+        operation.first, operation.second, true, []() -> Status { throw std::runtime_error("injected exception"); });
+    EXPECT_EQ(thrown.GetCode(), RET_RUNTIME_FAILED);
+    EXPECT_EQ(thrown.GetMessage(), std::string(operation.first) + ": injected exception");
+  }
+}
+
+TEST(ModelRunnerFailurePolicyTest, UnsupportedRecoveryStopsBeforeCallerContinuation) {
+  ScopedThrowingFatalHandler fatal_handler;
+  for (const auto& operation : kFailureOperations) {
+    for (bool throw_failure : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << operation.first << " throw=" << throw_failure);
+      bool continued = false;
+      bool stopped = false;
+      int calls = 0;
+      try {
+        model_runner_detail::ExecuteWithFailurePolicy(operation.first, operation.second, false, [&]() -> Status {
+          ++calls;
+          if (throw_failure) throw std::runtime_error("injected exception");
+          return Status(RET_INVALID_ARGUMENT, "injected status");
+        });
+        continued = true;
+      } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        stopped = message.find(std::string(operation.second) + " failed without coordinated request recovery") !=
+                      std::string::npos &&
+                  message.find(throw_failure ? "injected exception" : "injected status") != std::string::npos;
+      }
+      EXPECT_TRUE(stopped);
+      EXPECT_FALSE(continued);
+      EXPECT_EQ(calls, 1);
+    }
+  }
+}
 
 class UnfinishedStructuredGenerator : public StructuredGeneratorInterface {
  public:
@@ -290,7 +364,7 @@ TEST_F(ModelRunnerBuildAheadTest, PromptScorePipelineRejectsPpBeforeAllocatingRu
   env_->schedule_config_parser_.runtime_config_ = saved_runtime;
 }
 
-TEST_F(ModelRunnerBuildAheadTest, NonRecoveryForwardRetainsReturnedStatusBehaviorWithoutThrowing) {
+TEST_F(ModelRunnerBuildAheadTest, NonRecoveryForwardPreservesHealthyExecution) {
   context_->global = std::make_shared<GlobalContext>(2, 1, 1, env_);
   context_->global->InitDistributedConfig();
   ModelRunner runner(context_);
@@ -301,7 +375,7 @@ TEST_F(ModelRunnerBuildAheadTest, NonRecoveryForwardRetainsReturnedStatusBehavio
   runner.SetHiddenUnitBufferPool(pool);
   auto instance = std::make_shared<ModelInstance>(runtime_config_, context_, base_config_);
   auto model = std::make_shared<ForwardContextTestModel>();
-  model->fail_forward = true;
+  model->fail_forward = false;
   instance->model_instance_ = model;
   runner.SetModelInstance(instance);
   runtime->model_executor_ = std::make_shared<ModelExecutor>();
@@ -315,10 +389,57 @@ TEST_F(ModelRunnerBuildAheadTest, NonRecoveryForwardRetainsReturnedStatusBehavio
   pool->ready_device_buffer_queue_.Put(&hidden);
   runner.model_input_queue_->Put(input);
   runner.model_input_queue_->Put(nullptr);
-  // The fake model runs no device communication. A returned failure on this
-  // pre-existing execution mode must not become a new uncaught worker exception.
+  // Successful multi-rank execution keeps its existing publication path.
   EXPECT_NO_THROW(EXPECT_TRUE(runner.HandleExecute().OK()));
   ASSERT_NE(runner.model_output_queue_->Get(/*timeout_ms=*/2000), nullptr);
+}
+
+TEST_F(ModelRunnerBuildAheadTest, UnsupportedRecoveryStopsFailedForwardBeforePublishingOutput) {
+  // TP=4 selects the recovery policy; the fake model does not launch four-device collectives.
+  context_->global = std::make_shared<GlobalContext>(4, 1, 1, env_);
+  context_->global->InitDistributedConfig();
+  for (bool throw_failure : {false, true}) {
+    SCOPED_TRACE(throw_failure);
+    ModelRunner runner(context_);
+    auto runtime = AttachSampler(runner, nullptr);
+    auto pool = std::make_shared<HiddenUnitBufferPool>(nullptr, env_, context_);
+    JoinPoolThreads(pool);
+    runner.SetHiddenUnitBufferPool(pool);
+    auto instance = std::make_shared<ModelInstance>(runtime_config_, context_, base_config_);
+    auto model = std::make_shared<ForwardContextTestModel>();
+    model->fail_forward = !throw_failure;
+    model->throw_forward = throw_failure;
+    instance->model_instance_ = model;
+    runner.SetModelInstance(instance);
+    runtime->model_executor_ = std::make_shared<ModelExecutor>();
+    runtime->model_executor_->SetModelInstance(instance);
+    auto input = std::make_shared<NewModelInput>();
+    input->schedule_output = std::make_shared<ScheduleOutput>();
+    ForwardRequest request{};
+    request.req_id = 101;
+    request.forwarding_tokens = std::make_shared<std::vector<int>>(1, 1);
+    input->reqs.push_back(request);
+    HiddenUnitDeviceBuffer hidden;
+    pool->ready_device_buffer_queue_.Put(&hidden);
+    runner.model_input_queue_->Put(input);
+    runner.model_input_queue_->Put(nullptr);
+
+    // Observe the real fatal boundary without forking an initialized CUDA/Python test runtime.
+    // The handler is process-global: do not overlap this case with other handler users in this process.
+    // Separate test processes have independent handlers; the guard restores this process's state on exit.
+    ScopedThrowingFatalHandler fatal_handler;
+    bool rejected = false;
+    try {
+      runner.HandleExecute();
+    } catch (const std::runtime_error& error) {
+      const std::string message = error.what();
+      const char* expected_failure = throw_failure ? "injected model exception" : "injected model failure";
+      rejected = message.find("Model forward failed without coordinated request recovery") != std::string::npos &&
+                 message.find(expected_failure) != std::string::npos;
+    }
+    EXPECT_TRUE(rejected);
+    EXPECT_TRUE(runner.model_output_queue_->Empty());
+  }
 }
 
 TEST_F(ModelRunnerBuildAheadTest, FailedPromptScoreReleasesHiddenBufferAndReportsOnlyErrors) {

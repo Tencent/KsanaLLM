@@ -18,6 +18,7 @@
 #include "kernels/nvidia/kpool_kernel_wrapper.h"
 #include "layers/attention_layer.h"  // For yarn mscale functions and InitYarnRotaryEmbedding
 #include "layers/topk_layer.h"
+#include "layers/nvidia/indexer_gather_prefix.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 
@@ -112,6 +113,11 @@ Status FlashSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   // GLM kpool path is inferred from (index_topk == 2048 && compress_ratio == 4);
   // DSV4 C4 keeps index_topk == 512, so the two compress_ratio-4 paths never collide.
   use_kpool_ = (index_topk_ == 2048 && compress_ratio_ == 4);
+  reuse_gathered_kv_prefix_ = GetEnvAsPositiveInt("KLLM_INDEXER_REUSE_KV_PREFIX", 0) > 0;
+  KLLM_CHECK_WITH_INFO(!reuse_gathered_kv_prefix_ || head_dim_ == 128,
+                       "Indexer KV prefix reuse requires the 128-byte paged key layout");
+  KLLM_LOG_INFO << "Indexer gathered KV prefix reuse: enabled=" << reuse_gathered_kv_prefix_
+                << " layer=" << layer_index_;
   if (use_kpool_) {
     // GLM kpool: the indexer cache keeps FULL block_token_num (64) fp8 slots
     // per block. A pooled page of 64 entries covers 64 * compress_ratio tokens
@@ -379,22 +385,28 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
 
     void* cache = input_data.layer_indexer_kv_cache_ptr_tensor->template GetPtr<void*>()[1 + layer_index_ * 2];
     const int32_t max_num_blocks_per_seq = static_cast<int32_t>(input_data.block_table_tensor->shape[1]);
+    IndexerGatherPrefix gathered_prefix(max_chunked_kv_tokens_);
 
     for (size_t c = 0; c < num_chunks; ++c) {
       const size_t chunk_q_start = static_cast<size_t>(token_starts[c]);
       const size_t chunk_q_tokens = token_starts[c + 1] - chunk_q_start;
       const int64_t chunk_kv_tokens = static_cast<int64_t>(kv_token_ranges[2 * c + 1] - kv_token_ranges[2 * c]);
 
-      // 6a. Gather KV for this chunk
+      const auto gather = gathered_prefix.Prepare(kv_token_ranges[2 * c], kv_token_ranges[2 * c + 1],
+                                                  reuse_gathered_kv_prefix_);
+      // 6a. Preserve an immutable gathered prefix and append only its new suffix.
       if (chunk_kv_tokens > 0) {
         // kv_token_ranges stores [start, end) pairs: [offset0, end0, offset1, end1, ...]
-        const int32_t gather_offset = kv_token_ranges[2 * c];
-        DISPATCH_STORE_BY_PAGE_BITS(
-            page_bits_, llm_kernels::nvidia::fused_gather_indexer_cache, workspace.k_fp8_ptr, workspace.k_scale_ptr,
-            cache, input_data.block_table_tensor->template GetPtr<void>(),
-            input_data.seq_len_offset_tensor.template GetPtr<size_t>(), static_cast<uint32_t>(input_data.batch_size),
-            chunk_kv_tokens, static_cast<int64_t>(block_stride_), max_num_blocks_per_seq, gather_offset,
-            input_data.stream);
+        if (gather.rows > 0) {
+          DISPATCH_STORE_BY_PAGE_BITS(
+              page_bits_, llm_kernels::nvidia::fused_gather_indexer_cache,
+              workspace.k_fp8_ptr + gather.destination_rows * head_dim_,
+              workspace.k_scale_ptr + gather.destination_rows,
+              cache, input_data.block_table_tensor->template GetPtr<void>(),
+              input_data.seq_len_offset_tensor.template GetPtr<size_t>(), static_cast<uint32_t>(input_data.batch_size),
+              gather.rows, static_cast<int64_t>(block_stride_), max_num_blocks_per_seq, gather.source_start,
+              input_data.stream);
+        }
       }
 
       // 6b. Compute MQA logits
@@ -405,13 +417,18 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
       ComputeMqaLogits<SCALAR_T>(input_data, workspace, rank_, n_heads_, head_dim_, chunk_q_start, chunk_q_tokens,
                                  chunk_kv_tokens, dynamic_aligned_seq_len_kv);
 
-      // 6c. TopK selection over the raw logits.
-      SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_, chunk_q_start,
-                           chunk_q_tokens, dynamic_aligned_seq_len_kv, use_kpool_);
+      // TopK plans previously clobbered K's head. This Q slice has no readers after its GEMM.
+      workspace.topkv2_metadata_ptr =
+          reuse_gathered_kv_prefix_ && chunk_q_tokens > 0
+              ? workspace.q_fp8_ptr + IndexerConsumedQMetadataOffset(
+                                         chunk_q_start, chunk_q_tokens, input_data.total_q_tokens,
+                                         static_cast<size_t>(n_heads_) * head_dim_, kTopkV2MetadataIntsPerBatch)
+              : base;
 
-      // 6d. Apply hierarchical top-k. Source mode must run after SelectTopK:
-      // the block-score kernel repurposes the (now consumed) logits rows in
-      // place as the block-score matrix.
+      auto select = [&]() {
+        return SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_, chunk_q_start,
+                                    chunk_q_tokens, dynamic_aligned_seq_len_kv, use_kpool_);
+      };
       if (hierarchical_mode_ != 0) {
         CandidateFilterArgs cargs{
             .logits = workspace.logits_ptr,
@@ -428,7 +445,9 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
             .is_source = (hierarchical_mode_ == 1),
             .stream = input_data.stream,
         };
-        STATUS_CHECK_RETURN(ApplyCandidateFilter(cargs));
+        STATUS_CHECK_RETURN(SelectTopKWithCandidateFilter(cargs, select));
+      } else {
+        STATUS_CHECK_RETURN(select());
       }
     }
   }

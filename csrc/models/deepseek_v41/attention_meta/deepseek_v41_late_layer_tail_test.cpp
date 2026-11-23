@@ -10,9 +10,17 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
+#ifdef ENABLE_CUDA
+#  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/gather/gather.h"
+#  include "device/nvidia/cuda_utils.h"
+#endif
 #include "device/device_context.h"
+#include "layers/layer_workspace_manager.h"
+#include "models/deepseek_v41/deepseek_v41_tail_workspace.h"
 #include "test.h"
 #include "utils/logger.h"
 
@@ -48,6 +56,141 @@ class DeepSeekV41LateLayerTailTest : public testing::Test {
  protected:
   void SetUp() override { InitLoguru(); }
 };
+
+TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceSharesOnlyAuditedStreamTopology) {
+  RuntimeConfig runtime{};
+  PipelineConfig pipeline{};
+  runtime.enable_decoder_swa_bounded_replay = true;
+#if defined(ENABLE_CUDA) && !defined(HAS_SM120) && !defined(HAS_SM120A)
+  EXPECT_TRUE(CanShareV41TailWorkspace(runtime, pipeline));
+#else
+  EXPECT_FALSE(CanShareV41TailWorkspace(runtime, pipeline));
+#endif
+  const auto expect_private = [&](const RuntimeConfig& changed) {
+    EXPECT_FALSE(CanShareV41TailWorkspace(changed, pipeline));
+  };
+  for (size_t ParallelismBasicConfig::*field : {&ParallelismBasicConfig::attn_cp_size,
+                                               &ParallelismBasicConfig::attn_data_parallel_size,
+                                               &ParallelismBasicConfig::expert_world_size}) {
+    auto changed = runtime;
+    changed.parallel_basic_config.*field = 2;
+    expect_private(changed);
+  }
+  for (bool RuntimeConfig::*flag : {&RuntimeConfig::enable_cuda_graph,
+                                    &RuntimeConfig::enable_shared_expert_moe_dispatch_overlap,
+                                    &RuntimeConfig::enable_shared_expert_moe_overlap}) {
+    auto changed = runtime;
+    changed.*flag = true;
+    expect_private(changed);
+  }
+  for (const auto mode : {MoeAllToAllMode::DEEPEP_NORMAL, MoeAllToAllMode::DEEPEP_LOW_LATENCY}) {
+    auto changed = runtime;
+    changed.moe_all_to_all_mode = mode;
+    expect_private(changed);
+  }
+  auto changed = runtime;
+  changed.max_pp_batch_num = 2;
+  expect_private(changed);
+  changed = runtime;
+  changed.enable_decoder_swa_bounded_replay = false;
+  expect_private(changed);
+  pipeline.world_size = 2;
+  EXPECT_FALSE(CanShareV41TailWorkspace(runtime, pipeline));
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceRejectsOverflowingByteGeometry) {
+  EXPECT_EQ(V41TailWorkspaceBytes(9216, 40960), 377487360u);
+  EXPECT_EQ(V41TailWorkspaceBytes(0, std::numeric_limits<size_t>::max()), 0u);
+  EXPECT_EQ(V41TailWorkspaceBytes(std::numeric_limits<size_t>::max(), 0), 0u);
+  EXPECT_EQ(V41TailWorkspaceBytes(std::numeric_limits<size_t>::max(), 1), std::numeric_limits<size_t>::max());
+  EXPECT_THROW(V41TailWorkspaceBytes(std::numeric_limits<size_t>::max(), 2), std::runtime_error);
+}
+
+// Synthetic device addresses exercise host guards without allocating or submitting GPU work.
+TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceKeepsLogicalLimitsInsideLargerParent) {
+  auto parent = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, std::vector<size_t>{256},
+                                         reinterpret_cast<void*>(0x100000));
+  V41TailWorkspace workspace;
+  workspace.Init(8, 16, parent);
+  Tensor rows(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {8, 4}, reinterpret_cast<void*>(0x200000));
+  EXPECT_EQ(workspace.ValidateGather(rows, 8, 8).compact_bytes, 128u);
+  EXPECT_EQ(workspace.ValidateGather(rows, 8, 0).compact_bytes, 0u);
+  EXPECT_THROW(workspace.ValidateGather(rows, 8, 9), std::runtime_error);
+  rows.shape = {9, 4};
+  EXPECT_THROW(workspace.ValidateGather(rows, 9, 1), std::runtime_error);
+  rows.shape = {8, 5};
+  EXPECT_THROW(workspace.ValidateGather(rows, 8, 1), std::runtime_error);
+  EXPECT_THROW(workspace.ValidateGather(rows, 8, 8), std::runtime_error);
+  rows.shape = {8, std::numeric_limits<size_t>::max()};
+  EXPECT_THROW(workspace.ValidateGather(rows, 8, 1), std::runtime_error);
+  rows.shape = {8, 4};
+  parent->shape = {127};
+  EXPECT_THROW(workspace.ValidateGather(rows, 8, 1), std::runtime_error);
+  parent->shape = {256};
+  EXPECT_EQ(workspace.ValidateGather(rows, 8, 8).compact_bytes, 128u);
+  parent->dtype = TYPE_FP32;
+  EXPECT_THROW(workspace.GetTensor(), std::runtime_error);
+  parent->dtype = TYPE_UINT8;
+  EXPECT_NO_THROW(workspace.ValidateGather(rows, 8, 8));
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceRejectsInvalidInitializationAndPreservesBinding) {
+  V41TailWorkspace workspace;
+  EXPECT_THROW(workspace.GetTensor(), std::runtime_error);
+  EXPECT_THROW(workspace.Init(8, 16, nullptr), std::runtime_error);
+  auto parent = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, std::vector<size_t>{127},
+                                         reinterpret_cast<void*>(0x100000));
+  EXPECT_THROW(workspace.Init(8, 16, parent), std::runtime_error);
+  parent->shape = {128};
+  EXPECT_THROW(workspace.Init(0, 16, parent), std::runtime_error);
+  EXPECT_NO_THROW(workspace.Init(8, 16, parent));
+  EXPECT_THROW(workspace.Init(8, 16, parent), std::runtime_error);
+  EXPECT_EQ(&workspace.GetTensor(), parent.get());
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceRejectsPartialOverlapAndWrappedAddresses) {
+  const auto* low = reinterpret_cast<void*>(0x1000);
+  const auto* adjacent = reinterpret_cast<void*>(0x1040);
+  const auto* inside = reinterpret_cast<void*>(0x1020);
+  EXPECT_NO_THROW(V41TailWorkspace::CheckDisjoint(low, 64, adjacent, 64));
+  EXPECT_NO_THROW(V41TailWorkspace::CheckDisjoint(adjacent, 64, low, 64));
+  EXPECT_THROW(V41TailWorkspace::CheckDisjoint(low, 64, inside, 64), std::runtime_error);
+  EXPECT_THROW(V41TailWorkspace::CheckDisjoint(inside, 64, low, 64), std::runtime_error);
+  EXPECT_THROW(V41TailWorkspace::CheckDisjoint(low, 64, low, 1), std::runtime_error);
+  EXPECT_NO_THROW(V41TailWorkspace::CheckDisjoint(nullptr, 0, low, 64));
+  EXPECT_THROW(V41TailWorkspace::CheckDisjoint(nullptr, 1, low, 64), std::runtime_error);
+  const auto* near_max = reinterpret_cast<void*>(std::numeric_limits<uintptr_t>::max() - 3);
+  EXPECT_THROW(V41TailWorkspace::CheckDisjoint(near_max, 8, low, 64), std::runtime_error);
+  EXPECT_THROW(V41TailWorkspace::CheckDisjoint(low, 64, near_max, 8), std::runtime_error);
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceChecksEntireRestoreDestination) {
+  auto parent = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, std::vector<size_t>{64},
+                                         reinterpret_cast<void*>(0x1020));
+  V41TailWorkspace workspace;
+  workspace.Init(8, 8, parent);
+  Tensor rows(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1, 2}, reinterpret_cast<void*>(0x2000));
+  Tensor full(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {8, 2}, reinterpret_cast<void*>(0x1000));
+  EXPECT_THROW(workspace.ValidateRestore(rows, full, 8, 1), std::runtime_error);
+  full = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {8, 2}, reinterpret_cast<void*>(0x0fe0));
+  EXPECT_NO_THROW(workspace.ValidateRestore(rows, full, 8, 1));
+  rows = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1, 2}, reinterpret_cast<void*>(0x1024));
+  EXPECT_THROW(workspace.ValidateRestore(rows, full, 8, 1), std::runtime_error);
+  EXPECT_EQ(full.shape, (std::vector<size_t>{8, 2}));
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceFollowsOwnerBackingReplacement) {
+  auto parent = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, std::vector<size_t>{128},
+                                         reinterpret_cast<void*>(0x100000));
+  V41TailWorkspace workspace;
+  workspace.Init(8, 16, parent);
+  *parent = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {256}, reinterpret_cast<void*>(0x300000));
+  EXPECT_EQ(workspace.GetTensor().GetPtr<void>(), reinterpret_cast<void*>(0x300000));
+  Tensor old_region(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {8, 4}, reinterpret_cast<void*>(0x100000));
+  EXPECT_NO_THROW(workspace.ValidateGather(old_region, 8, 8));
+  Tensor new_region(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {8, 4}, reinterpret_cast<void*>(0x300040));
+  EXPECT_THROW(workspace.ValidateGather(new_region, 8, 8), std::runtime_error);
+}
 
 // A prompt that fits in the window keeps every row and starts at row 0.
 TEST_F(DeepSeekV41LateLayerTailTest, ShortPromptKeepsAllRows) {
@@ -567,6 +710,114 @@ TEST_F(DeepSeekV41LateLayerTailTest, GlobalTrunkLayoutAcrossAttentionDpGroups) {
   EXPECT_EQ(tail.trunk_token_starts, (std::vector<int32_t>{72, 200, 201, 202, 207}));
   EXPECT_EQ(tail.trunk_tail_lens, (std::vector<int32_t>{128, 1, 1, 5, 1}));
   EXPECT_EQ(tail.trunk_group_offsets, (std::vector<int32_t>{0, 130, 136, 136}));
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, SharedTailWorkspaceMatchesPrivateRowsAfterGrowthAndOverwrite) {
+  constexpr size_t full_tokens = 12;
+  constexpr size_t max_row_bytes = 4 * 5120 * sizeof(uint16_t);
+  constexpr size_t logical_bytes = full_tokens * max_row_bytes;
+  constexpr size_t guard_bytes = 256;
+  int rank = -1;
+  GetDevice(&rank);
+  LayerWorkspaceManager manager(rank);
+  V41TailWorkspace shared_workspace;
+  shared_workspace.Init(full_tokens, max_row_bytes, manager.GetWorkspace(logical_bytes));
+  const Tensor* const owner_object = &shared_workspace.GetTensor();
+  const size_t original_bytes = shared_workspace.GetTensor().GetTotalBytes();
+  const size_t requested_bytes = original_bytes + logical_bytes + guard_bytes;
+  manager.GetWorkspace(requested_bytes);
+  EXPECT_EQ(&shared_workspace.GetTensor(), owner_object);
+  EXPECT_GE(shared_workspace.GetTensor().GetTotalBytes(), requested_bytes);
+  EXPECT_GT(shared_workspace.GetTensor().GetTotalBytes(), original_bytes);
+  V41TailWorkspace private_workspace;
+  private_workspace.Init(full_tokens, max_row_bytes,
+                         std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
+                                                  std::vector<size_t>{logical_bytes}));
+  Tensor indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {full_tokens});
+  Stream compute;
+  struct StreamGuard {
+    Stream& stream;
+    ~StreamGuard() {
+      StreamSynchronize(stream);
+      stream.Destroy();
+    }
+  } stream_guard{compute};
+  const std::vector<uint8_t> canary(guard_bytes, 0xd7);
+  for (const auto& geometry : std::vector<std::pair<DataType, size_t>>{
+           {TYPE_BF16, 4 * 5120}, {TYPE_BF16, 3 * 5120}, {TYPE_FP32, 4}}) {
+    SCOPED_TRACE(geometry.second);
+    const size_t row_bytes = geometry.second * GetTypeSize(geometry.first);
+    Tensor shared_rows(MemoryLocation::LOCATION_DEVICE, geometry.first, {full_tokens, geometry.second});
+    Tensor private_rows(MemoryLocation::LOCATION_DEVICE, geometry.first, {full_tokens, geometry.second});
+    const Tensor shared_full = shared_rows;
+    const Tensor private_full = private_rows;
+    for (int step = 0; step < 4; ++step) {
+      SCOPED_TRACE(step);
+      DeepSeekV41TailAttentionMetadata tail;
+      tail.full_tokens = full_tokens;
+      tail.mixed_layout.full_flash_tokens = 10;
+      tail.mixed_layout.decode_tokens = 2;
+      if (step == 1) {
+        for (int i = 0; i < 10; ++i) tail.layout.token_indices.push_back(i);
+        tail.layout.tail_lens = {10};
+      } else if (step != 2) {
+        tail.layout.token_indices = {2, 3, 7, 8, 9};
+        tail.layout.tail_lens = {2, 3};
+      }
+      tail.layout.total_tail_tokens = tail.layout.token_indices.size();
+      tail.mixed_layout.token_indices = tail.layout.token_indices;
+      tail.mixed_layout.token_indices.insert(tail.mixed_layout.token_indices.end(), {10, 11});
+      const size_t compact_tokens = tail.mixed_layout.token_indices.size();
+      tail.trunk_tail_tokens = compact_tokens;
+      tail.trunk_tail_lens = tail.layout.tail_lens;
+      tail.trunk_tail_lens.push_back(2);
+      tail.trunk_token_starts = step == 1 ? std::vector<int32_t>{0, 10}
+                                        : (step == 2 ? std::vector<int32_t>{10} : std::vector<int32_t>{2, 7, 10});
+      const std::vector<int> row_indices(tail.mixed_layout.token_indices.begin(),
+                                         tail.mixed_layout.token_indices.end());
+      std::vector<uint8_t> input(full_tokens * row_bytes);
+      for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<uint8_t>((i * 17 + step * 31) % 251 + 1);
+      std::vector<uint8_t> expected(input.size(), 0);
+      for (int row : row_indices) {
+        std::copy_n(input.begin() + row * row_bytes, row_bytes, expected.begin() + row * row_bytes);
+      }
+      MemcpyAsync(indices.GetPtr<void>(), row_indices.data(), row_indices.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
+                  compute);
+      MemcpyAsync(shared_workspace.GetTensor().GetPtr<uint8_t>() + logical_bytes, canary.data(), guard_bytes,
+                  MEMCPY_HOST_TO_DEVICE, compute);
+      for (auto pair : {std::make_pair(&shared_rows, &shared_workspace),
+                        std::make_pair(&private_rows, &private_workspace)}) {
+        Tensor& rows = *pair.first;
+        V41TailWorkspace& workspace = *pair.second;
+        MemcpyAsync(rows.GetPtr<void>(), input.data(), input.size(), MEMCPY_HOST_TO_DEVICE, compute);
+        const auto usage = workspace.ValidateGather(rows, full_tokens, compact_tokens);
+        CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GatherFirstDim(rows.GetPtr<void>(), indices.GetPtr<int>(),
+                                                                 compact_tokens, usage.row_bytes,
+                                                                 workspace.GetTensor().GetPtr<void>(), compute.Get()));
+        MemcpyAsync(rows.GetPtr<void>(), workspace.GetTensor().GetPtr<void>(), usage.compact_bytes,
+                    MEMCPY_DEVICE_TO_DEVICE, compute);
+        rows.shape[0] = compact_tokens;
+        // Intervening layers may replace every scratch byte after copy-back has consumed it.
+        MemsetAsync(workspace.GetTensor().GetPtr<void>(), 0xa5, logical_bytes, compute);
+        const Tensor& full = pair.first == &shared_rows ? shared_full : private_full;
+        workspace.ValidateRestore(rows, full, full_tokens, compact_tokens);
+        tail.RestoreRows(rows, full, workspace.GetTensor(), compute);
+      }
+      std::vector<uint8_t> shared_result(input.size()), private_result(input.size()), guard(guard_bytes);
+      MemcpyAsync(shared_result.data(), shared_rows.GetPtr<void>(), shared_result.size(), MEMCPY_DEVICE_TO_HOST,
+                  compute);
+      MemcpyAsync(private_result.data(), private_rows.GetPtr<void>(), private_result.size(), MEMCPY_DEVICE_TO_HOST,
+                  compute);
+      MemcpyAsync(guard.data(), shared_workspace.GetTensor().GetPtr<uint8_t>() + logical_bytes, guard_bytes,
+                  MEMCPY_DEVICE_TO_HOST, compute);
+      StreamSynchronize(compute);
+      EXPECT_EQ(shared_result, expected);
+      EXPECT_EQ(private_result, expected);
+      EXPECT_EQ(guard, canary);
+      EXPECT_EQ(shared_rows.GetPtr<void>(), shared_full.GetPtr<void>());
+      EXPECT_EQ(shared_rows.shape, shared_full.shape);
+    }
+  }
 }
 
 TEST_F(DeepSeekV41LateLayerTailTest, RestoreRowsPreservesOwningBufferAndPackedOutputPositions) {

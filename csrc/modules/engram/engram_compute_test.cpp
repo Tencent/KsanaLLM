@@ -10,9 +10,16 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <random>
+#include <stdexcept>
+#include <tuple>
 #include <vector>
 
+#include "layers/engram_layer.h"
+#include "layers/nvidia/engram_gate_geometry.h"
+#include "modules/engram/engram_kv_workspace.h"
 #include "tests/test.h"
 #include "utils/singleton.h"
 
@@ -23,6 +30,25 @@ constexpr int kTokens = 3;
 constexpr int kHcMult = 4;
 constexpr int kHidden = 256;
 constexpr float kEps = 1e-20f;
+
+TEST(EngramGateContractTest, RejectsUnsupportedLayoutsAndGridOverflowBeforeLaunching) {
+  const EngramKvLayout rank_major{EngramKvLayoutType::kRankMajor, 4};
+  EXPECT_TRUE(IsCudaEngramGateGeometryValid(rank_major, 3, 4, 5120));
+  EXPECT_TRUE(IsCudaEngramGateGeometryValid(rank_major, 0, 4, 5120));
+  EXPECT_FALSE(IsCudaEngramGateGeometryValid(rank_major, -1, 4, 5120));
+  EXPECT_FALSE(IsCudaEngramGateGeometryValid(rank_major, 3, 2, 5120));
+  EXPECT_FALSE(IsCudaEngramGateGeometryValid({EngramKvLayoutType::kRankMajor, 2}, 3, 4, 5120));
+  EXPECT_FALSE(IsCudaEngramGateGeometryValid(rank_major, 3, 4, 64));
+  EXPECT_FALSE(IsCudaEngramGateGeometryValid(rank_major, std::numeric_limits<int>::max(), 4, 5120));
+  EXPECT_FALSE(SupportsCudaEngramKvLayout({EngramKvLayoutType::kTokenMajor, 1},
+                                         std::numeric_limits<int>::max(), 2));
+  EXPECT_THROW(LaunchEngramGateWithLayout(nullptr, nullptr, nullptr, nullptr, nullptr, 1, 2, 5120, 1e-6f,
+                                         nullptr, nullptr, -1, rank_major), std::runtime_error);
+  EXPECT_THROW(LaunchEngramGateWithLayout(nullptr, nullptr, nullptr, nullptr, nullptr, 1, 4, 5120, 1e-6f,
+                                         nullptr, nullptr, -1, rank_major), std::runtime_error);
+  EXPECT_NO_THROW(LaunchEngramGateWithLayout(nullptr, nullptr, nullptr, nullptr, nullptr, 0, 4, 5120, 1e-6f,
+                                            nullptr, nullptr, -1, rank_major));
+}
 
 // Mirror of Engram.forward in the model's inference/model.py:350-365, in fp32.
 void ReferenceGate(const std::vector<float>& hidden, const std::vector<float>& kv, const std::vector<float>& q_weight,
@@ -82,6 +108,225 @@ std::vector<__nv_bfloat16> ToBf16(const std::vector<float>& values) {
     out[i] = __float2bfloat16(values[i]);
   }
   return out;
+}
+
+}  // namespace
+
+namespace {
+
+class EngramDeviceBuffer {
+ public:
+  explicit EngramDeviceBuffer(size_t bytes) {
+    const auto status = cudaMalloc(&data_, bytes);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+  }
+  ~EngramDeviceBuffer() { cudaFree(data_); }
+  EngramDeviceBuffer(const EngramDeviceBuffer&) = delete;
+  EngramDeviceBuffer& operator=(const EngramDeviceBuffer&) = delete;
+  void* Get() const { return data_; }
+
+ private:
+  void* data_ = nullptr;
+};
+
+std::vector<__nv_bfloat16> EngramPattern(size_t elements, unsigned seed) {
+  std::vector<__nv_bfloat16> values(elements);
+  for (size_t i = 0; i < elements; ++i) {
+    const int value = static_cast<int>((i * 73 + i / 127 + seed * 19) % 257) - 128;
+    values[i] = __float2bfloat16(static_cast<float>(value) / 64.0f);
+  }
+  if (!values.empty()) values[0] = __float2bfloat16(-0.0f);
+  return values;
+}
+
+class EngramRankMajorGateTest : public ::testing::TestWithParam<std::tuple<int, int>> {};
+
+TEST_P(EngramRankMajorGateTest, BitwiseMatchesTokenMajor) {
+  int device_count = 0;
+  ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+  if (device_count == 0) GTEST_SKIP() << "no CUDA device available";
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  const int hidden = std::get<0>(GetParam());
+  const int tokens = std::get<1>(GetParam());
+  constexpr int hc = 4;
+  const size_t width = (hc + 1) * hidden;
+  const size_t slice = width / 4;
+  const size_t residual_values = static_cast<size_t>(tokens) * hc * hidden;
+  const size_t residual_bytes = residual_values * sizeof(__nv_bfloat16);
+  const auto residual = EngramPattern(residual_values, tokens + 1);
+  const auto contiguous = EngramPattern(static_cast<size_t>(tokens) * width, tokens + 2);
+  std::vector<__nv_bfloat16> raw(contiguous.size());
+  // This is the independent inverse of the existing [P,T,S] -> [T,P,S] permutation.
+  for (size_t rank = 0; rank < 4; ++rank) {
+    for (int token = 0; token < tokens; ++token) {
+      std::memcpy(raw.data() + (rank * tokens + token) * slice,
+                  contiguous.data() + static_cast<size_t>(token) * width + rank * slice,
+                  slice * sizeof(__nv_bfloat16));
+    }
+  }
+  const auto q = EngramPattern(hc * hidden, 3);
+  const auto k = EngramPattern(hc * hidden, 4);
+  std::vector<int32_t> ids(tokens, 17);
+  for (int token = 0; token < tokens; token += 7) ids[token] = -7;
+
+  EngramDeviceBuffer d_residual(residual_bytes), d_old(residual_bytes), d_new(residual_bytes);
+  // Exact live allocations let memcheck catch capacity-stride mistakes even on a small step.
+  EngramDeviceBuffer d_raw(raw.size() * sizeof(__nv_bfloat16));
+  EngramDeviceBuffer d_contiguous(contiguous.size() * sizeof(__nv_bfloat16));
+  EngramDeviceBuffer d_q(q.size() * sizeof(__nv_bfloat16)), d_k(k.size() * sizeof(__nv_bfloat16));
+  EngramDeviceBuffer d_ids(ids.size() * sizeof(int32_t));
+  ASSERT_EQ(cudaMemcpy(d_residual.Get(), residual.data(), residual_bytes, cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_raw.Get(), raw.data(), raw.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_contiguous.Get(), contiguous.data(), contiguous.size() * sizeof(__nv_bfloat16),
+                        cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_q.Get(), q.data(), q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_k.Get(), k.data(), k.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_ids.Get(), ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), cudaSuccess);
+  std::vector<__nv_bfloat16> expected(residual_values), actual(residual_values);
+  const EngramKvLayout layout{EngramKvLayoutType::kRankMajor, 4};
+  for (float eps : {1e-20f, 1e-6f}) {
+    for (bool masked : {false, true}) {
+      for (bool inplace : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "H=" << hidden << " T=" << tokens << " eps=" << eps
+                                         << " masked=" << masked << " inplace=" << inplace);
+        ASSERT_EQ(cudaMemcpy(d_old.Get(), d_residual.Get(), residual_bytes, cudaMemcpyDeviceToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_new.Get(), d_residual.Get(), residual_bytes, cudaMemcpyDeviceToDevice), cudaSuccess);
+        const auto* input_ids = masked ? static_cast<const int32_t*>(d_ids.Get()) : nullptr;
+        LaunchEngramGate(inplace ? d_old.Get() : d_residual.Get(), d_contiguous.Get(), d_q.Get(), d_k.Get(),
+                          d_old.Get(), tokens, hc, hidden, eps, nullptr, input_ids, -7);
+        LaunchEngramGateWithLayout(inplace ? d_new.Get() : d_residual.Get(), d_raw.Get(), d_q.Get(), d_k.Get(),
+                                    d_new.Get(), tokens, hc, hidden, eps, nullptr, input_ids, -7, layout);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(expected.data(), d_old.Get(), residual_bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(actual.data(), d_new.Get(), residual_bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        ASSERT_EQ(std::memcmp(expected.data(), actual.data(), residual_bytes), 0);
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Layouts, EngramRankMajorGateTest,
+    ::testing::Combine(::testing::Values(256, 5120),
+                       ::testing::Values(1, 3, 31, 32, 33, 127, 128, 129, 511, 512, 513, 8191, 8192, 8193, 9215, 9216)),
+    [](const ::testing::TestParamInfo<EngramRankMajorGateTest::ParamType>& info) {
+      return "H" + std::to_string(std::get<0>(info.param)) + "T" + std::to_string(std::get<1>(info.param));
+    });
+
+TEST(EngramComputeTest, LayoutValidationPrecedesDeviceWork) {
+  EngramLayer layer;
+  Stream stream;
+  const EngramKvLayout raw{EngramKvLayoutType::kRankMajor, 4};
+  EXPECT_TRUE(layer.SupportsKvLayout(raw, 4, 5120));
+  EXPECT_FALSE(layer.SupportsKvLayout({EngramKvLayoutType::kRankMajor, 2}, 4, 5120));
+  EXPECT_FALSE(layer.SupportsKvLayout(raw, 4, 5121));
+  EXPECT_FALSE(layer.SupportsKvLayout(raw, 3, 5120));
+  EXPECT_FALSE(layer.SupportsKvLayout(raw, 4, 1 << 30));
+  EXPECT_FALSE(layer.SupportsKvLayout({static_cast<EngramKvLayoutType>(99), 4}, 4, 5120));
+  EXPECT_FALSE(layer.GateWithLayout(nullptr, nullptr, nullptr, nullptr, nullptr, 1, 4, 5120, 1e-6f,
+                                     stream, nullptr, -1, raw).OK());
+  EXPECT_FALSE(layer.GateWithLayout(nullptr, nullptr, nullptr, nullptr, nullptr, -1, 4, 5120, 1e-6f,
+                                     stream, nullptr, -1, raw).OK());
+  EXPECT_FALSE(layer.GateWithLayout(nullptr, nullptr, nullptr, nullptr, nullptr, std::numeric_limits<int>::max(),
+                                     4, 5120, 1e-6f, stream, nullptr, -1, raw).OK());
+  EXPECT_TRUE(layer.GateWithLayout(nullptr, nullptr, nullptr, nullptr, nullptr, 0, 4, 5120, 1e-6f,
+                                    stream, nullptr, -1, raw).OK());
+  stream.Destroy();
+}
+
+TEST(EngramComputeTest, SharedReceiveMatchesPrivateGateAcrossStreamOrderedWorkspaceOverwrites) {
+  int device_count = 0;
+  ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+  if (device_count == 0) GTEST_SKIP() << "no CUDA device available";
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  constexpr size_t hidden = 5120;
+  constexpr size_t hc = 4;
+  constexpr size_t capacity_tokens = 129;
+  constexpr size_t width = (hc + 1) * hidden;
+  constexpr size_t capacity_bytes = capacity_tokens * width * sizeof(__nv_bfloat16);
+  constexpr size_t guard_bytes = 256;
+  const std::vector<int> steps{129, 1, 33, 64, 128, 2, 129};
+  auto owner = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
+                                      std::vector<size_t>{capacity_bytes + guard_bytes});
+  EngramKvWorkspace workspace;
+  ASSERT_TRUE(workspace.Init(capacity_tokens * width, owner).OK());
+  ASSERT_TRUE(workspace.Finalize().OK());
+  ASSERT_EQ(cudaMemset(owner->GetPtr<void>(), 0xa7, owner->GetTotalBytes()), cudaSuccess);
+  const auto q = EngramPattern(hc * hidden, 21);
+  const auto k = EngramPattern(hc * hidden, 22);
+  EngramDeviceBuffer d_kv(capacity_bytes), d_hidden(capacity_tokens * hc * hidden * sizeof(__nv_bfloat16));
+  EngramDeviceBuffer d_private(capacity_tokens * hc * hidden * sizeof(__nv_bfloat16));
+  EngramDeviceBuffer d_shared(capacity_tokens * hc * hidden * sizeof(__nv_bfloat16));
+  EngramDeviceBuffer d_q(q.size() * sizeof(__nv_bfloat16)), d_k(k.size() * sizeof(__nv_bfloat16));
+  ASSERT_EQ(cudaMemcpy(d_q.Get(), q.data(), q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_k.Get(), k.data(), k.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), cudaSuccess);
+  struct Streams {
+    cudaStream_t compute = nullptr;
+    cudaStream_t comm = nullptr;
+    cudaEvent_t ready = nullptr;
+    cudaEvent_t finished = nullptr;
+    ~Streams() {
+      if (comm) cudaStreamSynchronize(comm);
+      if (compute) cudaStreamSynchronize(compute);
+      if (ready) cudaEventDestroy(ready);
+      if (finished) cudaEventDestroy(finished);
+      if (comm) cudaStreamDestroy(comm);
+      if (compute) cudaStreamDestroy(compute);
+    }
+  };
+  std::vector<std::vector<__nv_bfloat16>> kv(steps.size()), residual(steps.size());
+  std::vector<std::vector<__nv_bfloat16>> expected(steps.size()), actual(steps.size());
+  for (size_t i = 0; i < steps.size(); ++i) {
+    kv[i] = EngramPattern(steps[i] * width, i + 31);
+    residual[i] = EngramPattern(steps[i] * hc * hidden, i + 47);
+    expected[i].resize(residual[i].size());
+    actual[i].resize(residual[i].size());
+  }
+  Streams streams;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&streams.compute, cudaStreamNonBlocking), cudaSuccess);
+  ASSERT_EQ(cudaStreamCreateWithFlags(&streams.comm, cudaStreamNonBlocking), cudaSuccess);
+  ASSERT_EQ(cudaEventCreateWithFlags(&streams.ready, cudaEventDisableTiming), cudaSuccess);
+  ASSERT_EQ(cudaEventCreateWithFlags(&streams.finished, cudaEventDisableTiming), cudaSuccess);
+  const EngramKvLayout layout{EngramKvLayoutType::kRankMajor, 4};
+  for (size_t i = 0; i < steps.size(); ++i) {
+    const size_t kv_bytes = kv[i].size() * sizeof(__nv_bfloat16);
+    const size_t output_bytes = residual[i].size() * sizeof(__nv_bfloat16);
+    ASSERT_EQ(cudaMemcpyAsync(d_kv.Get(), kv[i].data(), kv_bytes, cudaMemcpyHostToDevice, streams.compute),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(d_hidden.Get(), residual[i].data(), output_bytes, cudaMemcpyHostToDevice,
+                              streams.compute), cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(streams.ready, streams.compute), cudaSuccess);
+    ASSERT_EQ(cudaStreamWaitEvent(streams.comm, streams.ready, 0), cudaSuccess);
+    // A D2D copy exercises receive-buffer ownership; real TP4 collectives need service validation.
+    ASSERT_EQ(cudaMemcpyAsync(workspace.GetTensor().GetPtr<void>(), d_kv.Get(), kv_bytes,
+                              cudaMemcpyDeviceToDevice, streams.comm), cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(streams.finished, streams.comm), cudaSuccess);
+    ASSERT_EQ(cudaStreamWaitEvent(streams.compute, streams.finished, 0), cudaSuccess);
+    LaunchEngramGateWithLayout(d_hidden.Get(), d_kv.Get(), d_q.Get(), d_k.Get(), d_private.Get(), steps[i], hc,
+                               hidden, 1e-6f, streams.compute, nullptr, -1, layout);
+    LaunchEngramGateWithLayout(d_hidden.Get(), workspace.GetTensor().GetPtr<void>(), d_q.Get(), d_k.Get(),
+                               d_shared.Get(), steps[i], hc, hidden, 1e-6f, streams.compute, nullptr, -1, layout);
+    ASSERT_EQ(cudaMemcpyAsync(expected[i].data(), d_private.Get(), output_bytes, cudaMemcpyDeviceToHost,
+                              streams.compute), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(actual[i].data(), d_shared.Get(), output_bytes, cudaMemcpyDeviceToHost,
+                              streams.compute), cudaSuccess);
+    // The next workspace consumer must run after Gate, before the next receive overwrites the same region.
+    ASSERT_EQ(cudaMemsetAsync(owner->GetPtr<void>(), static_cast<int>(i), capacity_bytes, streams.compute),
+              cudaSuccess);
+  }
+  ASSERT_EQ(cudaStreamSynchronize(streams.compute), cudaSuccess);
+  for (size_t i = 0; i < steps.size(); ++i) {
+    SCOPED_TRACE(steps[i]);
+    EXPECT_EQ(std::memcmp(expected[i].data(), actual[i].data(), actual[i].size() * sizeof(__nv_bfloat16)), 0);
+  }
+  std::vector<uint8_t> guard(guard_bytes);
+  ASSERT_EQ(cudaMemcpy(guard.data(), owner->GetPtr<uint8_t>() + capacity_bytes, guard_bytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(guard, std::vector<uint8_t>(guard_bytes, 0xa7));
+  EXPECT_EQ(owner->dtype, TYPE_UINT8);
+  EXPECT_EQ(owner->GetTotalBytes(), capacity_bytes + guard_bytes);
+  EXPECT_TRUE(workspace.Validate().OK());
 }
 
 }  // namespace

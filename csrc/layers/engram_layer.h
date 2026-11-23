@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "layers/base_layer.h"
+#include "layers/engram_kv_layout.h"
 
 namespace ksana_llm {
 
@@ -34,6 +35,20 @@ class EngramLayer : public BaseLayer {
   Status Gate(const void* residual, const void* kv, const void* q_weight, const void* k_weight, void* out,
               int token_num, int hc_mult, int hidden_dim, float eps, Stream& stream, const int32_t* input_ids,
               int32_t image_token_id);
+
+  bool SupportsKvLayout(EngramKvLayout layout, int hc_mult, int hidden_dim) const;
+
+  // The receive view may alias layer workspace only on audited backend stream topologies.
+#ifdef ENABLE_CUDA
+  bool SupportsKvWorkspaceReuse() const;
+#else
+  bool SupportsKvWorkspaceReuse() const { return false; }
+#endif
+
+  // Explicit physical KV layout; unsupported layouts are rejected before submitting device work.
+  Status GateWithLayout(const void* residual, const void* kv, const void* q_weight, const void* k_weight, void* out,
+                        int token_num, int hc_mult, int hidden_dim, float eps, Stream& stream,
+                        const int32_t* input_ids, int32_t image_token_id, EngramKvLayout layout);
 
 #ifdef ENABLE_KUNLUN
 

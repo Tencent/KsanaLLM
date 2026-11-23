@@ -8,6 +8,7 @@
 namespace ksana_llm {
 
 class TrtAllReduceSumLayer : public BaseLayer {
+  friend struct TrtAllReduceTestPeer;
  public:
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                       std::shared_ptr<Context> context, int rank) override;

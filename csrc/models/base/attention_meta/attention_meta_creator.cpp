@@ -27,12 +27,15 @@ void AttentionMetaCreator::InitStandardSharedAttentionMeta(StandardSharedAttenti
   shared_meta.input_length =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * (config_.decode_token_num_threshold + 1)});
 #ifndef ENABLE_KUNLUN
-  shared_meta.kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
-                               {static_cast<size_t>(layer_num_per_block), max_table_block_num, 2});
-  // Sized for the kNextN verify worst case (multiple q buckets accumulate offsets into this
-  // single buffer within one BuildModelInput), not just a single max_batch_size bucket.
-  shared_meta.kv_cache_offset = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                                       {attention_meta_builder_detail::GetKVCacheOffsetCapacity(runtime_config)});
+  // Match PrepareKVCacheBlocks: DSv4 uses pool base pointers and block IDs.
+  if (config_.model_config.dsv4_attn == nullptr) {
+    shared_meta.kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
+                                 {static_cast<size_t>(layer_num_per_block), max_table_block_num, 2});
+    // Sized for the kNextN verify worst case (multiple q buckets accumulate offsets into this
+    // single buffer within one BuildModelInput), not just a single max_batch_size bucket.
+    shared_meta.kv_cache_offset = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                         {attention_meta_builder_detail::GetKVCacheOffsetCapacity(runtime_config)});
+  }
 #endif
   shared_meta.layer_kv_cache_ptr =
       Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(layer_num_per_block * 2)});

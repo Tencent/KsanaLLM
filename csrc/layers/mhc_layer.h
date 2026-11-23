@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <limits>
+
 #include "layers/base_layer.h"
 
 namespace ksana_llm {
@@ -46,8 +48,21 @@ class MhcLayer : public BaseLayer {
 
 #ifdef ENABLE_CUDA
   // The split-K partition count used by the CUDA mHC pre GEMM.
-  size_t GetMhcPreNumSplits(int token_num, int hc_hidden_dim);
+  size_t GetMhcPreNumSplits(size_t token_num, size_t hc_hidden_dim);
+  static size_t SelectMhcPreNumSplits(int token_num, int hc_hidden_dim, int sm_count, int sm_version);
+  static size_t GetPreScratchRows(size_t max_tokens, size_t hc_hidden_dim,
+                                 const std::shared_ptr<Context>& context, int rank);
+#else
+  static size_t GetPreScratchRows(size_t max_tokens, size_t, const std::shared_ptr<Context>&, int) {
+    KLLM_CHECK(max_tokens <= std::numeric_limits<size_t>::max() / kMaxNumSplits);
+    return kMaxNumSplits * max_tokens;
+  }
 #endif
+
+  void SetPreScratchCapacity(size_t partial_rows, size_t mix_width) {
+    partial_rows_capacity_ = partial_rows;
+    mix_width_capacity_ = mix_width;
+  }
 
 #ifdef ENABLE_KUNLUN
   // Kunlun GEMM has no split-K partials; module buffers need only one slice.
@@ -89,6 +104,12 @@ class MhcLayer : public BaseLayer {
   float hc_eps_;
   size_t hidden_dim_;
   size_t max_token_num_;
+  size_t partial_rows_capacity_{0};
+  size_t mix_width_capacity_{0};
+
+#ifdef ENABLE_CUDA
+  void CheckPreScratchCapacity(size_t tokens, size_t splits, size_t mix_width) const;
+#endif
 
 #ifdef ENABLE_KUNLUN
   // Scratch for the Kunlun mHC pre epilogue.

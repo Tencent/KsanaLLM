@@ -42,7 +42,8 @@ std::unique_ptr<SharedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreateShar
                             config_.block_cache_layout);
   meta->mqa_v41.Init(runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout);
 #endif
-  if (runtime_config.enable_decoder_swa_bounded_replay) {
+  // Tail replay metadata is consumed only by the main ModelInput slot.
+  if (runtime_config.enable_decoder_swa_bounded_replay && !config_.is_speculative_draft) {
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
     meta->late_layer_tail = std::make_unique<DeepSeekV41TailAttentionMetadata>();
     meta->late_layer_tail->Init(runtime_config, config_.model_config, *meta, config_.rank, config_.layer_num_on_node,

@@ -10,7 +10,6 @@
 #include "utils/singleton.h"
 
 #ifdef ENABLE_CUDA
-#  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
 #  if defined(HAS_SM120) || defined(HAS_SM120A)
 #    include "layers/layer_workspace_manager.h"
 #    include "models/deepseek_v41/deepseek_v41_config.h"
@@ -129,12 +128,10 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
 #ifdef ENABLE_CUDA
 
 void ModelCommunicator::InitTensorParaCustomAllReduceSumLayer(Tensor* input, const RuntimeConfig& runtime_config) {
-  size_t max_size = input->GetTotalBytes();
-  // Add 16 * tp_size_ safety margin: 2-stage reduces with packed_t<P> (16 bytes)
-  // and calculates scratch needs as 16 * (ceil(S/tp) + S%tp) where S = bytes/16.
-  // Allocating floor(M/tp)+M%tp can be up to 16*(tp-1) bytes short.
-  size_t largest_part = max_size / tp_size_ + max_size % tp_size_ + 16 * tp_size_;
-  size_t signal_sz = sizeof(llm_kernels::nvidia::Signal) + largest_part;
+  const size_t max_size = std::min(input->GetTotalBytes(), GetCustomAllReduceMessageLimit(select_all_reduce_by_size_));
+  const size_t signal_sz = CustomAllReduceSumLayer::GetSignalBufferBytes(max_size, tp_size_);
+  KLLM_LOG_INFO << fmt::format("Custom AllReduce capacity: message_bytes={}, signal_bytes={}, tp={}",
+                               max_size, signal_sz, tp_size_);
   Stream* stream = &(context_->device->GetMemoryManageStream());
 
   // Use fixed size now, change to dynamic size later.
@@ -153,7 +150,7 @@ void ModelCommunicator::InitTensorParaCustomAllReduceSumLayer(Tensor* input, con
 
   tp_custom_all_reduce_sum_layer_->Init(
       {input->GetPtr<void>(false), tp_signal_tensor_.GetPtr<void>(false), signal_sz,
-       tp_custom_all_reduce_rank_tensor_.GetPtr<void>(), rank_data_sz, /*is_group_custom_all_reduce*/ false},
+       tp_custom_all_reduce_rank_tensor_.GetPtr<void>(), rank_data_sz, /*is_group_custom_all_reduce*/ false, max_size},
       runtime_config, context_, rank_);
   // Remember the pointer we just exported, so ReduceSum can tell whether a later forward still
   // passes that same buffer (see the field comment in the header).
@@ -279,7 +276,8 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
     STATUS_CHECK_RETURN(tp_trt_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0]));
   } else if (sub_comm == nullptr && use_custom && custom_buffer_match &&
              tp_custom_all_reduce_sum_layer_ != nullptr &&
-             !(select_all_reduce_by_size_ && data_size > kAllReduceThreshold)) {
+             data_size <= GetCustomAllReduceMessageLimit(select_all_reduce_by_size_) &&
+             tp_custom_all_reduce_sum_layer_->CanUse(input_tensors[0])) {
     // custom all reduce may hang in dynamic buffer mode, disable it temporarily. Reopen it after this bug fixed.
     STATUS_CHECK_RETURN(tp_custom_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0]));
   } else {

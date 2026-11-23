@@ -12,6 +12,8 @@ namespace ksana_llm {
 
 // Buffers used in mHC.
 struct MhcBuffers {
+  size_t partial_rows_capacity{0};
+  size_t mix_width_capacity{0};
   TensorBuffer* norm_buffer;            // sqr_sum ([t])
   TensorBuffer* mix_h_buffer;           // H': [H'^pre, H'^post, H'^res] ([t, (2 + hc) * hc])
   TensorBuffer* h_post_buffer;          // H^post ([t, hc])
@@ -28,7 +30,7 @@ class Mhc {
   ~Mhc() = default;
 
   static Status CreateBuffers(BufferManager* buffer_mgr, const MhcConfig& mhc_config,
-                              const RuntimeConfig& runtime_config, MhcBuffers& mhc_buffers);
+                              const LayerCreationContext& creation_context, MhcBuffers& mhc_buffers);
 
   // Fused pre-forward: applies before attn/mlp and fuses the subsequent
   // RMSNorm into the collapse.

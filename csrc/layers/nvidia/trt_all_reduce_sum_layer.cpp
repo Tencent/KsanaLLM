@@ -42,6 +42,7 @@ void TrtAllReduceSumLayer::Clear() {
     FreeTrtAllReduceWorkspace(rank_, context_->device->ext->GetTrtAllReduceBuffers(),
                               context_->device->ext->GetTrtAllReduceFlags(),
                               context_->device->ext->GetTrtAllReduceWorkspaces());
+    is_init_ = false;
   }
 }
 

@@ -274,7 +274,7 @@ Status Glm5NextModel::CreateLayers(LayerCreationContext& creation_context, Model
   model_creation_config.attn_config.layer_info.attn_scale =
       1.0f / std::sqrt(static_cast<float>(layer_info.base_cfg->size_per_head));
 
-  Mhc::CreateBuffers(CommonModel::GetBufferManager(), *base_model_config_->mhc, creation_context.runtime_config,
+  Mhc::CreateBuffers(CommonModel::GetBufferManager(), *base_model_config_->mhc, creation_context,
                      mhc_buffers_);
 
   MultiHeadLatentAttention::CreateBuffers(CommonModel::GetBufferManager(), model_creation_config.attn_config,

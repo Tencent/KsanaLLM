@@ -769,7 +769,7 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
   const size_t moe_buffer_size =
       moe_buffer_tokens * model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
   KLLM_CHECK_WITH_INFO(creation_context.base_cfg->mhc != nullptr, "DeepSeekV4 requires a non-null mhc config");
-  Mhc::CreateBuffers(CommonModel::GetBufferManager(), *creation_context.base_cfg->mhc, creation_context.runtime_config,
+  Mhc::CreateBuffers(CommonModel::GetBufferManager(), *creation_context.base_cfg->mhc, creation_context,
                      mhc_buffers_);
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 

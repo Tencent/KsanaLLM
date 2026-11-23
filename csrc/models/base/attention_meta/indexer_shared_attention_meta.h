@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstddef>
+
 #include <cstdint>
 
 #include "configure/schedule_config_parser.h"
@@ -31,6 +33,8 @@ struct IndexerSharedAttentionMeta {
   int compress_ratio = 1;
   int max_chunked_q_tokens = 0;
   int max_chunked_kv_tokens = 0;
+  // Allocation capacity stays fixed while the host tensors' shapes track the live chunk count.
+  size_t chunk_capacity = 0;
   uint32_t attn_dp_group_id = 0;
 
   // ── Running statistics (written by PrepareFlashIndexer/PreparePagedIndexer) ──

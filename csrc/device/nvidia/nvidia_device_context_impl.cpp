@@ -159,6 +159,7 @@ void NvidiaDeviceContextExtension<T>::Initialize() {
   // Resize shared pointers for custom all reduce
   const size_t node_device_num = base_ptr_->node_device_num_;
   reduce_signals_.resize(node_device_num);
+  reduce_signal_sizes_.resize(node_device_num, 0);
   reduce_inputs_.resize(node_device_num);
   reduce_inputs_backup_.resize(node_device_num, nullptr);
 

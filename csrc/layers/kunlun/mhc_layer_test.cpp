@@ -382,8 +382,8 @@ TEST_P(MhcPostPreTest, PostPreMatchesSeparateStagesAcrossConsecutiveBoundaries) 
   reference_manager.SetRank(0);
   fused_manager.SetRank(0);
   MhcBuffers reference_buffers{}, fused_buffers{};
-  ASSERT_TRUE(Mhc::CreateBuffers(&reference_manager, config_.mhc_config, runtime_config_, reference_buffers).OK());
-  ASSERT_TRUE(Mhc::CreateBuffers(&fused_manager, config_.mhc_config, runtime_config_, fused_buffers).OK());
+  ASSERT_TRUE(Mhc::CreateBuffers(&reference_manager, config_.mhc_config, creation, reference_buffers).OK());
+  ASSERT_TRUE(Mhc::CreateBuffers(&fused_manager, config_.mhc_config, creation, fused_buffers).OK());
   Mhc first_reference("first", creation, reference_buffers, "first_norm");
   Mhc next_reference("next", creation, reference_buffers, "next_norm");
   Mhc first_fused("first", creation, fused_buffers, "first_norm");

@@ -7,6 +7,7 @@
 #include <fmt/format.h>
 
 #include <cstdint>
+#include <utility>
 
 #include "csrc/kernels/nvidia/others/sglang/main/topk/topk_wrapper.h"
 #include "device/nvidia/cuda_utils.h"
@@ -69,6 +70,19 @@ inline Status ApplyCandidateFilter(const CandidateFilterArgs& args) {
                                            static_cast<int>(args.topk_blocks), args.width, group, args.stream));
     CUDA_CHECK_LAST_ERROR(triton->InvokeCandidateMaskKernel(args.logits, args.seq_lens, args.flags, args.rows,
                                                             args.width, args.width, num_blocks, group, args.stream));
+  }
+  return Status();
+}
+
+// Consumers restrict the search domain first; sources publish only after raw scores have been consumed.
+template <typename Select>
+inline Status SelectTopKWithCandidateFilter(const CandidateFilterArgs& args, Select&& select) {
+  if (!args.is_source) {
+    STATUS_CHECK_RETURN(ApplyCandidateFilter(args));
+  }
+  STATUS_CHECK_RETURN(std::forward<Select>(select)());
+  if (args.is_source) {
+    STATUS_CHECK_RETURN(ApplyCandidateFilter(args));
   }
   return Status();
 }

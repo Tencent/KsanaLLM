@@ -2,10 +2,16 @@
 
 ==============================================================================*/
 
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+
 #include "device/device_context.h"
-#include "models/base/cp_coordinator.h"
 #include "models/base/attention_meta/dsa_attention_meta_builder.h"
 #include "models/base/attention_meta/indexer_attention_meta_builder.h"
+#include "models/base/cp_coordinator.h"
 #include "tests/test.h"
 
 namespace ksana_llm {
@@ -39,26 +45,8 @@ class IndexerAttentionMetaTest : public testing::Test {
   // (Re-)initialize IndexerSharedAttentionMeta fields directly without going through Init().
   // This allows tests to reconfigure chunk limits mid-test.
   void InitIndexerShared(int compress_ratio, const RuntimeConfig& rc) {
-    const size_t max_batch_size = rc.max_batch_size;
-    const size_t max_token_num = rc.max_step_token_num;
-    const size_t max_chunks = max_batch_size;
     indexer_shared_ = IndexerSharedAttentionMeta{};
-    indexer_shared_.compress_ratio = compress_ratio;
-    indexer_shared_.max_chunked_q_tokens =
-        static_cast<int>(ComputeIndexerMaxQChunkSize(rc.max_seq_len / compress_ratio, rc.max_step_token_num));
-    indexer_shared_.max_chunked_kv_tokens = static_cast<int>(rc.max_chunked_kv_tokens);
-    indexer_shared_.attn_dp_group_id = 0;
-    indexer_shared_.chunk_token_starts_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {max_chunks + 1});
-    indexer_shared_.chunk_kv_token_ranges_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {max_chunks * 2});
-    indexer_shared_.chunk_max_compressed_kv_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {max_chunks});
-    // Pre-allocate device backing tensors at full capacity.
-    indexer_shared_.cu_seq_len_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
-    indexer_shared_.cu_seq_len_k_start_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
-    indexer_shared_.cu_seq_len_k_end_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
-    indexer_shared_.cu_seq_len_blocks_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
-    indexer_shared_.batch_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
-    indexer_shared_.compressed_seq_len_offset_tensor =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1});
+    indexer_shared_.InitCore(rc, 0, compress_ratio);
     // Reset all write-offset cursors to zero (shape[0] tracks how many elements are in use).
     ResetSharedOffsets();
   }
@@ -141,6 +129,134 @@ TEST_F(IndexerAttentionMetaTest, PrepareChunk_SingleReqNoPrefix) {
   EXPECT_EQ(token_starts[1], 5);
   EXPECT_EQ(kv_ranges[0], 0);
   EXPECT_EQ(kv_ranges[1], 5);
+}
+
+TEST_F(IndexerAttentionMetaTest, ColdChunksCanExceedRequestCapacity) {
+  const std::vector<int> extend = {4608, 4608};
+  const size_t total_tokens = std::accumulate(extend.begin(), extend.end(), size_t{0});
+  constexpr size_t kChunkQTokens = 128;
+  const size_t expected_chunks = (total_tokens + kChunkQTokens - 1) / kChunkQTokens;
+  runtime_config_.max_step_token_num = total_tokens;
+  runtime_config_.max_batch_size = 64;
+  runtime_config_.max_seq_len = 1048576;
+  runtime_config_.max_chunked_kv_tokens = 1048576;
+  ASSERT_GT(expected_chunks, runtime_config_.max_batch_size);
+  for (int ratio : {1, 2}) {
+    InitIndexerShared(ratio, runtime_config_);
+    indexer_shared_.max_chunked_q_tokens = kChunkQTokens;
+    BuildFlashInput(extend, std::vector<int>(extend.size(), 0));
+    PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+    StreamSynchronize(context_->device->GetH2DStream());
+    ASSERT_EQ(indexer_shared_.chunk_token_starts_host.shape[0], expected_chunks + 1);
+    const auto* starts = indexer_shared_.chunk_token_starts_host.GetPtr<int>();
+    for (size_t chunk = 0; chunk <= expected_chunks; ++chunk) {
+      EXPECT_EQ(starts[chunk], std::min(chunk * kChunkQTokens, total_tokens));
+    }
+    EXPECT_EQ(indexer_meta_.cu_seq_len_end_host.size(), total_tokens);
+    EXPECT_GT(indexer_shared_.chunk_capacity, expected_chunks);
+  }
+}
+
+TEST_F(IndexerAttentionMetaTest, PrefixMixedChunksPreserveEveryCausalRow) {
+  constexpr int kSequence = 1048576;
+  runtime_config_.max_step_token_num = 9216;
+  runtime_config_.max_batch_size = 64;
+  runtime_config_.max_seq_len = kSequence;
+  runtime_config_.max_chunked_kv_tokens = kSequence;
+  std::vector<int> extend(64, 1), prefix(64, kSequence - 1);
+  extend[0] = 8192;
+  prefix[0] = kSequence - extend[0];
+  const size_t total_tokens = std::accumulate(extend.begin(), extend.end(), size_t{0});
+  BuildFlashInput(extend, prefix);
+  // Keep explicit chunk counts as independent oracles for mixed Q/KV boundary behavior.
+  const std::pair<int, size_t> cases[] = {{1024, 71}, {352, 87}, {128, 127}};
+  for (const auto& [q, expected_chunks] : cases) {
+    SCOPED_TRACE(::testing::Message() << "Q=" << q);
+    InitIndexerShared(1, runtime_config_);
+    indexer_shared_.max_chunked_q_tokens = q;
+    PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+    StreamSynchronize(context_->device->GetH2DStream());
+    ASSERT_EQ(indexer_shared_.chunk_token_starts_host.shape[0], expected_chunks + 1);
+    const auto* starts = indexer_shared_.chunk_token_starts_host.GetPtr<int>();
+    const auto* ranges = indexer_shared_.chunk_kv_token_ranges_host.GetPtr<int>();
+    EXPECT_EQ(starts[0], 0);
+    EXPECT_EQ(starts[expected_chunks], total_tokens);
+    for (size_t chunk = 0; chunk < expected_chunks; ++chunk) {
+      EXPECT_GT(starts[chunk + 1], starts[chunk]);
+      EXPECT_LE(starts[chunk + 1] - starts[chunk], q);
+      EXPECT_GE(ranges[2 * chunk + 1], ranges[2 * chunk]);
+      EXPECT_LE(ranges[2 * chunk + 1] - ranges[2 * chunk], kSequence);
+    }
+    size_t row = 0;
+    ASSERT_EQ(indexer_meta_.cu_seq_len_end_host.size(), total_tokens);
+    ASSERT_EQ(indexer_meta_.batch_indices_host.size(), total_tokens);
+    for (size_t request = 0; request < extend.size(); ++request) {
+      for (int token = 0; token < extend[request]; ++token, ++row) {
+        EXPECT_EQ(indexer_meta_.cu_seq_len_end_host[row], prefix[request] + token + 1);
+        EXPECT_EQ(indexer_meta_.batch_indices_host[row], static_cast<int>(request));
+        EXPECT_EQ(indexer_meta_.cu_seq_len_k_end_host[row] - indexer_meta_.cu_seq_len_k_start_host[row],
+                  prefix[request] + token + 1);
+      }
+    }
+  }
+}
+
+TEST_F(IndexerAttentionMetaTest, LiveShapeDoesNotShrinkChunkAllocation) {
+  indexer_shared_.max_chunked_q_tokens = 4;
+  const auto capacity = indexer_shared_.chunk_capacity;
+  auto* pointer = indexer_shared_.chunk_token_starts_host.GetPtr<int>();
+  for (int tokens : {100, 1, 100}) {
+    ResetSharedOffsets();
+    BuildFlashInput({tokens}, {0});
+    PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+    StreamSynchronize(context_->device->GetH2DStream());
+    EXPECT_EQ(indexer_shared_.chunk_capacity, capacity);
+    EXPECT_EQ(indexer_shared_.chunk_token_starts_host.GetPtr<int>(), pointer);
+    EXPECT_EQ(indexer_shared_.chunk_token_starts_host.shape[0], static_cast<size_t>((tokens + 3) / 4 + 1));
+  }
+}
+
+TEST_F(IndexerAttentionMetaTest, ChunkGuardPreservesPhysicalTailCanaries) {
+  constexpr int kGuard = 0x13579bdf;
+  for (bool cp : {false, true}) {
+    std::array<int, 3> starts{kGuard, kGuard, kGuard}, ranges{kGuard, kGuard, kGuard};
+    std::array<int, 2> maxima{kGuard, kGuard};
+    indexer_shared_.chunk_capacity = 1;
+    indexer_shared_.chunk_token_starts_host =
+        Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2}, starts.data());
+    indexer_shared_.chunk_kv_token_ranges_host =
+        Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2}, ranges.data());
+    indexer_shared_.chunk_max_compressed_kv_lens_host =
+        Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1}, maxima.data());
+    indexer_shared_.max_chunked_q_tokens = 2;
+    BuildFlashInput({8}, {0});
+    auto config = MakeConfig();
+    if (cp) {
+      config.cp_size = 2;
+      flash_meta_.local_abs_positions = {0, 1, 6, 7};
+    }
+    EXPECT_THROW(PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, config), std::runtime_error);
+    EXPECT_EQ(starts.back(), kGuard);
+    EXPECT_EQ(ranges.back(), kGuard);
+    EXPECT_EQ(maxima.back(), kGuard);
+  }
+}
+
+TEST_F(IndexerAttentionMetaTest, InvalidChunkBudgetsThrowBeforeLooping) {
+  BuildFlashInput({1}, {0});
+  indexer_shared_.max_chunked_q_tokens = 0;
+  EXPECT_THROW(PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig()), std::runtime_error);
+  indexer_shared_.max_chunked_q_tokens = 4;
+  BuildFlashInput({1}, {100});
+  EXPECT_THROW(PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig()), std::runtime_error);
+}
+
+TEST_F(IndexerAttentionMetaTest, InitRejectsCapacityOverflowBeforeAllocating) {
+  IndexerSharedAttentionMeta other;
+  auto invalid = runtime_config_;
+  invalid.max_step_token_num = std::numeric_limits<size_t>::max();
+  EXPECT_THROW(other.InitCore(invalid, 0, 1), std::runtime_error);
+  EXPECT_THROW(other.InitCore(runtime_config_, 0, 0), std::runtime_error);
 }
 
 TEST_F(IndexerAttentionMetaTest, PrepareChunk_TwoReqsNoPrefix_SingleChunk) {

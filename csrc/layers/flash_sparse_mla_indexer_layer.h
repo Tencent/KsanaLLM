@@ -146,6 +146,7 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
 
 #ifndef ENABLE_KUNLUN
   FlashWorkspace ws_;
+  bool reuse_gathered_kv_prefix_ = false;
 #endif
 
   std::unique_ptr<BaseLayer> topk_layer_;  // shared topk dispatch logic

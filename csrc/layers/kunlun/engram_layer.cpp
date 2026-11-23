@@ -4,6 +4,8 @@
 
 #include "layers/engram_layer.h"
 
+#include <limits>
+
 #include "device/kunlun/kunlun_device_context_impl.h"
 #include "kernels/kunlun/engram_kernel_wrapper.h"
 
@@ -49,6 +51,25 @@ Status EngramLayer::Gate(const void* residual, const void* kv, const void* q_wei
   KunlunEngramGate(residual, kv, q_weight, k_weight, out, token_num, hc_mult, hidden_dim, eps, ctx, xpu_ctx, input_ids,
                    image_token_id, workspace_buffer_->GetPtr<void>());
   return Status();
+}
+
+bool EngramLayer::SupportsKvLayout(EngramKvLayout layout, int hc_mult, int hidden_dim) const {
+  return layout.type == EngramKvLayoutType::kTokenMajor && layout.rank_count == 1 && hc_mult > 0 && hidden_dim > 0 &&
+         static_cast<int64_t>(hc_mult) * hidden_dim <= std::numeric_limits<int>::max();
+}
+
+Status EngramLayer::GateWithLayout(const void* residual, const void* kv, const void* q_weight, const void* k_weight,
+                                   void* out, int token_num, int hc_mult, int hidden_dim, float eps, Stream& stream,
+                                   const int32_t* input_ids, int32_t image_token_id, EngramKvLayout layout) {
+  if (!SupportsKvLayout(layout, hc_mult, hidden_dim) || token_num < 0) {
+    return Status(RET_INVALID_ARGUMENT, "Unsupported Engram KV layout or gate geometry");
+  }
+  if (token_num == 0) return Status();
+  if (residual == nullptr || kv == nullptr || q_weight == nullptr || k_weight == nullptr || out == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "Engram gate requires non-null device buffers");
+  }
+  return Gate(residual, kv, q_weight, k_weight, out, token_num, hc_mult, hidden_dim, eps, stream, input_ids,
+              image_token_id);
 }
 
 }  // namespace ksana_llm

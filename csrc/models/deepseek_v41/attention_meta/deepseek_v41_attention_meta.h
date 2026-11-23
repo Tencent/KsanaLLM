@@ -299,7 +299,7 @@ struct DeepSeekV41TailAttentionMetadata {
   Status GatherSourceRows(const Tensor& full_topk, const DeepSeekV41SharedAttentionMeta& full_shared,
                           Stream& compute_stream);
 #endif
-  void RestoreRows(Tensor& rows, const Tensor& full_view, Tensor& workspace, Stream& compute_stream,
+  void RestoreRows(Tensor& rows, const Tensor& full_view, const Tensor& workspace, Stream& compute_stream,
                    Context* context = nullptr) const;
   void Reset();
 };

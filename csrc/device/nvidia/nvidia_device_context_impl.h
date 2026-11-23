@@ -45,9 +45,9 @@ class NvidiaDeviceContextExtension {
   cublasLtHandle_t& GetCublasLtHandle() { return cublaslt_handle_; }
 
   void** GetCustomAllReduceSignals() { return reduce_signals_.data(); }
+  std::vector<size_t>& GetCustomAllReduceSignalSizes() { return reduce_signal_sizes_; }
   void** GetCustomAllReduceInputs() { return reduce_inputs_.data(); }
-  // Snapshot of reduce_inputs_ captured just before NVLS multicast init overwrites
-  // it with UC VAS. Elements are nullptr when multicast is not supported.
+  // Imported IPC bases, preserved across request views and NVLS address replacement.
   void** GetCustomAllReduceInputsBackup() { return reduce_inputs_backup_.data(); }
 
   std::vector<void*>& GetTrtAllReduceBuffers() { return trt_reduce_buffers_; }
@@ -109,12 +109,12 @@ class NvidiaDeviceContextExtension {
 
   // Stores the intermediate results for each gpu of custom all reduce.
   std::vector<void*> reduce_signals_;
+  std::vector<size_t> reduce_signal_sizes_;
 
   // Maintain the input tensor required by each gpu of custom all reduce.
   std::vector<void*> reduce_inputs_;
 
-  // IPC device pointer snapshot before NVLS multicast init overwrites reduce_inputs_.
-  // Populated in init_multicast_communication.cpp; nullptr elements when NVLS is off.
+  // Original input IPC mappings used for cleanup after request/NVLS pointer replacement.
   std::vector<void*> reduce_inputs_backup_;
 
   // Maintain shared device pointers for trt allreduce

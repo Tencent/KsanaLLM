@@ -52,8 +52,10 @@ static void PrepareChunk(IndexerSharedAttentionMeta& indexer_shared, IndexerAtte
   auto CompressedKV = [&](int pos) { return pos / compress_ratio; };
 
   auto CloseLastChunk = [&](int q_end, int kv_end) {
+    KLLM_CHECK_WITH_INFO(static_cast<size_t>(num_chunks) <= indexer_shared.chunk_capacity,
+                         "Indexer host chunk capacity exceeded");
     token_starts_ptr[num_chunks] = q_end;
-    const int chunk_idx = num_chunks - 1;
+    const size_t chunk_idx = static_cast<size_t>(num_chunks - 1);
     kv_token_ranges_ptr[2 * chunk_idx] = kv_end - cur_kv_tokens;
     kv_token_ranges_ptr[2 * chunk_idx + 1] = kv_end;
     KLLM_LOG_DEBUG << fmt::format("Indexer chunk({}): Q [{}, {}), KV [{}, {})", chunk_idx,
@@ -85,6 +87,12 @@ static void PrepareChunk(IndexerSharedAttentionMeta& indexer_shared, IndexerAtte
       const int remaining_kv = max_chunked_kv_tokens - cur_kv_tokens;
       const int can_take_by_kv = ((compressed_taken + remaining_kv + 1) * compress_ratio - 1) - (prefix_len + taken);
       const int can_take = std::min({remaining, max_chunked_q_tokens - cur_q_tokens, can_take_by_kv});
+
+      KLLM_CHECK_WITH_INFO(can_take > 0,
+                           fmt::format("Indexer chunk cannot advance: request={}, taken={}, remaining={}, prefix={}, "
+                                       "q_tokens={}/{}, kv_tokens={}/{}, ratio={}",
+                                       r, taken, remaining, prefix_len, cur_q_tokens, max_chunked_q_tokens,
+                                       cur_kv_tokens, max_chunked_kv_tokens, compress_ratio));
 
       taken += can_take;
       cur_q_tokens += can_take;
@@ -126,6 +134,7 @@ static void PrepareCuSeqLen(IndexerAttentionMeta& indexer_meta, IndexerSharedAtt
     const int* token_starts_ptr = indexer_shared.chunk_token_starts_host.GetPtr<int>();
     const int* kv_token_ranges_ptr = indexer_shared.chunk_kv_token_ranges_host.GetPtr<int>();
     const size_t num_chunks = indexer_shared.chunk_token_starts_host.shape[0] - 1;
+    KLLM_CHECK_WITH_INFO(num_chunks <= indexer_shared.chunk_capacity, "Indexer host chunk capacity exceeded");
     const int batch_size = static_cast<int>(dp_reqs.size());
 
     int r = 0;
@@ -334,7 +343,9 @@ static void PrepareCpLocalFlashIndexer(IndexerAttentionMeta& indexer_meta,
   num_chunks = 1;
 
   auto CloseChunk = [&](int q_end) {
-    const int chunk_idx = num_chunks - 1;
+    KLLM_CHECK_WITH_INFO(static_cast<size_t>(num_chunks) <= indexer_shared.chunk_capacity,
+                         "Indexer CP host chunk capacity exceeded");
+    const size_t chunk_idx = static_cast<size_t>(num_chunks - 1);
     token_starts[num_chunks] = q_end;
     kv_ranges[2 * chunk_idx] = chunk_kv_start;
     kv_ranges[2 * chunk_idx + 1] = chunk_kv_end;
@@ -407,6 +418,9 @@ static void PrepareCpLocalFlashIndexer(IndexerAttentionMeta& indexer_meta,
 
 void PrepareFlashIndexer(IndexerAttentionMeta& indexer_meta, IndexerSharedAttentionMeta& indexer_shared,
                          const FlashAttentionMeta& flash_meta, const AttentionBuilderConfig& config) {
+  KLLM_CHECK_WITH_INFO(indexer_shared.compress_ratio > 0 && indexer_shared.max_chunked_q_tokens > 0 &&
+                           indexer_shared.max_chunked_kv_tokens > 0 && indexer_shared.chunk_capacity > 0,
+                       "Indexer chunk limits and capacity must be positive");
   indexer_meta.Reset();
   indexer_meta.total_dp_input_ids_len = flash_meta.total_dp_input_ids_len;
 

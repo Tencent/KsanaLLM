@@ -18,6 +18,7 @@
 #include "models/communicator/cp_communicator.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.h"
 #include "models/deepseek_v41/deepseek_v41_config.h"
+#include "models/deepseek_v41/deepseek_v41_tail_workspace.h"
 #include "modules/attention/dsv41_mqa.h"
 #include "modules/basic/add.h"
 #include "modules/basic/dspark_markov_head.h"
@@ -231,7 +232,7 @@ class DeepSeekV41Model : public CommonModel {
   // Index of the last KV source layer; the layers after it are the "late layers" that
   // decoder SWA bounded replay may restrict to the tail window.
   int late_layer_start_ = 0;
-  Tensor tail_row_workspace_;
+  V41TailWorkspace tail_row_workspace_;
 #ifdef ENABLE_KUNLUN
   // Kunlun stages the gather in the workspace and copies back with CopyLayer, because a D2D memcpy issued right
   // after a kernel may read that kernel's output before it is written on this runtime.

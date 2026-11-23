@@ -5,6 +5,9 @@
 #include <torch/torch.h>
 
 #include <cstring>
+#include <algorithm>
+#include <array>
+#include <iterator>
 
 #include "layers/mhc_layer.h"
 #include "models/base/base_weight.h"
@@ -114,7 +117,7 @@ class MhcTest : public testing::Test {
 
     // Allocate buffers
     MhcBuffers mhc_buffers;
-    Mhc::CreateBuffers(&buffer_mgr, model_config->mhc_config, runtime_config, mhc_buffers);
+    Mhc::CreateBuffers(&buffer_mgr, model_config->mhc_config, creation_ctx, mhc_buffers);
 
     // Prepare test data
     const size_t token_num = 6;
@@ -230,7 +233,7 @@ class MhcTest : public testing::Test {
     creation_ctx.Init(mhc_weight, context, rank, pipeline_config, runtime_config, &buffer_mgr);
 
     MhcBuffers mhc_buffers;
-    Mhc::CreateBuffers(&buffer_mgr, model_config->mhc_config, runtime_config, mhc_buffers);
+    Mhc::CreateBuffers(&buffer_mgr, model_config->mhc_config, creation_ctx, mhc_buffers);
 
     const size_t token_num = 6;
     const size_t hidden_size = model_config->hidden_units;
@@ -400,7 +403,7 @@ class MhcTest : public testing::Test {
     creation_ctx.Init(mhc_weight, context, rank, pipeline_config, runtime_config, &buffer_mgr);
 
     MhcBuffers mhc_buffers;
-    Mhc::CreateBuffers(&buffer_mgr, model_config->mhc_config, runtime_config, mhc_buffers);
+    Mhc::CreateBuffers(&buffer_mgr, model_config->mhc_config, creation_ctx, mhc_buffers);
 
     const size_t token_num = 6;
     const size_t hidden_size = model_config->hidden_units;
@@ -671,7 +674,7 @@ class MhcTest : public testing::Test {
     creation_ctx.Init(mhc_weight, context, rank, pipeline_config, runtime_config, &buffer_mgr);
 
     MhcBuffers mhc_buffers;
-    Mhc::CreateBuffers(&buffer_mgr, model_config->mhc_config, runtime_config, mhc_buffers);
+    Mhc::CreateBuffers(&buffer_mgr, model_config->mhc_config, creation_ctx, mhc_buffers);
 
     const size_t token_num = 6;
     const size_t hc_mult = model_config->mhc_config.hc_mult;
@@ -827,3 +830,151 @@ INSTANTIATE_TEST_SUITE_P(Sm120, MhcRealSplitShapeTest,
                            return "Hidden" + std::to_string(info.param.hidden_size) + "M" +
                                   std::to_string(info.param.token_num) + (info.param.shifted ? "Shift" : "Standard");
                          });
+
+#ifdef ENABLE_CUDA
+TEST(MhcScratchPolicyTest, PreservesArchitectureRoundingAndWidthLimits) {
+  // Target three lies in the gap between supported split counts two and sixteen.
+  EXPECT_EQ(MhcLayer::SelectMhcPreNumSplits(1, 1024, 3, 90), 2u);
+  EXPECT_EQ(MhcLayer::SelectMhcPreNumSplits(1, 1024, 3, 120), 16u);
+  EXPECT_EQ(MhcLayer::SelectMhcPreNumSplits(1, 256, 192, 90), 1u);
+  EXPECT_EQ(MhcLayer::SelectMhcPreNumSplits(1, 256, 192, 120), 1u);
+  EXPECT_EQ(MhcLayer::SelectMhcPreNumSplits(129, 65536, 1, 90), 1u);
+  EXPECT_EQ(MhcLayer::SelectMhcPreNumSplits(1, 65536, 192, 90), 64u);
+  EXPECT_EQ(MhcLayer::SelectMhcPreNumSplits(1, 65536, 192, 120), 64u);
+}
+
+TEST(MhcScratchPolicyTest, MatchesOriginalSplitSelection) {
+  constexpr size_t supported[] = {1, 2, 16, 32, 64};
+  for (int arch : {90, 120}) {
+    for (int sms : {1, 8, 78, 132, 192}) {
+      for (int width : {256, 512, 20480, 65536}) {
+        for (int tokens = 0; tokens <= 9216; ++tokens) {
+          const int grid = std::max(1, (tokens + 63) / 64);
+          const size_t target = std::max(1, std::min(sms / grid, ((width + 63) / 64) / 4));
+          const auto it = std::lower_bound(std::begin(supported), std::end(supported), target);
+          const size_t original =
+              arch == 120 ? (it == std::end(supported) ? supported[4] : *it)
+                          : *std::prev(std::upper_bound(std::begin(supported), std::end(supported), target));
+          ASSERT_EQ(MhcLayer::SelectMhcPreNumSplits(tokens, width, sms, arch), original);
+        }
+      }
+    }
+  }
+}
+
+class MhcScratchCapacityTest : public MhcTest {
+ protected:
+  void SetUp() override {
+    fixture_hidden_size_ = 5120;
+    fixture_max_step_tokens_ = 9216;
+    MhcTest::SetUp();
+    model_config->weight_data_type = TYPE_BF16;
+    runtime_config.inter_data_type = TYPE_BF16;
+    Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_ = runtime_config;
+  }
+};
+
+TEST_F(MhcScratchCapacityTest, TightAllocationMatchesLegacyAcrossConsecutiveShapes) {
+  constexpr size_t max_tokens = 9216, hidden_dim = 5120, hc_width = 4 * hidden_dim, mix_width = 24;
+  SetDevice(0);
+  const size_t rows = MhcLayer::GetPreScratchRows(max_tokens, hc_width, context, 0);
+  ASSERT_LT(rows, 64 * max_tokens);
+  ASSERT_GE(rows, max_tokens);
+  auto weights = std::make_shared<MhcWeight<bfloat16>>(runtime_config, 0, context);
+  weights->AddWeight(hidden_dim);
+  Tensor fn = weights->GetModelWeights("model.layers.0.hc_attn_fn");
+  Tensor scale = weights->GetModelWeights("model.layers.0.hc_attn_scale");
+  Tensor base = weights->GetModelWeights("model.layers.0.hc_attn_base");
+  Tensor norm_w = weights->GetModelWeights("model.layers.0.input_layernorm.weight");
+  Tensor head_fn = weights->GetModelWeights("hc_head_fn");
+  Tensor head_scale = weights->GetModelWeights("hc_head_scale");
+  Tensor head_base = weights->GetModelWeights("hc_head_base");
+  Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {max_tokens, hc_width});
+  std::vector<bfloat16> input_host(max_tokens * hc_width);
+  for (size_t i = 0; i < input_host.size(); ++i) {
+    input_host[i] = static_cast<bfloat16>((static_cast<int>(i % 31) - 15) * 0.01f);
+  }
+  Memcpy(input.GetPtr<void>(), input_host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+  auto& stream = context->device->GetPrimaryComputeStream();
+  const auto same_bytes = [](const Tensor& a, const Tensor& b, size_t bytes) {
+    std::vector<uint8_t> ah(bytes), bh(bytes);
+    Memcpy(ah.data(), a.GetPtr<void>(), bytes, MEMCPY_DEVICE_TO_HOST);
+    Memcpy(bh.data(), b.GetPtr<void>(), bytes, MEMCPY_DEVICE_TO_HOST);
+    EXPECT_EQ(std::memcmp(ah.data(), bh.data(), bytes), 0) << "Compared bytes: " << bytes;
+  };
+
+  // The first pass has exact physical boundaries for memcheck; the second adds write canaries.
+  for (size_t guard : {size_t{0}, size_t{64}}) {
+    struct Run {
+      Tensor mix, norm, out, pre, post, res;
+      MhcLayer layer;
+    };
+    std::array<Run, 2> runs;
+    for (size_t i = 0; i < runs.size(); ++i) {
+      auto& r = runs[i];
+      const size_t allocated_rows = i == 0 ? 64 * max_tokens : rows;
+      r.mix = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {allocated_rows * mix_width + guard});
+      r.norm = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {allocated_rows + guard});
+      r.out = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {max_tokens, hidden_dim});
+      r.pre = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {max_tokens, 4});
+      r.post = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {max_tokens, 4});
+      r.res = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {max_tokens, 16});
+      r.layer.Init({1e-6f, uint32_t{4}, uint32_t{20}, 1e-6f, uint32_t{hidden_dim}}, runtime_config, context, 0);
+      r.layer.SetPreScratchCapacity(allocated_rows, mix_width);
+      CUDA_CHECK(cudaMemsetAsync(r.mix.GetPtr<void>(), 0x5a, (allocated_rows * mix_width + guard) * 4, stream.Get()));
+      CUDA_CHECK(cudaMemsetAsync(r.norm.GetPtr<void>(), 0x5a, (allocated_rows + guard) * 4, stream.Get()));
+    }
+    for (size_t tokens : {1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 2495, 2496, 2497, 8192, 9216, 65, 9216, 1}) {
+      input.shape = {tokens, hc_width};
+      const size_t splits = runs[1].layer.GetMhcPreNumSplits(tokens, hc_width);
+      ASSERT_LE(splits * tokens, rows);
+      for (int mode = 0; mode < 3; ++mode) {
+        SCOPED_TRACE(testing::Message() << "guard=" << guard << " tokens=" << tokens << " mode=" << mode);
+        for (auto& r : runs) {
+          if (mode == 0) {
+            ASSERT_TRUE(r.layer.ForwardPreWithNorm(&input, &fn, &scale, &base, &norm_w, &r.out, &r.mix, &r.norm,
+                                                   &r.post, &r.res).OK());
+          } else if (mode == 1) {
+            ASSERT_TRUE(
+                r.layer.ForwardPreShift(&input, &fn, &scale, &base, &r.pre, &r.post, &r.res, &r.mix, &r.norm).OK());
+          } else {
+            ASSERT_TRUE(r.layer.ForwardFinal(&input, &head_fn, &head_scale, &head_base, &r.out, &r.mix, &r.norm).OK());
+          }
+        }
+        StreamSynchronize(stream);
+        same_bytes(runs[0].mix, runs[1].mix, splits * tokens * (mode == 2 ? 8 : mix_width) * 4);
+        same_bytes(runs[0].norm, runs[1].norm, splits * tokens * 4);
+        if (mode != 1) same_bytes(runs[0].out, runs[1].out, tokens * hidden_dim * sizeof(bfloat16));
+        if (mode != 2) {
+          same_bytes(runs[0].post, runs[1].post, tokens * 4 * 4);
+          same_bytes(runs[0].res, runs[1].res, tokens * 16 * 4);
+        }
+        if (mode == 1) same_bytes(runs[0].pre, runs[1].pre, tokens * 4 * 4);
+      }
+    }
+    // Undersized contracts must fail before submission, using otherwise valid physical buffers.
+    auto& tight = runs[1];
+    input.shape = {65, hc_width};
+    tight.layer.SetPreScratchCapacity(1, mix_width);
+    EXPECT_THROW(tight.layer.ForwardPreShift(&input, &fn, &scale, &base, &tight.pre, &tight.post, &tight.res,
+                                             &tight.mix, &tight.norm),
+                 std::runtime_error);
+    tight.layer.SetPreScratchCapacity(rows, 7);
+    EXPECT_THROW(tight.layer.ForwardFinal(&input, &head_fn, &head_scale, &head_base, &tight.out, &tight.mix,
+                                          &tight.norm),
+                 std::runtime_error);
+    tight.layer.SetPreScratchCapacity(rows, mix_width);
+    StreamSynchronize(stream);
+    if (guard > 0) {
+      std::vector<uint32_t> canary(guard);
+      for (const auto& r : runs) {
+        const size_t allocated_rows = &r == &runs[0] ? 64 * max_tokens : rows;
+        Memcpy(canary.data(), r.mix.GetPtr<uint32_t>() + allocated_rows * mix_width, guard * 4, MEMCPY_DEVICE_TO_HOST);
+        for (auto value : canary) EXPECT_EQ(value, 0x5a5a5a5au);
+        Memcpy(canary.data(), r.norm.GetPtr<uint32_t>() + allocated_rows, guard * 4, MEMCPY_DEVICE_TO_HOST);
+        for (auto value : canary) EXPECT_EQ(value, 0x5a5a5a5au);
+      }
+    }
+  }
+}
+#endif

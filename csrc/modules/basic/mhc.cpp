@@ -28,6 +28,8 @@ Mhc::Mhc(const std::string& weight_name, const LayerCreationContext& creation_co
   mhc_layer_->Init({creation_context.base_cfg->layernorm_eps, mhc_config_.hc_mult, mhc_config_.hc_sinkhorn_iters,
                     mhc_config_.hc_eps, creation_context.base_cfg->hidden_units},
                    creation_context.runtime_config, creation_context.context, creation_context.rank);
+  static_cast<MhcLayer*>(mhc_layer_.get())
+      ->SetPreScratchCapacity(mhc_buffers.partial_rows_capacity, mhc_buffers.mix_width_capacity);
   if (const size_t workspace_size = mhc_layer_->GetWorkspaceSize(); workspace_size > 0) {
     mhc_layer_->SetWorkspaceBuffer(creation_context.workspace_mgr->GetWorkspace(workspace_size));
   }
@@ -44,14 +46,22 @@ Mhc::Mhc(const std::string& weight_name, const LayerCreationContext& creation_co
   }
 }
 
-Status Mhc::CreateBuffers(BufferManager* buffer_mgr, const MhcConfig& mhc_config, const RuntimeConfig& runtime_config,
-                          MhcBuffers& mhc_buffers) {
-  const size_t max_token_num = runtime_config.max_step_token_num;
+Status Mhc::CreateBuffers(BufferManager* buffer_mgr, const MhcConfig& mhc_config,
+                          const LayerCreationContext& creation_context, MhcBuffers& mhc_buffers) {
+  const size_t max_token_num = creation_context.runtime_config.max_step_token_num;
   const size_t mix_hc = (2 + mhc_config.hc_mult) * mhc_config.hc_mult;
+  const size_t rows = MhcLayer::GetPreScratchRows(
+      max_token_num, static_cast<size_t>(mhc_config.hc_mult) * creation_context.base_cfg->hidden_units,
+      creation_context.context, creation_context.rank);
+  KLLM_CHECK(mix_hc > 0 && rows <= std::numeric_limits<size_t>::max() / mix_hc / sizeof(float));
+  mhc_buffers.partial_rows_capacity = rows;
+  mhc_buffers.mix_width_capacity = mix_hc;
   mhc_buffers.mix_h_buffer = buffer_mgr->CreateBufferTensor(
-      "mhc_buffers.mix_h_buffer", {MhcLayer::kMaxNumSplits, max_token_num, mix_hc}, TYPE_FP32);
+      "mhc_buffers.mix_h_buffer", {1, rows, mix_hc}, TYPE_FP32);
   mhc_buffers.norm_buffer =
-      buffer_mgr->CreateBufferTensor("mhc_buffers.norm_buffer", {MhcLayer::kMaxNumSplits, max_token_num}, TYPE_FP32);
+      buffer_mgr->CreateBufferTensor("mhc_buffers.norm_buffer", {1, rows}, TYPE_FP32);
+  KLLM_LOG_INFO << fmt::format("mHC scratch: partial_rows={}, mix_width={}, bytes={}", rows, mix_hc,
+                               rows * (mix_hc + 1) * sizeof(float));
   mhc_buffers.h_post_buffer =
       buffer_mgr->CreateBufferTensor("mhc_buffers.h_post_buffer", {max_token_num, mhc_config.hc_mult}, TYPE_FP32);
   mhc_buffers.h_res_buffer = buffer_mgr->CreateBufferTensor(

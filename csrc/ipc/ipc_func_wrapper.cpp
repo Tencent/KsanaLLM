@@ -325,6 +325,8 @@ Status IpcFuncWrapper::InitCustomCommunication() {
     ipc_handle.resize(executor_num_);
   }
   callback->SetCustomCommunicationIpcHandles(ipc_handles.data());
+  std::vector<size_t> signal_sizes(executor_num_, 0);
+  callback->SetCustomCommunicationSignalSizes(&signal_sizes);
 
   std::shared_ptr<IpcContext> ipc_context =
       CreateBroadcastContext(IPC_FUNC_INIT_CUSTOM_COMMUNICATION, true, false, true, true);
@@ -336,8 +338,10 @@ Status IpcFuncWrapper::InitCustomCommunication() {
   callback->Wait();
 
   // Second call: the engine sends all IPC handles to each executor
+  callback->SetCustomCommunicationSignalSizes(nullptr);
   callback->Reset(executor_num_);
   request->ipc_handles = std::move(ipc_handles);
+  request->signal_buffer_bytes = std::move(signal_sizes);
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
   callback->Wait();
 #endif

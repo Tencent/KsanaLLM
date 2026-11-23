@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <future>
+#include <limits>
 #include <map>
+#include <string>
 
 #include "device/device_utils.h"
 #include "layers/engram_layer.h"
@@ -15,6 +17,7 @@
 #include "modules/basic/linear.h"
 #include "modules/engram/engram_embedding_table.h"
 #include "modules/engram/engram_hash.h"
+#include "modules/engram/engram_kv_workspace.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/string_utils.h"
@@ -41,6 +44,32 @@ int HashLayerIndex(const EngramMetaSpec& spec, int layer_idx) {
   }
   return -1;
 }
+
+class SharedKvFailureLog {
+ public:
+  SharedKvFailureLog(const bool* failed, int rank, int layer, size_t tokens)
+      : failed_(failed), rank_(rank), layer_(layer), tokens_(tokens) {}
+
+  ~SharedKvFailureLog() {
+    if (failed_ != nullptr && *failed_) {
+      KLLM_LOG_ERROR << "Engram shared KV workspace remains quarantined: rank=" << rank_ << " layer=" << layer_
+                     << " tokens=" << tokens_ << " stage=" << stage_
+                     << " reason=" << (reason_.empty() ? "exception before completion" : reason_)
+                     << "; an incomplete collective or gate requires stopping execution";
+    }
+  }
+
+  void EnterGate() { stage_ = "gate"; }
+  void RecordFailure(const Status& status) { reason_ = status.GetMessage(); }
+
+ private:
+  const bool* failed_;
+  int rank_;
+  int layer_;
+  size_t tokens_;
+  const char* stage_ = "all-gather";
+  std::string reason_;
+};
 
 }  // namespace
 
@@ -89,21 +118,59 @@ struct EngramModule::Impl {
   // Inferred from the first registered layer's scale width.
   size_t block_size = 0;
 
-  // Module-private wkv output buffer, [max_token_num, kv_width].
+  // The shared owner outlives its non-owning receive views.
+  EngramKvWorkspace kv_workspace;
+  bool reuse_kv_workspace = false;
+  bool step_buffers_prepared = false;
+  bool kv_workspace_failed = false;
+
+  // WKV output is private except for the explicitly enabled rank-major receive path.
   Tensor dev_kv;
   Tensor dev_kv_permute;
+  EngramKvLayout kv_layout;
+  size_t kv_capacity_elements = 0;
+  std::vector<Tensor> kv_gather_inputs;
+  std::vector<Tensor> kv_gather_outputs;
 
-  // Allocate dev_kv once the table geometry is known.
+  // Register storage once; shared views are bound after all model layers have been created.
   Status EnsureStepBuffers() {
     if (block_size == 0) {
       return Status(RetCode::RET_INVALID_ARGUMENT, "engram block_size is not known yet");
     }
-    if (dev_kv.GetPtr<void>(false) == nullptr) {
-      const size_t kv_width = static_cast<size_t>(hc_mult + 1) * hidden_units;
-      dev_kv = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {config.max_token_num * kv_width});
-      if (tp_size_ > 1) {
-        dev_kv_permute = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {config.max_token_num * kv_width});
+    if (!step_buffers_prepared) {
+      const size_t kv_width = (static_cast<size_t>(hc_mult) + 1) * hidden_units;
+      if (kv_width > std::numeric_limits<size_t>::max() / GetTypeSize(TYPE_BF16) ||
+          config.max_token_num > std::numeric_limits<size_t>::max() / (kv_width * GetTypeSize(TYPE_BF16))) {
+        return Status(RET_INVALID_ARGUMENT, "Engram KV capacity overflows size_t");
       }
+      kv_capacity_elements = config.max_token_num * kv_width;
+      if (reuse_kv_workspace) {
+        if (creation_context->workspace_mgr == nullptr) {
+          return Status(RET_INVALID_ARGUMENT, "Engram workspace reuse requires a workspace manager");
+        }
+        STATUS_CHECK_RETURN(kv_workspace.Init(
+            kv_capacity_elements,
+            creation_context->workspace_mgr->GetWorkspace(kv_capacity_elements * GetTypeSize(TYPE_BF16))));
+      } else {
+        dev_kv = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kv_capacity_elements});
+      }
+      const bool permute = tp_size_ > 1 && kv_layout.type == EngramKvLayoutType::kTokenMajor;
+      if (permute) {
+        dev_kv_permute = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kv_capacity_elements});
+      }
+      if (tp_size_ > 1) {
+        kv_gather_inputs.resize(permute ? 2 : 1);
+        kv_gather_inputs[0].shape.reserve(2);
+        if (permute) kv_gather_inputs[1] = dev_kv_permute;
+        kv_gather_outputs = {dev_kv};
+        kv_gather_outputs[0].shape.reserve(2);
+      }
+      step_buffers_prepared = true;
+      KLLM_LOG_INFO << "Engram KV buffers: rank_major=" << (kv_layout.type == EngramKvLayoutType::kRankMajor)
+                    << " ranks=" << kv_layout.rank_count << " max_tokens=" << config.max_token_num
+                    << " private_bytes="
+                    << (reuse_kv_workspace ? 0 : kv_capacity_elements * GetTypeSize(TYPE_BF16) * (permute ? 2 : 1))
+                    << " shared_workspace=" << reuse_kv_workspace;
     }
     return Status();
   }
@@ -315,6 +382,22 @@ Status EngramModule::Impl::AllGatherKvSlice(Tensor& local, ForwardingContext& fo
                   "Under TP > 1 NCCL must be initialized before the engram layer is reached.");
   }
 
+  const size_t kv_width = (static_cast<size_t>(hc_mult) + 1) * hidden_units;
+  const size_t slice_width = kv_width / tp_size_;
+  if (forwarding_context.GetContext()->global->GetTensorParallelSize() != static_cast<size_t>(tp_size_) ||
+      local.dtype != TYPE_BF16 || local.shape.size() != 2 || local.shape[0] != step_tokens ||
+      local.shape[1] != slice_width || kv_width % tp_size_ != 0 || step_tokens > config.max_token_num ||
+      step_tokens > kv_capacity_elements / kv_width || local.GetPtr<void>() == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "Engram WKV slice or KV capacity does not match the initialized layout");
+  }
+  const uintptr_t source = reinterpret_cast<uintptr_t>(local.GetPtr<void>());
+  const uintptr_t destination = reinterpret_cast<uintptr_t>(dev_kv.GetPtr<void>());
+  const size_t source_bytes = step_tokens * slice_width * GetTypeSize(TYPE_BF16);
+  const size_t destination_bytes = step_tokens * kv_width * GetTypeSize(TYPE_BF16);
+  if (destination >= source ? destination - source < source_bytes : source - destination < destination_bytes) {
+    return Status(RET_INVALID_ARGUMENT, "Engram WKV slice overlaps the all-gather output");
+  }
+
   // The wkv GEMM wrote `local` on the compute stream; fence it before the comm stream reads.
   // The ar_ready_event_ is free here: the embedding all-reduce already consumed it, and NCCL
   // ops on the comm stream serialize the two collectives anyway.
@@ -323,13 +406,55 @@ Status EngramModule::Impl::AllGatherKvSlice(Tensor& local, ForwardingContext& fo
     StreamWaitEvent(comm_stream, ar_ready_event_);
   }
 
-  std::vector<Tensor> inputs = {local, dev_kv_permute};
-  std::vector<Tensor> outputs = {dev_kv};
-  return model_comm->AllGather(inputs, outputs);
+  kv_gather_inputs[0] = local;
+  // A missing communicator must not look like a completed gather with stale result metadata.
+  kv_gather_outputs[0].shape.resize(1);
+  kv_gather_outputs[0].shape[0] = kv_capacity_elements;
+  STATUS_CHECK_RETURN(model_comm->AllGather(kv_gather_inputs, kv_gather_outputs));
+  if (kv_layout.type == EngramKvLayoutType::kRankMajor) {
+    const auto& result = kv_gather_outputs[0].shape;
+    if (result.size() != 2 || result[0] != static_cast<size_t>(tp_size_) * step_tokens || result[1] != slice_width) {
+      return Status(RET_RUNTIME_FAILED, "Engram rank-major all-gather did not produce the expected physical shape");
+    }
+  }
+  return Status();
 }
 
 EngramModule::EngramModule() : impl_(std::make_unique<Impl>()) {}
 EngramModule::~EngramModule() = default;
+
+bool EngramModule::CanReuseKvWorkspace(const EngramModuleConfig& config,
+                                      const LayerCreationContext& creation_context, bool backend_supports_reuse) {
+  const auto* base = creation_context.base_cfg;
+  const auto& runtime = creation_context.runtime_config;
+  const auto& parallel = runtime.parallel_basic_config;
+  return backend_supports_reuse && config.allow_kv_workspace_reuse && config.allow_rank_major_kv &&
+         !config.embed_on_device && config.max_token_num > 0 && config.max_token_num == runtime.max_step_token_num &&
+         base != nullptr && base->hidden_units == 5120 && base->weight_data_type == TYPE_BF16 && base->mhc != nullptr &&
+         base->mhc->hc_mult == 4 && base->quant != nullptr && base->quant->expert_dtype == "fp4" &&
+         runtime.inter_data_type == TYPE_BF16 && runtime.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A8 &&
+         parallel.tensor_parallel_size == 4 && parallel.expert_parallel_size == 4 && parallel.expert_world_size == 1 &&
+         parallel.attn_cp_size == 1 && parallel.attn_data_parallel_size == 1 &&
+         creation_context.pipeline_config.world_size == 1 && runtime.max_pp_batch_num == 1 &&
+         !runtime.enable_cuda_graph && !runtime.enable_executor_build_ahead && !runtime.separate_prefill_decode &&
+         !runtime.is_decode_only && !runtime.enable_batch_shared &&
+         runtime.moe_all_to_all_mode == MoeAllToAllMode::DISABLED &&
+         !runtime.enable_shared_expert_moe_dispatch_overlap && !runtime.enable_shared_expert_moe_overlap;
+}
+
+Status EngramModule::FinalizeKvWorkspace() {
+  if (!impl_->reuse_kv_workspace) return Status();
+  if (impl_->step_open || impl_->kv_workspace_failed || !impl_->step_buffers_prepared || impl_->layers.empty() ||
+      impl_->layers.size() != impl_->config.meta_spec.layer_ids.size()) {
+    return Status(RET_RUNTIME_FAILED, "Engram workspace finalization requires successfully registered, idle layers");
+  }
+  STATUS_CHECK_RETURN(impl_->kv_workspace.Finalize());
+  impl_->dev_kv = impl_->kv_workspace.GetTensor();
+  impl_->kv_gather_outputs[0] = impl_->dev_kv;
+  impl_->kv_gather_outputs[0].shape.reserve(2);
+  KLLM_LOG_INFO << "Engram KV workspace finalized: logical_bytes=" << impl_->kv_workspace.CapacityBytes();
+  return Status();
+}
 
 Status EngramModule::Init(const EngramModuleConfig& config, LayerCreationContext& creation_context) {
   if (config.max_token_num == 0) {
@@ -355,8 +480,10 @@ Status EngramModule::Init(const EngramModuleConfig& config, LayerCreationContext
   impl_->hidden_units = base_cfg != nullptr ? static_cast<size_t>(base_cfg->hidden_units) : 0;
   impl_->hc_mult = (base_cfg != nullptr && base_cfg->mhc != nullptr) ? base_cfg->mhc->hc_mult : 1;
   impl_->layernorm_eps = base_cfg != nullptr ? static_cast<float>(base_cfg->layernorm_eps) : 1e-6f;
-  if (impl_->hidden_units == 0 || impl_->hc_mult <= 0) {
-    return Status(RetCode::RET_INVALID_ARGUMENT, "engram needs hidden_units and hc_mult from the model config");
+  if (impl_->hidden_units == 0 || impl_->hidden_units > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      impl_->hc_mult <= 0 || impl_->hc_mult == std::numeric_limits<int>::max() ||
+      config.max_token_num > static_cast<size_t>((std::numeric_limits<int>::max() - 255) / 32 / impl_->hc_mult)) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "Engram geometry or step capacity exceeds the gate index range");
   }
 
   // A single prefetch worker: it gathers the layers back to back, and each gather already fans
@@ -374,14 +501,25 @@ Status EngramModule::Init(const EngramModuleConfig& config, LayerCreationContext
 
   impl_->compute_layer = std::make_shared<EngramLayer>();
 #ifdef ENABLE_KUNLUN
-  impl_->compute_layer->Init({std::any(static_cast<size_t>(config.max_token_num)),
-                              std::any(static_cast<size_t>(impl_->hc_mult)), std::any(impl_->hidden_units)},
-                             creation_context.runtime_config, creation_context.context, creation_context.rank);
+  STATUS_CHECK_RETURN(impl_->compute_layer->Init(
+      {std::any(static_cast<size_t>(config.max_token_num)), std::any(static_cast<size_t>(impl_->hc_mult)),
+       std::any(impl_->hidden_units)},
+      creation_context.runtime_config, creation_context.context, creation_context.rank));
   STATUS_CHECK_RETURN(impl_->compute_layer->SetWorkspaceBuffer(
       creation_context.workspace_mgr->GetWorkspace(impl_->compute_layer->GetWorkspaceSize())));
 #else
-  impl_->compute_layer->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
+  STATUS_CHECK_RETURN(impl_->compute_layer->Init({}, creation_context.runtime_config, creation_context.context,
+                                               creation_context.rank));
 #endif
+
+  const EngramKvLayout candidate{EngramKvLayoutType::kRankMajor, impl_->tp_size_};
+  if (config.allow_rank_major_kv && impl_->compute_layer->SupportsKvLayout(
+                                       candidate, impl_->hc_mult, static_cast<int>(impl_->hidden_units))) {
+    impl_->kv_layout = candidate;
+  }
+  impl_->reuse_kv_workspace =
+      impl_->tp_size_ == 4 && impl_->kv_layout.type == EngramKvLayoutType::kRankMajor &&
+      CanReuseKvWorkspace(config, creation_context, impl_->compute_layer->SupportsKvWorkspaceReuse());
 
   impl_->initialized = true;
   return Status();
@@ -396,6 +534,9 @@ Status EngramModule::AddLayer(int layer_idx, const EngramLayerWeights& weights) 
   }
   if (impl_->layers.count(layer_idx) > 0) {
     return Status(RetCode::RET_INVALID_ARGUMENT, fmt::format("engram layer {} was already added", layer_idx));
+  }
+  if (impl_->reuse_kv_workspace && impl_->dev_kv.GetPtr<void>(false) != nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "Engram layers cannot be added after workspace finalization");
   }
   // Building the wkv projection dereferences these; an unset creation context would crash
   // inside the matmul factory with no hint about what is missing.
@@ -516,6 +657,12 @@ Status EngramModule::SubmitStep(const std::vector<EngramStepRequest>& requests, 
   if (impl_->layers.empty()) {
     return Status(RetCode::RET_INVALID_ARGUMENT, "SubmitStep called without any engram layer added");
   }
+  if (impl_->reuse_kv_workspace) {
+    if (impl_->kv_workspace_failed) {
+      return Status(RET_RUNTIME_FAILED, "Engram workspace cannot be reused after an incomplete collective or gate");
+    }
+    STATUS_CHECK_RETURN(impl_->kv_workspace.Validate());
+  }
   if (impl_->step_open) {
     return Status(RetCode::RET_INVALID_ARGUMENT, "SubmitStep called before EndStep closed the previous step");
   }
@@ -625,6 +772,9 @@ Status EngramModule::SubmitStep(const std::vector<EngramStepRequest>& requests, 
 
 Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, ForwardingContext& forwarding_context,
                                 const Tensor* input_ids, int32_t image_token_id) {
+  if (impl_->kv_workspace_failed) {
+    return Status(RET_RUNTIME_FAILED, "Engram workspace cannot be reused after an incomplete collective or gate");
+  }
   if (!impl_->step_open) {
     impl_->step_error = true;
     return Status(RetCode::RET_INVALID_ARGUMENT, "ApplyLayer called without an open step");
@@ -687,6 +837,10 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
     return Status(RetCode::RET_RUNTIME_FAILED,
                   fmt::format("engram step scratch requires hidden_buffer_1 of dtype bf16, got {}",
                               GetTypeString(scratch[0].dtype)));
+  }
+  if (impl_->reuse_kv_workspace) {
+    STATUS_CHECK_RETURN(impl_->kv_workspace.CheckDisjoint(residual[0]));
+    STATUS_CHECK_RETURN(impl_->kv_workspace.CheckDisjoint(scratch[0]));
   }
   const size_t kv_width = static_cast<size_t>(impl_->hc_mult + 1) * impl_->hidden_units;
   const size_t slice_width = kv_width / static_cast<size_t>(impl_->tp_size_);
@@ -773,18 +927,33 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
                        kv_slice_scratch != nullptr ? kv_slice_scratch : impl_->dev_kv.GetPtr<void>());
   LayerExecContext exec_ctx(stream);
   STATUS_CHECK_RETURN(check_status(layer.wkv->Forward(wkv_input, kv_slice_view, exec_ctx)));
+  SharedKvFailureLog failure_log(impl_->reuse_kv_workspace ? &impl_->kv_workspace_failed : nullptr,
+                                 forwarding_context.GetCurrentRank(), layer_idx, tokens);
   if (impl_->tp_size_ > 1) {
-    STATUS_CHECK_RETURN(impl_->AllGatherKvSlice(kv_slice_view, forwarding_context));
+    // Keep failure sticky across EndStep, including exceptions before the comm-to-compute join.
+    impl_->kv_workspace_failed = impl_->reuse_kv_workspace;
+    Status status = impl_->AllGatherKvSlice(kv_slice_view, forwarding_context);
+    if (!status.OK()) {
+      failure_log.RecordFailure(status);
+      impl_->step_error = true;
+      return status;
+    }
   }
 
+  failure_log.EnterGate();
   KLLM_CHECK_WITH_INFO(input_ids == nullptr || (input_ids->dtype == TYPE_INT32 && input_ids->shape[0] == tokens),
                        "Engram VL input_ids must be int32 and token-aligned");
-  STATUS_CHECK_RETURN(impl_->compute_layer->Gate(
+  Status gate_status = impl_->compute_layer->GateWithLayout(
       residual[0].GetPtr<void>(), impl_->dev_kv.GetPtr<void>(), layer.q_weight.GetPtr<void>(),
       layer.k_weight.GetPtr<void>(), residual[0].GetPtr<void>(), static_cast<int>(tokens), impl_->hc_mult,
       static_cast<int>(impl_->hidden_units), impl_->layernorm_eps, stream,
-      input_ids == nullptr ? nullptr : input_ids->GetPtr<int32_t>(), image_token_id));
-  return Status();
+      input_ids == nullptr ? nullptr : input_ids->GetPtr<int32_t>(), image_token_id, impl_->kv_layout);
+  if (!gate_status.OK()) {
+    impl_->step_error = true;
+    failure_log.RecordFailure(gate_status);
+  }
+  if (gate_status.OK()) impl_->kv_workspace_failed = false;
+  return gate_status;
 }
 
 Status EngramModule::EndStep() {

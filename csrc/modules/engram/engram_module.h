@@ -34,6 +34,12 @@ struct EngramModuleConfig {
   // [tokens, (hc_mult + 1) * hidden_units] wkv output). The dequant scratch and the
   // tp>1 wkv slice borrow hidden_buffer_1 per ApplyLayer call.
   size_t max_token_num = 0;
+
+  // Fixed at Init; unsupported backends and geometries retain the token-major path.
+  bool allow_rank_major_kv = false;
+
+  // Opt-in storage policy; direct module callers retain private buffers by default.
+  bool allow_kv_workspace_reuse = false;
 };
 
 // One engram layer's weights, handed to the module by the caller.
@@ -150,6 +156,13 @@ class EngramModule {
   // an easy mistake -- the two tables differ by only ~10k rows -- and would otherwise hash
   // into the wrong buckets with no visible symptom.
   Status AddLayer(int layer_idx, const EngramLayerWeights& weights);
+
+  static bool CanReuseKvWorkspace(const EngramModuleConfig& config, const LayerCreationContext& creation_context,
+                                  bool backend_supports_reuse);
+
+  // Call after all model layers have requested workspace, before the first SubmitStep.
+  // Private-buffer callers do not need this call. Shared-buffer failures require stopping execution.
+  Status FinalizeKvWorkspace();
 
   // Stage this step's hash and gather. Non-blocking: token data is copied into internal
   // staging first, so caller buffers only need to stay valid for the duration of this call.

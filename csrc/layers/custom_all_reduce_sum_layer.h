@@ -3,11 +3,14 @@
 ==============================================================================*/
 #pragma once
 
+#include <array>
+
 #include "layers/base_layer.h"
 
 namespace ksana_llm {
 
 class CustomAllReduceSumLayer : public BaseLayer {
+  friend struct CustomAllReduceTestPeer;
  public:
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                       std::shared_ptr<Context> context, int rank) override;
@@ -16,12 +19,24 @@ class CustomAllReduceSumLayer : public BaseLayer {
 
   void Clear() override;
 
+  static size_t GetSignalBufferBytes(size_t max_message_bytes, uint32_t world_size);
+
+  size_t GetMaxMessageBytes() const { return max_message_bytes_; }
+  bool CanUse(const Tensor& input) const;
+
  private:
   template <typename T>
   Status ForwardT(const Tensor& input, Tensor& output);
+  Status CheckSignalBuffers(size_t required_bytes) const;
 
  private:
   void** signals_;
+  void* owned_signal_{nullptr};
+  size_t signal_bytes_{0};
+  size_t max_message_bytes_{0};
+  std::array<void*, 8> bound_signals_{};
+  std::array<size_t, 8> bound_signal_bytes_{};
+  std::array<void*, 8> bound_ipc_inputs_{};
   void* buffer_;
   void* rank_data_;
   size_t rank_data_sz_;

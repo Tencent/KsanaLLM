@@ -202,12 +202,45 @@ else()
   endif()
 endif()
 
+option(KSANA_USE_EXISTING_SUBMODULES_ONLY "Use initialized local submodules without updating them" OFF)
+include("${CMAKE_CURRENT_LIST_DIR}/ExistingSubmodule.cmake")
+if(KSANA_USE_EXISTING_SUBMODULES_ONLY AND NOT GIT_FOUND)
+  message(FATAL_ERROR "Offline submodule validation requires Git")
+endif()
+
+function(ksana_apply_patch_once patch_path source_dir)
+  execute_process(COMMAND ${GIT_EXECUTABLE} apply --reverse --check ${patch_path}
+    WORKING_DIRECTORY ${source_dir}
+    RESULT_VARIABLE patch_already_applied OUTPUT_QUIET ERROR_QUIET)
+  if(patch_already_applied EQUAL 0)
+    message(STATUS "Patch already applied: ${patch_path}")
+    return()
+  endif()
+  execute_process(COMMAND ${GIT_EXECUTABLE} apply --check ${patch_path}
+    WORKING_DIRECTORY ${source_dir}
+    RESULT_VARIABLE patch_check_result ERROR_VARIABLE patch_check_error)
+  if(NOT patch_check_result EQUAL 0)
+    message(FATAL_ERROR "Patch check failed for ${patch_path}: ${patch_check_error}")
+  endif()
+  execute_process(COMMAND ${GIT_EXECUTABLE} apply ${patch_path}
+    WORKING_DIRECTORY ${source_dir}
+    RESULT_VARIABLE patch_apply_result ERROR_VARIABLE patch_apply_error)
+  if(NOT patch_apply_result EQUAL 0)
+    message(FATAL_ERROR "Patch application failed for ${patch_path}: ${patch_apply_error}")
+  endif()
+endfunction()
+
 # fetch 3rdparty
 if(GIT_FOUND)
   message(STATUS "Running submodule update to fetch cutlass c3x")
-  execute_process(COMMAND ${GIT_EXECUTABLE} submodule update --init 3rdparty/c3x/cutlass
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    RESULT_VARIABLE GIT_SUBMOD_RESULT)
+  if(KSANA_USE_EXISTING_SUBMODULES_ONLY)
+    ksana_require_existing_submodule("${CMAKE_CURRENT_SOURCE_DIR}" "3rdparty/c3x/cutlass")
+    set(GIT_SUBMOD_RESULT 0)
+  else()
+    execute_process(COMMAND ${GIT_EXECUTABLE} submodule update --init 3rdparty/c3x/cutlass
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      RESULT_VARIABLE GIT_SUBMOD_RESULT)
+  endif()
 
   if(NOT GIT_SUBMOD_RESULT EQUAL "0")
     message(FATAL_ERROR "git submodule update --init 3rdparty/c3x/cutlass failed with ${GIT_SUBMOD_RESULT}, please checkout cutlass submodule")
@@ -217,9 +250,14 @@ endif()
 # fetch 3rdparty
 if(GIT_FOUND)
   message(STATUS "Running submodule update to fetch cutlass c4x")
-  execute_process(COMMAND ${GIT_EXECUTABLE} submodule update --init 3rdparty/c4x/cutlass
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    RESULT_VARIABLE GIT_SUBMOD_RESULT)
+  if(KSANA_USE_EXISTING_SUBMODULES_ONLY)
+    ksana_require_existing_submodule("${CMAKE_CURRENT_SOURCE_DIR}" "3rdparty/c4x/cutlass")
+    set(GIT_SUBMOD_RESULT 0)
+  else()
+    execute_process(COMMAND ${GIT_EXECUTABLE} submodule update --init 3rdparty/c4x/cutlass
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      RESULT_VARIABLE GIT_SUBMOD_RESULT)
+  endif()
 
   if(NOT GIT_SUBMOD_RESULT EQUAL "0")
     message(FATAL_ERROR "git submodule update --init 3rdparty/c4x/cutlass failed with ${GIT_SUBMOD_RESULT}, please checkout cutlass submodule")
@@ -227,16 +265,21 @@ if(GIT_FOUND)
 
   message(STATUS "Applying c4x cutlass patch")
   # Refer to https://github.com/NVIDIA/cutlass/pull/2786
-  execute_process(COMMAND ${GIT_EXECUTABLE} apply ${PROJECT_SOURCE_DIR}/3rdparty/c4x_cutlass.patch
-    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/3rdparty/c4x/cutlass)
+  ksana_apply_patch_once(${PROJECT_SOURCE_DIR}/3rdparty/c4x_cutlass.patch
+    ${PROJECT_SOURCE_DIR}/3rdparty/c4x/cutlass)
 endif()
 
 # fetch 3rdparty
 if(GIT_FOUND)
   message(STATUS "Running submodule update to fetch hpc-ops")
-  execute_process(COMMAND ${GIT_EXECUTABLE} submodule update --init 3rdparty/hpc-ops
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    RESULT_VARIABLE GIT_SUBMOD_RESULT)
+  if(KSANA_USE_EXISTING_SUBMODULES_ONLY)
+    ksana_require_existing_submodule("${CMAKE_CURRENT_SOURCE_DIR}" "3rdparty/hpc-ops")
+    set(GIT_SUBMOD_RESULT 0)
+  else()
+    execute_process(COMMAND ${GIT_EXECUTABLE} submodule update --init 3rdparty/hpc-ops
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      RESULT_VARIABLE GIT_SUBMOD_RESULT)
+  endif()
 
   if(NOT GIT_SUBMOD_RESULT EQUAL "0")
     message(FATAL_ERROR "git submodule update --init 3rdparty/hpc-ops failed with ${GIT_SUBMOD_RESULT}, please checkout hpc-ops submodule")
@@ -342,9 +385,14 @@ message(STATUS "ENABLE_FLASH_MLA: ${ENABLE_FLASH_MLA}")
 # setting flashmla
 if(GIT_FOUND AND (ENABLE_FLASH_MLA STREQUAL "TRUE"))
   message(STATUS "Running submodule update to fetch FlashMLA")
-  execute_process(COMMAND ${GIT_EXECUTABLE} submodule update --init 3rdparty/FlashMLA
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    RESULT_VARIABLE GIT_SUBMOD_RESULT)
+  if(KSANA_USE_EXISTING_SUBMODULES_ONLY)
+    ksana_require_existing_submodule("${CMAKE_CURRENT_SOURCE_DIR}" "3rdparty/FlashMLA")
+    set(GIT_SUBMOD_RESULT 0)
+  else()
+    execute_process(COMMAND ${GIT_EXECUTABLE} submodule update --init 3rdparty/FlashMLA
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      RESULT_VARIABLE GIT_SUBMOD_RESULT)
+  endif()
 
   if(NOT GIT_SUBMOD_RESULT EQUAL "0")
     message(FATAL_ERROR "git submodule update --init 3rdparty/FlashMLA failed with ${GIT_SUBMOD_RESULT}, please checkout FlashMLA submodule")
@@ -353,19 +401,7 @@ if(GIT_FOUND AND (ENABLE_FLASH_MLA STREQUAL "TRUE"))
   set(DEEPSEEK_FLASH_MLA_SOURCE_DIR ${PROJECT_SOURCE_DIR}/3rdparty/FlashMLA/csrc)
 
   message(STATUS "Applying FlashMLA patch")
-  execute_process(COMMAND ${GIT_EXECUTABLE} apply --check ${PROJECT_SOURCE_DIR}/3rdparty/flashmla.patch
-    WORKING_DIRECTORY ${DEEPSEEK_FLASH_MLA_SOURCE_DIR}
-    RESULT_VARIABLE FLASHMLA_PATCH_CHECK_RESULT)
-  if(FLASHMLA_PATCH_CHECK_RESULT EQUAL "0")
-    execute_process(COMMAND ${GIT_EXECUTABLE} apply ${PROJECT_SOURCE_DIR}/3rdparty/flashmla.patch
-      WORKING_DIRECTORY ${DEEPSEEK_FLASH_MLA_SOURCE_DIR}
-      RESULT_VARIABLE FLASHMLA_PATCH_RESULT)
-    if(NOT FLASHMLA_PATCH_RESULT EQUAL "0")
-      message(FATAL_ERROR "git apply flashmla.patch failed with ${FLASHMLA_PATCH_RESULT}")
-    endif()
-  else()
-    message(STATUS "FlashMLA patch already applied, skipping")
-  endif()
+  ksana_apply_patch_once(${PROJECT_SOURCE_DIR}/3rdparty/flashmla.patch ${DEEPSEEK_FLASH_MLA_SOURCE_DIR})
 
   file(GLOB_RECURSE DEEPSEEK_FLASH_MLA_SOURCES ${DEEPSEEK_FLASH_MLA_SOURCE_DIR}/*.cu)
   # exclude files in sm100 and cutlass

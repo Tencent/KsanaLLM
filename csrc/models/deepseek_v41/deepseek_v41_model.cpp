@@ -563,6 +563,7 @@ DeepSeekV41Model::DeepSeekV41Model(const RuntimeConfig& runtime_config, const in
   model_run_config.position_encoding = PositionEncoding::ROPE;
 
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
+  STATUS_CHECK_FAILURE(engram_module_.FinalizeKvWorkspace());
 }
 
 DeepSeekV41Model::~DeepSeekV41Model() = default;
@@ -609,7 +610,7 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
   v41_config_ = std::dynamic_pointer_cast<DeepSeekV41Config>(base_model_config_);
   KLLM_CHECK_WITH_INFO(v41_config_ != nullptr, "DeepSeekV41Model requires a DeepSeekV41Config");
 
-  Mhc::CreateBuffers(CommonModel::GetBufferManager(), *creation_context.base_cfg->mhc, creation_context.runtime_config,
+  Mhc::CreateBuffers(CommonModel::GetBufferManager(), *creation_context.base_cfg->mhc, creation_context,
                      mhc_buffers_);
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
@@ -693,12 +694,24 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
     const size_t tail_tokens = max_token_num;
     const size_t capture_layers =
         base_model_config_->dspark ? base_model_config_->dspark->dspark_target_layer_ids.size() : 0;
-    // 搬运依次复用暂存区，按残差、capture 和 FP32 系数的最大行字节数分配。
+    // Each row move consumes its scratch before the next one reuses it.
+    const size_t hidden_bytes = V41TailWorkspaceBytes(base_model_config_->hidden_units, GetTypeSize(weight_type));
     const size_t row_bytes =
-        std::max({base_model_config_->hidden_units * base_model_config_->mhc->hc_mult * GetTypeSize(weight_type),
-                  base_model_config_->hidden_units * capture_layers * GetTypeSize(weight_type),
-                  base_model_config_->mhc->hc_mult * sizeof(float)});
-    tail_row_workspace_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {(tail_tokens * row_bytes)});
+        std::max({V41TailWorkspaceBytes(hidden_bytes, base_model_config_->mhc->hc_mult),
+                  V41TailWorkspaceBytes(hidden_bytes, capture_layers),
+                  V41TailWorkspaceBytes(base_model_config_->mhc->hc_mult, sizeof(float))});
+    const size_t workspace_bytes = V41TailWorkspaceBytes(tail_tokens, row_bytes);
+    const bool shared_workspace = CanShareV41TailWorkspace(creation_context.runtime_config, pipeline_config_);
+    std::shared_ptr<Tensor> workspace;
+    if (shared_workspace) {
+      // Retain the Tensor object: later layer creation may replace its device backing.
+      workspace = creation_context.workspace_mgr->GetWorkspace(workspace_bytes);
+    } else {
+      workspace = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
+                                           std::vector<size_t>{workspace_bytes});
+    }
+    tail_row_workspace_.Init(tail_tokens, row_bytes, std::move(workspace));
+    KLLM_LOG_INFO << "V4.1 tail row workspace: logical_bytes=" << workspace_bytes << " shared=" << shared_workspace;
 #ifdef ENABLE_KUNLUN
     tail_row_gather_ = std::make_unique<GatherFirstDimLayer>();
     tail_row_gather_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
@@ -801,29 +814,26 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
 Status DeepSeekV41Model::GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41TailAttentionMetadata& tail,
                                                Stream& stream) {
 #ifdef ENABLE_CUDA
-  KLLM_CHECK_WITH_INFO(tensor.shape.size() == 2 && tensor.shape[0] == tail.full_tokens,
-                       "Tail gather requires the full packed row layout");
-  const size_t row_bytes = tensor.shape[1] * GetTypeSize(tensor.dtype);
-  const size_t bytes = tail.trunk_tail_tokens * row_bytes;
-  KLLM_CHECK_WITH_INFO(bytes <= tail_row_workspace_.GetTotalBytes(), "Tail row workspace overflow");
+  const auto usage = tail_row_workspace_.ValidateGather(tensor, tail.full_tokens, tail.trunk_tail_tokens);
+  const Tensor& workspace = tail_row_workspace_.GetTensor();
   StreamWaitEvent(stream, tail.ready_event);
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GatherFirstDim(tensor.GetPtr<void>(),
-                                                            tail.trunk_token_indices.GetPtr<int>(),
-                                                            tail.trunk_tail_tokens, row_bytes,
-                                                            tail_row_workspace_.GetPtr<void>(), stream.Get()));
-  MemcpyAsync(tensor.GetPtr<void>(), tail_row_workspace_.GetPtr<void>(), bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GatherFirstDim(
+      tensor.GetPtr<void>(), tail.trunk_token_indices.GetPtr<int>(), tail.trunk_tail_tokens, usage.row_bytes,
+      workspace.GetPtr<void>(), stream.Get()));
+  MemcpyAsync(tensor.GetPtr<void>(), workspace.GetPtr<void>(), usage.compact_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
   tensor.shape[0] = tail.trunk_tail_tokens;
   return Status();
 #elif defined(ENABLE_KUNLUN)
+  const Tensor& workspace = tail_row_workspace_.GetTensor();
   KLLM_CHECK_WITH_INFO(tail_row_gather_ != nullptr, "Tail gather layer is not initialized");
   KLLM_CHECK_WITH_INFO(tensor.shape.size() == 2 && tensor.shape[0] == tail.full_tokens,
                        "Tail gather requires the full packed row layout");
   const size_t row_bytes = tensor.shape[1] * GetTypeSize(tensor.dtype);
   const size_t bytes = tail.mixed_layout.token_indices.size() * row_bytes;
-  KLLM_CHECK_WITH_INFO(bytes <= tail_row_workspace_.GetTotalBytes(), "Tail row workspace overflow");
+  KLLM_CHECK_WITH_INFO(bytes <= workspace.GetTotalBytes(), "Tail row workspace overflow");
   StreamWaitEvent(stream, tail.ready_event);
-  Tensor compact(tail_row_workspace_.location, tensor.dtype, {tail.mixed_layout.token_indices.size(), tensor.shape[1]},
-                 tail_row_workspace_.GetPtr<void>());
+  Tensor compact(workspace.location, tensor.dtype, {tail.mixed_layout.token_indices.size(), tensor.shape[1]},
+                 workspace.GetPtr<void>());
   // Gather into the scratch workspace, then copy back with CopyLayer. A DMA issued right after a kernel can read
   // that kernel's output before it is written on this runtime, so the copy-back must stay a kernel: CopyLayer
   // launches XpuCopy here, which shares the in-stream FIFO with the gather.
@@ -838,7 +848,10 @@ Status DeepSeekV41Model::GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41
 
 void DeepSeekV41Model::RestoreTailRows(Tensor& tensor, const Tensor& full_view,
                                        const DeepSeekV41TailAttentionMetadata& tail, Stream& stream) {
-  tail.RestoreRows(tensor, full_view, tail_row_workspace_, stream,
+#ifdef ENABLE_CUDA
+  tail_row_workspace_.ValidateRestore(tensor, full_view, tail.full_tokens, tail.trunk_tail_tokens);
+#endif
+  tail.RestoreRows(tensor, full_view, tail_row_workspace_.GetTensor(), stream,
                    forwarding_context_ != nullptr ? forwarding_context_->GetContext().get() : nullptr);
 }
 
@@ -852,6 +865,21 @@ Status DeepSeekV41Model::EnterLateLayerTail(ForwardingContext& forwarding_contex
   KLLM_CHECK_WITH_INFO(tail.layout.Empty() || full_shared.published_topk_ratio == 1,
                        "decoder SWA bounded replay requires a current C1 source top-k result; do not skip its indexer");
   Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+#ifdef ENABLE_CUDA
+  // Preflight every borrow before any source row is compacted in place.
+  const size_t compact_tokens = tail.trunk_tail_tokens;
+  KLLM_CHECK_WITH_INFO(tail.trunk_token_indices.shape.size() == 1 &&
+                           tail.trunk_token_indices.shape[0] == compact_tokens,
+                       "Tail trunk row counts must agree before switching");
+  tail_row_workspace_.ValidateGather(residual_buffer[0], tail.full_tokens, compact_tokens);
+  {
+    CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
+    tail_row_workspace_.ValidateGather(pre[0], tail.full_tokens, compact_tokens);
+  }
+  if (dspark_slots != 0) {
+    tail_row_workspace_.ValidateGather(dspark_hidden_tensor_, tail.full_tokens, compact_tokens);
+  }
+#endif
   if (!tail.layout.Empty()) {
     CREATE_BUFFER_SCOPE(topk, dsv41_attn_buffer_.topk_indices_buffer);
 #ifdef ENABLE_KUNLUN
@@ -1110,8 +1138,13 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
     }
     if (tail && tail->prepared) {
       Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
-      RestoreTailRows(residual_buffer[0], full_residual, *tail, stream);
       CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
+#ifdef ENABLE_CUDA
+      const size_t compact_tokens = tail->trunk_tail_tokens;
+      tail_row_workspace_.ValidateRestore(residual_buffer[0], full_residual, tail->full_tokens, compact_tokens);
+      tail_row_workspace_.ValidateRestore(pre[0], full_pre, tail->full_tokens, compact_tokens);
+#endif
+      RestoreTailRows(residual_buffer[0], full_residual, *tail, stream);
       RestoreTailRows(pre[0], full_pre, *tail, stream);
     }
   } else if ((run_mode == RunMode::kNextN && draft_model_) ||
@@ -1317,6 +1350,18 @@ EngramModuleConfig DeepSeekV41Model::BuildEngramConfig(LayerCreationContext& cre
   config.embed_on_device = false;
   config.gather_thread_num = 4;
   config.max_token_num = creation_context.runtime_config.max_step_token_num;
+
+  const auto& runtime = creation_context.runtime_config;
+  const auto& parallel = runtime.parallel_basic_config;
+  config.allow_rank_major_kv =
+      creation_context.base_cfg->hidden_units == 5120 && creation_context.base_cfg->mhc != nullptr &&
+      creation_context.base_cfg->mhc->hc_mult == 4 && runtime.inter_data_type == TYPE_BF16 &&
+      parallel.tensor_parallel_size == 4 && parallel.attn_cp_size == 1 && parallel.attn_data_parallel_size == 1 &&
+      creation_context.pipeline_config.world_size == 1 && runtime.max_pp_batch_num == 1 && !runtime.enable_cuda_graph &&
+      runtime.moe_all_to_all_mode == MoeAllToAllMode::DISABLED && !runtime.enable_shared_expert_moe_dispatch_overlap &&
+      !runtime.enable_shared_expert_moe_overlap;
+
+  config.allow_kv_workspace_reuse = true;
 
   const auto& e = v41_config_->engram_config;
 

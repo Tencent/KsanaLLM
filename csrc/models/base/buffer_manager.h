@@ -4,6 +4,7 @@
 #pragma once
 #include <atomic>
 #include <mutex>
+#include <string>
 
 #include "device/device_types.h"
 #include "utils/tensor.h"
@@ -54,7 +55,8 @@ class TensorBuffer {
 
 class TensorBufferScope {
  public:
-  TensorBufferScope(TensorBuffer* buf, const std::string& info) : buf_(buf), tensors_(buf->GetTensors()), info_(info) {}
+  explicit TensorBufferScope(TensorBuffer* buf) : buf_(buf), tensors_(buf->GetTensors()) {}
+  TensorBufferScope(TensorBuffer* buf, const std::string&) : TensorBufferScope(buf) {}
   ~TensorBufferScope() { buf_->FreeTensors(); }
 
   std::vector<Tensor>& GetTensors() { return tensors_; }
@@ -62,11 +64,10 @@ class TensorBufferScope {
  private:
   TensorBuffer* buf_;
   std::vector<Tensor>& tensors_;
-  std::string info_;
 };
 
-#define CREATE_BUFFER_SCOPE(buffer_name, tensor_buffer_name)                                                         \
-  TensorBufferScope buffer_name##_scope(tensor_buffer_name, std::string(__FILE__) + ":" + std::to_string(__LINE__)); \
+#define CREATE_BUFFER_SCOPE(buffer_name, tensor_buffer_name) \
+  TensorBufferScope buffer_name##_scope(tensor_buffer_name); \
   auto& buffer_name = buffer_name##_scope.GetTensors();
 
 // TODO(robertyuan): in the future, BufferManager handle all buffers usage, other than just creating buffers.

@@ -139,6 +139,7 @@ class CandidateBlocksTest : public testing::Test {
     int32_t* candidates = nullptr;
     uint8_t* flags = nullptr;
     int32_t* metadata = nullptr;
+    int32_t* indices = nullptr;
 
     ~DeviceBuffers() {
       cudaFree(logits);
@@ -147,6 +148,7 @@ class CandidateBlocksTest : public testing::Test {
       cudaFree(candidates);
       cudaFree(flags);
       cudaFree(metadata);
+      cudaFree(indices);
     }
   };
 
@@ -305,6 +307,135 @@ TEST_F(CandidateBlocksTest, RejectsMisalignedWidth) {
       .stream = stream_,
   };
   EXPECT_THROW(ApplyCandidateFilter(args), std::runtime_error);
+}
+
+TEST_F(CandidateBlocksTest, ConsumerRestrictsSelectedIndicesBeforeTopK) {
+  constexpr int width = 32768;
+  constexpr int selected = 512;
+  constexpr int blocks = width / kGroup;
+  DeviceBuffers buf;
+  CUDA_CHECK(cudaMalloc(&buf.logits, width * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&buf.lens, sizeof(int32_t)));
+  CUDA_CHECK(cudaMalloc(&buf.candidates, kTopkBlocks * sizeof(int32_t)));
+  CUDA_CHECK(cudaMalloc(&buf.flags, (blocks + 1) * sizeof(uint8_t)));
+  CUDA_CHECK(cudaMalloc(&buf.metadata, 8 * sizeof(int32_t)));
+  CUDA_CHECK(cudaMalloc(&buf.indices, selected * sizeof(int32_t)));
+  std::vector<int32_t> candidates(kTopkBlocks);
+  std::iota(candidates.begin(), candidates.end(), 0);
+  candidates.back() = blocks - 1;
+  std::vector<float> logits(width);
+  std::vector<int32_t> expected;
+  for (int column = 0; column < width; ++column) {
+    const bool allowed = column / kGroup < kTopkBlocks - 1 || column / kGroup == blocks - 1;
+    logits[column] = column / 10000.0f + (allowed ? 0.0f : 100.0f);
+    if (allowed) expected.push_back(column);
+  }
+  expected.erase(expected.begin(), expected.end() - selected);
+  const int32_t length = width;
+  CUDA_CHECK(
+      cudaMemcpyAsync(buf.logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(buf.lens, &length, sizeof(length), cudaMemcpyHostToDevice, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(buf.candidates, candidates.data(), candidates.size() * sizeof(int32_t),
+                              cudaMemcpyHostToDevice, stream_));
+  CandidateFilterArgs args{.logits = buf.logits, .seq_lens = buf.lens, .candidate_blocks = buf.candidates,
+                            .flags = buf.flags, .rows = 1, .width = width, .block_size = kGroup,
+                            .topk_blocks = kTopkBlocks, .is_source = false, .stream = stream_};
+  auto select = [&]() {
+    llm_kernels::nvidia::topk::TopKWrapper<float, int32_t>::TransformV2(
+        buf.lens, buf.logits, nullptr, buf.indices, nullptr, buf.metadata, width, 0, 1, 0, width, -1, nullptr, 1,
+        selected, stream_);
+    CUDA_CHECK(cudaGetLastError());
+    return Status();
+  };
+  ASSERT_TRUE(SelectTopKWithCandidateFilter(args, select).OK());
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  std::vector<int32_t> got(selected);
+  CUDA_CHECK(cudaMemcpy(got.data(), buf.indices, got.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+  std::sort(got.begin(), got.end());
+  EXPECT_EQ(got, expected);
+}
+
+TEST_F(CandidateBlocksTest, SourcePublishesAfterRawTopKSelection) {
+  constexpr int width = 32768;
+  constexpr int selected = 512;
+  constexpr int blocks = width / kGroup;
+  DeviceBuffers buf;
+  CUDA_CHECK(cudaMalloc(&buf.logits, width * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&buf.lens, sizeof(int32_t)));
+  CUDA_CHECK(cudaMalloc(&buf.row_lens, sizeof(int32_t)));
+  CUDA_CHECK(cudaMalloc(&buf.candidates, kTopkBlocks * sizeof(int32_t)));
+  CUDA_CHECK(cudaMalloc(&buf.metadata, 8 * sizeof(int32_t)));
+  CUDA_CHECK(cudaMalloc(&buf.indices, selected * sizeof(int32_t)));
+  std::vector<float> logits(width);
+  std::iota(logits.begin(), logits.end(), 0.0f);
+  const int32_t length = width, row_length = blocks;
+  CUDA_CHECK(
+      cudaMemcpyAsync(buf.logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(buf.lens, &length, sizeof(length), cudaMemcpyHostToDevice, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(buf.row_lens, &row_length, sizeof(row_length), cudaMemcpyHostToDevice, stream_));
+  CandidateFilterArgs args{.logits = buf.logits, .seq_lens = buf.lens, .candidate_blocks = buf.candidates,
+                            .row_lens = buf.row_lens, .metadata = buf.metadata, .rows = 1, .width = width,
+                            .block_size = kGroup, .topk_blocks = kTopkBlocks, .is_source = true, .stream = stream_};
+  auto select = [&]() {
+    llm_kernels::nvidia::topk::TopKWrapper<float, int32_t>::TransformV2(
+        buf.lens, buf.logits, nullptr, buf.indices, nullptr, buf.metadata, width, 0, 1, 0, width, -1, nullptr, 1,
+        selected, stream_);
+    CUDA_CHECK(cudaGetLastError());
+    return Status();
+  };
+  ASSERT_TRUE(SelectTopKWithCandidateFilter(args, select).OK());
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  std::vector<int32_t> got(selected), expected(selected);
+  CUDA_CHECK(cudaMemcpy(got.data(), buf.indices, got.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+  std::iota(expected.begin(), expected.end(), width - selected);
+  std::sort(got.begin(), got.end());
+  EXPECT_EQ(got, expected);
+  got.resize(kTopkBlocks);
+  expected.resize(kTopkBlocks);
+  CUDA_CHECK(cudaMemcpy(got.data(), buf.candidates, got.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+  std::iota(expected.begin(), expected.end(), blocks - kTopkBlocks);
+  std::sort(got.begin(), got.end());
+  EXPECT_EQ(got, expected);
+}
+
+TEST_F(CandidateBlocksTest, DefaultStreamConsumerWorksAcrossDevices) {
+  int device_count = 0;
+  CUDA_CHECK(cudaGetDeviceCount(&device_count));
+  if (device_count < 2) GTEST_SKIP() << "two devices are needed to verify default-stream cache isolation";
+  constexpr int width = 512;
+  constexpr int blocks = width / kGroup;
+  for (int device = 0; device < 2; ++device) {
+    CUDA_CHECK(cudaSetDevice(device));
+    DeviceBuffers buf;
+    CUDA_CHECK(cudaMalloc(&buf.logits, width * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&buf.lens, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&buf.candidates, kTopkBlocks * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&buf.flags, (blocks + 1) * sizeof(uint8_t)));
+    std::vector<float> logits(width, 1.0f);
+    std::vector<int32_t> candidates(kTopkBlocks, -1);
+    candidates[0] = 1;
+    candidates[1] = blocks - 1;
+    const int32_t length = width;
+    CUDA_CHECK(cudaMemcpy(buf.logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(buf.lens, &length, sizeof(length), cudaMemcpyHostToDevice));
+    CUDA_CHECK(
+        cudaMemcpy(buf.candidates, candidates.data(), candidates.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CandidateFilterArgs args{.logits = buf.logits, .seq_lens = buf.lens, .candidate_blocks = buf.candidates,
+                              .flags = buf.flags, .rows = 1, .width = width, .block_size = kGroup,
+                              .topk_blocks = kTopkBlocks, .is_source = false, .stream = nullptr};
+    ASSERT_TRUE(ApplyCandidateFilter(args).OK());
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    CUDA_CHECK(cudaMemcpy(logits.data(), buf.logits, logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int column = 0; column < width; ++column) {
+      const bool allowed = column / kGroup == 1 || column / kGroup == blocks - 1;
+      if (allowed) {
+        EXPECT_EQ(logits[column], 1.0f);
+      } else {
+        EXPECT_EQ(logits[column], -std::numeric_limits<float>::infinity());
+      }
+    }
+  }
+  CUDA_CHECK(cudaSetDevice(0));
 }
 
 #endif  // ENABLE_CUDA

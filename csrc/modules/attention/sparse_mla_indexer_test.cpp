@@ -23,6 +23,7 @@
 #include "models/glm5_next/attention_meta/glm5_next_attention_meta.h"
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/triton_wrapper.h"
+#  include "layers/nvidia/indexer_gather_prefix.h"
 #endif
 #include "layers/kpool_types.h"
 #include "models/base/base_weight.h"
@@ -677,6 +678,8 @@ class SparseMlaIndexerV41TestModel : public CommonModel {
   std::unique_ptr<SparseMlaIndexer> source_indexer_;    // layer 0, KV source
   std::unique_ptr<SparseMlaIndexer> consumer_indexer_;  // layer 1, aliased KV consumer
   std::vector<int32_t> last_topk_indices_host_;
+  bool capture_projected_q_ = false;
+  std::vector<uint8_t> last_projected_q_;
 
   SparseMlaIndexerV41TestModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
                                std::shared_ptr<BaseWeight> base_weight,
@@ -710,7 +713,7 @@ class SparseMlaIndexerV41TestModel : public CommonModel {
   // layers additionally check the published hierarchical candidate table.
   Status RunIndexer(SparseMlaIndexer& indexer, const std::vector<ForwardRequest>& forward_reqs,
                     const bool verify_candidates, const int32_t block_id, bool use_full_rotary_pos = false,
-                    bool poison_rotary_tail = false) {
+                    bool poison_rotary_tail = false, bool reuse_input = false) {
     auto& mi = *forwarding_context_->GetModelInput();
     mi.ParseFromRequests(forward_reqs);
     // The attention meta builders upload tensors on the H2D stream.
@@ -774,8 +777,7 @@ class SparseMlaIndexerV41TestModel : public CommonModel {
     // per row, so the width must be exactly index_topk (no MlaBuffers padding).
     Tensor topk_indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {total_tokens, kIndexTopk});
 
-    // Dedicated Q scratch -- see the identical allocation in SparseMlaIndexerTestModel::RunIndexer
-    // for why this model cannot use the "write Q over x" fallback.
+    // Narrow fixtures need dedicated Q; wide input-reuse cases explicitly pass nullptr below.
     Tensor q_indexer_scratch(
         MemoryLocation::LOCATION_DEVICE, base_model_config_->weight_data_type,
         {total_tokens, base_model_config_->dsa->index_n_heads, base_model_config_->dsa->index_head_dim});
@@ -794,10 +796,23 @@ class SparseMlaIndexerV41TestModel : public CommonModel {
     }
     const Status status =
         indexer.Forward(x, qr, reduce_buffer_tensors[0], /*context_use_dsa=*/true, topk_indices, *forwarding_context_,
-                        /*latent=*/nullptr, rotary_override, &q_indexer_scratch);
+                        /*latent=*/nullptr, rotary_override, reuse_input ? nullptr : &q_indexer_scratch);
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
     EXPECT_TRUE(status.OK()) << status.GetMessage();
     if (!status.OK()) return status;
+    if (capture_projected_q_) {
+      const size_t q_elements = total_tokens * base_model_config_->dsa->index_n_heads *
+                                base_model_config_->dsa->index_head_dim;
+      last_projected_q_.resize(q_elements * GetTypeSize(TYPE_BF16));
+      Memcpy(last_projected_q_.data(), (reuse_input ? x : q_indexer_scratch).GetPtr<void>(),
+             last_projected_q_.size(), MEMCPY_DEVICE_TO_HOST);
+      if (reuse_input) {
+        std::vector<bfloat16> remaining(x_host.size() - q_elements);
+        Memcpy(remaining.data(), x.GetPtr<bfloat16>() + q_elements,
+               remaining.size() * sizeof(bfloat16), MEMCPY_DEVICE_TO_HOST);
+        EXPECT_TRUE(std::equal(remaining.begin(), remaining.end(), x_host.begin() + q_elements));
+      }
+    }
     EXPECT_EQ(topk_indices.shape, (std::vector<size_t>{total_tokens, kIndexTopk}));
 
     // Follow the metadata's flash/paged bucket order when checking output rows.
@@ -834,7 +849,16 @@ class SparseMlaIndexerV41TestModel : public CommonModel {
       }
     }
 #else
-    ExpectOrderedTopkRows(out, kIndexTopk, seq_lens, block_id);
+    size_t first_row = 0;
+    for (const auto* request : ordered_reqs) {
+      const size_t rows = request->GetInputIdsLength();
+      ExpectOrderedTopkRows(std::vector<int32_t>(out.begin() + first_row * kIndexTopk,
+                                                out.begin() + (first_row + rows) * kIndexTopk),
+                             kIndexTopk, std::vector<int32_t>(seq_lens.begin() + first_row,
+                                                              seq_lens.begin() + first_row + rows),
+                             request->atb_kv_cache_base_blk_ids[0]);
+      first_row += rows;
+    }
     if (verify_candidates) {
       const Tensor& candidates = mi.shared_attention_meta->GetDSA()->hierarchical_candidate_blocks;
       std::vector<int32_t> cand_host(total_tokens * kCandidateTopkBlocks);
@@ -850,6 +874,8 @@ class SparseMlaIndexerV41Test : public testing::Test {
  protected:
   virtual uint32_t GetCompressRatio() const { return 1; }
   virtual size_t GetTestMaxSeqLen() const { return 128; }
+  virtual size_t GetTestHiddenUnits() const { return 0; }
+  virtual size_t GetTestBlockTokenNum() const { return 64; }
   void SetUp() override {
 #ifdef ENABLE_CUDA
     int device = 0;
@@ -896,6 +922,7 @@ class SparseMlaIndexerV41Test : public testing::Test {
     InitPipelineConfigForTest(env, *model_config);
 
     // Two layers with the same ratio: a KV source and its aliased consumer.
+    if (GetTestHiddenUnits() > 0) model_config->hidden_units = GetTestHiddenUnits();
     model_config->num_layer = 2;
     model_config->num_nextn_predict_layers = 0;
     model_config->weight_data_type = TYPE_BF16;
@@ -909,9 +936,11 @@ class SparseMlaIndexerV41Test : public testing::Test {
     model_config->dsv4_attn_config.sliding_window = 128;
     model_config->dsv41_attn_config.kv_source_layer_ids = {0};
 #ifdef ENABLE_CUDA
-    model_config->dsv41_attn_config.candidate_source_layer_id = 0;
-    model_config->dsv41_attn_config.candidate_block_size = kCandidateGroup;
-    model_config->dsv41_attn_config.candidate_topk_blocks = kCandidateTopkBlocks;
+    if (GetCompressRatio() == 1) {
+      model_config->dsv41_attn_config.candidate_source_layer_id = 0;
+      model_config->dsv41_attn_config.candidate_block_size = kCandidateGroup;
+      model_config->dsv41_attn_config.candidate_topk_blocks = kCandidateTopkBlocks;
+    }
 #endif
     model_config->dsa_config.index_head_dim = 128;
     model_config->dsa_config.index_n_heads = 32;
@@ -939,7 +968,7 @@ class SparseMlaIndexerV41Test : public testing::Test {
     env->schedule_config_parser_.batch_scheduler_config_.max_decode_tokens_per_req = 6;
 #endif
     runtime_config.enable_prefix_caching = true;
-    runtime_config.attn_backend_config.block_token_num = 64;
+    runtime_config.attn_backend_config.block_token_num = GetTestBlockTokenNum();
     runtime_config.attn_backend_config.kv_cache_dtype = TYPE_FP8_E4M3;
     env->schedule_config_parser_.runtime_config_ = runtime_config;
 
@@ -1014,6 +1043,66 @@ class SparseMlaIndexerV41Test : public testing::Test {
 };
 
 #ifdef ENABLE_CUDA
+// These direct-call tests cover the legacy optional-Q-output API, not production Dsv41Mqa storage selection.
+// Dsv41Mqa always supplies dedicated Q scratch.
+class SparseMlaIndexerInputReuseTest : public SparseMlaIndexerV41Test {
+ protected:
+  size_t GetTestHiddenUnits() const override { return 5120; }
+
+  void CheckInputReuse() {
+    auto weight = std::make_shared<SparseMlaIndexerWeight>(*model_config, runtime_config, 0, context);
+    for (int layer : {0, 1}) weight->AddIndexerWeights(*model_config, layer);
+    auto model =
+        std::make_shared<SparseMlaIndexerV41TestModel>(runtime_config, 0, context, weight, block_cache_layout_);
+    model->capture_projected_q_ = true;
+    auto resources = std::make_shared<InflightResourceManager>();
+    auto slots = std::make_shared<CompressorSlotResource>();
+    slots->Init(runtime_config);
+    resources->RegisterResource("compressor_slot", slots);
+    model->SetInflightResourceManager(resources.get());
+    std::vector<void*> block_ptrs;
+    executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs({0}, block_ptrs);
+    ASSERT_TRUE(model->forwarding_context_->GetModelInput()->shared_attention_meta->GetMqaV41()
+                    ->ResolveSwaBasePointers(block_ptrs[0], 16).OK());
+    std::vector<int> tokens(17, 233);
+    std::vector<FlexibleCachedCopyTask> flex;
+    EmbeddingSlice embedding;
+    auto request = MakeRequest(tokens, flex, embedding, 1);
+    slots->Alloc(request.req_id);
+    const int32_t block = request.atb_kv_cache_base_blk_ids[0];
+    auto compare = [&](SparseMlaIndexer& indexer, const std::vector<ForwardRequest>& requests, bool source) {
+      ASSERT_TRUE(model->RunIndexer(indexer, requests, source, block).OK());
+      const auto q_reference = model->last_projected_q_;
+      const auto topk_reference = model->last_topk_indices_host_;
+      ASSERT_TRUE(model->RunIndexer(indexer, requests, source, block, false, false, true).OK());
+      EXPECT_EQ(model->last_projected_q_, q_reference);
+      EXPECT_EQ(model->last_topk_indices_host_, topk_reference);
+    };
+    compare(*model->source_indexer_, {request}, GetCompressRatio() == 1);
+    compare(*model->consumer_indexer_, {request}, false);
+    request.forwarding_tokens->push_back(321);
+    request.kv_cached_token_num = 17;
+    compare(*model->source_indexer_, {request}, GetCompressRatio() == 1);
+    compare(*model->consumer_indexer_, {request}, false);
+    std::vector<int> second_tokens(33, 467);
+    std::vector<FlexibleCachedCopyTask> second_flex;
+    EmbeddingSlice second_embedding;
+    auto second = MakeRequest(second_tokens, second_flex, second_embedding, 2);
+    slots->Alloc(second.req_id);
+    compare(*model->source_indexer_, {second, request}, GetCompressRatio() == 1);
+    compare(*model->consumer_indexer_, {second, request}, false);
+  }
+};
+
+class SparseMlaIndexerC2InputReuseTest : public SparseMlaIndexerInputReuseTest {
+ protected:
+  uint32_t GetCompressRatio() const override { return 2; }
+  size_t GetTestBlockTokenNum() const override { return 128; }
+};
+
+TEST_F(SparseMlaIndexerInputReuseTest, ProjectedQAndTopkMatchDedicatedStorageAcrossMixedSteps) { CheckInputReuse(); }
+TEST_F(SparseMlaIndexerC2InputReuseTest, ProjectedQAndTopkMatchDedicatedStorageAcrossMixedSteps) { CheckInputReuse(); }
+
 class SparseMlaIndexerHierarchicalTest : public SparseMlaIndexerV41Test {};
 
 // Prefill 17 tokens (3 candidate blocks) then decode 1 token. Each step runs
@@ -1927,5 +2016,68 @@ TEST(KpoolTypesTest, WriteLocUsesPhysicalBlockRowStride) {
   EXPECT_LT(stale, rows_per_block);
   EXPECT_NE(stale, KpoolWriteLoc(1, 0, rows_per_block));
 }
+
+#ifdef ENABLE_CUDA
+TEST(IndexerGatherPrefixTest, AppendsOnlyAnImmutableSameStartSuffix) {
+  IndexerGatherPrefix prefix(1024);
+  auto slice = prefix.Prepare(0, 129, true);
+  EXPECT_EQ(slice.source_start, 0);
+  EXPECT_EQ(slice.rows, 129u);
+  EXPECT_EQ(slice.destination_rows, 0u);
+  slice = prefix.Prepare(0, 513, true);
+  EXPECT_EQ(slice.source_start, 129);
+  EXPECT_EQ(slice.rows, 384u);
+  EXPECT_EQ(slice.destination_rows, 129u);
+  slice = prefix.Prepare(0, 513, true);
+  EXPECT_EQ(slice.source_start, 513);
+  EXPECT_EQ(slice.rows, 0u);
+  EXPECT_EQ(slice.destination_rows, 513u);
+  slice = prefix.Prepare(8, 524, true);
+  EXPECT_EQ(slice.source_start, 8);
+  EXPECT_EQ(slice.rows, 516u);
+  EXPECT_EQ(slice.destination_rows, 0u);
+  slice = prefix.Prepare(8, 300, true);
+  EXPECT_EQ(slice.source_start, 8);
+  EXPECT_EQ(slice.rows, 292u);
+  EXPECT_EQ(slice.destination_rows, 0u);
+  prefix.Prepare(8, 8, true);
+  slice = prefix.Prepare(8, 20, true);
+  EXPECT_EQ(slice.rows, 12u);
+  EXPECT_EQ(slice.destination_rows, 0u);
+}
+
+TEST(IndexerGatherPrefixTest, DisabledReuseAndInvalidRangesPreserveBounds) {
+  IndexerGatherPrefix prefix(64);
+  prefix.Prepare(1000000, 1000032, false);
+  auto slice = prefix.Prepare(1000000, 1000064, false);
+  EXPECT_EQ(slice.source_start, 1000000);
+  EXPECT_EQ(slice.rows, 64u);
+  EXPECT_EQ(slice.destination_rows, 0u);
+  EXPECT_THROW(prefix.Prepare(-1, 3, true), std::runtime_error);
+  EXPECT_THROW(prefix.Prepare(10, 9, true), std::runtime_error);
+  EXPECT_THROW(prefix.Prepare(0, 65, true), std::runtime_error);
+  EXPECT_THROW(prefix.Prepare(0, static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1, true),
+               std::runtime_error);
+  slice = prefix.Prepare(1000000, 1000064, true);
+  EXPECT_EQ(slice.rows, 0u);
+  EXPECT_EQ(slice.destination_rows, 64u);
+  IndexerGatherPrefix next_forward(64);
+  slice = next_forward.Prepare(1000000, 1000064, true);
+  EXPECT_EQ(slice.rows, 64u);
+  EXPECT_EQ(slice.destination_rows, 0u);
+}
+
+TEST(IndexerGatherPrefixTest, MetadataLoanIsBoundedByTheConsumedQSlice) {
+  EXPECT_EQ(IndexerConsumedQMetadataOffset(0, 1, 16, 4096, 4), 0u);
+  EXPECT_EQ(IndexerConsumedQMetadataOffset(15, 1, 16, 4096, 4), 15u * 4096);
+  EXPECT_EQ(IndexerConsumedQMetadataOffset(4, 8, 16, 4096, 4), 4u * 4096);
+  EXPECT_THROW(IndexerConsumedQMetadataOffset(0, 0, 16, 4096, 4), std::runtime_error);
+  EXPECT_THROW(IndexerConsumedQMetadataOffset(15, 2, 16, 4096, 4), std::runtime_error);
+  EXPECT_THROW(IndexerConsumedQMetadataOffset(0, 1, 1, 16, 4), std::runtime_error);
+  EXPECT_THROW(IndexerConsumedQMetadataOffset(1, 1, 2, 18, 4), std::runtime_error);
+  EXPECT_THROW(IndexerConsumedQMetadataOffset(0, 1, std::numeric_limits<size_t>::max(), 4096, 4),
+               std::runtime_error);
+}
+#endif
 
 }  // namespace ksana_llm

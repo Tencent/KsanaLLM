@@ -5,11 +5,34 @@
 #include "layers/custom_all_reduce_sum_layer.h"
 
 #include <unistd.h>
+#include <limits>
 
 #include "csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 
 namespace ksana_llm {
+
+size_t CustomAllReduceSumLayer::GetSignalBufferBytes(size_t max_message_bytes, uint32_t world_size) {
+  KLLM_CHECK_WITH_INFO(world_size > 0 && world_size <= 8, "Invalid Custom AllReduce world size");
+  const size_t overhead = sizeof(llm_kernels::nvidia::Signal) + 16 * world_size;
+  const size_t quotient = max_message_bytes / world_size;
+  const size_t remainder = max_message_bytes % world_size;
+  KLLM_CHECK_WITH_INFO(quotient <= std::numeric_limits<size_t>::max() - overhead - remainder,
+                       "Custom AllReduce signal size overflow");
+  return overhead + quotient + remainder;
+}
+
+bool CustomAllReduceSumLayer::CanUse(const Tensor& input) const {
+  if (input.dtype != inter_data_type_ ||
+      (input.dtype != TYPE_FP16 && input.dtype != TYPE_BF16 && input.dtype != TYPE_FP32)) {
+    return false;
+  }
+  const size_t elements = input.GetElementNumber();
+  const size_t element_bytes = input.GetDTypeSize();
+  return input.GetPtr<void>(false) != nullptr && elements > 0 &&
+         elements <= static_cast<size_t>(std::numeric_limits<int>::max()) && elements % (16 / element_bytes) == 0 &&
+         elements <= max_message_bytes_ / element_bytes;
+}
 
 Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                      std::shared_ptr<Context> context, int rank) {
@@ -29,6 +52,9 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
   rank_data_ = std::any_cast<void*>(parameters[parameter_index++]);
   rank_data_sz_ = std::any_cast<size_t>(parameters[parameter_index++]);
   is_group_custom_all_reduce_ = std::any_cast<bool>(parameters[parameter_index++]);
+  max_message_bytes_ = std::any_cast<size_t>(parameters[parameter_index++]);
+  owned_signal_ = signal;
+  signal_bytes_ = signal_sz;
 
   // NOTE(karlluo): For attention data parallelism, we do all reduce as group allreduce: just do allreduce with between
   // some gpus. The root rank is the first rank of the attention data parallel group. For example, if the rank is 0, 1,
@@ -49,6 +75,8 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
   } else {
     world_size_ = context_->global->GetTensorParallelSize();
   }
+  KLLM_CHECK_WITH_INFO(world_size_ > 0 && root_rank_ + world_size_ <= 8,
+                       "Custom AllReduce group exceeds the Signal pointer array");
 
   if (signal != nullptr) {
     CUDA_CHECK(cudaMemset(signal, 0x0, signal_sz));
@@ -59,6 +87,7 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
   input_handles_ = context_->device->ext->GetCustomAllReduceInputs();
 
   signals_[rank_] = signal;
+  context_->device->ext->GetCustomAllReduceSignalSizes()[rank_] = signal_sz;
   input_handles_[rank_] = input;
 
   // is full nvlink on each device
@@ -73,24 +102,40 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
   return Status();
 }
 
+Status CustomAllReduceSumLayer::CheckSignalBuffers(size_t required_bytes) const {
+  const auto& sizes = context_->device->ext->GetCustomAllReduceSignalSizes();
+  if (signals_[rank_] != owned_signal_ || sizes[rank_] != signal_bytes_) {
+    return Status(RET_INVALID_ARGUMENT, "Custom AllReduce local Signal binding was replaced");
+  }
+  for (uint32_t rank = root_rank_; rank < root_rank_ + world_size_; ++rank) {
+    if (signals_[rank] == nullptr || sizes[rank] < required_bytes) {
+      return Status(RET_INVALID_ARGUMENT, "Custom AllReduce peer Signal capacity is insufficient");
+    }
+    if (is_init_ && (signals_[rank] != bound_signals_[rank] || sizes[rank] != bound_signal_bytes_[rank])) {
+      return Status(RET_INVALID_ARGUMENT, "Custom AllReduce peer Signal binding was replaced");
+    }
+  }
+  return Status();
+}
+
 void CustomAllReduceSumLayer::Clear() {
+  max_message_bytes_ = 0;
   if (reduce_op_ != nullptr) {
     delete static_cast<llm_kernels::nvidia::CustomAllreduce*>(reduce_op_);
-    void** ipc_backup = context_->device->ext->GetCustomAllReduceInputsBackup();
-    for (uint32_t rank = 0; rank < world_size_; rank++) {
+    reduce_op_ = nullptr;
+    for (uint32_t rank = root_rank_; rank < root_rank_ + world_size_; rank++) {
       if (static_cast<int>(rank) == rank_) {
         continue;
       }
-      if (signals_[rank] != nullptr) {
-        CUDA_CHECK(cudaIpcCloseMemHandle(signals_[rank]));
+      if (bound_signals_[rank] != nullptr) {
+        CUDA_CHECK(cudaIpcCloseMemHandle(bound_signals_[rank]));
       }
-      // Prefer the backup pointer: NVLS init may have replaced input_handles_[rank]
-      // with a UC VAS that is not a valid IPC handle for cudaIpcCloseMemHandle.
-      void* handle_to_close = (ipc_backup[rank] != nullptr) ? ipc_backup[rank] : input_handles_[rank];
-      if (handle_to_close != nullptr) {
-        CUDA_CHECK(cudaIpcCloseMemHandle(handle_to_close));
+      // Shared registries may have changed since this operation bound its imports.
+      if (bound_ipc_inputs_[rank] != nullptr) {
+        CUDA_CHECK(cudaIpcCloseMemHandle(bound_ipc_inputs_[rank]));
       }
     }
+    is_init_ = false;
   }
 }
 
@@ -103,24 +148,39 @@ Status CustomAllReduceSumLayer::ForwardT(const Tensor& input, Tensor& output) {
     stream = &(context_->device->GetCommStream().Get());
   }
   if (context_->global->GetTensorParallelSize() > 1) {
+    const size_t elements = input.GetElementNumber();
+    constexpr size_t pack_elements = 16 / sizeof(T);
+    if (!CanUse(input)) {
+      return Status(RET_INVALID_ARGUMENT, "Custom AllReduce message exceeds its initialized capacity or pack contract");
+    }
+    const size_t packs = elements / pack_elements;
+    const size_t scratch_bytes = 16 * (packs / world_size_ + packs % world_size_);
+    STATUS_CHECK_RETURN(CheckSignalBuffers(sizeof(llm_kernels::nvidia::Signal) + scratch_bytes));
     void* inp = input.GetPtr<void>();
     void* result = output.GetPtr<void>();
     int data_size = input.GetElementNumber();
     // Initialize reduce_op and signal buffers only once.
     if (!is_init_) {
+      const auto& sizes = context_->device->ext->GetCustomAllReduceSignalSizes();
+      void** ipc_backup = context_->device->ext->GetCustomAllReduceInputsBackup();
+      for (uint32_t rank = root_rank_; rank < root_rank_ + world_size_; ++rank) {
+        bound_signals_[rank] = signals_[rank];
+        bound_signal_bytes_[rank] = sizes[rank];
+        bound_ipc_inputs_[rank] = ipc_backup[rank] != nullptr ? ipc_backup[rank] : input_handles_[rank];
+      }
       CustomAllReduceInit(&reduce_op_, rank_data_, rank_data_sz_, rank_, world_size_, is_full_nvlink_, root_rank_);
       CustomAllReduceRegisterSignalBuffer(reduce_op_, signals_);
       is_init_ = true;
     }
     // Restore peer IPC device pointers before registering.
     // When NVLS multicast is supported, init_multicast_communication.cpp overwrites
-    // input_handles_[peer] with UC VAS before the first ForwardT.  The backup array
-    // in the device context was populated just before that overwrite, so it holds the
-    // original IPC device pointers.  When multicast is not supported the backup is all
-    // nullptr and input_handles_ was never touched, so we leave it as-is.
+    // input_handles_[peer] with UC VAS before the first ForwardT. The backup array
+    // preserves the imported base addresses. Without multicast, input_handles_ can
+    // contain valid request views and must be left unchanged; the backups are then
+    // used only to close the original IPC mappings during cleanup.
     void** ipc_backup = context_->device->ext->GetCustomAllReduceInputsBackup();
     for (uint32_t i = 0; i < world_size_; ++i) {
-      if (static_cast<int>(i) != rank_ && ipc_backup[i] != nullptr) {
+      if (context_->device->ext->IsMulticastSupported() && static_cast<int>(i) != rank_ && ipc_backup[i] != nullptr) {
         input_handles_[i] = ipc_backup[i];
       }
     }

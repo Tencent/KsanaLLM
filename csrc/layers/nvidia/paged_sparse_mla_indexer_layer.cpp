@@ -427,13 +427,9 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
   ComputeMqaLogits<SCALAR_T>(input_data, workspace, rank_, n_heads_, head_dim_, block_size_, block_stride_,
                              layer_index_, max_seq_len_);
 
-  // Step 5: TopK selection over the raw logits.
-  STATUS_CHECK_RETURN(SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_,
-                                           use_kpool_));
-
-  // Step 6: Apply hierarchical top-k. Source mode must run after SelectTopK:
-  // the block-score kernel repurposes the (now consumed) logits rows in place
-  // as the block-score matrix.
+  auto select = [&]() {
+    return SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_, use_kpool_);
+  };
   if (hierarchical_mode_ != 0) {
     CandidateFilterArgs cargs{
         .logits = workspace.logits_ptr,
@@ -449,7 +445,9 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
         .is_source = (hierarchical_mode_ == 1),
         .stream = input_data.stream,
     };
-    STATUS_CHECK_RETURN(ApplyCandidateFilter(cargs));
+    STATUS_CHECK_RETURN(SelectTopKWithCandidateFilter(cargs, select));
+  } else {
+    STATUS_CHECK_RETURN(select());
   }
 
   return Status();
