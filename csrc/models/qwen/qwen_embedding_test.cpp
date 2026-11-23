@@ -12,6 +12,7 @@
 #include <numeric>
 #include <vector>
 
+#include "attention_backend_test_helper.h"
 #include "cache_manager/prefix_cache_manager.h"
 #include "cache_manager/default_cache_manager.h"
 #include "configure/json_config_utils.h"
@@ -29,6 +30,19 @@
 #include "utils/singleton.h"
 
 using namespace ksana_llm;
+
+namespace {
+
+// The 15G Qwen3-Embedding-8B weights are read-only, so one copy serves the whole suite.
+struct SharedModelWeights {
+  std::shared_ptr<BaseWeight> weight;
+  // Weight tensors free on the allocating context's memory-manage stream, so it must outlive them.
+  std::shared_ptr<Context> owner_context;
+};
+
+SharedModelWeights g_shared_weights;
+
+}  // namespace
 
 // ============================================================================
 // Qwen3 Embedding Model Test Fixture
@@ -51,7 +65,7 @@ class QwenEmbeddingTest : public testing::Test {
     std::filesystem::path config_path_relate = parent_path / yaml_path;
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
 
-    AttentionBackendManager::GetInstance()->Initialize();
+    EnsureAttentionBackendInitialized();
     env_ = Singleton<Environment>::GetInstance();
     context = std::make_shared<Context>();
     context->global.reset(new GlobalContext(1, 1, 1, env_));
@@ -123,7 +137,26 @@ class QwenEmbeddingTest : public testing::Test {
 
   void TearDown() override {}
 
+  static void TearDownTestSuite() {
+    if (!g_shared_weights.weight) {
+      return;
+    }
+    // Release the weights while the context that allocated them (and owns their streams) is alive.
+    g_shared_weights.weight.reset();
+    StreamSynchronize(g_shared_weights.owner_context->device->GetMemoryManageStream());
+    DeviceSynchronize();
+    g_shared_weights.owner_context.reset();
+  }
+
  protected:
+  std::shared_ptr<BaseWeight> GetSharedModelWeights() {
+    if (!g_shared_weights.weight) {
+      g_shared_weights.weight = LoadTestWeights(*model_config, runtime_config, context);
+      g_shared_weights.owner_context = context;
+    }
+    return g_shared_weights.weight;
+  }
+
   std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
@@ -193,8 +226,7 @@ class QwenEmbeddingTest : public testing::Test {
       GTEST_SKIP() << "Model path does not exist: " << real_model_path;
     }
 
-    // Load real weights.
-    auto model_weight = LoadTestWeights(*model_config, runtime_config, context);
+    auto model_weight = GetSharedModelWeights();
 
     // Create QwenEmbeddingModel.
     std::shared_ptr<QwenEmbeddingModel> model =
@@ -251,7 +283,6 @@ class QwenEmbeddingTest : public testing::Test {
               << std::endl;
 
     model.reset();
-    model_weight.reset();
     StreamSynchronize(context->device->GetMemoryManageStream());
     DeviceSynchronize();
   }
@@ -268,7 +299,7 @@ class QwenEmbeddingTest : public testing::Test {
       GTEST_SKIP() << "Model path does not exist: " << real_model_path;
     }
 
-    auto model_weight = LoadTestWeights(*model_config, runtime_config, context);
+    auto model_weight = GetSharedModelWeights();
 
     std::shared_ptr<QwenEmbeddingModel> model =
         std::make_shared<QwenEmbeddingModel>(runtime_config, device_id, context, model_weight, block_cache_layout_);
@@ -317,7 +348,6 @@ class QwenEmbeddingTest : public testing::Test {
     std::cout << "Batch forward: 2 sequences processed successfully" << std::endl;
 
     model.reset();
-    model_weight.reset();
     StreamSynchronize(context->device->GetMemoryManageStream());
     DeviceSynchronize();
   }
@@ -334,7 +364,7 @@ class QwenEmbeddingTest : public testing::Test {
       GTEST_SKIP() << "Model path does not exist: " << real_model_path;
     }
 
-    auto model_weight = LoadTestWeights(*model_config, runtime_config, context);
+    auto model_weight = GetSharedModelWeights();
 
     std::shared_ptr<QwenEmbeddingModel> model =
         std::make_shared<QwenEmbeddingModel>(runtime_config, device_id, context, model_weight, block_cache_layout_);
@@ -379,7 +409,6 @@ class QwenEmbeddingTest : public testing::Test {
               << std::endl;
 
     model.reset();
-    model_weight.reset();
     StreamSynchronize(context->device->GetMemoryManageStream());
     EventDestroy(stop);
     EventDestroy(start);
@@ -404,7 +433,7 @@ class QwenEmbeddingTest : public testing::Test {
     model_config->normalize_embedding = normalize;
     env_->SetBaseModelConfig(model_config);
 
-    auto model_weight = LoadTestWeights(*model_config, runtime_config, context);
+    auto model_weight = GetSharedModelWeights();
 
     std::shared_ptr<QwenEmbeddingModel> model =
         std::make_shared<QwenEmbeddingModel>(runtime_config, device_id, context, model_weight, block_cache_layout_);
@@ -450,7 +479,6 @@ class QwenEmbeddingTest : public testing::Test {
               << "], data bytes: " << emb.data.size() << ", dtype: " << emb.dtype << std::endl;
 
     model.reset();
-    model_weight.reset();
     StreamSynchronize(context->device->GetMemoryManageStream());
     DeviceSynchronize();
   }

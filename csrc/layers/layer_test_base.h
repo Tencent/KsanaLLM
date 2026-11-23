@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "3rdparty/half/include/half.hpp"
+#include "attention_backend_test_helper.h"
 #include "configure/env_setup.h"
 #include "device/common_device.h"
 #include "device/device_types.h"
@@ -41,6 +42,9 @@ class LayerTest : public testing::Test {
     // Layer tests using gtest_main bypass tests/test.cpp's platform environment setup.
     // Inject defaults before creating device contexts or issuing memory operations.
     SetupDefaultRuntimeEnv();
+
+    // Layer defaults (5-20 iterations per shape) make tactic search dominate these tests; 3 picks the same tactics.
+    setenv("QUANT_PROFILE", "3", 1);
 
     model_config.path = "/model/llama-hf/7B/";
     model_config.weight_data_type = TYPE_FP16;
@@ -80,7 +84,7 @@ class LayerTest : public testing::Test {
     runtime_config.inter_data_type = model_config.weight_data_type;
     runtime_config.w4afp8_moe_backend = W4AFP8_MOE_BACKEND::Default;
 
-    AttentionBackendManager::GetInstance()->Initialize();
+    EnsureAttentionBackendInitialized();
 
     const auto& env = Singleton<Environment>::GetInstance();
     env->SetBlockManagerConfig(block_manager_config);

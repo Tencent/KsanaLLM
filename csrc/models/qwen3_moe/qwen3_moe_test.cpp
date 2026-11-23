@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <filesystem>
 
+#include "attention_backend_test_helper.h"
 #include "cache_manager/prefix_cache_manager.h"
 #include "cache_manager/default_cache_manager.h"
 #include "configure/json_config_utils.h"
@@ -23,6 +24,19 @@
 
 using namespace ksana_llm;
 
+namespace {
+
+// The 57G Qwen3-30B-A3B weights are read-only, so one copy serves the whole binary.
+struct SharedModelWeights {
+  std::shared_ptr<BaseWeight> weight;
+  // Weight tensors free on the allocating context's memory-manage stream, so it must outlive them.
+  std::shared_ptr<Context> owner_context;
+};
+
+SharedModelWeights g_shared_weights;
+
+}  // namespace
+
 class Qwen3MoeTest : public testing::Test {
  protected:
   void SetUp() override {
@@ -40,7 +54,7 @@ class Qwen3MoeTest : public testing::Test {
     std::filesystem::path config_path_relate = parent_path / yaml_path;
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
 
-    AttentionBackendManager::GetInstance()->Initialize();
+    EnsureAttentionBackendInitialized();
     const auto &env = Singleton<Environment>::GetInstance();
     context = std::make_shared<Context>();
     context->global.reset(new GlobalContext(1, 1, 1, env));
@@ -98,7 +112,26 @@ class Qwen3MoeTest : public testing::Test {
 
   void TearDown() override {}
 
+  static void TearDownTestSuite() {
+    if (!g_shared_weights.weight) {
+      return;
+    }
+    // Release the weights while the context that allocated them (and owns their streams) is alive.
+    g_shared_weights.weight.reset();
+    StreamSynchronize(g_shared_weights.owner_context->device->GetMemoryManageStream());
+    DeviceSynchronize();
+    g_shared_weights.owner_context.reset();
+  }
+
  protected:
+  std::shared_ptr<BaseWeight> GetSharedModelWeights() {
+    if (!g_shared_weights.weight) {
+      g_shared_weights.weight = LoadTestWeights(*model_config, runtime_config, context);
+      g_shared_weights.owner_context = context;
+    }
+    return g_shared_weights.weight;
+  }
+
   std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
@@ -131,7 +164,7 @@ class Qwen3MoeTest : public testing::Test {
     EventCreate(&start);
     EventCreate(&stop);
 
-    auto qwen3_moe_weight = LoadTestWeights(*model_config, runtime_config, context);
+    auto qwen3_moe_weight = GetSharedModelWeights();
     std::shared_ptr<Qwen3MoeModel> qwen3_moe =
         std::make_shared<Qwen3MoeModel>(runtime_config, device_id, context, qwen3_moe_weight, block_cache_layout_);
 
@@ -314,7 +347,7 @@ TEST_F(Qwen3MoeTest, LayerForwardRejectsDraftlessNextN) {
 #ifdef ENABLE_CUDA
   SetDevice(0);
   ASSERT_EQ(runtime_config.eagle3_step_num, 0u);
-  auto qwen3_moe_weight = LoadTestWeights(*model_config, runtime_config, context);
+  auto qwen3_moe_weight = GetSharedModelWeights();
   std::shared_ptr<Qwen3MoeModel> qwen3_moe = std::make_shared<Qwen3MoeModel>(
       runtime_config, /*rank=*/0, context, qwen3_moe_weight, block_cache_layout_);
   ASSERT_NE(qwen3_moe->forwarding_context_, nullptr);

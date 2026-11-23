@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <filesystem>
 
+#include "attention_backend_test_helper.h"
 #include "cache_manager/prefix_cache_manager.h"
 #include "cache_manager/default_cache_manager.h"
 #include "configure/schedule_config_parser.h"
@@ -17,6 +18,7 @@
 #include "runtime/hidden_unit_buffer.h"
 #include "samplers/sampler.h"
 #include "test.h"
+#include "tests/scoped_env.h"
 #include "tests/test_weight_loader_helper.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
@@ -46,6 +48,8 @@ class DeepSeekV3Test : public testing::Test {
     } else {
       if (test_name.find("ForwardW4AFP8Test") != std::string::npos) {
         model_path = "/model/DeepSeek-R1-0528-W4AFP8-mtpbfp8-venus-fix";
+        // Default 15-iteration tactic sweep costs ~361s of this test's 404s; 1 iteration picks the same tactics.
+        setenv("QUANT_PROFILE", "1", 1);
       }
       // kNextN path migrated to draft_model_->ForwardLayer() changes binary layout,
       // causing minor FP8 precision shift on MTP token output.
@@ -67,7 +71,7 @@ class DeepSeekV3Test : public testing::Test {
     std::filesystem::path config_path_relate = parent_path / yaml_path;
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
 
-    AttentionBackendManager::GetInstance()->Initialize();
+    EnsureAttentionBackendInitialized();
     const auto &env = Singleton<Environment>::GetInstance();
     context = std::make_shared<Context>();
     context->global.reset(new GlobalContext(1, 1, 1, env));
@@ -146,6 +150,8 @@ class DeepSeekV3Test : public testing::Test {
   }
 
  protected:
+  // QUANT_PROFILE is process-wide (tests/test.cpp pins 3); this test overrides it per case.
+  ScopedEnv quant_profile_{"QUANT_PROFILE"};
   std::shared_ptr<DeepSeekV3Config> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;

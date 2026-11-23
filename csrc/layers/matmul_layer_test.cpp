@@ -15,6 +15,7 @@
 #  include "layers/kunlun_int8_matmul_layer.h"
 #endif
 #include "models/base/layer_creation_context.h"
+#include "tests/scoped_env.h"
 #include "utils/search_status.h"
 
 namespace ksana_llm {
@@ -798,10 +799,12 @@ TEST_F(LayerTest, FinegrainedMixedDtypeGemmLayerTest) {
   // ============================================================================
 
   // 设置环境变量跳过算子搜索，使用默认 tactic
-  setenv("QUANT_PROFILE", "0", 1);
   auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
-  finegrained_gemm_layer.Preprocess(layer_info, runtime_config);
-  unsetenv("QUANT_PROFILE");
+  {
+    ScopedEnv quant_profile("QUANT_PROFILE");
+    setenv("QUANT_PROFILE", "0", 1);
+    finegrained_gemm_layer.Preprocess(layer_info, runtime_config);
+  }
 
   // 测试 decode 分支：m=16 < max_batch_size=128
   const size_t m_decode = 16;
@@ -876,6 +879,7 @@ TEST_F(LayerTest, BlockwiseMatMulLayerBackendSweepTest) {
   constexpr int kDeviceRank = 0;
   constexpr size_t block_size = 128;
   runtime_config.inter_data_type = TYPE_BF16;
+  ScopedEnv quant_profile("QUANT_PROFILE");
   setenv("QUANT_PROFILE", "0", 1);
 
   // All 4 backends
@@ -1001,8 +1005,6 @@ TEST_F(LayerTest, BlockwiseMatMulLayerBackendSweepTest) {
   test_one_nk("gate_up_proj", moe_inter * 2 / tp, hidden);
   test_one_nk("down_proj  ", hidden, moe_inter / tp);
   test_one_nk("wqkv_a     ", q_lora_rank + head_dim, hidden);
-
-  unsetenv("QUANT_PROFILE");
 #endif
 }
 

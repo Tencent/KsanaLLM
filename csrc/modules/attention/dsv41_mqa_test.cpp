@@ -33,6 +33,7 @@
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.h"
 #include "models/deepseek_v41/deepseek_v41_config.h"
 #include "modules/attention/dsv41_mqa.h"
+#include "tests/attention_backend_test_helper.h"
 #include "tests/test.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
@@ -305,7 +306,8 @@ class Dsv41MqaTest : public testing::Test {
     std::filesystem::path config_path_relate = parent_path / "../../../examples/ksana_llm_deepseekv2.yaml";
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
 
-    AttentionBackendManager::GetInstance()->Initialize();
+    // Initialize() dlopens every FlashAttention lib; the singleton only needs one init per process.
+    EnsureAttentionBackendInitialized();
     const auto& env = Singleton<Environment>::GetInstance();
     context = std::make_shared<Context>();
     context->global.reset(new GlobalContext(cp_size, 1, 1, env, cp_size));

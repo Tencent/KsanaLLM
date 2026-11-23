@@ -29,6 +29,9 @@ int main(int argc, char** argv) {
   // No-op on non-Kunlun platforms. See docs/kunlun/cuda_compat_memset.md.
   ksana_llm::SetupDefaultRuntimeEnv();
 
+  // Layer defaults (5-20 iterations per shape) make tactic search dominate the suites; 3 picks the same tactics.
+  setenv("QUANT_PROFILE", "3", 1);
+
   PythonEnvironment* env = new PythonEnvironment();
   testing::AddGlobalTestEnvironment(env);
   testing::InitGoogleTest(&argc, argv);

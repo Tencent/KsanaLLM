@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "3rdparty/half/include/half.hpp"
+#include "attention_backend_test_helper.h"
 #include "cache_manager/prefix_cache_manager.h"
 #include "cache_manager/default_cache_manager.h"
 #include "configure/json_config_utils.h"
@@ -78,7 +79,7 @@ class InternlmxComposer2Test : public testing::Test {
 
   void SetUp() override {
     InitLoguru();
-    AttentionBackendManager::GetInstance()->Initialize();
+    EnsureAttentionBackendInitialized();
     env_ = Singleton<Environment>::GetInstance();
     const auto& env = env_;
     SetupWeightLoaderConfig();

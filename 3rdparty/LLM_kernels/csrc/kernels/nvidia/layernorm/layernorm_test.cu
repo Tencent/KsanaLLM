@@ -23,19 +23,90 @@ class LlamaNvidiaLayernormTestSuit : public NvidiaTestSuitBase {
   using NvidiaTestSuitBase::stream;
   const std::vector<std::pair<int, int>> m_n_pairs = {{1, 2048}, {2, 4096}, {64000, 8}};
 
+  // Host fp32 reference for LayerNorm (mean-subtracting, with bias) and RMSNorm, replacing the torch
+  // references. Both mirror the torch expressions they replace: statistics in float32 with a single
+  // rounding to T for LayerNorm, and for RMSNorm an extra rounding of the normalized value back to T
+  // before applying gamma, as `weight * hidden_states.to(input_dtype)` does.
   template <typename T>
-  void RunLayerNormRef(const float variance_epsilon = 1e-6f, const std::string test_mode = "default") {
-    std::string type_str = "float";
-    if (std::is_same<T, half>::value) {
-      type_str = "half";
-    } else if (std::is_same<T, __nv_bfloat16>::value) {
-      type_str = "bfloat16";
-    }
+  void FillLayerNormRefs(BufferMeta& input_meta, BufferMeta& weight_meta, BufferMeta& bias_meta,
+                         BufferMeta& layernorm_ref_meta, BufferMeta& rmsnorm_ref_meta, const size_t m, const size_t n,
+                         const float layernorm_eps) {
+    BufferMeta input_host = CopyToHost<T>(input_meta);
+    BufferMeta weight_host = CopyToHost<T>(weight_meta);
+    BufferMeta bias_host = CopyToHost<T>(bias_meta);
+    const T* h_input = reinterpret_cast<const T*>(input_host.data_ptr);
+    const T* h_weight = reinterpret_cast<const T*>(weight_host.data_ptr);
+    const T* h_bias = reinterpret_cast<const T*>(bias_host.data_ptr);
+    T* h_layernorm_ref = reinterpret_cast<T*>(layernorm_ref_meta.data_ptr);
+    T* h_rmsnorm_ref = reinterpret_cast<T*>(rmsnorm_ref_meta.data_ptr);
 
-    std::stringstream ss;
-    ss << "python layernorm_test.py --type=" << type_str << " --variance_epsilon=" << std::to_string(variance_epsilon)
-       << " --test_mode=" << test_mode;
-    system(ss.str().c_str());
+    std::vector<float> row(n);
+    for (size_t r = 0; r < m; ++r) {
+      const T* h_row = h_input + r * n;
+      float sum = 0.0f;
+      float sum_sq = 0.0f;
+      for (size_t c = 0; c < n; ++c) {
+        row[c] = static_cast<float>(h_row[c]);
+        sum += row[c];
+        sum_sq += row[c] * row[c];
+      }
+      const float mean = sum / static_cast<float>(n);
+      float var = 0.0f;
+      for (size_t c = 0; c < n; ++c) {
+        const float diff = row[c] - mean;
+        var += diff * diff;
+      }
+      const float rstd = rsqrtf(var / static_cast<float>(n) + layernorm_eps);
+      const float rms_rstd = rsqrtf(sum_sq / static_cast<float>(n) + layernorm_eps);
+      for (size_t c = 0; c < n; ++c) {
+        h_layernorm_ref[r * n + c] =
+            static_cast<T>((row[c] - mean) * rstd * static_cast<float>(h_weight[c]) + static_cast<float>(h_bias[c]));
+        const T normed = static_cast<T>(row[c] * rms_rstd);
+        h_rmsnorm_ref[r * n + c] = static_cast<T>(static_cast<float>(h_weight[c]) * static_cast<float>(normed));
+      }
+    }
+    DeleteBuffer(bias_host);
+    DeleteBuffer(weight_host);
+    DeleteBuffer(input_host);
+  }
+
+  // Host reference for the 3D / fused-QKV RMSNorm kernels: rows whose mask entry is 0 (and every row
+  // outside the normalized window) keep the in-place input, the rest are normalized with gamma.
+  template <typename T>
+  void FillRmsNormRowsRef(BufferMeta& input_meta, BufferMeta& weight_meta, BufferMeta& ref_meta, const size_t tokens,
+                          const size_t rows, const size_t n, const size_t normalized_rows,
+                          const std::vector<int64_t>& h_mask, const float layernorm_eps) {
+    BufferMeta input_host = CopyToHost<T>(input_meta);
+    BufferMeta weight_host = CopyToHost<T>(weight_meta);
+    const T* h_input = reinterpret_cast<const T*>(input_host.data_ptr);
+    const T* h_weight = reinterpret_cast<const T*>(weight_host.data_ptr);
+    T* h_ref = reinterpret_cast<T*>(ref_meta.data_ptr);
+    for (size_t t = 0; t < tokens; ++t) {
+      const bool masked = h_mask[t] == 0;
+      for (size_t r = 0; r < rows; ++r) {
+        const T* h_row = h_input + (t * rows + r) * n;
+        T* h_out_row = h_ref + (t * rows + r) * n;
+        if (masked || r >= normalized_rows) {
+          for (size_t c = 0; c < n; ++c) {
+            h_out_row[c] = h_row[c];
+          }
+          continue;
+        }
+        float sum_sq = 0.0f;
+        for (size_t c = 0; c < n; ++c) {
+          const float val = static_cast<float>(h_row[c]);
+          sum_sq += val * val;
+        }
+        const float rstd = rsqrtf(sum_sq / static_cast<float>(n) + layernorm_eps);
+        for (size_t c = 0; c < n; ++c) {
+          // `weight * hidden_states.to(input_dtype)`: the normalized value is rounded to T first.
+          const T normed = static_cast<T>(static_cast<float>(h_row[c]) * rstd);
+          h_out_row[c] = static_cast<T>(static_cast<float>(h_weight[c]) * static_cast<float>(normed));
+        }
+      }
+    }
+    DeleteBuffer(weight_host);
+    DeleteBuffer(input_host);
   }
 
   template <typename T>
@@ -57,18 +128,14 @@ class LlamaNvidiaLayernormTestSuit : public NvidiaTestSuitBase {
                                                        /*is_random_init*/ false);
     BufferMeta rmsnorm_output_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n},
                                                      /*is_random_init*/ false);
-    BufferMeta layernorm_output_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n},
+    BufferMeta layernorm_output_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_CPU, {m, n},
                                                            /*is_random_init*/ false);
-    BufferMeta rmsnorm_output_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n},
+    BufferMeta rmsnorm_output_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_CPU, {m, n},
                                                          /*is_random_init*/ false);
     float layernorm_eps = 1e-6;
 
-    input_meta.SaveToNpy<T>("layernorm_test_input.npy");
-    weight_meta.SaveToNpy<T>("layernorm_test_weight.npy");
-    bias_meta.SaveToNpy<T>("layernorm_test_bias.npy");
-    RunLayerNormRef<T>(layernorm_eps, "default");
-    layernorm_output_ref_meta.LoadNpy<T>("layernorm_test_output.npy", MemoryType::MEMORY_GPU);
-    rmsnorm_output_ref_meta.LoadNpy<T>("rmsnorm_test_output.npy", MemoryType::MEMORY_GPU);
+    FillLayerNormRefs<T>(input_meta, weight_meta, bias_meta, layernorm_output_ref_meta, rmsnorm_output_ref_meta, m, n,
+                         layernorm_eps);
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
     CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
 
@@ -128,7 +195,7 @@ class LlamaNvidiaLayernormTestSuit : public NvidiaTestSuitBase {
                                             /*is_random_init*/ true);
     BufferMeta weight_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {n},
                                              /*is_random_init*/ true);
-    BufferMeta rmsnorm_3d_output_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {l, m, n},
+    BufferMeta rmsnorm_3d_output_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_CPU, {l, m, n},
                                                             /*is_random_init*/ false);
     BufferMeta d_mask = CreateBuffer<int64_t>(MemoryType::MEMORY_GPU, {l}, /*is_random_init*/ false);
     std::vector<int64_t> h_mask(l, 1);
@@ -137,11 +204,8 @@ class LlamaNvidiaLayernormTestSuit : public NvidiaTestSuitBase {
 
     float layernorm_eps = 1e-6;
 
-    input_meta.SaveToNpy<T>("rmsnorm_3d_test_input.npy");
-    weight_meta.SaveToNpy<T>("rmsnorm_3d_test_weight.npy");
-    d_mask.SaveNpy<int64_t>("rmsnorm_3d_test_mask.npy");
-    RunLayerNormRef<T>(layernorm_eps, "use_layernorm_3d");
-    rmsnorm_3d_output_ref_meta.LoadNpy<T>("rmsnorm_3d_test_torch_output.npy", MemoryType::MEMORY_GPU);
+    FillRmsNormRowsRef<T>(input_meta, weight_meta, rmsnorm_3d_output_ref_meta, l, m, n, /*normalized_rows=*/2, h_mask,
+                          layernorm_eps);
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
     CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
 
@@ -155,14 +219,13 @@ class LlamaNvidiaLayernormTestSuit : public NvidiaTestSuitBase {
     EXPECT_TRUE(CheckResult<T>(
         "rmsnorm_3d_" + type_str + "_l_" + std::to_string(l) + "_m_" + std::to_string(m) + "_n_" + std::to_string(n),
         rmsnorm_3d_output_ref_meta, input_meta, 1e-3f, 1e-3f));
-    input_meta.SaveToNpy<T>("rmsnorm_3d_test_ksana_output.npy");
 
-    auto cuda_run = [&]() {
+    auto cuda_run_3d = [&]() {
       InvokeRmsNorm3D<T>(reinterpret_cast<T*>(input_meta.data_ptr), reinterpret_cast<const T*>(input_meta.data_ptr),
                          reinterpret_cast<const T*>(weight_meta.data_ptr), layernorm_eps, l, m, n, 0, 2,
                          reinterpret_cast<int64_t*>(d_mask.data_ptr), stream);
     };
-    float milliseconds = MeasureCudaExecutionTime(cuda_run, stream, 10, 100);
+    float milliseconds = MeasureCudaExecutionTime(cuda_run_3d, stream, 10, 100);
     std::cout << std::left << type_str << " l=" << std::setw(6) << l << " m=" << std::setw(6) << m
               << " n=" << std::setw(6) << n << " execution 1 times : "
               << "rmsnorm_3d " << std::setw(10) << milliseconds << " ms" << std::endl;
@@ -186,7 +249,7 @@ class LlamaNvidiaLayernormTestSuit : public NvidiaTestSuitBase {
     BufferMeta weight_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {n},
                                              /*is_random_init*/ true);
     BufferMeta rmsnorm_fused_qkv_output_ref_meta =
-        CreateBuffer<T>(MemoryType::MEMORY_GPU, {l, num_heads + 2 * num_kv_heads, n},
+        CreateBuffer<T>(MemoryType::MEMORY_CPU, {l, num_heads + 2 * num_kv_heads, n},
                         /*is_random_init*/ false);
     BufferMeta d_mask = CreateBuffer<int64_t>(MemoryType::MEMORY_GPU, {l}, /*is_random_init*/ false);
     std::vector<int64_t> h_mask(l, 1);
@@ -195,11 +258,9 @@ class LlamaNvidiaLayernormTestSuit : public NvidiaTestSuitBase {
 
     float layernorm_eps = 1e-6;
 
-    input_meta.SaveToNpy<T>("rmsnorm_fused_qkv_test_input.npy");
-    weight_meta.SaveToNpy<T>("rmsnorm_fused_qkv_test_weight.npy");
-    d_mask.SaveNpy<int64_t>("rmsnorm_fused_qkv_test_mask.npy");
-    RunLayerNormRef<T>(layernorm_eps, "use_layernorm_fused_qkv");
-    rmsnorm_fused_qkv_output_ref_meta.LoadNpy<T>("rmsnorm_fused_qkv_test_torch_output.npy", MemoryType::MEMORY_GPU);
+    // The launch covers num_heads + num_kv_heads columns, all of them using the same weight here.
+    FillRmsNormRowsRef<T>(input_meta, weight_meta, rmsnorm_fused_qkv_output_ref_meta, l, num_heads + 2 * num_kv_heads,
+                          n, num_heads + num_kv_heads, h_mask, layernorm_eps);
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
     CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
 
@@ -214,7 +275,6 @@ class LlamaNvidiaLayernormTestSuit : public NvidiaTestSuitBase {
     std::string check_msg_str = "rmsnorm_3d_" + type_str + "_l_" + std::to_string(l) + "_m_" +
                                 std::to_string(num_heads + 2 * num_kv_heads) + "_n_" + std::to_string(n);
     EXPECT_TRUE(CheckResult<T>(check_msg_str, rmsnorm_fused_qkv_output_ref_meta, input_meta, 1e-3f, 1e-3f));
-    input_meta.SaveToNpy<T>("rmsnorm_fused_qkv_test_ksana_output.npy");
 
     auto cuda_run = [&]() {
       InvokeFusedQKVRmsNorm<T>(

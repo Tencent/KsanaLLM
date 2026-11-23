@@ -8,6 +8,7 @@
 #include "layers/marlin_moe_layer.h"
 #include "layers/moe_layer.h"
 #include "models/base/layer_creation_context.h"
+#include "tests/scoped_env.h"
 #include "utils/search_status.h"
 
 #ifdef ENABLE_CUDA
@@ -296,6 +297,7 @@ TEST_F(LayerTest, MoeLayerTest) {
   constexpr int kDeviceRank = 0;
   using dtype = __nv_bfloat16;
   using alpha_dtype = float;
+  ScopedEnv quant_profile("QUANT_PROFILE");
   setenv("QUANT_PROFILE", "0", 1);
 
   RuntimeConfig new_runtime_config = runtime_config;
@@ -778,10 +780,124 @@ TEST_F(LayerTest, MoeLayerTest) {
       torch_output.index_add_(0, activated_tokens.nonzero().squeeze(), (fc2 * final_scale).to(torch_output.dtype()));
     }
   }
-
-  unsetenv("QUANT_PROFILE");
 #endif
 }
+
+TEST_F(LayerTest, CutlassMoeSearchStatusTest) {
+#ifdef ENABLE_CUDA
+  if (context_->device->ext->GetComputeCapacity() != 90) {
+    return;
+  }
+  constexpr int kDeviceRank = 0;
+
+  // 只验证搜索与缓存复用，与 tactic 精度无关；1 次迭代即可，3 次会独占本 binary 大部分耗时。
+  ScopedEnv quant_profile("QUANT_PROFILE");
+  setenv("QUANT_PROFILE", "1", 1);
+
+  // params
+  MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::NO_NORM;  // 用不到
+  size_t max_token_num = 4096;
+  int layer_idx = 10;
+  size_t expert_num = 32;
+  size_t expert_hidden_size = 7168;
+  size_t expert_inter_size = 2048;
+  size_t expert_topk = 8;
+  size_t tp_size = 1;
+  bool use_vllm_moe = true;
+  uint32_t num_expert_group = 8;
+  uint32_t expert_groups_topk = 4;
+  std::string scoring_func = "sigmoid";
+  std::string topk_method = "";  // 用不到
+  bool norm_topk_prob = true;
+  float routed_scaling_factor = 2.5f;
+  bool use_e_score_correction_bias = false;  // 关闭方便测试
+  bool enable_full_shared_expert = false;
+  DataType fp8_weight_dtype = DataType::TYPE_INVALID;
+  DataType int_weight_dtype = DataType::TYPE_UINT4x2;
+  int group_size = 128;
+  bool apply_weight = false;  // 用不到
+  float swiglu_limit = 0.0f;
+  uint32_t num_hash_layers = 0;
+  uint32_t vocab_size = 0;
+  float situ_beta = 0.0f;
+  float situ_linear_beta = 0.0f;
+
+  MoeLayerParameters moe_params;
+  moe_params.moe_scale_norm_mode = moe_scale_norm_mode;
+  moe_params.max_token_num = max_token_num;
+  moe_params.layer_idx = layer_idx;
+  moe_params.expert_num_per_node = expert_num;
+  moe_params.expert_hidden_size = expert_hidden_size;
+  moe_params.expert_inter_size = expert_inter_size;
+  moe_params.expert_topk = expert_topk;
+  moe_params.tp_size = tp_size;
+  moe_params.use_vllm_moe = use_vllm_moe;
+  moe_params.num_expert_group = num_expert_group;
+  moe_params.expert_groups_topk = expert_groups_topk;
+  moe_params.scoring_func = scoring_func;
+  moe_params.topk_method = topk_method;
+  moe_params.norm_topk_prob = norm_topk_prob;
+  moe_params.routed_scaling_factor = routed_scaling_factor;
+  moe_params.use_e_score_correction_bias = use_e_score_correction_bias;
+  moe_params.enable_full_shared_expert = enable_full_shared_expert;
+  moe_params.fp8_weight_dtype = fp8_weight_dtype;
+  moe_params.int_weight_dtype = int_weight_dtype;
+  moe_params.group_size = group_size;
+  moe_params.apply_weight = apply_weight;
+  moe_params.swiglu_limit = swiglu_limit;
+  moe_params.num_hash_layers = num_hash_layers;
+  moe_params.vocab_size = vocab_size;
+  moe_params.situ_beta = situ_beta;
+  moe_params.situ_linear_beta = situ_linear_beta;
+  std::vector<std::any> params = {moe_params};
+
+  std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
+  auto t1 = std::chrono::high_resolution_clock::now();
+  Singleton<CutlassMoeSearchStatus>::GetInstance()->ClearCutlassMoeSchedule();
+  auto cutlass_pp_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  {
+    CutlassGroupWint4Afp8MoeLayer cutlass_group_wint4afp8_moe_layer = CutlassGroupWint4Afp8MoeLayer();
+    cutlass_group_wint4afp8_moe_layer.Init(params, runtime_config, context_, kDeviceRank);
+    cutlass_group_wint4afp8_moe_layer.SetWorkspaceBuffer(
+        workspace_mgr->GetWorkspace(cutlass_group_wint4afp8_moe_layer.GetWorkspaceSize()));
+    cutlass_group_wint4afp8_moe_layer.Preprocess(cutlass_pp_info, runtime_config);
+  }
+
+  auto t2 = std::chrono::high_resolution_clock::now();
+  Singleton<CutlassMoeSearchStatus>::GetInstance()->ClearCutlassMoeSchedule();
+  {
+    constexpr size_t kNumLayers = 2;
+    constexpr int kNumThreads = 2;
+    auto func = [&]() {
+      for (size_t layer_idx = 0; layer_idx < kNumLayers; layer_idx++) {
+        CutlassGroupWint4Afp8MoeLayer cutlass_group_wint4afp8_moe_layer = CutlassGroupWint4Afp8MoeLayer();
+        cutlass_group_wint4afp8_moe_layer.Init(params, runtime_config, context_, kDeviceRank);
+        cutlass_group_wint4afp8_moe_layer.SetWorkspaceBuffer(
+            workspace_mgr->GetWorkspace(cutlass_group_wint4afp8_moe_layer.GetWorkspaceSize()));
+        cutlass_group_wint4afp8_moe_layer.Preprocess(cutlass_pp_info, runtime_config);
+      }
+    };
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kNumThreads; ++i) {
+      threads.emplace_back(func);
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+  }
+
+  auto t3 = std::chrono::high_resolution_clock::now();
+  auto duration12 = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1);
+  auto duration23 = std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2);
+
+  printf("time1: %ld, time2: %ld\n", duration12.count(), duration23.count());
+
+  // 有缓存，创建多次耗时不应该增加太多
+  EXPECT_TRUE(2 * duration12.count() > duration23.count());
+#endif
+}
+
+// NOTE: 排在 CutlassMoeSearchStatusTest 之后以复用同 key 的 tactic；单独跑时缓存为空，会自己扫一遍(~17s)。
 
 TEST_F(LayerTest, CutlassGroupWint4Afp8MoeLayerOnlyTest) {
 #ifdef ENABLE_CUDA
@@ -791,7 +907,9 @@ TEST_F(LayerTest, CutlassGroupWint4Afp8MoeLayerOnlyTest) {
   constexpr int kDeviceRank = 0;
   using dtype = __nv_bfloat16;
   using alpha_dtype = float;
-  setenv("QUANT_PROFILE", "3", 1);
+  // 本用例不断言 sweep 规模，profile 1(1 次 warmup + 1 次计时)即可，profile 成本 34s->18s。
+  ScopedEnv quant_profile("QUANT_PROFILE");
+  setenv("QUANT_PROFILE", "1", 1);
 
   RuntimeConfig new_runtime_config = runtime_config;
   new_runtime_config.inter_data_type = TYPE_BF16;
@@ -1120,122 +1238,6 @@ TEST_F(LayerTest, CutlassGroupWint4Afp8MoeLayerOnlyTest) {
                                                    /*warmups=*/1, /*iterations=*/1);
     }
   }
-
-  unsetenv("QUANT_PROFILE");
-#endif
-}
-
-TEST_F(LayerTest, CutlassMoeSearchStatusTest) {
-#ifdef ENABLE_CUDA
-  if (context_->device->ext->GetComputeCapacity() != 90) {
-    return;
-  }
-  constexpr int kDeviceRank = 0;
-
-  setenv("QUANT_PROFILE", "3", 1);
-
-  // params
-  MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::NO_NORM;  // 用不到
-  size_t max_token_num = 4096;
-  int layer_idx = 10;
-  size_t expert_num = 32;
-  size_t expert_hidden_size = 7168;
-  size_t expert_inter_size = 2048;
-  size_t expert_topk = 8;
-  size_t tp_size = 1;
-  bool use_vllm_moe = true;
-  uint32_t num_expert_group = 8;
-  uint32_t expert_groups_topk = 4;
-  std::string scoring_func = "sigmoid";
-  std::string topk_method = "";  // 用不到
-  bool norm_topk_prob = true;
-  float routed_scaling_factor = 2.5f;
-  bool use_e_score_correction_bias = false;  // 关闭方便测试
-  bool enable_full_shared_expert = false;
-  DataType fp8_weight_dtype = DataType::TYPE_INVALID;
-  DataType int_weight_dtype = DataType::TYPE_UINT4x2;
-  int group_size = 128;
-  bool apply_weight = false;  // 用不到
-  float swiglu_limit = 0.0f;
-  uint32_t num_hash_layers = 0;
-  uint32_t vocab_size = 0;
-  float situ_beta = 0.0f;
-  float situ_linear_beta = 0.0f;
-
-  MoeLayerParameters moe_params;
-  moe_params.moe_scale_norm_mode = moe_scale_norm_mode;
-  moe_params.max_token_num = max_token_num;
-  moe_params.layer_idx = layer_idx;
-  moe_params.expert_num_per_node = expert_num;
-  moe_params.expert_hidden_size = expert_hidden_size;
-  moe_params.expert_inter_size = expert_inter_size;
-  moe_params.expert_topk = expert_topk;
-  moe_params.tp_size = tp_size;
-  moe_params.use_vllm_moe = use_vllm_moe;
-  moe_params.num_expert_group = num_expert_group;
-  moe_params.expert_groups_topk = expert_groups_topk;
-  moe_params.scoring_func = scoring_func;
-  moe_params.topk_method = topk_method;
-  moe_params.norm_topk_prob = norm_topk_prob;
-  moe_params.routed_scaling_factor = routed_scaling_factor;
-  moe_params.use_e_score_correction_bias = use_e_score_correction_bias;
-  moe_params.enable_full_shared_expert = enable_full_shared_expert;
-  moe_params.fp8_weight_dtype = fp8_weight_dtype;
-  moe_params.int_weight_dtype = int_weight_dtype;
-  moe_params.group_size = group_size;
-  moe_params.apply_weight = apply_weight;
-  moe_params.swiglu_limit = swiglu_limit;
-  moe_params.num_hash_layers = num_hash_layers;
-  moe_params.vocab_size = vocab_size;
-  moe_params.situ_beta = situ_beta;
-  moe_params.situ_linear_beta = situ_linear_beta;
-  std::vector<std::any> params = {moe_params};
-
-  std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
-  auto t1 = std::chrono::high_resolution_clock::now();
-  Singleton<CutlassMoeSearchStatus>::GetInstance()->ClearCutlassMoeSchedule();
-  auto cutlass_pp_info = ConvertModelConfigToLayerCreateInfo(model_config);
-  {
-    CutlassGroupWint4Afp8MoeLayer cutlass_group_wint4afp8_moe_layer = CutlassGroupWint4Afp8MoeLayer();
-    cutlass_group_wint4afp8_moe_layer.Init(params, runtime_config, context_, kDeviceRank);
-    cutlass_group_wint4afp8_moe_layer.SetWorkspaceBuffer(
-        workspace_mgr->GetWorkspace(cutlass_group_wint4afp8_moe_layer.GetWorkspaceSize()));
-    cutlass_group_wint4afp8_moe_layer.Preprocess(cutlass_pp_info, runtime_config);
-  }
-
-  auto t2 = std::chrono::high_resolution_clock::now();
-  Singleton<CutlassMoeSearchStatus>::GetInstance()->ClearCutlassMoeSchedule();
-  {
-    constexpr size_t kNumLayers = 2;
-    constexpr int kNumThreads = 2;
-    auto func = [&]() {
-      for (size_t layer_idx = 0; layer_idx < kNumLayers; layer_idx++) {
-        CutlassGroupWint4Afp8MoeLayer cutlass_group_wint4afp8_moe_layer = CutlassGroupWint4Afp8MoeLayer();
-        cutlass_group_wint4afp8_moe_layer.Init(params, runtime_config, context_, kDeviceRank);
-        cutlass_group_wint4afp8_moe_layer.SetWorkspaceBuffer(
-            workspace_mgr->GetWorkspace(cutlass_group_wint4afp8_moe_layer.GetWorkspaceSize()));
-        cutlass_group_wint4afp8_moe_layer.Preprocess(cutlass_pp_info, runtime_config);
-      }
-    };
-    std::vector<std::thread> threads;
-    for (int i = 0; i < kNumThreads; ++i) {
-      threads.emplace_back(func);
-    }
-    for (auto& t : threads) {
-      t.join();
-    }
-  }
-
-  auto t3 = std::chrono::high_resolution_clock::now();
-  auto duration12 = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1);
-  auto duration23 = std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2);
-
-  printf("time1: %ld, time2: %ld\n", duration12.count(), duration23.count());
-
-  // 有缓存，创建多次耗时不应该增加太多
-  EXPECT_TRUE(2 * duration12.count() > duration23.count());
-
-  unsetenv("QUANT_PROFILE");
 #endif
 }
 
