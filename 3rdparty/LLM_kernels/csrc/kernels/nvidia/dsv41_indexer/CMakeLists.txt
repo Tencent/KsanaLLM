@@ -1,0 +1,22 @@
+# Copyright 2026 Tencent Inc.  All rights reserved.
+
+set(INDEXER_CANDIDATE_FILES
+  ${CMAKE_CURRENT_SOURCE_DIR}/indexer_candidate_scoring.py
+  ${CMAKE_CURRENT_SOURCE_DIR}/generate_indexer_candidate_scoring.py)
+ksana_triton_kernel_md5_file(indexer_candidate_scoring INDEXER_CANDIDATE_MD5_FILE)
+calculate_files_md5("${INDEXER_CANDIDATE_FILES}" INDEXER_CANDIDATE_MD5)
+set(INDEXER_CANDIDATE_REGENERATE TRUE)
+if(EXISTS ${INDEXER_CANDIDATE_MD5_FILE})
+  file(READ ${INDEXER_CANDIDATE_MD5_FILE} INDEXER_CANDIDATE_PREV_MD5)
+  if(INDEXER_CANDIDATE_PREV_MD5 STREQUAL INDEXER_CANDIDATE_MD5)
+    set(INDEXER_CANDIDATE_REGENERATE FALSE)
+  endif()
+endif()
+if(INDEXER_CANDIDATE_REGENERATE AND NOT DEFINED ENV{DISABLE_GENERATE_TRITON_KERNEL})
+  ksana_enqueue_triton_gen(
+    NAME indexer_candidate_scoring
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    MD5_FILE ${INDEXER_CANDIDATE_MD5_FILE}
+    MD5_VALUE ${INDEXER_CANDIDATE_MD5}
+    COMMAND python generate_indexer_candidate_scoring.py --output_dir ${TRITON_KERNEL_PATH})
+endif()

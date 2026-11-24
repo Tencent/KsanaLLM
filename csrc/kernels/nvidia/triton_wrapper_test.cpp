@@ -11,6 +11,10 @@
 #include <stdexcept>
 #include <string>
 
+#include <nlohmann/json.hpp>
+
+#include "kernels/nvidia/indexer_candidate_test_utils.h"
+
 namespace ksana_llm {
 
 namespace {
@@ -201,6 +205,85 @@ TEST_F(TritonWrapperResolveArtifactTest, SkipsMd5SumInsideJobSubdir) {
   WriteEmptyFile(root / "kda" / "md5_sum" / "stem.json");
   wrapper.SetKernelsDir(root.string());
   EXPECT_THROW(wrapper.ResolveKernelArtifact("stem", ".json"), std::runtime_error);
+}
+
+TEST_F(TritonWrapperResolveArtifactTest, OptionalIndexerArtifactsFallBackOnMissingOrAmbiguousFiles) {
+  const fs::path root = MakeRoot();
+  TritonWrapper wrapper;
+  wrapper.SetKernelsDir(root.string());
+  EXPECT_FALSE(wrapper.HasAnyIndexerCandidateArtifacts());
+  WriteEmptyFile(root / "missing" / "job" / "_indexer_candidate_sort.json");
+  wrapper.SetKernelsDir((root / "missing").string());
+  EXPECT_TRUE(wrapper.HasAnyIndexerCandidateArtifacts());
+  EXPECT_EQ(wrapper.PrepareIndexerCandidateKernels(256), nullptr);
+
+  const fs::path duplicate = root / "duplicate";
+  WriteEmptyFile(duplicate / "job" / "_indexer_candidate_sort.json");
+  WriteEmptyFile(duplicate / "job" / "_indexer_candidate_sort.cubin");
+  WriteEmptyFile(duplicate / "other_job" / "_indexer_candidate_sort.cubin");
+  wrapper.SetKernelsDir(duplicate.string());
+  EXPECT_EQ(wrapper.PrepareIndexerCandidateKernels(256), nullptr);
+
+  // Discovery must reject an incomplete bundle before trying to load its first cubin.
+  const fs::path missing_score = root / "missing_score";
+  for (const std::string stem : {"_indexer_candidate_sort", "_indexer_candidate_clear"}) {
+    WriteEmptyFile(missing_score / "job" / (stem + ".json"));
+    WriteEmptyFile(missing_score / "job" / (stem + ".cubin"));
+  }
+  wrapper.SetKernelsDir(missing_score.string());
+  EXPECT_EQ(wrapper.PrepareIndexerCandidateKernels(256), nullptr);
+}
+
+TEST_F(TritonWrapperResolveArtifactTest, OptionalIndexerArtifactsRejectIncompatibleTileAndInvalidCubin) {
+  int device_count = 0;
+  const auto status = cudaGetDeviceCount(&device_count);
+  if (status == cudaErrorNoDevice || (status == cudaSuccess && device_count == 0)) {
+    GTEST_SKIP() << "Loading Indexer candidate cubins requires a visible CUDA device";
+  }
+  ASSERT_EQ(status, cudaSuccess);
+  int device = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  cudaDeviceProp properties;
+  ASSERT_EQ(cudaGetDeviceProperties(&properties, device), cudaSuccess);
+  if (properties.major != 9) GTEST_SKIP() << "Indexer candidate scoring requires SM90";
+  TritonWrapper source;
+  if (!source.HasAnyIndexerCandidateArtifacts()) {
+    if (IndexerCandidateArtifactsOptionalForTest()) GTEST_SKIP() << "Indexer candidate artifacts not generated";
+    FAIL() << "The SM90 build requires Indexer candidate artifacts under " << source.GetKernelsDir()
+           << ". Re-run CMake without DISABLE_GENERATE_TRITON_KERNEL or point KSANA_TRITON_KERNEL_PATH to the "
+              "artifact root.";
+  }
+  ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+
+  const fs::path root = MakeRoot();
+  const std::string score = "_indexer_candidate_mqa_H_32_D_128_PAGE_256";
+  for (const std::string kind : {"good", "bad_tile", "bad_warps", "bad_cubin"}) {
+    SCOPED_TRACE(kind);
+    const fs::path target = root / kind / "job";
+    fs::create_directories(target);
+    for (const auto& stem : {std::string("_indexer_candidate_sort"), std::string("_indexer_candidate_clear"), score}) {
+      for (const std::string ext : {".json", ".cubin"}) {
+        fs::copy_file(source.ResolveKernelArtifact(stem, ext), target / (stem + ext));
+      }
+    }
+    if (kind == "bad_tile" || kind == "bad_warps") {
+      const fs::path path = target / (score + ".json");
+      nlohmann::json metadata;
+      std::ifstream(path) >> metadata;
+      if (kind == "bad_tile") {
+        metadata["indexer_candidate"]["tile"] = 64;
+      } else {
+        metadata["num_warps"] = 0;
+      }
+      std::ofstream(path) << metadata;
+    } else if (kind == "bad_cubin") {
+      WriteEmptyFile(target / (score + ".cubin"));
+    }
+    TritonWrapper wrapper;
+    wrapper.SetKernelsDir(target.parent_path().string());
+    const auto kernels = wrapper.PrepareIndexerCandidateKernels(256);
+    EXPECT_EQ(kernels != nullptr, kind == "good");
+  }
 }
 
 // FindTritonKernel: 非抛错的 Init 期探测。判据与 ResolveKernelArtifact 一致，

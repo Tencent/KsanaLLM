@@ -11,7 +11,9 @@
 #include <filesystem>  // NOLINT
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -201,29 +203,31 @@ void TritonWrapper::InitKernelsDir() {
 
 void TritonWrapper::SetKernelsDir(const std::string& kernels_dir) { kernels_dir_ = kernels_dir; }
 
-std::string TritonWrapper::ResolveKernelArtifact(const std::string& stem, const std::string& ext) const {
-  const std::string filename = stem + ext;
+namespace {
+std::vector<std::string> FindKernelArtifactPaths(const std::string& directory, const std::string& filename) {
   std::vector<std::string> hits;
   std::error_code ec;
-  if (fs::is_directory(kernels_dir_, ec)) {
-    for (const auto& entry : fs::directory_iterator(kernels_dir_, ec)) {
-      if (ec) {
-        break;
-      }
-      if (!entry.is_directory()) {
-        continue;
-      }
-      const std::string dir_name = entry.path().filename().string();
-      if (dir_name == "md5_sum" || (!dir_name.empty() && dir_name.front() == '.')) {
-        continue;
-      }
-      const fs::path candidate = entry.path() / filename;
-      if (fs::is_regular_file(candidate)) {
-        hits.push_back(candidate.string());
-      }
+  for (fs::directory_iterator entry(directory, ec), end; !ec && entry != end; entry.increment(ec)) {
+    std::error_code entry_error;
+    if (!entry->is_directory(entry_error)) {
+      continue;
+    }
+    const std::string dir_name = entry->path().filename().string();
+    if (dir_name == "md5_sum" || (!dir_name.empty() && dir_name.front() == '.')) {
+      continue;
+    }
+    const fs::path candidate = entry->path() / filename;
+    if (fs::is_regular_file(candidate, entry_error)) {
+      hits.push_back(candidate.string());
     }
   }
+  return hits;
+}
+}  // namespace
 
+std::string TritonWrapper::ResolveKernelArtifact(const std::string& stem, const std::string& ext) const {
+  const std::string filename = stem + ext;
+  const auto hits = FindKernelArtifactPaths(kernels_dir_, filename);
   if (hits.size() == 1) {
     return hits.front();
   }
@@ -251,27 +255,7 @@ std::optional<std::string> TritonWrapper::FindTritonKernel(
   // 与 ResolveKernelArtifact 同判据（跳过 md5_sum / 隐藏目录，要求恰好一个 job
   // 子目录命中），但绝不抛错；cubin 与 json 必须成对存在才视为可用。
   for (const std::string ext : {".cubin", ".json"}) {
-    const std::string filename = *kernel_name + ext;
-    size_t hits = 0;
-    std::error_code ec;
-    if (fs::is_directory(kernels_dir_, ec)) {
-      for (const auto& entry : fs::directory_iterator(kernels_dir_, ec)) {
-        if (ec) {
-          break;
-        }
-        if (!entry.is_directory()) {
-          continue;
-        }
-        const std::string dir_name = entry.path().filename().string();
-        if (dir_name == "md5_sum" || (!dir_name.empty() && dir_name.front() == '.')) {
-          continue;
-        }
-        if (fs::is_regular_file(entry.path() / filename)) {
-          ++hits;
-        }
-      }
-    }
-    if (hits != 1) {
+    if (FindKernelArtifactPaths(kernels_dir_, *kernel_name + ext).size() != 1) {
       return std::nullopt;
     }
   }
@@ -414,6 +398,178 @@ void TritonWrapper::InvokeTritonKernel(const std::string& kernel_base_name, void
       fmt::format("cuLaunchKernelEx failed. kernel_stream_name: {}, grid_x={}, grid_y={}, grid_z={}, "
                   "block_x={}, block_y={}, block_z={}, kernel->shm_size={}",
                   kernel_stream_name, grid_x, grid_y, grid_z, block_x, block_y, block_z, kernel->shm_size));
+}
+
+namespace {
+// Match the AOT metadata in dsv41_indexer/generate_indexer_candidate_scoring.py.
+constexpr int kIndexerCandidateAbiVersion = 2;
+constexpr int kIndexerCandidateClearTile = 1024;
+constexpr int kIndexerCandidateScoreTile = 128;
+constexpr std::array<int, 3> kIndexerCandidatePageSizes{64, 128, 256};
+constexpr char kIndexerCandidateSortName[] = "_indexer_candidate_sort";
+constexpr char kIndexerCandidateClearName[] = "_indexer_candidate_clear";
+constexpr char kIndexerCandidateScoreName[] = "_indexer_candidate_mqa";
+
+std::string IndexerCandidatePageSuffix(int page_size) { return fmt::format("_H_32_D_128_PAGE_{}", page_size); }
+
+struct IndexerCandidateArtifact {
+  std::string metadata;
+  std::string cubin;
+};
+
+struct IndexerCandidateArtifacts {
+  IndexerCandidateArtifact sort;
+  IndexerCandidateArtifact clear;
+  IndexerCandidateArtifact score;
+  std::unordered_map<int, std::shared_ptr<const IndexerCandidateKernels>> per_device;
+};
+
+IndexerCandidateArtifact FindIndexerCandidateArtifact(const std::string& kernels_dir, const std::string& stem,
+                                                      fs::path& job_dir) {
+  const auto configs = FindKernelArtifactPaths(kernels_dir, stem + ".json");
+  const auto cubins = FindKernelArtifactPaths(kernels_dir, stem + ".cubin");
+  if (configs.size() != 1 || cubins.size() != 1) {
+    throw std::runtime_error(fmt::format("{} needs one JSON and one cubin, found {} and {}", stem, configs.size(),
+                                         cubins.size()));
+  }
+  const auto directory = fs::path(configs.front()).parent_path();
+  if (directory != fs::path(cubins.front()).parent_path() || (!job_dir.empty() && directory != job_dir)) {
+    throw std::runtime_error(fmt::format("{} is split across AOT job directories", stem));
+  }
+  job_dir = directory;
+  return {configs.front(), cubins.front()};
+}
+}  // namespace
+
+bool TritonWrapper::HasAnyIndexerCandidateArtifacts() const {
+  auto has_files = [&](const std::string& stem) {
+    return !FindKernelArtifactPaths(kernels_dir_, stem + ".json").empty() ||
+           !FindKernelArtifactPaths(kernels_dir_, stem + ".cubin").empty();
+  };
+  return has_files(kIndexerCandidateSortName) || has_files(kIndexerCandidateClearName) ||
+         std::any_of(kIndexerCandidatePageSizes.begin(), kIndexerCandidatePageSizes.end(), [&](int page) {
+           return has_files(kIndexerCandidateScoreName + IndexerCandidatePageSuffix(page));
+         });
+}
+
+std::shared_ptr<const IndexerCandidateKernels> TritonWrapper::PrepareIndexerCandidateKernels(int page_size) {
+  KLLM_CHECK(std::find(kIndexerCandidatePageSizes.begin(), kIndexerCandidatePageSizes.end(), page_size) !=
+             kIndexerCandidatePageSizes.end());
+  const std::string key = fmt::format("{}:{}", kernels_dir_, page_size);
+  // Resolve the entire bundle before touching CUDA. Cache discovery failures independently of the device.
+  static thread_local std::unordered_map<std::string, std::optional<IndexerCandidateArtifacts>> bundles;
+  auto [bundle, first_probe] = bundles.try_emplace(key);
+  if (first_probe) {
+    try {
+      fs::path job_dir;
+      bundle->second = IndexerCandidateArtifacts{
+          FindIndexerCandidateArtifact(kernels_dir_, kIndexerCandidateSortName, job_dir),
+          FindIndexerCandidateArtifact(kernels_dir_, kIndexerCandidateClearName, job_dir),
+          FindIndexerCandidateArtifact(kernels_dir_, kIndexerCandidateScoreName + IndexerCandidatePageSuffix(page_size),
+                                       job_dir),
+          {}};
+    } catch (const std::runtime_error& error) {
+      KLLM_LOG_WARNING << "Indexer candidate scoring unavailable, using legacy scoring: " << error.what();
+    }
+  }
+  if (!bundle->second) return nullptr;
+
+  auto& artifacts = *bundle->second;
+  int device = 0;
+  CUDA_CHECK(cudaGetDevice(&device));
+  auto [cached, inserted] = artifacts.per_device.try_emplace(device);
+  if (!inserted) return cached->second;
+
+  constexpr int kWarpSize = 32;
+  int max_threads_per_block = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&max_threads_per_block, cudaDevAttrMaxThreadsPerBlock, device));
+  auto load = [&](const IndexerCandidateArtifact& artifact, const std::string& base, int expected_tile,
+                  int artifact_page) {
+    const std::string stem = fs::path(artifact.metadata).stem().string();
+    std::ifstream input(artifact.metadata);
+    const auto metadata = nlohmann::json::parse(input, nullptr, false);
+    const nlohmann::json expected = {{"abi_version", kIndexerCandidateAbiVersion},
+                                     {"capacity", IndexerCandidateKernels::kCapacity},
+                                     {"group", IndexerCandidateKernels::kGroup},
+                                     {"tile", expected_tile},
+                                     {"page_size", artifact_page}};
+    if (!metadata.contains("indexer_candidate") || metadata["indexer_candidate"] != expected) {
+      throw std::runtime_error(fmt::format("{} has incompatible AOT metadata, expected {}", stem, expected.dump()));
+    }
+    auto kernel = std::shared_ptr<TritonKernel>(new TritonKernel{}, [](TritonKernel* kernel) {
+      if (kernel->module != nullptr) (void)cuModuleUnload(kernel->module);
+      delete kernel;
+    });
+    kernel->shm_size = metadata.at("shm_size").get<int>();
+    const auto num_warps = metadata.at("num_warps").get<int64_t>();
+    kernel->num_stages = metadata.at("num_stages").get<int>();
+    if (kernel->shm_size < 0 || num_warps <= 0 || num_warps > max_threads_per_block / kWarpSize) {
+      throw std::runtime_error(fmt::format("{} has invalid launch metadata", stem));
+    }
+    kernel->num_warps = static_cast<int>(num_warps);
+    kernel->block_x = kernel->num_warps * kWarpSize;
+    kernel->block_y = kernel->block_z = 1;
+    kernel->kernel_name = base;
+    // Driver errors in an optional artifact must not use the mandatory-kernel abort path.
+    auto check = [&](CUresult result, const char* operation) {
+      if (result != CUDA_SUCCESS) {
+        throw std::runtime_error(
+            fmt::format("{}: {} returned CUDA error {}", stem, operation, static_cast<int>(result)));
+      }
+    };
+    check(cuModuleLoad(&kernel->module, artifact.cubin.c_str()), "cuModuleLoad");
+    check(cuModuleGetFunction(&kernel->kernel, kernel->module, base.c_str()), "cuModuleGetFunction");
+    check(cuFuncSetAttribute(kernel->kernel, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kernel->shm_size),
+          "cuFuncSetAttribute");
+    return kernel;
+  };
+  try {
+    auto prepared = std::make_shared<IndexerCandidateKernels>();
+    prepared->sort = load(artifacts.sort, kIndexerCandidateSortName, IndexerCandidateKernels::kCapacity, 0);
+    prepared->clear = load(artifacts.clear, kIndexerCandidateClearName, kIndexerCandidateClearTile, 0);
+    prepared->score = load(artifacts.score, kIndexerCandidateScoreName, kIndexerCandidateScoreTile, page_size);
+    cached->second = std::move(prepared);
+  } catch (const nlohmann::json::exception& error) {
+    KLLM_LOG_WARNING << "Indexer candidate scoring unavailable, using legacy scoring: " << error.what();
+  } catch (const std::runtime_error& error) {
+    KLLM_LOG_WARNING << "Indexer candidate scoring unavailable, using legacy scoring: " << error.what();
+  }
+  return cached->second;
+}
+
+namespace {
+void LaunchIndexerCandidate(const TritonKernel& kernel, void** args, unsigned x, unsigned y, cudaStream_t stream) {
+  // These artifacts use ordinary stream dependencies, without the PDL protocol.
+  CUDA_CHECK_WITH_LOG(cuLaunchKernel(kernel.kernel, x, y, 1, kernel.block_x, kernel.block_y, kernel.block_z,
+                                    kernel.shm_size, stream, args, nullptr),
+                      "Indexer candidate launch");
+}
+}  // namespace
+
+void TritonWrapper::SortIndexerCandidates(const IndexerCandidateKernels& kernels, int32_t* candidates,
+                                          const int32_t* row_lens, int rows, cudaStream_t stream) {
+  if (rows == 0) return;
+  auto args = TritonArgs(&candidates, &row_lens);
+  LaunchIndexerCandidate(*kernels.sort, args.data(), rows, 1, stream);
+}
+
+void TritonWrapper::ScoreIndexerCandidates(const IndexerCandidateKernels& kernels, const uint8_t* query,
+                                           const void* cache, const float* weights, const int32_t* block_table,
+                                           const int32_t* lengths, const int32_t* candidates,
+                                           const int32_t* batch_ids, float* logits, int rows, int width,
+                                           int table_stride, int cache_stride, int queries_per_request,
+                                           cudaStream_t stream) {
+  if (rows == 0) return;
+  const int64_t elements = static_cast<int64_t>(rows) * width;
+  KLLM_CHECK(elements > 0 && elements <= std::numeric_limits<int>::max());
+  int count = static_cast<int>(elements);
+  auto clear_args = TritonArgs(&logits, &count);
+  LaunchIndexerCandidate(*kernels.clear, clear_args.data(), CeilDiv(count, kIndexerCandidateClearTile), 1, stream);
+  auto args = TritonArgs(&query, &cache, &cache, &weights, &block_table, &lengths, &candidates, &batch_ids,
+                         &logits, &table_stride, &cache_stride, &width, &queries_per_request);
+  constexpr int kCandidatePositions = IndexerCandidateKernels::kCapacity * IndexerCandidateKernels::kGroup;
+  static_assert(kCandidatePositions % kIndexerCandidateScoreTile == 0);
+  LaunchIndexerCandidate(*kernels.score, args.data(), kCandidatePositions / kIndexerCandidateScoreTile, rows, stream);
 }
 
 template <typename T>

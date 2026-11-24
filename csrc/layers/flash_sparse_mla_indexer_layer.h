@@ -19,6 +19,7 @@
 namespace ksana_llm {
 
 struct Dsv4IndexerBatchMeta;
+struct IndexerCandidateKernels;
 
 class FlashSparseMlaIndexerLayer : public BaseLayer {
  public:
@@ -152,6 +153,8 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
   std::unique_ptr<BaseLayer> topk_layer_;  // shared topk dispatch logic
 
 #ifdef ENABLE_CUDA
+  std::shared_ptr<const IndexerCandidateKernels> candidate_kernels_;
+  bool candidate_scoring_logged_ = false;
   // RoPE embedding
   std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda> rotary_embedding_cuda_;
 #endif

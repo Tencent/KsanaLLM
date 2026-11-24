@@ -3,9 +3,11 @@
 ===============================================================================*/
 
 #include <cuda_runtime.h>
+#include <torch/torch.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <numeric>
@@ -15,6 +17,7 @@
 
 #include "device/nvidia/cuda_utils.h"
 #include "kernels/nvidia/candidate_blocks.h"
+#include "kernels/nvidia/indexer_candidate_test_utils.h"
 #include "kernels/nvidia/triton_wrapper.h"
 #include "test.h"
 #include "utils/singleton.h"
@@ -22,8 +25,8 @@
 namespace ksana_llm {
 namespace {
 
-constexpr int kGroup = 8;          // must match the generated candidate kernel artifacts
-constexpr int kTopkBlocks = 2048;  // the only supported topk_blocks
+constexpr int kGroup = IndexerCandidateKernels::kGroup;
+constexpr int kTopkBlocks = IndexerCandidateKernels::kCapacity;
 
 // The AOT cubins live in per-job subdirectories of the triton kernel dir.
 bool HasCandidateArtifacts() {
@@ -154,7 +157,7 @@ class CandidateBlocksTest : public testing::Test {
 
   // min_len lets radix-focused callers push every row past the topk window
   // (ceil(min_len / kGroup) > kTopkBlocks) so the radix branch is guaranteed.
-  void RunSourceThenConsumer(int rows, int width, uint32_t seed, int min_len = 1) {
+  void RunSourceThenConsumer(int rows, int width, uint32_t seed, int min_len = 1, bool sort_candidates = false) {
     const int num_blocks = (width + kGroup - 1) / kGroup;
     std::mt19937 gen(seed);
     std::uniform_real_distribution<float> score_dist(-2.f, 2.f);
@@ -193,6 +196,9 @@ class CandidateBlocksTest : public testing::Test {
     // Source: publish the candidate table. The kernel rewrites the logits
     // rows in place (block b's score at column b, the row head); production
     // calls this only after the row's position top-k has consumed the logits.
+    auto kernels = sort_candidates ? Singleton<TritonWrapper>::GetInstance()->PrepareIndexerCandidateKernels(256)
+                                     : nullptr;
+    if (sort_candidates) ASSERT_NE(kernels, nullptr);
     CandidateFilterArgs src_args{
         .logits = buf.logits,
         .seq_lens = buf.lens,
@@ -204,6 +210,7 @@ class CandidateBlocksTest : public testing::Test {
         .block_size = kGroup,
         .topk_blocks = kTopkBlocks,
         .is_source = true,
+        .candidate_kernels = kernels.get(),
         .stream = stream_,
     };
     EXPECT_TRUE(ApplyCandidateFilter(src_args).OK());
@@ -436,6 +443,137 @@ TEST_F(CandidateBlocksTest, DefaultStreamConsumerWorksAcrossDevices) {
     }
   }
   CUDA_CHECK(cudaSetDevice(0));
+}
+
+class IndexerCandidateBlocksTest : public CandidateBlocksTest {
+ protected:
+  void SetUp() override {
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    cudaDeviceProp properties;
+    CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+    if (properties.major != 9) GTEST_SKIP() << "Indexer candidate scoring requires SM90";
+    const auto triton = Singleton<TritonWrapper>::GetInstance();
+    if (!triton->HasAnyIndexerCandidateArtifacts()) {
+      if (IndexerCandidateArtifactsOptionalForTest()) GTEST_SKIP() << "Indexer candidate artifacts not generated";
+      FAIL() << "The SM90 build requires Indexer candidate artifacts under " << triton->GetKernelsDir()
+             << ". Re-run CMake without DISABLE_GENERATE_TRITON_KERNEL or point KSANA_TRITON_KERNEL_PATH to the "
+                "artifact root.";
+    }
+    CandidateBlocksTest::SetUp();
+  }
+};
+
+TEST_F(IndexerCandidateBlocksTest, CandidateScoringPreservesCausalDomainAndPagedLayout) {
+  auto triton = Singleton<TritonWrapper>::GetInstance();
+  constexpr int kCandidatePositions = kTopkBlocks * kGroup;
+  constexpr int rows = 8, heads = 32, dim = 128, width = kCandidatePositions + 32;
+  const std::vector<int32_t> lengths{0, 1, 7, 8, 9, 513, kCandidatePositions, kCandidatePositions - 3};
+  // The last row has a narrower source search domain than its causal visibility.
+  const std::vector<int32_t> row_lens{0, 1, 1, 1, 2, 65, kTopkBlocks, kTopkBlocks - 1};
+  const std::vector<int32_t> explicit_batches{1, 0, 1, 1, 0, 0, 1, 0};
+  auto options = torch::TensorOptions().device(torch::kCUDA);
+  auto upload = [](const void* source, size_t bytes, int offset = 0) {
+    auto tensor = torch::empty({static_cast<int64_t>(bytes + offset)},
+                               torch::TensorOptions().device(torch::kCUDA).dtype(torch::kUInt8));
+    CUDA_CHECK(cudaMemcpy(tensor.data_ptr<uint8_t>() + offset, source, bytes, cudaMemcpyHostToDevice));
+    return tensor;
+  };
+  for (int page : {64, 128, 256}) {
+    const auto kernels = triton->PrepareIndexerCandidateKernels(page);
+    ASSERT_NE(kernels, nullptr) << "Incomplete or incompatible Indexer artifacts for page " << page;
+    const int pages_per_request = kCandidatePositions / page;
+    const int table_stride = pages_per_request * 2 + 1;
+    const int cache_stride = page * (dim + sizeof(float)) + 12;
+    std::vector<int32_t> table(2 * table_stride);
+    for (int request = 0; request < 2; ++request) {
+      for (int logical = 0; logical < pages_per_request; ++logical) {
+        table[request * table_stride + logical] = (1 - request) * pages_per_request + pages_per_request - 1 - logical;
+      }
+    }
+    std::vector<uint8_t> cache(2 * pages_per_request * cache_stride, 0);
+    for (int physical = 0; physical < 2 * pages_per_request; ++physical) {
+      for (int position = 0; position < page; ++position) {
+        const uint8_t value = position % 3 == 0 ? 0xb8 : (position % 3 == 1 ? 0x38 : 0x40);
+        std::fill_n(cache.data() + physical * cache_stride + position * dim, dim, value);
+        const float scale = (physical + 1) * 0.25f;
+        std::memcpy(cache.data() + physical * cache_stride + page * dim + position * sizeof(float), &scale,
+                    sizeof(scale));
+      }
+    }
+    auto table_device = upload(table.data(), table.size() * sizeof(int32_t), 4);
+    auto lengths_device = upload(lengths.data(), lengths.size() * sizeof(int32_t), 4);
+    auto row_lens_device = upload(row_lens.data(), row_lens.size() * sizeof(int32_t), 4);
+    auto batches_device = upload(explicit_batches.data(), explicit_batches.size() * sizeof(int32_t), 4);
+    auto cache_device = upload(cache.data(), cache.size());
+    auto query = torch::full({rows, heads, dim}, 0x38, options.dtype(torch::kUInt8));  // FP8 +1.
+    auto weights = torch::full({rows, heads}, 1.f / heads, options.dtype(torch::kFloat32));
+    auto* lens = reinterpret_cast<int32_t*>(lengths_device.data_ptr<uint8_t>() + 4);
+    auto* block_lens = reinterpret_cast<int32_t*>(row_lens_device.data_ptr<uint8_t>() + 4);
+    for (bool explicit_mapping : {false, true}) {
+      auto logits = torch::full({rows, width}, -99.f, options.dtype(torch::kFloat32));
+      std::vector<int32_t> raw(rows * kTopkBlocks, -1);
+      for (int row = 0; row < rows; ++row) {
+        const auto begin = raw.begin() + row * kTopkBlocks;
+        if (row >= 6) {
+          std::iota(begin, begin + kTopkBlocks, 0);
+          std::reverse(begin, begin + kTopkBlocks);
+        } else {
+          const int32_t entries[]{64, 1, 0, 1, 2147483646, -1, 2};
+          std::copy(std::begin(entries), std::end(entries), begin);
+        }
+      }
+      auto candidates = upload(raw.data(), raw.size() * sizeof(int32_t));
+      auto* ids = reinterpret_cast<int32_t*>(candidates.data_ptr<uint8_t>());
+      CUDA_CHECK(cudaDeviceSynchronize());
+      TritonWrapper::SortIndexerCandidates(*kernels, ids, block_lens, rows, stream_);
+      TritonWrapper::ScoreIndexerCandidates(
+          *kernels, query.data_ptr<uint8_t>(), cache_device.data_ptr<uint8_t>(), weights.data_ptr<float>(),
+          reinterpret_cast<int32_t*>(table_device.data_ptr<uint8_t>() + 4), lens, ids,
+          explicit_mapping ? reinterpret_cast<int32_t*>(batches_device.data_ptr<uint8_t>() + 4) : nullptr,
+          logits.data_ptr<float>(), rows, width, table_stride, cache_stride, explicit_mapping ? 0 : rows / 2, stream_);
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
+      std::vector<float> actual(rows * width);
+      CUDA_CHECK(cudaMemcpy(actual.data(), logits.data_ptr<float>(), actual.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(raw.data(), ids, raw.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+      for (int row = 0; row < rows; ++row) {
+        std::vector<int32_t> expected_ids;
+        if (row >= 6) {
+          expected_ids.resize(row_lens[row]);
+          std::iota(expected_ids.begin(), expected_ids.end(), 0);
+        } else {
+          for (int id : {0, 1, 2, 64}) {
+            if (id < row_lens[row]) expected_ids.push_back(id);
+          }
+        }
+        std::vector<int32_t> actual_ids;
+        for (int i = 0; i < kTopkBlocks; ++i) {
+          if (raw[row * kTopkBlocks + i] >= 0) actual_ids.push_back(raw[row * kTopkBlocks + i]);
+        }
+        EXPECT_EQ(actual_ids, expected_ids);
+        const int request = explicit_mapping ? explicit_batches[row] : row / (rows / 2);
+        for (int column = 0; column < width; ++column) {
+          const bool admitted = column < lengths[row] &&
+                                std::binary_search(expected_ids.begin(), expected_ids.end(), column / kGroup);
+          float expected = -std::numeric_limits<float>::infinity();
+          if (admitted) {
+            const int physical = table[request * table_stride + column / page];
+            const int within = column % page;
+            expected = within % 3 == 0 ? 0.f : (within % 3 == 1 ? 128.f : 256.f);
+            expected *= (physical + 1) * 0.25f;
+          }
+          ASSERT_EQ(actual[row * width + column], expected)
+              << "page=" << page << " row=" << row << " column=" << column << " explicit=" << explicit_mapping;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(IndexerCandidateBlocksTest, SortedSourcePreservesLegacyConsumerDomain) {
+  RunSourceThenConsumer(3, 516, 20261121, 1, true);
+  RunSourceThenConsumer(3, 32772, 20261122, 20000, true);
 }
 
 #endif  // ENABLE_CUDA

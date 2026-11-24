@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "csrc/kernels/nvidia/layernorm/layernorm.h"
@@ -116,9 +117,9 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   hierarchical_mode_ = std::any_cast<int>(parameters[param_idx++]);
   hierarchical_topk_blocks_ = std::any_cast<uint32_t>(parameters[param_idx++]);
   hierarchical_block_size_ = std::any_cast<uint32_t>(parameters[param_idx++]);
-  KLLM_CHECK_WITH_INFO(hierarchical_mode_ == 0 || hierarchical_block_size_ == 8,
+  KLLM_CHECK_WITH_INFO(hierarchical_mode_ == 0 || hierarchical_block_size_ == IndexerCandidateKernels::kGroup,
                        "PagedSparseMlaIndexerLayer hierarchical top-k requires hierarchical_block_size == 8");
-  KLLM_CHECK_WITH_INFO(hierarchical_mode_ == 0 || hierarchical_topk_blocks_ == 2048,
+  KLLM_CHECK_WITH_INFO(hierarchical_mode_ == 0 || hierarchical_topk_blocks_ == IndexerCandidateKernels::kCapacity,
                        "PagedSparseMlaIndexerLayer hierarchical top-k requires topk_blocks == 2048");
 
   max_seq_len_ = runtime_config.max_seq_len / compress_ratio_;
@@ -145,6 +146,22 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   // Paged only params
   max_decode_tokens_per_req_ = std::any_cast<int>(parameters[param_idx++]);
   block_stride_ = runtime_config.attn_backend_config.block_size;
+  // This NVIDIA path is eager-only. CUDA Graph mode disables preparation for all layers.
+  if (GetEnvAsPositiveInt("KLLM_INDEXER_CANDIDATE_SCORING", 0) > 0 && hierarchical_mode_ != 0 &&
+      compress_ratio_ == 1 && n_heads_ == 32 && head_dim_ == 128 &&
+      runtime_config.parallel_basic_config.attn_cp_size == 1 &&
+      runtime_config.parallel_basic_config.attn_data_parallel_size == 1 && !runtime_config.enable_cuda_graph &&
+      block_stride_ % 4 == 0 && block_stride_ <= std::numeric_limits<int>::max()) {
+    cudaDeviceProp properties;
+    CUDA_CHECK(cudaGetDeviceProperties(&properties, rank_));
+    if (properties.major == 9) {
+      const size_t indexer_page_bytes = block_size_ * (head_dim_ + sizeof(float));
+      KLLM_CHECK_WITH_INFO(block_stride_ >= indexer_page_bytes, "Indexer KV stride is smaller than its FP8 page");
+      candidate_kernels_ = Singleton<TritonWrapper>::GetInstance()->PrepareIndexerCandidateKernels(block_size_);
+      // Indexer keys use float32 scale footers independently of the checkpoint's weight scale format.
+      if (candidate_kernels_) KLLM_LOG_INFO << "Prepared paged Indexer candidate scoring, layer=" << layer_index_;
+    }
+  }
 
   // Initialize TopKLayer for shared topk dispatch
   topk_layer_ = std::make_unique<TopKLayer>();
@@ -424,13 +441,34 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
       static_cast<uint32_t>(input_data.total_q_tokens), rope_offset, input_data.stream, is_neox_));
 
   // Step 4: Compute MQA logits
-  ComputeMqaLogits<SCALAR_T>(input_data, workspace, rank_, n_heads_, head_dim_, block_size_, block_stride_,
-                             layer_index_, max_seq_len_);
+  const bool candidate_eligible =
+      candidate_kernels_ && input_data.max_compressed_seq_len >= IndexerCandidateKernels::kMinVisibleTokens;
+  const bool candidate_scoring = candidate_eligible && hierarchical_mode_ == 2;
+  if (candidate_scoring) {
+    if (!candidate_scoring_logged_) {
+      candidate_scoring_logged_ = true;
+      KLLM_LOG_INFO << "Active paged Indexer candidate scoring, layer=" << layer_index_
+                    << ", width=" << workspace.dynamic_aligned_max_seq_len;
+    }
+    KLLM_CHECK(input_data.batch_size > 0 && input_data.total_q_tokens % input_data.batch_size == 0);
+    TritonWrapper::ScoreIndexerCandidates(
+        *candidate_kernels_, workspace.q_fp8_ptr,
+        input_data.layer_indexer_kv_cache_ptr_tensor->template GetPtr<void*>()[1 + layer_index_ * 2],
+        workspace.q_scale_ptr, input_data.block_table_tensor->template GetPtr<int32_t>(),
+        input_data.cu_seq_len_end_tensor->template GetPtr<int32_t>(),
+        p.hierarchical_candidate_blocks->template GetPtr<int32_t>(), nullptr, workspace.logits_ptr,
+        static_cast<int>(input_data.total_q_tokens), static_cast<int>(workspace.dynamic_aligned_max_seq_len),
+        static_cast<int>(input_data.block_table_tensor->shape[1]), static_cast<int>(block_stride_),
+        static_cast<int>(input_data.total_q_tokens / input_data.batch_size), input_data.stream);
+  } else {
+    STATUS_CHECK_RETURN(ComputeMqaLogits<SCALAR_T>(input_data, workspace, rank_, n_heads_, head_dim_, block_size_,
+                                                 block_stride_, layer_index_, max_seq_len_));
+  }
 
   auto select = [&]() {
     return SelectTopK<SCALAR_T>(topk_layer_.get(), input_data, workspace, topk_indices, index_topk_, use_kpool_);
   };
-  if (hierarchical_mode_ != 0) {
+  if (hierarchical_mode_ != 0 && !candidate_scoring) {
     CandidateFilterArgs cargs{
         .logits = workspace.logits_ptr,
         .seq_lens = input_data.cu_seq_len_end_tensor->template GetPtr<int32_t>(),
@@ -443,6 +481,7 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
         .block_size = hierarchical_block_size_,
         .topk_blocks = hierarchical_topk_blocks_,
         .is_source = (hierarchical_mode_ == 1),
+        .candidate_kernels = candidate_eligible ? candidate_kernels_.get() : nullptr,
         .stream = input_data.stream,
     };
     STATUS_CHECK_RETURN(SelectTopKWithCandidateFilter(cargs, select));

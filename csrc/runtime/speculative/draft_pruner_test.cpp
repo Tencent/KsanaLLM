@@ -4,6 +4,9 @@
 #include "runtime/speculative/draft_pruner.h"
 
 #include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -61,6 +64,79 @@ TEST(DraftPrunerTest, IncompleteBatchSurfacePreservesAllDrafts) {
   costs.Put(2, 4, 200);
   // Width three is absent; known lower budgets do not justify a partial choice.
   EXPECT_EQ(DraftPruner::ComputeKeptPrefixes(2, 2, std::vector<float>(4, 0.1f), costs), std::vector<size_t>({2, 2}));
+}
+
+TEST(DraftPrunerTest, UniformWidthMatchesProfiledShapes) {
+  CostTable costs;
+  costs.Put(2, 2, 100);
+  costs.Put(2, 4, 120);
+  costs.Put(2, 6, 400);
+  EXPECT_EQ(DraftPruner::ComputeUniformKeptPrefixes(2, 2, {0.99f, 0.99f, 0.05f, 0.05f}, costs),
+            std::vector<size_t>({1, 1}));
+  EXPECT_EQ(DraftPruner::ComputeUniformKeptPrefixes(2, 2, {0.05f, 0.05f, 0.99f, 0.99f}, costs),
+            std::vector<size_t>({1, 1}));
+}
+
+TEST(DraftPrunerTest, UniformWidthFallsBackOnMissingShapeAndBoundsConfidence) {
+  CostTable partial;
+  partial.Put(2, 2, 100);
+  partial.Put(2, 4, 120);
+  EXPECT_EQ(DraftPruner::ComputeUniformKeptPrefixes(2, 2, {0.f, 0.f, 0.f, 0.f}, partial),
+            std::vector<size_t>({2, 2}));
+  CostTable costs;
+  for (size_t width = 1; width <= 4; ++width) costs.Put(2, width * 2, 100);
+  EXPECT_EQ(DraftPruner::ComputeUniformKeptPrefixes(2, 3, {2.f, -1.f, 1.f, NAN, 1.f, 1.f}, costs),
+            std::vector<size_t>({1, 1}));
+  EXPECT_TRUE(DraftPruner::ComputeUniformKeptPrefixes(0, 3, {}, costs).empty());
+}
+
+TEST(DraftPrunerTest, UniformWidthUsesProfilerQueryCountIncludingBaseTokens) {
+  CostTable costs;
+  // The profiler counts base queries too: for three requests, 0/1/2 drafts cost 3/6/9 queries.
+  ASSERT_TRUE(costs.Put(3, 3, 100).OK());
+  ASSERT_TRUE(costs.Put(3, 6, 101).OK());
+  ASSERT_TRUE(costs.Put(3, 9, 1000).OK());
+  int64_t elapsed = 0;
+  ASSERT_TRUE(costs.Get(3, 6, elapsed));
+  EXPECT_EQ(elapsed, 101);
+  EXPECT_TRUE(costs.Get(3, 5, elapsed));  // An incorrect key can still interpolate.
+  EXPECT_EQ(DraftPruner::ComputeUniformKeptPrefixes(3, 2, std::vector<float>(6, 1.f), costs),
+            std::vector<size_t>({1, 1, 1}));
+}
+
+TEST(DraftPrunerTest, UniformWidthMatchesRandomizedReference) {
+  std::mt19937 generator(20261121);
+  constexpr size_t batch = 3, drafts = 5;
+  for (int trial = 0; trial < 100; ++trial) {
+    SCOPED_TRACE(trial);
+    std::vector<float> scores(batch * drafts);
+    for (auto& score : scores) score = (generator() % 11) / 10.f;
+
+    // Accumulate the marginal yield of each additional draft once across the batch.
+    std::array<double, drafts> marginal_yield{};
+    for (size_t request = 0; request < batch; ++request) {
+      double prefix_probability = 1.0;
+      for (size_t position = 0; position < drafts; ++position) {
+        prefix_probability *= scores[request * drafts + position];
+        marginal_yield[position] += prefix_probability;
+      }
+    }
+
+    CostTable costs;
+    std::array<double, drafts + 1> rates{};
+    int64_t elapsed = 50;
+    double expected_tokens = batch;
+    for (size_t width = 0; width <= drafts; ++width) {
+      elapsed += generator() % 30;
+      ASSERT_TRUE(costs.Put(batch, batch * (width + 1), elapsed).OK());
+      rates[width] = expected_tokens / elapsed;
+      if (width < drafts) expected_tokens += marginal_yield[width];
+    }
+    // max_element selects the first maximum, so equal rates keep the narrower width.
+    const size_t expected_width = std::max_element(rates.begin(), rates.end()) - rates.begin();
+    EXPECT_EQ(DraftPruner::ComputeUniformKeptPrefixes(batch, drafts, scores, costs),
+              std::vector<size_t>(batch, expected_width));
+  }
 }
 
 TEST(DraftPrunerTest, BaseTokenCanMakeZeroDraftsOptimal) {

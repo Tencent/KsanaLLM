@@ -32,6 +32,18 @@ struct TritonKernel {
 
 static thread_local std::unordered_map<std::string, std::shared_ptr<TritonKernel>> kernel_map_;
 
+// Loaded once per layer; launches borrow these handles without cache lookup or ownership changes.
+struct IndexerCandidateKernels {
+  // Match the AOT metadata in dsv41_indexer/generate_indexer_candidate_scoring.py.
+  static constexpr int kCapacity = 2048;
+  static constexpr int kGroup = 8;
+  static constexpr int kMinVisibleTokens = 131072;
+
+  std::shared_ptr<TritonKernel> sort;
+  std::shared_ptr<TritonKernel> clear;
+  std::shared_ptr<TritonKernel> score;
+};
+
 class TritonWrapper {
  public:
   TritonWrapper();
@@ -42,6 +54,18 @@ class TritonWrapper {
   void InitKernelsDir();
 
   void SetKernelsDir(const std::string& kernels_dir);
+
+  // Returns null when the optional artifact bundle is unavailable or incompatible.
+  std::shared_ptr<const IndexerCandidateKernels> PrepareIndexerCandidateKernels(int page_size);
+  // Presence only, including incomplete bundles, without initializing CUDA.
+  bool HasAnyIndexerCandidateArtifacts() const;
+  static void SortIndexerCandidates(const IndexerCandidateKernels& kernels, int32_t* candidates,
+                                    const int32_t* row_lens, int rows, cudaStream_t stream);
+  static void ScoreIndexerCandidates(const IndexerCandidateKernels& kernels, const uint8_t* query,
+                                     const void* cache, const float* weights, const int32_t* block_table,
+                                     const int32_t* lengths, const int32_t* candidates, const int32_t* batch_ids,
+                                     float* logits, int rows, int width, int table_stride, int cache_stride,
+                                     int queries_per_request, cudaStream_t stream);
 
   // Resolve {stem}{ext} under a job subdirectory of kernels_dir_ (not the root).
   // Throws if zero or more than one match is found.

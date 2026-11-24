@@ -33,6 +33,7 @@ struct CandidateFilterArgs {
   uint32_t block_size = 0;   // candidate block size (positions per block)
   uint32_t topk_blocks = 0;  // level-one top-k over blocks, must be 2048
   bool is_source = false;    // publish the table (true) or consume it (false)
+  const IndexerCandidateKernels* candidate_kernels = nullptr;
   cudaStream_t stream = nullptr;
 };
 
@@ -62,6 +63,10 @@ inline Status ApplyCandidateFilter(const CandidateFilterArgs& args) {
         /*score_stride=*/args.width, /*page_table_stride=*/0, static_cast<uint32_t>(args.rows), /*page_bits=*/0,
         /*max_seq_len=*/static_cast<uint32_t>(num_blocks),
         /*static_cluster_threshold=*/-1, /*batch_indices=*/nullptr, /*extend_len=*/1, args.topk_blocks, args.stream));
+    if (args.candidate_kernels != nullptr) {
+      TritonWrapper::SortIndexerCandidates(*args.candidate_kernels, args.candidate_blocks, args.row_lens, args.rows,
+                                           args.stream);
+    }
   } else {
     // Level two: score with our own weights, but only inside the source's
     // candidate blocks.

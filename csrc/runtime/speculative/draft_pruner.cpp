@@ -9,6 +9,7 @@
 #include "runtime/executor_infer_request.h"
 #include "utils/logger.h"
 #include "utils/tensor.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 
@@ -69,6 +70,35 @@ std::vector<size_t> DraftPruner::ComputeKeptPrefixes(size_t batch_size, size_t d
   return kept;
 }
 
+std::vector<size_t> DraftPruner::ComputeUniformKeptPrefixes(size_t batch_size, size_t draft_num,
+                                                          const std::vector<float>& scores, const CostTable& costs) {
+  std::vector<size_t> kept(batch_size, draft_num);
+  if (batch_size == 0 || draft_num == 0) return kept;
+  KLLM_CHECK(scores.size() == batch_size * draft_num);
+  double best = -1.0;
+  size_t best_width = draft_num;
+  for (size_t width = 0; width <= draft_num; ++width) {
+    int64_t ns = 0;
+    // WarmupCostProfiler keys costs by verification queries, including the base token.
+    if (!costs.Get(batch_size, batch_size * (width + 1), ns)) return kept;
+    double expected = static_cast<double>(batch_size);
+    for (size_t request = 0; request < batch_size; ++request) {
+      double survival = 1.0;
+      for (size_t position = 0; position < width; ++position) {
+        survival *= Probability(scores[request * draft_num + position]);
+        expected += survival;
+      }
+    }
+    const double value = expected / static_cast<double>(ns);
+    if (value > best) {
+      best = value;
+      best_width = width;
+    }
+  }
+  std::fill(kept.begin(), kept.end(), best_width);
+  return kept;
+}
+
 void DraftPruner::PruneDraftsOnly(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs, const Tensor& scores,
                                   const CostTable& costs) {
   if (reqs.empty() || costs.Empty()) return;
@@ -85,7 +115,9 @@ void DraftPruner::PruneDraftsOnly(std::vector<std::shared_ptr<ExecutorInferReque
     KLLM_CHECK(reqs[r]->spec_state.draft_tokens.mtp.size() == width);
   }
 
-  const auto kept = ComputeKeptPrefixes(reqs.size(), width, confidences, costs);
+  static const bool uniform_width = GetEnvAsPositiveInt("KLLM_DSPARK_UNIFORM_PRUNING", 0) > 0;
+  const auto kept = uniform_width ? ComputeUniformKeptPrefixes(reqs.size(), width, confidences, costs)
+                                   : ComputeKeptPrefixes(reqs.size(), width, confidences, costs);
 
   size_t total = 0;
   for (size_t r = 0; r < reqs.size(); ++r) {
@@ -99,7 +131,8 @@ void DraftPruner::PruneDraftsOnly(std::vector<std::shared_ptr<ExecutorInferReque
   if (interval_logger.ShouldLog()) {
     const auto range = std::minmax_element(kept.begin(), kept.end());
     KLLM_LOG_INFO << "Adaptive DSpark: batch=" << reqs.size() << ", drafts=" << score_count << " -> " << total
-                  << ", per_request_range=[" << *range.first << ", " << *range.second << "]";
+                  << ", per_request_range=[" << *range.first << ", " << *range.second << "]"
+                  << ", mode=" << (uniform_width ? "uniform" : "per_request");
   }
 }
 

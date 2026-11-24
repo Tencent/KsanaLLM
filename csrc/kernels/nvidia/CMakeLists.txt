@@ -147,6 +147,14 @@ cpp_test(candidate_blocks_test SRCS ${CANDIDATE_BLOCKS_TEST_SRCS} DEPS
     llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton llm_kernels_nvidia_kernel_sglang_topk
     LIBS ${TORCH_LIBRARIES})
 
+if((HAS_SM90 OR HAS_SM90A) AND NOT DEFINED ENV{DISABLE_GENERATE_TRITON_KERNEL})
+  foreach(test_target IN ITEMS candidate_blocks_test triton_wrapper_test)
+    if(TARGET ${test_target})
+      target_compile_definitions(${test_target} PRIVATE KSANA_REQUIRE_INDEXER_CANDIDATE_ARTIFACTS)
+    endif()
+  endforeach()
+endif()
+
 if(ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
     file(GLOB_RECURSE DEEPSEEK_DEEPGEMM_WRAPPER_TEST_SRCS deepseek_deepgemm_wrapper_test.cpp)
     cpp_test(deepseek_deepgemm_wrapper_test SRCS ${DEEPSEEK_DEEPGEMM_WRAPPER_TEST_SRCS} DEPS

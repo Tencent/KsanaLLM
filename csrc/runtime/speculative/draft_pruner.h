@@ -22,6 +22,10 @@ class DraftPruner {
   static std::vector<size_t> ComputeKeptPrefixes(size_t batch_size, size_t draft_num, const std::vector<float>& scores,
                                                  const CostTable& costs);
 
+  // Match the uniform verification shapes measured by the startup cost profiler.
+  static std::vector<size_t> ComputeUniformKeptPrefixes(size_t batch_size, size_t draft_num,
+                                                       const std::vector<float>& scores, const CostTable& costs);
+
   static void PruneDraftsOnly(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs, const Tensor& scores,
                               const CostTable& costs);
 };
