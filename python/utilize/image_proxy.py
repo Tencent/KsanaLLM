@@ -7,7 +7,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 try:
-    from utilize.logger import get_logger
+    from .logger import get_logger
     logger = get_logger("utilize.image_proxy")
 except ImportError:  # package layout without the top-level `utilize` alias
     import logging

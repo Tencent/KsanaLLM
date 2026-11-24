@@ -22,7 +22,7 @@ import urllib.request
 from typing import Dict, List
 from urllib.parse import urlparse
 
-from utilize.image_proxy import image_proxy_urlopen
+from .image_proxy import image_proxy_urlopen
 
 
 __all__ = ["ResourceManager"]

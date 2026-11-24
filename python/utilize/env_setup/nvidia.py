@@ -17,7 +17,7 @@ an empty default vector — equivalent to the C++ side's YAML-only path.
 
 from typing import Dict
 
-from utilize.env_setup._common import inject_envs
+from ._common import inject_envs
 
 
 def setup_nvidia_env(yaml_common: Dict[str, str] = None):

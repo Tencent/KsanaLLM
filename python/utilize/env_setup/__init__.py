@@ -49,11 +49,11 @@ def setup_platform_env(config_file: Optional[str] = None):
     yaml_common = _parse_yaml_env_config(config_file, "common")
 
     if _detect_kunlun():
-        from utilize.env_setup.kunlun import setup_kunlun_env
+        from .kunlun import setup_kunlun_env
         yaml_kunlun = _parse_yaml_env_config(config_file, "kunlun")
         setup_kunlun_env(yaml_common=yaml_common, yaml_kunlun=yaml_kunlun)
     else:
-        from utilize.env_setup.nvidia import setup_nvidia_env
+        from .nvidia import setup_nvidia_env
         setup_nvidia_env(yaml_common=yaml_common)
 
 

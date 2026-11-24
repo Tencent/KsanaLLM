@@ -11,7 +11,7 @@ import os
 import sys
 from typing import Dict
 
-from utilize.env_setup._common import DefaultEnv, inject_envs
+from ._common import DefaultEnv, inject_envs
 
 
 # Platform default vector for PyTorch-level env vars, mirroring the C++ side's
