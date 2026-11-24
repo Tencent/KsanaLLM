@@ -639,6 +639,232 @@ class PrefixCacheManagerSWATest : public testing::Test {
   const size_t swa_device_block_num = 50;
 };
 
+// Ensure every registered request is destroyed even when a fatal assertion exits the test.
+class ScopedPrefixTestRequest {
+ public:
+  // The manager must outlive this guard and the request must already be registered.
+  ScopedPrefixTestRequest(PrefixCacheManager* manager, int64_t req_id) : manager_(manager), req_id_(req_id) {}
+
+  // Release the request before the manager and its fake allocators are destroyed.
+  ~ScopedPrefixTestRequest() { manager_->DestroyFinishedRequest(req_id_); }
+
+  ScopedPrefixTestRequest(const ScopedPrefixTestRequest&) = delete;
+  ScopedPrefixTestRequest& operator=(const ScopedPrefixTestRequest&) = delete;
+
+ private:
+  PrefixCacheManager* manager_;
+  int64_t req_id_;
+};
+
+// Compare full-prompt and chunk-sized allocations at the cache manager under SWA pressure.
+TEST(PrefixCacheManagerSplitTest, FirstChunkFitsSwaWhileFullPromptDoesNot) {
+  constexpr size_t kBlockTokens = 256;
+  constexpr size_t kFaCapacity = 1024;
+  // 昆仑把物理块 [0, kunlun_dummy_block_num) 预留为 ATB dummy page（默认 1 块，默认不配
+  // 也会被 parser 强制为 1）；NV 后端的 TryReserveDummyPage 恒返回 false，不占块。
+  constexpr size_t kDummyReserve = (ACTIVE_DEVICE_TYPE == DEVICE_TYPE_KUNLUN) ? 1 : 0;
+  constexpr size_t kSwaCapacity = 318;
+  constexpr size_t kPrefixBlocks = 11;
+  constexpr size_t kPrefixTokens = kPrefixBlocks * kBlockTokens;
+  constexpr size_t kPromptTokens = 184752;
+  constexpr size_t kSplitTokens = 8192;
+  constexpr size_t kFirstEnd = kPrefixTokens + kSplitTokens;
+  constexpr size_t kSwaWindowTokens = 128;
+
+  auto context = std::make_shared<Context>();
+  auto memory_allocator = std::make_shared<FakedMemoryAllocator>();
+  BlockAllocatorCreationFunc create_allocator = [](MemoryLocation location, size_t block_num, size_t block_size,
+                                                   int rank, std::shared_ptr<MemoryAllocatorInterface> allocator,
+                                                   std::shared_ptr<Context> allocator_context) {
+    return std::make_shared<FakedBlockAllocator>(location, block_num, block_size, rank, allocator, allocator_context);
+  };
+  BlockAllocatorGroupConfig fa_config;
+  fa_config.devices = {0};
+  fa_config.device_block_num = kFaCapacity;
+  fa_config.host_block_num = 0;
+  fa_config.block_size = 1;  // The fake allocator tracks IDs only; it does not allocate KV memory.
+  auto fa_group = std::make_shared<FakedBlockAllocatorGroup>(fa_config, memory_allocator, context, create_allocator);
+  BlockAllocatorGroupConfig swa_config = fa_config;
+  swa_config.device_block_num = kSwaCapacity;
+  auto swa_group = std::make_shared<FakedBlockAllocatorGroup>(swa_config, memory_allocator, context, create_allocator);
+
+  CacheManagerConfig config;
+  config.block_token_num = kBlockTokens;
+  config.tensor_para_size = 1;
+  config.enable_prefix_caching = true;
+  config.sliding_window_size = kSwaWindowTokens;
+  config.enable_non_contiguous_swa_mode = false;
+  config.enable_swa_encoder_replay = false;
+  std::unique_ptr<PrefixCacheManager> manager(NewPrefixCacheManager(config, fa_group, swa_group));
+  manager->InitializeCachedBlocks();
+  ASSERT_EQ(manager->GetUsableBlockNumber(), kFaCapacity - kDummyReserve);
+  ASSERT_EQ(manager->swa_cache_manager_->GetAvailableBlockCount(), kSwaCapacity);
+
+  std::vector<int> tokens(kPromptTokens);
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    tokens[i] = static_cast<int>(i);
+  }
+  const std::vector<int> seed_tokens(tokens.begin(), tokens.begin() + kPrefixTokens);
+  {
+    size_t shared = 0, unique = 0, shared_tokens = 0;
+    const Status query =
+        manager->GetRequestPrefixBlockNumber(1, seed_tokens, seed_tokens.size(), shared, unique, shared_tokens);
+    ScopedPrefixTestRequest seed(manager.get(), 1);
+    ASSERT_TRUE(query.OK()) << query.GetMessage();
+    ASSERT_EQ(shared, 0u);
+    ASSERT_EQ(unique, kPrefixBlocks);
+    std::vector<int> fa_ids, swa_ids;
+    std::vector<size_t> offsets;
+    int mamba_id = -1;
+    Status status = manager->AllocateRequestBlocks(1, unique, fa_ids, swa_ids, offsets, mamba_id);
+    ASSERT_TRUE(status.OK()) << status.GetMessage();
+    ASSERT_EQ(fa_ids.size(), kPrefixBlocks);
+    ASSERT_EQ(swa_ids.size(), kPrefixBlocks);
+    bool merged = false;
+    status = manager->UpdateRequestTokens(1, seed_tokens, seed_tokens.size(), fa_ids, merged, swa_ids, offsets);
+    ASSERT_TRUE(status.OK()) << status.GetMessage();
+    ASSERT_EQ(swa_ids.size(), 1u);
+    ASSERT_EQ(offsets, (std::vector<size_t>{10}));
+  }
+  ASSERT_EQ(manager->swa_cache_manager_->GetAvailableBlockCount(), kSwaCapacity);
+
+  // A failed full-prompt admission must leave the waiting request and both pools unchanged.
+  {
+    size_t shared = 0, unique = 0, shared_tokens = 0;
+    const Status query = manager->GetRequestPrefixBlockNumber(2, tokens, tokens.size(), shared, unique, shared_tokens);
+    ScopedPrefixTestRequest request(manager.get(), 2);
+    ASSERT_TRUE(query.OK()) << query.GetMessage();
+    ASSERT_EQ(shared, kPrefixBlocks);
+    ASSERT_EQ(shared_tokens, kPrefixTokens);
+    ASSERT_EQ(unique, 711u);
+    const size_t full_blocks = manager->GetRequestStepBlockNumber(2, kPromptTokens);
+    ASSERT_EQ(full_blocks, 711u);
+    ASSERT_EQ(manager->GetRequestStepBlockNumber(2, kFirstEnd), 33u);
+    const size_t fa_before = manager->GetUsableBlockNumber();
+    ASSERT_GE(manager->GetRequestUsableBlockNumber(2), full_blocks);
+    const size_t swa_before = manager->swa_cache_manager_->GetAvailableBlockCount();
+    const size_t swa_free_before = swa_group->GetDeviceBlockAllocator()->GetFreeBlockNumber();
+    const auto& reserved = manager->cached_requests_.at(2)->swa_window_fa_block_ids;
+    ASSERT_EQ(reserved.size(), 1u);
+    ASSERT_EQ(manager->swa_cache_manager_->GetAvailableBlockCount(reserved), kSwaCapacity - 1);
+    std::vector<int> prospective_offsets;
+    EXPECT_LT(manager->swa_cache_manager_->GetAllocatableSWACache(2, kPrefixBlocks, kPrefixBlocks + full_blocks,
+                                                                  /*minimum_swa_block_num=*/2,
+                                                                  /*disable_swa_block_num_adjust=*/false,
+                                                                  prospective_offsets, reserved),
+              0);
+    std::vector<int> fa_ids, swa_ids;
+    std::vector<size_t> offsets;
+    int mamba_id = -1;
+    const Status status = manager->AllocateRequestBlocks(2, full_blocks, fa_ids, swa_ids, offsets, mamba_id);
+    EXPECT_EQ(status.GetCode(), RET_OUT_OF_DEVICE_MEMORY);
+    EXPECT_EQ(manager->GetUsableBlockNumber(), fa_before);
+    EXPECT_EQ(manager->swa_cache_manager_->GetAvailableBlockCount(), swa_before);
+    EXPECT_EQ(swa_group->GetDeviceBlockAllocator()->GetFreeBlockNumber(), swa_free_before);
+    EXPECT_EQ(manager->cached_requests_.at(2)->cached_blocks.size(), kPrefixBlocks);
+    EXPECT_EQ(manager->cached_requests_.at(2)->req_state, RequestState::kWaiting);
+    EXPECT_TRUE(fa_ids.empty());
+    EXPECT_TRUE(swa_ids.empty());
+    EXPECT_TRUE(offsets.empty());
+  }
+  ASSERT_EQ(manager->swa_cache_manager_->GetAvailableBlockCount(), kSwaCapacity);
+
+  // A fresh request allocates one 8192-token chunk plus the model's next-token reserve.
+  {
+    size_t shared = 0, unique = 0, shared_tokens = 0;
+    const Status query = manager->GetRequestPrefixBlockNumber(3, tokens, tokens.size(), shared, unique, shared_tokens);
+    ScopedPrefixTestRequest request(manager.get(), 3);
+    ASSERT_TRUE(query.OK()) << query.GetMessage();
+    ASSERT_EQ(shared, kPrefixBlocks);
+    ASSERT_EQ(shared_tokens, kPrefixTokens);
+    ASSERT_EQ(kFirstEnd, 11008u);
+    const size_t step_blocks = manager->GetRequestStepBlockNumber(3, kFirstEnd);
+    ASSERT_EQ(step_blocks, 33u);
+    std::vector<int> fa_ids, swa_ids;
+    std::vector<size_t> offsets;
+    int mamba_id = -1;
+    const Status status = manager->AllocateRequestBlocks(3, step_blocks, fa_ids, swa_ids, offsets, mamba_id);
+    ASSERT_TRUE(status.OK()) << status.GetMessage();
+    ASSERT_EQ(fa_ids.size(), 44u);   // 11 shared + 32 data + 1 next-token reserve.
+    ASSERT_EQ(swa_ids.size(), 34u);  // One shared window block + 33 newly allocated blocks.
+    ASSERT_EQ(offsets.size(), swa_ids.size());
+    ASSERT_EQ(manager->cached_requests_.at(3)->cached_blocks.size(), fa_ids.size());
+    EXPECT_EQ(swa_group->GetDeviceBlockAllocator()->GetUsedBlockNumber(), 44u);  // 11 seed + 33 new.
+    EXPECT_EQ(swa_group->GetDeviceBlockAllocator()->GetFreeBlockNumber(), kSwaCapacity - 44);
+    EXPECT_EQ(manager->swa_cache_manager_->GetAvailableBlockCount(), kSwaCapacity - 34);
+    EXPECT_EQ(manager->GetUsableBlockNumber(), kFaCapacity - kDummyReserve - 44);
+    EXPECT_EQ(mamba_id, -1);
+    for (size_t i = 0; i < swa_ids.size(); ++i) {
+      const size_t index = 10 + i;
+      EXPECT_EQ(offsets[i], index);
+      const auto* fa_block = manager->cached_requests_.at(3)->cached_blocks[index];
+      EXPECT_EQ(fa_ids[index], fa_block->memory_block_id);
+      EXPECT_EQ(swa_ids[i], manager->swa_cache_manager_->GetSWAMemoryBlockId(fa_block->block_id));
+      EXPECT_EQ(manager->swa_cache_manager_->IsSWABlockValid(fa_block->block_id), i == 0);
+    }
+    // Indices 11..42 cover every split token; index 43 reserves the next model token.
+    EXPECT_EQ(offsets.front(), 10u);
+    EXPECT_EQ(offsets.back(), kFirstEnd / kBlockTokens);
+    EXPECT_EQ(manager->GetRequestStepBlockNumber(3, kFirstEnd), 0u);
+  }
+  EXPECT_EQ(manager->GetUsableBlockNumber(), kFaCapacity - kDummyReserve);
+  EXPECT_EQ(manager->swa_cache_manager_->GetAvailableBlockCount(), kSwaCapacity);
+
+  // Keep another request alive to test the exact usable-SWA threshold after reserving the shared tail.
+  for (size_t held_blocks : {285u, 284u}) {
+    const int64_t holder_id = static_cast<int64_t>(held_blocks);
+    const int64_t target_id = holder_id + 1000;
+    const std::vector<int> holder_tokens(held_blocks * kBlockTokens, -1);
+    size_t shared = 0, unique = 0, shared_tokens = 0;
+    Status query = manager->GetRequestPrefixBlockNumber(holder_id, holder_tokens, holder_tokens.size(), shared, unique,
+                                                        shared_tokens);
+    ScopedPrefixTestRequest holder(manager.get(), holder_id);
+    ASSERT_TRUE(query.OK()) << query.GetMessage();
+    ASSERT_EQ(shared, 0u);
+    ASSERT_EQ(unique, held_blocks);
+    std::vector<int> holder_fa, holder_swa;
+    std::vector<size_t> holder_offsets;
+    int holder_mamba = -1;
+    Status status =
+        manager->AllocateRequestBlocks(holder_id, held_blocks, holder_fa, holder_swa, holder_offsets, holder_mamba);
+    ASSERT_TRUE(status.OK()) << status.GetMessage();
+    ASSERT_EQ(holder_swa.size(), held_blocks);
+
+    query = manager->GetRequestPrefixBlockNumber(target_id, tokens, tokens.size(), shared, unique, shared_tokens);
+    ScopedPrefixTestRequest target(manager.get(), target_id);
+    ASSERT_TRUE(query.OK()) << query.GetMessage();
+    ASSERT_EQ(shared, kPrefixBlocks);
+    ASSERT_EQ(shared_tokens, kPrefixTokens);
+    const auto& reserved = manager->cached_requests_.at(target_id)->swa_window_fa_block_ids;
+    ASSERT_EQ(reserved.size(), 1u);
+    EXPECT_EQ(manager->swa_cache_manager_->GetAvailableBlockCount(), kSwaCapacity - held_blocks);
+    EXPECT_EQ(manager->swa_cache_manager_->GetAvailableBlockCount(reserved), kSwaCapacity - held_blocks - 1);
+    const size_t step_blocks = manager->GetRequestStepBlockNumber(target_id, kFirstEnd);
+    ASSERT_EQ(step_blocks, 33u);
+    std::vector<int> target_fa, target_swa;
+    std::vector<size_t> target_offsets;
+    int target_mamba = -1;
+    status =
+        manager->AllocateRequestBlocks(target_id, step_blocks, target_fa, target_swa, target_offsets, target_mamba);
+    if (held_blocks == 285) {
+      EXPECT_EQ(status.GetCode(), RET_OUT_OF_DEVICE_MEMORY);  // 32 after excluding the reserved tail.
+      EXPECT_TRUE(target_fa.empty());
+      EXPECT_TRUE(target_swa.empty());
+      EXPECT_TRUE(target_offsets.empty());
+    } else {
+      ASSERT_TRUE(status.OK()) << status.GetMessage();  // Exactly 33 after excluding the reserved tail.
+      EXPECT_EQ(target_fa.size(), 44u);
+      ASSERT_EQ(target_swa.size(), 34u);
+      ASSERT_EQ(target_offsets.size(), 34u);
+      EXPECT_EQ(target_offsets.front(), 10u);
+      EXPECT_EQ(target_offsets.back(), 43u);
+      EXPECT_EQ(manager->swa_cache_manager_->GetAvailableBlockCount(), 0u);
+    }
+  }
+  EXPECT_EQ(manager->GetUsableBlockNumber(), kFaCapacity - kDummyReserve);
+  EXPECT_EQ(manager->swa_cache_manager_->GetAvailableBlockCount(), kSwaCapacity);
+}
+
 // Test: SWA blocks are allocated alongside FA blocks and reported in swa_req_block_ids.
 // After UpdateRequestTokens the SWA blocks become shareable.
 // After DestroyFinishedRequest the SWA blocks become reclaimable.
@@ -2605,6 +2831,66 @@ class PrefixCacheManagerEncoderReplayTest : public testing::Test {
   std::shared_ptr<BlockAllocatorGroupInterface> swa_block_allocator_group_ = nullptr;
 };
 
+TEST_F(PrefixCacheManagerEncoderReplayTest, PreallocatedFaExtendsSwaAcrossPrefillChunks) {
+  for (const size_t hit_tokens : {0u, 1024u}) {
+    const int64_t req_id = hit_tokens + 1;
+    const std::vector<int> tokens(2000, 1);
+    size_t shared_blocks = 0, unique_blocks = 0, shared_tokens = 0;
+    ASSERT_TRUE(
+        cache_manager_
+            ->GetRequestPrefixBlockNumber(req_id, tokens, tokens.size(), shared_blocks, unique_blocks, shared_tokens)
+            .OK());
+    std::vector<int> fa_ids, swa_ids;
+    std::vector<size_t> offsets;
+    int mamba_id = -1;
+    const size_t fa_blocks = cache_manager_->GetRequestStepBlockNumber(req_id, tokens.size());
+    ASSERT_TRUE(cache_manager_->AllocateRequestBlocksWithoutSwa(req_id, fa_blocks, fa_ids, mamba_id).OK());
+    ASSERT_TRUE(cache_manager_->BindSwaForEncoderReplay(req_id, hit_tokens, swa_ids, offsets).OK());
+    const size_t replay_start = hit_tokens == 0 ? 0 : 768;
+    for (size_t start = replay_start; start < tokens.size(); start += 512) {
+      const size_t end = std::min(start + 512, tokens.size());
+      EXPECT_EQ(cache_manager_->GetRequestStepBlockNumber(req_id, end), 0u);
+      ASSERT_TRUE(cache_manager_->ExtendSwaForEncoderReplay(req_id, start, end, 0, swa_ids, offsets).OK());
+      ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, 0, fa_ids, swa_ids, offsets, mamba_id).OK());
+      ASSERT_FALSE(offsets.empty());
+      ASSERT_EQ(swa_ids.size(), offsets.size());
+      EXPECT_LE(offsets.front(), start / block_token_num);
+      EXPECT_GE(offsets.back(), (end - 1) / block_token_num);
+      for (size_t i = 0; i < offsets.size(); ++i) {
+        EXPECT_EQ(offsets[i], offsets.front() + i);
+        EXPECT_GE(swa_ids[i], 0);
+      }
+    }
+    cache_manager_->DestroyFinishedRequest(req_id);
+  }
+}
+
+TEST_F(PrefixCacheManagerEncoderReplayTest, FailedSwaExtensionLeavesWindowUnchanged) {
+  const int64_t req_id = 1;
+  const std::vector<int> tokens(64 * block_token_num, 1);
+  size_t shared_blocks = 0, unique_blocks = 0, shared_tokens = 0;
+  ASSERT_TRUE(
+      cache_manager_
+          ->GetRequestPrefixBlockNumber(req_id, tokens, tokens.size(), shared_blocks, unique_blocks, shared_tokens)
+          .OK());
+  std::vector<int> fa_ids, swa_ids;
+  std::vector<size_t> offsets;
+  int mamba_id = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocksWithoutSwa(req_id, unique_blocks, fa_ids, mamba_id).OK());
+  ASSERT_TRUE(cache_manager_->BindSwaForEncoderReplay(req_id, block_token_num, swa_ids, offsets).OK());
+  const auto original_swa_ids = swa_ids;
+  const auto original_offsets = offsets;
+  const size_t available = cache_manager_->swa_cache_manager_->GetAvailableBlockCount();
+  const Status status = cache_manager_->ExtendSwaForEncoderReplay(req_id, 0, tokens.size(), 0, swa_ids, offsets);
+  EXPECT_EQ(status.GetCode(), RET_OUT_OF_DEVICE_MEMORY);
+  EXPECT_EQ(swa_ids, original_swa_ids);
+  EXPECT_EQ(offsets, original_offsets);
+  EXPECT_EQ(cache_manager_->swa_cache_manager_->GetAvailableBlockCount(), available);
+  ASSERT_TRUE(cache_manager_->ExtendSwaForEncoderReplay(req_id, 0, block_token_num, 0, swa_ids, offsets).OK());
+  EXPECT_EQ(offsets, (std::vector<size_t>{0, 1}));
+  cache_manager_->DestroyFinishedRequest(req_id);
+}
+
 TEST_F(PrefixCacheManagerSWATest, EncoderReplayOffKeepsSwaAlignedSkip) {
   std::vector<int> token_ids;
   faked_token_generator_->GeneratePromptTokens({{7, 80}}, token_ids);
@@ -4264,4 +4550,293 @@ TEST_F(PrefixCacheManagerTest, CancelEvictAndReuseDoNotReviveTheSharedPage) {
   EXPECT_EQ(shared_blocks, 1u);
   EXPECT_EQ(cache_manager->cached_requests_[507]->cached_blocks[0]->memory_block_id, republished);
   cache_manager->DestroyFinishedRequest(507);
+}
+
+namespace {
+
+// Replay 窗口的期望值只由 spec 决定，不由被测实现推导：
+//   skip = align_down(hit − sliding_window, block)，hit <= window 时为 0
+//   窗口 = [skip, hit) 覆盖的 FA 块下标，连续且严格升序
+std::vector<size_t> ExpectedReplayOffsets(size_t hit, size_t window, size_t block) {
+  if (block == 0) {
+    return {};
+  }
+  const size_t skip = (hit <= window) ? 0 : ((hit - window) / block) * block;
+  std::vector<size_t> offsets;
+  for (size_t idx = skip / block; idx < hit / block; ++idx) {
+    offsets.push_back(idx);
+  }
+  return offsets;
+}
+
+}  // namespace
+
+// 覆盖 block/window 可变的场景：同一套断言在多块窗口下仍然成立。
+class PrefixCacheManagerEncoderReplayMatrixTest : public testing::Test {
+ protected:
+  void TearDown() override { cache_manager_.reset(); }
+
+  // 用给定 block/window 重建 cache manager；每次调用前必须没有未销毁的 manager。
+  void BuildManager(size_t block, size_t window) {
+    block_token_num_ = block;
+    sliding_window_size_ = window;
+    context_ = std::make_shared<Context>();
+    memory_allocator_ = std::make_shared<FakedMemoryAllocator>();
+    BlockAllocatorCreationFunc creation_fn = [](MemoryLocation location, size_t block_num, size_t block_size, int rank,
+                                                std::shared_ptr<MemoryAllocatorInterface> memory_allocator,
+                                                std::shared_ptr<Context> context) {
+      return std::make_shared<FakedBlockAllocator>(location, block_num, block_size, rank, memory_allocator, context);
+    };
+
+    BlockAllocatorGroupConfig fa_config;
+    fa_config.devices = {0, 1};
+    fa_config.device_block_num = 100;
+    fa_config.host_block_num = 100;
+    fa_config.block_size = block * 1024 * 1024;
+    fa_group_ = std::make_shared<FakedBlockAllocatorGroup>(fa_config, memory_allocator_, context_, creation_fn);
+
+    BlockAllocatorGroupConfig swa_config;
+    swa_config.devices = {0};
+    swa_config.device_block_num = 50;
+    swa_config.host_block_num = 0;
+    swa_config.block_size = block * 1024 * 1024;
+    swa_group_ = std::make_shared<FakedBlockAllocatorGroup>(swa_config, memory_allocator_, context_, creation_fn);
+
+    CacheManagerConfig config;
+    config.block_token_num = block;
+    config.tensor_para_size = 2;
+    config.enable_prefix_caching = true;
+    config.sliding_window_size = window;
+    config.enable_swa_encoder_replay = true;
+    cache_manager_.reset(NewPrefixCacheManager(config, fa_group_, swa_group_));
+    cache_manager_->InitializeCachedBlocks();
+  }
+
+  // 建请求并按整段 prompt 预分配 FA，模拟全局 cache hook 的首步分配（不绑 SWA）。
+  size_t PreparePreallocatedRequest(int64_t req_id, size_t seq_len, std::vector<int>& fa_ids) {
+    const std::vector<int> tokens(seq_len, 1);
+    size_t shared_blocks = 0, unique_blocks = 0, shared_tokens = 0;
+    EXPECT_TRUE(
+        cache_manager_
+            ->GetRequestPrefixBlockNumber(req_id, tokens, tokens.size(), shared_blocks, unique_blocks, shared_tokens)
+            .OK());
+    const size_t step_blocks = cache_manager_->GetRequestStepBlockNumber(req_id, seq_len);
+    int mamba_id = -1;
+    EXPECT_TRUE(cache_manager_->AllocateRequestBlocksWithoutSwa(req_id, step_blocks, fa_ids, mamba_id).OK());
+    return step_blocks;
+  }
+
+  // 窗口必须连续升序，且覆盖 [skip, end) 内的最后一个已计算 token。
+  void ExpectContiguousWindow(const std::vector<int>& swa_ids, const std::vector<size_t>& offsets,
+                              size_t expected_front, size_t last_computed_token) {
+    ASSERT_FALSE(offsets.empty());
+    EXPECT_EQ(offsets.front(), expected_front);
+    EXPECT_EQ(swa_ids.size(), offsets.size());
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      EXPECT_GE(swa_ids[i], 0);
+      if (i > 0) {
+        EXPECT_EQ(offsets[i], offsets[i - 1] + 1);
+      }
+    }
+    EXPECT_GE(offsets.back(), last_computed_token / block_token_num_);
+  }
+
+  size_t block_token_num_ = 256;
+  size_t sliding_window_size_ = 128;
+  std::shared_ptr<Context> context_ = nullptr;
+  std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = nullptr;
+  std::shared_ptr<BlockAllocatorGroupInterface> fa_group_ = nullptr;
+  std::shared_ptr<BlockAllocatorGroupInterface> swa_group_ = nullptr;
+  std::unique_ptr<PrefixCacheManager> cache_manager_ = nullptr;
+};
+
+// 命中长度与窗口的关系：命中不足一个 window 时窗口从块 0 开始，命中越长 skip 越靠后。
+TEST_F(PrefixCacheManagerEncoderReplayMatrixTest, BindWindowTableMatchesSpec) {
+  BuildManager(256, 128);
+  struct Row {
+    size_t seq;
+    size_t hit;
+    std::vector<size_t> offsets;
+  };
+  const std::vector<Row> rows = {
+      {2048, 0, {}},     {2048, 256, {0}},  {2048, 512, {1}},  {2048, 768, {2}},
+      {2048, 1024, {3}}, {2048, 1280, {4}}, {2048, 1792, {6}}, {2640, 2560, {9}},
+  };
+  int64_t req_id = 0;
+  for (const Row& row : rows) {
+    ++req_id;
+    std::vector<int> fa_ids, swa_ids;
+    std::vector<size_t> offsets;
+    PreparePreallocatedRequest(req_id, row.seq, fa_ids);
+    ASSERT_TRUE(cache_manager_->BindSwaForEncoderReplay(req_id, row.hit, swa_ids, offsets).OK());
+    EXPECT_EQ(offsets, row.offsets) << "hit=" << row.hit << ", seq=" << row.seq;
+    EXPECT_EQ(offsets, ExpectedReplayOffsets(row.hit, sliding_window_size_, block_token_num_));
+    if (!offsets.empty()) {
+      ExpectContiguousWindow(swa_ids, offsets,
+                             ExpectedReplayOffsets(row.hit, sliding_window_size_, block_token_num_).front(),
+                             row.hit == 0 ? 0 : row.hit - 1);
+    }
+    cache_manager_->DestroyFinishedRequest(req_id);
+  }
+}
+
+// 分块 prefill：每块都要把窗口右端推到该块最后一个 token 所在块，且 skip 端不动。
+TEST_F(PrefixCacheManagerEncoderReplayMatrixTest, ChunkedExtensionCoversEveryComputedToken) {
+  BuildManager(256, 128);
+  const int64_t req_id = 1;
+  const size_t seq_len = 2560;
+  const size_t hit = 1024;
+  std::vector<int> fa_ids, swa_ids;
+  std::vector<size_t> offsets;
+  int mamba_id = -1;
+  PreparePreallocatedRequest(req_id, seq_len, fa_ids);
+  ASSERT_TRUE(cache_manager_->BindSwaForEncoderReplay(req_id, hit, swa_ids, offsets).OK());
+  ASSERT_EQ(offsets, (std::vector<size_t>{3}));
+
+  const size_t chunk = 512;
+  for (size_t start = hit; start < seq_len; start += chunk) {
+    const size_t end = std::min(start + chunk, seq_len);
+    // FA 已整段预分配，续块不应再申请新块。
+    EXPECT_EQ(cache_manager_->GetRequestStepBlockNumber(req_id, end), 0u);
+    ASSERT_TRUE(cache_manager_->ExtendSwaForEncoderReplay(req_id, start, end, 0, swa_ids, offsets).OK());
+    ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, 0, fa_ids, swa_ids, offsets, mamba_id).OK());
+    ExpectContiguousWindow(swa_ids, offsets, hit / block_token_num_ - 1, end - 1);
+  }
+  // 最后一块的预留块不会超过已分配的 FA 总数。
+  EXPECT_LT(offsets.back(), fa_ids.size());
+  cache_manager_->DestroyFinishedRequest(req_id);
+}
+
+// prompt 尾部不足一个 block：剩余 token 依然要进窗口，不能因为不满一块被丢掉。
+TEST_F(PrefixCacheManagerEncoderReplayMatrixTest, TailShorterThanOneBlockStillCovered) {
+  BuildManager(256, 128);
+  struct Row {
+    size_t seq;
+    size_t hit;
+    std::vector<size_t> final_offsets;
+  };
+  const std::vector<Row> rows = {
+      {280, 256, {0, 1}},
+      {1064, 1024, {3, 4}},
+      {2640, 2560, {9, 10}},
+  };
+  int64_t req_id = 0;
+  for (const Row& row : rows) {
+    ++req_id;
+    std::vector<int> fa_ids, swa_ids;
+    std::vector<size_t> offsets;
+    int mamba_id = -1;
+    PreparePreallocatedRequest(req_id, row.seq, fa_ids);
+    ASSERT_TRUE(cache_manager_->BindSwaForEncoderReplay(req_id, row.hit, swa_ids, offsets).OK());
+    ASSERT_TRUE(cache_manager_->ExtendSwaForEncoderReplay(req_id, row.hit, row.seq, 0, swa_ids, offsets).OK());
+    ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, 0, fa_ids, swa_ids, offsets, mamba_id).OK());
+    EXPECT_EQ(offsets, row.final_offsets) << "seq=" << row.seq << ", hit=" << row.hit;
+    ExpectContiguousWindow(swa_ids, offsets,
+                           ExpectedReplayOffsets(row.hit, sliding_window_size_, block_token_num_).front(), row.seq - 1);
+    cache_manager_->DestroyFinishedRequest(req_id);
+  }
+}
+
+// extra_kv_tokens（draft/spec）按独立 ceil 预留，与 GetRequestStepBlockNumber 的口径一致。
+TEST_F(PrefixCacheManagerEncoderReplayMatrixTest, ExtensionReservesExtraKvTokens) {
+  BuildManager(256, 128);
+  const int64_t req_id = 1;
+  const size_t seq_len = 2048;
+  std::vector<int> fa_ids, swa_ids;
+  std::vector<size_t> offsets;
+  PreparePreallocatedRequest(req_id, seq_len, fa_ids);
+  ASSERT_TRUE(cache_manager_->BindSwaForEncoderReplay(req_id, 1024, swa_ids, offsets).OK());
+  ASSERT_EQ(offsets, (std::vector<size_t>{3}));
+  // 右端 = ceil(1280 / 256) = 5 覆盖已算 token，再为 256 个额外 token 多预留一块。
+  ASSERT_TRUE(cache_manager_->ExtendSwaForEncoderReplay(req_id, 1024, 1280, 256, swa_ids, offsets).OK());
+  EXPECT_EQ(offsets, (std::vector<size_t>{3, 4, 5, 6}));
+  ExpectContiguousWindow(swa_ids, offsets, 3, 1024 + 255 + 256);
+  cache_manager_->DestroyFinishedRequest(req_id);
+}
+
+// 命中长度超过已分配 FA 时必须显式失败，不能越界读 cached_blocks。
+TEST_F(PrefixCacheManagerEncoderReplayMatrixTest, BindRejectsHitBeyondAllocatedFa) {
+  BuildManager(256, 128);
+  const int64_t req_id = 1;
+  std::vector<int> fa_ids, swa_ids;
+  std::vector<size_t> offsets;
+  PreparePreallocatedRequest(req_id, 1024, fa_ids);
+  const Status status = cache_manager_->BindSwaForEncoderReplay(req_id, 2048, swa_ids, offsets);
+  EXPECT_EQ(status.GetCode(), RET_INVALID_ARGUMENT);
+  EXPECT_TRUE(swa_ids.empty());
+  EXPECT_TRUE(offsets.empty());
+  cache_manager_->DestroyFinishedRequest(req_id);
+}
+
+// 未走预分配（非全局 cache 首步）时 Extend 必须完全不碰出参，避免干扰原路径。
+TEST_F(PrefixCacheManagerEncoderReplayMatrixTest, ExtendNoopWithoutPreallocation) {
+  BuildManager(256, 128);
+  const int64_t req_id = 1;
+  const size_t seq_len = 1024;
+  const std::vector<int> tokens(seq_len, 1);
+  size_t shared_blocks = 0, unique_blocks = 0, shared_tokens = 0;
+  ASSERT_TRUE(
+      cache_manager_
+          ->GetRequestPrefixBlockNumber(req_id, tokens, tokens.size(), shared_blocks, unique_blocks, shared_tokens)
+          .OK());
+  std::vector<int> fa_ids, swa_ids;
+  std::vector<size_t> offsets;
+  int mamba_id = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, unique_blocks, fa_ids, swa_ids, offsets, mamba_id).OK());
+  const auto before_ids = swa_ids;
+  const auto before_offsets = offsets;
+  ASSERT_TRUE(cache_manager_->ExtendSwaForEncoderReplay(req_id, 0, seq_len, 0, swa_ids, offsets).OK());
+  EXPECT_EQ(swa_ids, before_ids);
+  EXPECT_EQ(offsets, before_offsets);
+  cache_manager_->DestroyFinishedRequest(req_id);
+}
+
+// 重复绑定/重复扩展必须幂等：不能产生重复或非升序的 offsets。
+TEST_F(PrefixCacheManagerEncoderReplayMatrixTest, BindAndExtendAreIdempotent) {
+  BuildManager(256, 128);
+  const int64_t req_id = 1;
+  std::vector<int> fa_ids, swa_ids;
+  std::vector<size_t> offsets;
+  PreparePreallocatedRequest(req_id, 2560, fa_ids);
+  ASSERT_TRUE(cache_manager_->BindSwaForEncoderReplay(req_id, 1024, swa_ids, offsets).OK());
+  const auto first_ids = swa_ids;
+  const auto first_offsets = offsets;
+  ASSERT_TRUE(cache_manager_->BindSwaForEncoderReplay(req_id, 1024, swa_ids, offsets).OK());
+  EXPECT_EQ(offsets, first_offsets);
+  EXPECT_EQ(swa_ids, first_ids);
+
+  ASSERT_TRUE(cache_manager_->ExtendSwaForEncoderReplay(req_id, 1024, 1536, 0, swa_ids, offsets).OK());
+  const auto extended_offsets = offsets;
+  ASSERT_TRUE(cache_manager_->ExtendSwaForEncoderReplay(req_id, 1024, 1536, 0, swa_ids, offsets).OK());
+  EXPECT_EQ(offsets, extended_offsets);
+  ExpectContiguousWindow(swa_ids, offsets, 3, 1535);
+  cache_manager_->DestroyFinishedRequest(req_id);
+}
+
+// window 跨多个 block 时，V41 的 offsets[0] + i 寻址要求同样成立。
+TEST_F(PrefixCacheManagerEncoderReplayMatrixTest, MultiBlockWindowKeepsContiguousAscendingOffsets) {
+  BuildManager(64, 192);
+  const int64_t req_id = 1;
+  const size_t seq_len = 768;
+  const size_t hit = 512;
+  std::vector<int> fa_ids, swa_ids;
+  std::vector<size_t> offsets;
+  PreparePreallocatedRequest(req_id, seq_len, fa_ids);
+  ASSERT_TRUE(cache_manager_->BindSwaForEncoderReplay(req_id, hit, swa_ids, offsets).OK());
+  EXPECT_EQ(offsets, (std::vector<size_t>{5, 6, 7}));
+  EXPECT_EQ(offsets, ExpectedReplayOffsets(hit, sliding_window_size_, block_token_num_));
+  ExpectContiguousWindow(swa_ids, offsets, 5, hit - 1);
+  // 三个块必须各自持有独立的 SWA 行，不能退化成同一个 id。
+  EXPECT_NE(swa_ids[0], swa_ids[1]);
+  EXPECT_NE(swa_ids[1], swa_ids[2]);
+  cache_manager_->DestroyFinishedRequest(req_id);
+}
+
+// 不存在的请求要显式失败，不能静默返回成功让调用方以为绑定完成。
+TEST_F(PrefixCacheManagerEncoderReplayMatrixTest, BindRejectsUnknownRequest) {
+  BuildManager(256, 128);
+  std::vector<int> swa_ids;
+  std::vector<size_t> offsets;
+  const Status status = cache_manager_->BindSwaForEncoderReplay(9999, 256, swa_ids, offsets);
+  EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 }

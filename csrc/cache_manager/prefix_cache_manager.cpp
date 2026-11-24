@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 #include "cache_manager/base_cache_manager.h"
 #include "configure/environment.h"
@@ -413,6 +414,7 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
     // 窗口重算：绑定标志必须跟随窗口内容复位，否则后续 Allocate 会误判"已绑定"而跳过重绑，
     // replay 窗口的行会退回 -1（本功能要修的空洞）；反之窗口已空而标志仍为真也会漏算 holder。
     request->replay_tail_swa_bound = false;
+    request->encoder_replay_fa_preallocated = false;
     if (last_swa_valid_idx > 0 && !encoder_replay) {
       // 查询已硬上限 match_token_num=check-1，无需为全命中回退额外扩展窗口。
       const size_t win_start =
@@ -906,12 +908,10 @@ bool PrefixCacheManager::FreeCachedBlocks(size_t block_num, size_t& free_block_n
   return free_block_num >= block_num;
 }
 
-Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* cached_request, int64_t req_id,
-                                                         std::vector<int>& req_block_ids, size_t fa_block_num,
-                                                         size_t minimum_swa_block_num,
-                                                         bool disable_swa_block_num_adjust,
-                                                         std::vector<int>& new_fa_block_ids,
-                                                         std::vector<int>& new_swa_fa_offsets) {
+Status PrefixCacheManager::AllocateRequestBlocksInternal(
+    PrefixCachedRequest* cached_request, int64_t req_id, std::vector<int>& req_block_ids, size_t fa_block_num,
+    size_t minimum_swa_block_num, bool disable_swa_block_num_adjust, std::vector<int>& new_fa_block_ids,
+    std::vector<int>& new_swa_fa_offsets, bool defer_encoder_replay_binding) {
   // SWA 只能绑在本轮新分配的 FA 上；调用方若算出 minimum_swa > fa_block_num，属参数错误。
   // 这里返回 Status 而不是 abort，避免线上误算直接打崩整个 serving。
   if (fa_block_num < minimum_swa_block_num) {
@@ -939,7 +939,7 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
                     FormatStr("AllocateRequestBlocksInternal: GetAllocatableSWACache failed for req %d.", req_id));
     }
   }
-  if (swa_cache_manager_ && swa_cache_manager_->IsRequestPrivateMode() &&
+  if (!defer_encoder_replay_binding && swa_cache_manager_ && swa_cache_manager_->IsRequestPrivateMode() &&
       cache_manager_config_.enable_swa_encoder_replay && !cached_request->replay_tail_swa_bound) {
     const size_t fa_tokens = cached_request->shared_block_num * cache_manager_config_.block_token_num;
     const size_t skip_block = AlignDownSwaEncoderReplaySkip(fa_tokens, cache_manager_config_.sliding_window_size,
@@ -1048,7 +1048,7 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
   // ever gets scheduled).
   std::vector<size_t> swa_acquired_ids;
   std::vector<size_t> swa_allocated_ids;
-  if (swa_cache_manager_ != nullptr) {
+  if (swa_cache_manager_ != nullptr && !defer_encoder_replay_binding) {
     Status bind_status;
     for (size_t fa_id : cached_request->swa_window_fa_block_ids) {
       if (swa_cache_manager_->GetSWAMemoryBlockId(fa_id) >= 0) {
@@ -1127,7 +1127,8 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
   // left prefill), so entries bound earlier can still be in the list while the flag is false.
   // Re-binding them would append a duplicate index and break the strictly-ascending contract that
   // V41SwaPoolTokenPos (offsets[0] + i) and the window front-trim rely on.
-  if (swa_cache_manager_ != nullptr && cache_manager_config_.enable_swa_encoder_replay &&
+  if (!defer_encoder_replay_binding && swa_cache_manager_ != nullptr &&
+      cache_manager_config_.enable_swa_encoder_replay &&
       (!swa_cache_manager_->IsRequestPrivateMode() || !cached_request->replay_tail_swa_bound)) {
     const size_t replay_block_token_num = cache_manager_config_.block_token_num;
     const size_t fa_tokens = cached_request->shared_block_num * replay_block_token_num;
@@ -1395,9 +1396,9 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
   // Allocate new FA blocks; SWA binding is determined by GetAllocatableSWACache inside.
   std::vector<int> new_fa_block_ids;
   std::vector<int> new_swa_fa_offsets;
-  Status status =
-      AllocateRequestBlocksInternal(cached_request, req_id, req_block_ids, block_num, minimum_swa_block_num,
-                                    /*disable_swa_block_num_adjust*/ false, new_fa_block_ids, new_swa_fa_offsets);
+  Status status = AllocateRequestBlocksInternal(cached_request, req_id, req_block_ids, block_num, minimum_swa_block_num,
+                                                /*disable_swa_block_num_adjust*/ false, new_fa_block_ids,
+                                                new_swa_fa_offsets, cached_request->encoder_replay_fa_preallocated);
   if (!status.OK()) {
     return Status(status.GetCode(),
                   FormatStr("Allocate %d blocks for req %d error: %s", block_num, req_id, status.GetMessage()));
@@ -1442,6 +1443,130 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
                      << ", swa_block_idx_offsets.size=" << swa_block_idx_offsets.size() << ", "
                      << Vector2Str(swa_block_idx_offsets);
   mamba_kv_cache_block_id = -1;  // Prefix has no mamba support.
+  return Status();
+}
+
+Status PrefixCacheManager::AllocateRequestBlocksWithoutSwa(int64_t req_id, size_t block_num,
+                                                           std::vector<int>& req_block_ids,
+                                                           int& mamba_kv_cache_block_id) {
+  auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end()) {
+    return Status(RET_RUNTIME_FAILED, FormatStr("Allocate block for req %d error, req not exist.", req_id));
+  }
+  PrefixCachedRequest* cached_request = it->second.get();
+
+  // minimum_swa_block_num = 0：不查 SWA 容量也不绑块。defer_encoder_replay_binding 保证
+  // replay 尾块的绑定也一并推迟——此时最终命中长度未知，按本地命中算窗口会错位。
+  std::vector<int> new_fa_block_ids;
+  std::vector<int> new_swa_fa_offsets;
+  Status status = AllocateRequestBlocksInternal(cached_request, req_id, req_block_ids, block_num,
+                                                /*minimum_swa_block_num=*/0,
+                                                /*disable_swa_block_num_adjust=*/false, new_fa_block_ids,
+                                                new_swa_fa_offsets, /*defer_encoder_replay_binding=*/true);
+  if (!status.OK()) {
+    return Status(status.GetCode(),
+                  FormatStr("Allocate %d FA-only blocks for req %d error: %s", block_num, req_id, status.GetMessage()));
+  }
+
+  for (int mem_id : new_fa_block_ids) {
+    req_block_ids.push_back(mem_id);
+  }
+
+  // ApplyNextnBoundaryCow 会把边界块替换成请求私有副本，与 AllocateRequestBlocks 保持一致；
+  // 否则后续 replay 的窗口写入会落在共享块上。
+  ApplyNextnBoundaryCow(cached_request, req_block_ids);
+
+  cached_request->encoder_replay_fa_preallocated = true;
+  mamba_kv_cache_block_id = -1;  // Prefix has no mamba support（与 AllocateRequestBlocks 一致）。
+  KLLM_LOG_SCHEDULER << "AllocateRequestBlocksWithoutSwa, req_id=" << req_id << ", block_num=" << block_num
+                     << ", req_block_num=" << cached_request->cached_blocks.size()
+                     << ", swa_bound_so_far=" << cached_request->swa_window_fa_block_ids.size();
+  return Status();
+}
+
+Status PrefixCacheManager::BindSwaForEncoderReplay(int64_t req_id, size_t cached_token_num,
+                                                   std::vector<int>& swa_req_block_ids,
+                                                   std::vector<size_t>& swa_block_idx_offsets) {
+  auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end()) {
+    return Status(RET_RUNTIME_FAILED, FormatStr("BindSwaForEncoderReplay: req %d not found.", req_id));
+  }
+  if (swa_cache_manager_ == nullptr) {
+    // 没有 SWA 分配器（Direct / 单测旁路）：没有窗口概念，保持出参不变。
+    return Status();
+  }
+  PrefixCachedRequest* cached_request = it->second.get();
+
+  const size_t block_token_num = cache_manager_config_.block_token_num;
+  const size_t skip_block =
+      AlignDownSwaEncoderReplaySkip(cached_token_num, cache_manager_config_.sliding_window_size, block_token_num) /
+      block_token_num;
+  if (cached_token_num / block_token_num > cached_request->cached_blocks.size()) {
+    return Status(RET_INVALID_ARGUMENT, "Encoder replay hit exceeds allocated FA blocks");
+  }
+  Status status = AppendEncoderReplaySwa(*cached_request, skip_block, cached_token_num / block_token_num,
+                                         swa_req_block_ids, swa_block_idx_offsets);
+  if (status.OK()) {
+    cached_request->replay_tail_swa_bound = true;
+  }
+  return status;
+}
+
+// 只扩展已有 FA。右端与 GetRequestStepBlockNumber 的预留口径一致，避免与新 FA 之间留洞。
+Status PrefixCacheManager::ExtendSwaForEncoderReplay(int64_t req_id, size_t start_token_num, size_t end_token_num,
+                                                     size_t extra_kv_tokens, std::vector<int>& swa_req_block_ids,
+                                                     std::vector<size_t>& swa_block_idx_offsets) {
+  auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end() || !it->second->encoder_replay_fa_preallocated || swa_cache_manager_ == nullptr) {
+    return Status();
+  }
+  auto& request = *it->second;
+  const size_t block_token_num = cache_manager_config_.block_token_num;
+  const size_t end_block =
+      (end_token_num + block_token_num) / block_token_num + (extra_kv_tokens + block_token_num - 1) / block_token_num;
+  return AppendEncoderReplaySwa(request, start_token_num / block_token_num,
+                                std::min(end_block, request.cached_blocks.size()), swa_req_block_ids,
+                                swa_block_idx_offsets);
+}
+
+// V41 用 offsets.front() + i 寻址；保留已绑定前缀，只向右扩展且不留下空洞。
+Status PrefixCacheManager::AppendEncoderReplaySwa(PrefixCachedRequest& request, size_t begin_block, size_t end_block,
+                                                  std::vector<int>& swa_req_block_ids,
+                                                  std::vector<size_t>& swa_block_idx_offsets) {
+  auto& ids = request.swa_window_fa_block_ids;
+  auto& offsets = request.swa_window_block_idxs;
+  const size_t first_new_block = offsets.empty() ? begin_block : offsets.back() + 1;
+  std::vector<int> memory_ids;
+  for (size_t fa_id : ids) {
+    const int memory_id = swa_cache_manager_->GetSWAMemoryBlockId(request.req_id, fa_id);
+    if (memory_id < 0) {
+      return Status(RET_RUNTIME_FAILED, "Missing SWA memory block in encoder replay window");
+    }
+    memory_ids.push_back(memory_id);
+  }
+  for (size_t idx = first_new_block; idx < end_block; ++idx) {
+    const size_t fa_id = request.cached_blocks[idx]->block_id;
+    int memory_id = swa_cache_manager_->GetSWAMemoryBlockId(request.req_id, fa_id);
+    if (memory_id >= 0) {
+      swa_cache_manager_->AcquireSWABlock(request.req_id, fa_id);
+    } else {
+      memory_id = swa_cache_manager_->AllocateSWABlock(request.req_id, fa_id, idx);
+    }
+    if (memory_id < 0) {
+      for (size_t bound = first_new_block; bound < idx; ++bound) {
+        swa_cache_manager_->SetReclaimable(request.req_id, request.cached_blocks[bound]->block_id);
+      }
+      return Status(RET_OUT_OF_DEVICE_MEMORY,
+                    FormatStr("Encoder replay SWA allocation failed for req %ld at block %zu", request.req_id, idx));
+    }
+    memory_ids.push_back(memory_id);
+  }
+  for (size_t idx = first_new_block; idx < end_block; ++idx) {
+    ids.push_back(request.cached_blocks[idx]->block_id);
+    offsets.push_back(idx);
+  }
+  swa_req_block_ids = std::move(memory_ids);
+  swa_block_idx_offsets = offsets;
   return Status();
 }
 

@@ -160,26 +160,12 @@ def get_version():
     return DEFAULT_BASE_VERSION
 
 
-MOONCAKE_BIN_NAMES = ("mooncake_master", "mooncake_client")
-
-
 def _read_mooncake_bin_paths(build_temp):
-    """从本次 cmake 树取 master/client：清单优先，否则按约定目录探测。"""
+    """Read only the master/client binaries selected by this CMake configuration."""
     recorded = pathlib.Path(build_temp) / "mooncake_bin_paths.txt"
-    if recorded.is_file():
-        paths = []
-        for line in recorded.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line:
-                paths.append(pathlib.Path(line))
-        if paths:
-            return paths
-    for store_dir in ("mooncake_store", "mooncake_store_kunlun"):
-        src_dir = pathlib.Path(build_temp) / "third_party" / "build" / store_dir / "mooncake-store" / "src"
-        paths = [src_dir / name for name in MOONCAKE_BIN_NAMES]
-        if any(p.is_file() for p in paths):
-            return paths
-    return []
+    if not recorded.is_file():
+        return []
+    return [pathlib.Path(line.strip()) for line in recorded.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def _read_mooncake_runtime_paths(build_temp, require_tent=False):

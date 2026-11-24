@@ -113,6 +113,9 @@ struct PrefixCachedRequest {
   // strictly ascending — V41SwaPoolTokenPos maps a token to its SWA row by offsets[0] + i.
   bool replay_tail_swa_bound = false;
 
+  // FA 已由全局查询 hook 预分配，调度按实际步长扩展 SWA 窗口。
+  bool encoder_replay_fa_preallocated = false;
+
   // FA block ids that are currently inside this request's SWA window.
   // The list is ordered by block index (smallest index first).
   // Used to:
@@ -226,6 +229,24 @@ class PrefixCacheManager : public CacheManagerInterface,
                                std::vector<size_t>& swa_block_idx_offsets,
                                int& mamba_kv_cache_block_id) override;
 
+  // 只分 FA 不绑 SWA。encoder replay 下全局 cache 的命中长度决定 SWA 窗口，
+  // 在查询返回前无法确定窗口位置，因此首步 prefill 走本函数，绑定推迟到
+  // BindSwaForEncoderReplay。见 CacheManagerInterface 中的完整契约。
+  Status AllocateRequestBlocksWithoutSwa(int64_t req_id, size_t block_num, std::vector<int>& req_block_ids,
+                                         int& mamba_kv_cache_block_id) override;
+
+  // 命中长度确定后补绑 replay 窗口的 SWA。窗口由 cached_token_num 与自身的
+  // sliding_window_size / block_token_num 推出，调用方不重复该算式。
+  // 已在窗口中的位置跳过（幂等）；失败回滚本次新绑的块。
+  // 见 CacheManagerInterface 中的完整契约。
+  Status BindSwaForEncoderReplay(int64_t req_id, size_t cached_token_num, std::vector<int>& swa_req_block_ids,
+                                 std::vector<size_t>& swa_block_idx_offsets) override;
+
+  // 仅对全局查询 hook 预分配的请求，为本步使用的已有 FA 补绑 SWA。
+  Status ExtendSwaForEncoderReplay(int64_t req_id, size_t start_token_num, size_t end_token_num, size_t extra_kv_tokens,
+                                   std::vector<int>& swa_req_block_ids,
+                                   std::vector<size_t>& swa_block_idx_offsets) override;
+
   // Allocate blocks for remote cache loading (only valid in kRemoteLoading state).
   Status AllocateBlocksForRemoteCache(int64_t req_id, std::vector<int>& req_block_ids, size_t fa_block_num,
                                       size_t swa_block_num, std::vector<int>& remote_fa_block_ids,
@@ -326,10 +347,14 @@ class PrefixCacheManager : public CacheManagerInterface,
   //                         bound.  Length == GetAllocatableSWACache's output size (<= minimum_swa_block_num).
   //
   // Does NOT modify swa_window_fa_block_ids or swa_window_block_idxs.
+  // defer_encoder_replay_binding：本轮不做 encoder replay 的窗口绑定与容量预检。用于开启
+  // 全局 cache 的首步 prefill——此时最终命中长度还没回来，按本地命中算出的窗口会在命中
+  // 变长后错位，绑定要等查询落定后由 BindSwaForEncoderReplay 补做。
   Status AllocateRequestBlocksInternal(PrefixCachedRequest* cached_request, int64_t req_id,
                                        std::vector<int>& req_block_ids, size_t fa_block_num,
                                        size_t minimum_swa_block_num, bool disable_swa_block_num_adjust,
-                                       std::vector<int>& new_fa_block_ids, std::vector<int>& new_swa_fa_offsets);
+                                       std::vector<int>& new_fa_block_ids, std::vector<int>& new_swa_fa_offsets,
+                                       bool defer_encoder_replay_binding = false);
 
   // Internal implementation shared by GetRequestPrefixBlockNumber and
   // GetRequestPrefixBlockNumberBeforeRemoteCacheLoading.
@@ -425,6 +450,10 @@ class PrefixCacheManager : public CacheManagerInterface,
   // shifted NextN row can be rewritten without touching the tree page.
   size_t mtp_step_num_ = 0;
   void ApplyNextnBoundaryCow(PrefixCachedRequest* cached_request, std::vector<int>& req_block_ids);
+
+  // 扩展连续窗口；只有整段成功绑定后才提交窗口索引和出参。
+  Status AppendEncoderReplaySwa(PrefixCachedRequest& request, size_t begin_block, size_t end_block,
+                                std::vector<int>& swa_req_block_ids, std::vector<size_t>& swa_block_idx_offsets);
 
   // Whether this manager owns a KDA (linear-attn) state snapshot pool. The parser marks that by setting
   // sliding_window_size to 1 for linear-attn models; real SWA models carry a real window from dsv4_attn,

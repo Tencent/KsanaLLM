@@ -831,9 +831,18 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
 
       // -1 on failure: a failed allocation must not keep the previous step's boundary block.
       req->nextn_boundary_src_block = -1;
-      Status status = cache_manager->AllocateRequestBlocks(
-          req->req_id, req_step_block_num, req->kv_cache_blocks, req->swa_kv_cache_blocks,
-          req->swa_kv_cache_block_idx_offsets, req->mamba_kv_cache_block_id);
+      Status status;
+      if (req->encoder_replay_split_prefill) {
+        status = cache_manager->ExtendSwaForEncoderReplay(
+            req->req_id, shared_token_num, seq_token_num + req->draft_tokens.spec.size(),
+            GetAggregatedSchedulingInfo().extra_kv_tokens, req->swa_kv_cache_blocks,
+            req->swa_kv_cache_block_idx_offsets);
+      }
+      if (status.OK()) {
+        status = cache_manager->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks,
+                                                      req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
+                                                      req->mamba_kv_cache_block_id);
+      }
       if (!status.OK()) {
         KLLM_LOG_SCHEDULER << "Failed to allocate blocks for req_id=" << req->req_id
                            << ", required_block_num=" << req_step_block_num

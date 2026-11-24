@@ -85,11 +85,37 @@ def test_manifest_requires_selected_abi_and_missing_files_fail(tmp_path, binding
         read(tmp_path, require_tent=True)
 
 
+def test_bin_manifest_selects_configured_kunlun_abi_over_stale_store(tmp_path):
+    namespace = setup_functions('_read_mooncake_bin_paths')
+    bin_names = ('mooncake_master', 'mooncake_client')
+    selected = tmp_path / 'third_party/build/mooncake_store_kunlun_abi1/mooncake-store/src'
+    stale = tmp_path / 'third_party/build/mooncake_store_kunlun/mooncake-store/src'
+    for directory in (selected, stale):
+        directory.mkdir(parents=True)
+        for name in bin_names:
+            (directory / name).write_bytes(directory.name.encode())
+    paths = [selected / name for name in bin_names]
+    (tmp_path / 'mooncake_bin_paths.txt').write_text(''.join(str(path) + '\n' for path in paths))
+    assert namespace['_read_mooncake_bin_paths'](tmp_path) == paths
+
+
+@pytest.mark.parametrize('manifest_content', [None, '', '  \n'])
+def test_bin_manifest_absent_or_empty_ignores_stale_stores(tmp_path, manifest_content):
+    read = setup_functions('_read_mooncake_bin_paths')['_read_mooncake_bin_paths']
+    for store in ('mooncake_store', 'mooncake_store_kunlun', 'mooncake_store_kunlun_abi0',
+                  'mooncake_store_kunlun_abi1'):
+        directory = tmp_path / 'third_party/build' / store / 'mooncake-store/src'
+        directory.mkdir(parents=True)
+        (directory / 'mooncake_master').write_bytes(b'stale')
+    if manifest_content is not None:
+        (tmp_path / 'mooncake_bin_paths.txt').write_text(manifest_content)
+    assert read(tmp_path) == []
+
+
 @pytest.mark.parametrize('encoder,store', [(True, False), (False, True)])
 def test_setup_copies_exact_manifest_without_store_layout_dependency(tmp_path, binding, encoder, store):
     namespace = setup_functions('_read_mooncake_runtime_paths', '_read_mooncake_bin_paths')
-    namespace.update(MOONCAKE_BIN_NAMES=('mooncake_master', 'mooncake_client'),
-                     copy_file=copy_file, shutil=shutil, os=os)
+    namespace.update(copy_file=copy_file, shutil=shutil, os=os)
     tree = ast.parse((PYTHON.parent / 'setup.py').read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'BuildExt')
     method = next(node for node in cls.body if isinstance(node, ast.FunctionDef)

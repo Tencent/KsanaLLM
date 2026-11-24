@@ -394,6 +394,9 @@ class InferRequest {
   // compressor/indexer write_plan 过滤下限；0 表示不额外过滤。仅 encoder-replay 首步 prefill 非 0。
   size_t fa_cached_token_num = 0;
 
+  // Only the global-cache split Prefill path reserves FA before binding its SWA window.
+  bool encoder_replay_split_prefill = false;
+
   // The kv cache blocks this request used, shared across devices.
   // The key and value are stored in same blocks.
   std::vector<int> kv_cache_blocks;

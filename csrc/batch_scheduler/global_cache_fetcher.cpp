@@ -31,6 +31,12 @@ static bool IsSwaEncoderReplayEnabled() {
   return cfg.enable_swa_encoder_replay;
 }
 
+// 查询从已缓存 FA 的末端开始，而不是从本地 SWA replay 起点开始。
+static size_t GetLocalCacheQueryOffset(const InferRequest& req) {
+  const size_t offset = req.GetPlanningWorkload().prefill_start_offset;
+  return req.encoder_replay_split_prefill ? std::max(offset, req.fa_cached_token_num) : offset;
+}
+
 GlobalCacheFetcher::GlobalCacheFetcher(int device_count, std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper,
                                        const std::string& role, int fetch_thread_num, int fetch_timeout_ms)
     : device_count_(device_count),
@@ -129,7 +135,7 @@ void GlobalCacheFetcher::SubmitRequest(std::shared_ptr<InferRequest> req) {
     KLLM_LOG_DEBUG << "GlobalCacheFetcher: prefill role, set max_new_tokens=1 for req_id=" << req->req_id;
   }
 
-  size_t local_cached_len = req->GetPlanningWorkload().prefill_start_offset;
+  const size_t local_cached_len = GetLocalCacheQueryOffset(*req);
 
   // 没有 ipc_func_wrapper_ 说明未配置全局 cache 后端，仅基于本地 cache 更新 workload 后直接完成。
   if (!ipc_func_wrapper_) {
@@ -204,7 +210,7 @@ void GlobalCacheFetcher::DispatchQueryToExecutors(const PendingRequest& pending)
   // 先拷贝只读字段，再并行 Invoke：同一请求尽量同时发到各卡，避免串行发送拉开起点
   const int64_t req_id = pending.req->req_id;
   const std::vector<int> token_ids = pending.req->GetPrefillingTokens();
-  const size_t local_cached_len = pending.req->GetPlanningWorkload().prefill_start_offset;
+  const size_t local_cached_len = GetLocalCacheQueryOffset(*pending.req);
   const int block_size = static_cast<int>(pending.req->block_token_num);
   const std::vector<int> kv_cache_block_ids = pending.req->kv_cache_blocks;
   const int n = device_count_;
@@ -360,7 +366,7 @@ void GlobalCacheFetcher::FinalizePendingLocked(std::unordered_map<int64_t, Pendi
   PendingRequest& pending = it->second;
   const int64_t req_id = pending.req->req_id;
 
-  size_t local_cached_len = pending.req->GetPlanningWorkload().prefill_start_offset;
+  const size_t local_cached_len = GetLocalCacheQueryOffset(*pending.req);
   size_t total_cached_len = local_cached_len;
 
   // 仅当各卡 L 一致且与主 KV 连续前缀对齐时非 0；只写到 req，改池推迟到调度器 Take*。
@@ -602,10 +608,11 @@ void GlobalCacheFetcher::UpdateRequestWorkload(std::shared_ptr<InferRequest>& re
   // 远端已覆盖完整 prompt（用于 V1 decode 准入 / tokens_ready 短路）；本地算 Q 的命中仍硬上限 seq-1。
   bool remote_covers_full_seq = (new_cached_len >= seq_token_num);
   bool tokens_ready = has_cached_tokens && !cached_tokens.empty();
+  const bool replay_prefill = req->encoder_replay_split_prefill;
   const size_t max_cached_len = (seq_token_num > 0) ? (seq_token_num - 1) : 0;
   size_t usable_cached_len = std::min(new_cached_len, max_cached_len);
-  // SWA：prefill_start_offset 须按 block 下取整（与旧 HandleFullPrefixCacheHit 一致），否则窗口错位。
-  if (!req->swa_kv_cache_blocks.empty() && req->block_token_num > 0) {
+  // SWA 要求整块边界；延迟绑定的 replay 此时还没有 SWA 块，也要对齐。
+  if ((!req->swa_kv_cache_blocks.empty() || replay_prefill) && req->block_token_num > 0) {
     usable_cached_len = (usable_cached_len / req->block_token_num) * req->block_token_num;
   }
 
@@ -642,8 +649,8 @@ void GlobalCacheFetcher::UpdateRequestWorkload(std::shared_ptr<InferRequest>& re
   }
 
   // 远端已算完 prompt 并带出 generated tokens：本地不再算 Q，直接 decode 短路。
-  // pd_v2 Prefill 不能 flip kDecode，仍走下方 seq-1 partial。
-  if (remote_covers_full_seq && tokens_ready && !is_pd_v2_prefill) {
+  // PD v2 Prefill 和 encoder replay 仍需本地 forward，走下方 seq-1 partial。
+  if (remote_covers_full_seq && tokens_ready && !is_pd_v2_prefill && !replay_prefill) {
     KLLM_LOG_SCHEDULER << "req_id=" << req->req_id
                        << " remote full cover with cached_tokens(count=" << cached_tokens.size()
                        << "), switch to decode";

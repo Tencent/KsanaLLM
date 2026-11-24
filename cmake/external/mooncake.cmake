@@ -51,9 +51,11 @@ endif()
 
 set(MOONCAKE_DEPS_PREFIX ${THIRD_PARTY_PATH}/install/mooncake_pd_v2_deps)
 set(_mc_vendored_source ${THIRD_PARTY_PATH}/install/mooncake_pd_v2)
-# 昆仑 torch 为 ABI=0；独立 prefix，避免把 ABI=0 的 gflags/jsoncpp 写进 CUDA 共用目录。
 if(WITH_KUNLUN)
-  set(MOONCAKE_DEPS_PREFIX ${THIRD_PARTY_PATH}/install/mooncake_pd_v2_deps_kunlun)
+  include(kunlun_mooncake_abi)
+  kllm_kunlun_mooncake_layout("${USE_CXX11_ABI}" "${THIRD_PARTY_PATH}"
+      _mc_kunlun_abi MOONCAKE_DEPS_PREFIX _mc_kunlun_deps_build _mc_kunlun_store_build _mc_kunlun_te_build)
+  message(STATUS "Mooncake: Kunlun Torch C++ ABI=${_mc_kunlun_abi}, deps=${MOONCAKE_DEPS_PREFIX}")
 endif()
 
 # Clone on first bootstrap only. Never let ExternalProject touch an existing
@@ -288,8 +290,8 @@ endif()
 set(_mc_deps_build ${THIRD_PARTY_PATH}/build/mooncake_deps)
 set(_mc_kunlun_cxx_abi_args "")
 if(WITH_KUNLUN)
-  set(_mc_deps_build ${THIRD_PARTY_PATH}/build/mooncake_deps_kunlun)
-  set(_mc_kunlun_cxx_abi_args "-DCMAKE_CXX_FLAGS=-D_GLIBCXX_USE_CXX11_ABI=0")
+  set(_mc_deps_build "${_mc_kunlun_deps_build}")
+  set(_mc_kunlun_cxx_abi_args "-DCMAKE_CXX_FLAGS=-D_GLIBCXX_USE_CXX11_ABI=${_mc_kunlun_abi}")
 endif()
 
 # yaml-cpp and gflags reuse the sources external/{yaml-cpp,gflags}.cmake already
@@ -324,7 +326,7 @@ kllm_vendor_dep(NAME gflags
 # normal glog build and gflags is already in the same prefix.
 set(_mc_glog_cxx_flags "-I${MOONCAKE_DEPS_PREFIX}/include")
 if(WITH_KUNLUN)
-  string(APPEND _mc_glog_cxx_flags " -D_GLIBCXX_USE_CXX11_ABI=0")
+  string(APPEND _mc_glog_cxx_flags " -D_GLIBCXX_USE_CXX11_ABI=${_mc_kunlun_abi}")
 endif()
 kllm_vendor_dep(NAME glog
     PREFIX ${MOONCAKE_DEPS_PREFIX} CONFIG_PKG glog/glog-config.cmake
@@ -448,9 +450,8 @@ endif()
 set(_mc_cxx_flags
     "-I${MOONCAKE_DEPS_PREFIX}/include${_mc_extra_inc} -Wno-error=maybe-uninitialized -Wno-maybe-uninitialized")
 if(WITH_KUNLUN)
-  # 昆仑 torch ABI=0。Mooncake 是独立 cmake 进程，默认 cxx11；不强制 ABI=0 时
-  # connector 按旧 mangling 引用 toString()，store.a 只导出 toString[abi:cxx11]。
-  string(APPEND _mc_cxx_flags " -D_GLIBCXX_USE_CXX11_ABI=0")
+  # Mooncake is a separate CMake build; its C++ ABI must match the parent Torch.
+  string(APPEND _mc_cxx_flags " -D_GLIBCXX_USE_CXX11_ABI=${_mc_kunlun_abi}")
 endif()
 # 本仓库 gflags 编成 google 命名空间；mooncake_client 源码写 gflags::。
 # master/client 全平台都编，所以兼容头不能只挂在昆仑上。
@@ -509,8 +510,8 @@ set(_mc_monorepo_layout ${_mc_with_store})
   # them lets existing workspaces reuse their caches.
   if(_mc_with_store)
     if(WITH_KUNLUN)
-      # 独立 build 树，避免沿用 CUDA/旧 ABI 的 Mooncake CMakeCache（会链到 cxx11 yaml）。
-      set(MOONCAKE_BUILD_ROOT ${THIRD_PARTY_PATH}/build/mooncake_store_kunlun)
+      # Separate build and dependency trees prevent stale artifacts across Torch ABIs.
+      set(MOONCAKE_BUILD_ROOT "${_mc_kunlun_store_build}")
       # v3 含 STORE_USE_ETCD=ON（HA 选举经 etcd，需 Go 构建的 libetcd_wrapper.so）。
       set(_mc_stamp "${MOONCAKE_BUILD_ROOT}/.mooncake_store_stamp_kunlun_v3")
     else()
@@ -570,7 +571,11 @@ set(_mc_monorepo_layout ${_mc_with_store})
         -DUSE_ETCD=OFF -DENABLE_KV_EVENTS=OFF -DUSE_NOF=OFF
         -DSTORE_USE_JEMALLOC=OFF)
   else()
-    set(MOONCAKE_BUILD_ROOT ${THIRD_PARTY_PATH}/build/mooncake_pd_v2)
+    if(WITH_KUNLUN)
+      set(MOONCAKE_BUILD_ROOT "${_mc_kunlun_te_build}")
+    else()
+      set(MOONCAKE_BUILD_ROOT ${THIRD_PARTY_PATH}/build/mooncake_pd_v2)
+    endif()
     set(_mc_stamp "${MOONCAKE_BUILD_ROOT}/.pd_v2_stamp_v5")
     set(_mc_probe_lib "${MOONCAKE_BUILD_ROOT}/src/libtransfer_engine.a")
     # mooncake-transfer-engine/CMakeLists.txt has a standalone branch

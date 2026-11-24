@@ -264,6 +264,7 @@ if("${_CXX11_ABI_MATCH}" STREQUAL "")
   message(FATAL_ERROR "Could not parse torch._C._GLIBCXX_USE_CXX11_ABI from probe output:\n${_CXX11_ABI_RAW}")
 endif()
 set(USE_CXX11_ABI "${CMAKE_MATCH_1}")
+set(_KSANA_COMPILE_CXX11_ABI "${USE_CXX11_ABI}")
 
 # set compiler flags
 if("${USE_CXX11_ABI}" STREQUAL "True")
@@ -589,8 +590,18 @@ print(torch._C._GLIBCXX_USE_CXX11_ABI,end='');"
   RESULT_VARIABLE _PYTHON_SUCCESS
   OUTPUT_VARIABLE _CXX11_ABI_RAW2)
 string(REGEX MATCH "(True|False)[ \t\r\n]*$" _CXX11_ABI_MATCH2 "${_CXX11_ABI_RAW2}")
+if(WITH_KUNLUN AND (NOT _PYTHON_SUCCESS EQUAL 0 OR "${_CXX11_ABI_MATCH2}" STREQUAL ""))
+  message(FATAL_ERROR "Cannot determine the selected PYTHON_PATH Torch ABI for the Kunlun build.")
+endif()
 if(NOT "${_CXX11_ABI_MATCH2}" STREQUAL "")
-  set(USE_CXX11_ABI "${CMAKE_MATCH_1}")
+  set(_KSANA_SELECTED_TORCH_ABI "${CMAKE_MATCH_1}")
+  if(WITH_KUNLUN AND NOT "${_KSANA_SELECTED_TORCH_ABI}" STREQUAL "${_KSANA_COMPILE_CXX11_ABI}")
+    message(FATAL_ERROR
+      "Kunlun Torch ABI mismatch: python reports ${_KSANA_COMPILE_CXX11_ABI}, "
+      "but PYTHON_PATH=${PYTHON_PATH} reports ${_KSANA_SELECTED_TORCH_ABI}. "
+      "Use the same Torch environment for both interpreters.")
+  endif()
+  set(USE_CXX11_ABI "${_KSANA_SELECTED_TORCH_ABI}")
 endif()
 include_directories(${PY_INCLUDE_DIR})
 # Use SYSTEM to avoid torch's bundled headers (e.g. protobuf) shadowing local deps.

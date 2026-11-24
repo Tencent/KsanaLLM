@@ -151,6 +151,57 @@ class CacheManagerInterface {
                                        std::vector<int>& swa_req_block_ids, std::vector<size_t>& swa_block_idx_offsets,
                                        int& mamba_kv_cache_block_id) = 0;
 
+  // 只分配主 KV（FA）块，不绑定任何 SWA 块。供 encoder replay 的首步 prefill 使用。
+  //
+  // 为什么需要单独的入口：SWA 的窗口位置由 skip = align_down(fa_tokens - window, block)
+  // 决定，而 fa_tokens 在全局 cache 查询完成前是未知的。若在分配同时就绑 SWA，只能按
+  // 本地 prefix 命中猜一个窗口，全局 cache 把前缀拉长后这个窗口就错了。所以 replay 下
+  // 把两件事拆开：先按整段 prompt 分 FA（本函数），拿到最终命中长度后再绑 SWA
+  // （BindSwaForEncoderReplay）。
+  //
+  // 与 AllocateRequestBlocks 的差别：
+  //   - minimum_swa_block_num 恒为 0，不做 GetAllocatableSWACache 预检；
+  //   - 不写 swa_window_fa_block_ids / swa_window_block_idxs；
+  //   - 不做私有 SWA 模式的容量预检（那时 SWA 块还不存在）。
+  // mamba_kv_cache_block_id 语义与 AllocateRequestBlocks 一致。
+  //
+  // 默认实现退化为 AllocateRequestBlocks(swa=0)，对 Direct 等没有 SWA 绑定的实现语义等价。
+  // mamba_kv_cache_block_id 与 AllocateRequestBlocks 同语义：调用方必须原样透传到底层，
+  // 不能在外面写死 -1，否则支持 mamba 的实现会在 replay 路径上静默丢失该块。
+  virtual Status AllocateRequestBlocksWithoutSwa(int64_t req_id, size_t block_num, std::vector<int>& req_block_ids,
+                                                 int& mamba_kv_cache_block_id) {
+    std::vector<int> swa_block_ids;
+    std::vector<size_t> swa_offsets;
+    return AllocateRequestBlocks(req_id, block_num, req_block_ids, swa_block_ids, swa_offsets, mamba_kv_cache_block_id);
+  }
+
+  // 在 encoder replay 的命中长度确定后，为 replay 窗口绑定 SWA 块。
+  //
+  // cached_token_num：全局 cache 查询落定后的最终命中长度（token）。窗口
+  //   [align_down(cached - sliding_window, block), align_down(cached, block)) 由实现
+  //   按自身的 sliding_window_size / block_token_num 计算，调用方不需要重复该公式。
+  //
+  // cached_token_num 可以为 0；未命中部分的 SWA 按实际调度步通过 ExtendSwaForEncoderReplay 绑定。
+  //
+  // 幂等：已在 swa_window_fa_block_ids 中的位置会被跳过，因此同一请求重复调用安全。
+  // 分配失败返回 RET_OUT_OF_DEVICE_MEMORY 并回滚本次已绑的块，已绑状态不变。
+  // swa_req_block_ids / swa_block_idx_offsets 按最终窗口全量重建（不是增量追加）。
+  //
+  // 默认实现返回空操作：没有 SWA 分配器的实现（Direct / mock）不需要补绑，
+  // 出参保持不变。
+  virtual Status BindSwaForEncoderReplay(int64_t /*req_id*/, size_t /*cached_token_num*/,
+                                         std::vector<int>& /*swa_req_block_ids*/,
+                                         std::vector<size_t>& /*swa_block_idx_offsets*/) {
+    return Status();
+  }
+
+  // 按本步 token 范围补绑已预分配 FA 的 SWA；新 FA 仍由 AllocateRequestBlocks 处理。
+  virtual Status ExtendSwaForEncoderReplay(int64_t /*req_id*/, size_t /*start_token_num*/, size_t /*end_token_num*/,
+                                           size_t /*extra_kv_tokens*/, std::vector<int>& /*swa_req_block_ids*/,
+                                           std::vector<size_t>& /*swa_block_idx_offsets*/) {
+    return Status();
+  }
+
   virtual void UpdateFlexibleCache(int64_t req_id, const std::vector<int>& token_ids, int shared_token_num,
                                    std::vector<FlexibleCachedCopyTask>& flexible_cached_copy_tasks,
                                    size_t& req_flexible_cache_len) = 0;
