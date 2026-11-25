@@ -89,6 +89,7 @@ class Dsv41MqaMetaTest : public testing::Test {
     runtime_.parallel_basic_config.attn_cp_size = 2;
     model_.num_layer = 2;
     model_.size_per_head = kHeadDim;
+    model_.vocab_size = 4096;
     v4_.sliding_window = 128;
     v4_.compress_ratios = {0, 0};
     model_.dsv4_attn = &v4_;

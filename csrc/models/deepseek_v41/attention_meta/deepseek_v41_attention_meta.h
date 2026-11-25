@@ -276,6 +276,8 @@ struct DeepSeekV41TailAttentionMetadata {
   std::vector<int32_t> trunk_tail_lens;
   std::vector<int32_t> trunk_group_offsets;
   size_t total_prefix_tokens = 0;
+  uint32_t vocab_size = 0;
+  int mm_prefix_image_token_id = -1;
   Event ready_event{};
 
   ~DeepSeekV41TailAttentionMetadata();

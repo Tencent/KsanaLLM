@@ -80,6 +80,7 @@ class Dsv4IndexerMetaTest : public testing::Test {
     runtime_.max_chunked_kv_tokens = 100;
     runtime_.attn_backend_config.block_token_num = 16;
     model_.size_per_head = 512;
+    model_.vocab_size = 1024;
     owner_.Init(runtime_, model_, 2, 3, 0);
     owner_.layer_kv_cache_ptr_tensor_.GetPtr<int64_t>()[0] = 1024;
   }

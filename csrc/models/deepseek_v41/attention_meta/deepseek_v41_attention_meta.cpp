@@ -19,6 +19,7 @@
 #include "configure/environment.h"
 #include "layers/gather_first_dim_layer.h"
 #include "models/base/forwarding_context.h"
+#include "models/base/model_input.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_mqa_builder.h"
 #include "utils/logger.h"
@@ -298,6 +299,9 @@ void DeepSeekV41TailAttentionMetadata::Init(const RuntimeConfig& runtime_config,
                        "Tail metadata requires V4.1 sparse attention config");
   KLLM_CHECK_WITH_INFO(!runtime_config.enable_non_contiguous_swa_mode,
                        "DeepSeekV41TailAttentionMetadata requires contiguous SWA block offsets");
+  KLLM_CHECK_WITH_INFO(model_config.vocab_size > 0, "Tail metadata requires a positive vocab_size");
+  vocab_size = model_config.vocab_size;
+  mm_prefix_image_token_id = model_config.mm_prefix_image_token_id;
   token_capacity = TokenCapacity(runtime_config);
   shared = std::make_unique<DeepSeekV41SharedAttentionMeta>();
   flash = std::make_unique<DeepSeekV41FlashAttentionMeta>();
@@ -394,8 +398,13 @@ struct GlobalTrunkLayout {
   size_t full_tokens = 0;
 };
 
+struct TokenClampConfig {
+  uint32_t vocab_size = 0;
+  int mm_prefix_image_token_id = -1;
+};
+
 Status BuildGlobalTrunkLayout(const std::vector<ForwardRequest>& reqs, size_t window, size_t group_size,
-                              GlobalTrunkLayout& layout) {
+                              const TokenClampConfig& clamp_config, GlobalTrunkLayout& layout) {
   layout = {};
   layout.group_offsets.assign(group_size, 0);
   size_t full_cursor = 0;
@@ -432,7 +441,8 @@ Status BuildGlobalTrunkLayout(const std::vector<ForwardRequest>& reqs, size_t wi
     layout.tail_lens.push_back(static_cast<int32_t>(tail_len));
     for (size_t i = 0; i < tail_len; ++i) {
       layout.token_indices.push_back(static_cast<int32_t>(token_start + i));
-      layout.input_ids.push_back((*req.forwarding_tokens)[pos_start + i]);
+      layout.input_ids.push_back(ClampEmbeddingTokenId(
+          (*req.forwarding_tokens)[pos_start + i], clamp_config.vocab_size, clamp_config.mm_prefix_image_token_id));
     }
     if (req.own_logits_row_num > tail_len) {
       return Status(RET_INVALID_ARGUMENT, "Requested logits rows fall outside the global decoder tail");
@@ -472,7 +482,8 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
     if (all_reqs == nullptr) {
       return Status(RET_INVALID_ARGUMENT, "Cross-DP tail metadata requires all_reqs");
     }
-    STATUS_CHECK_RETURN(BuildGlobalTrunkLayout(*all_reqs, MqaV41SharedAttentionMeta::kSwaSize, dp_group_size, trunk));
+    STATUS_CHECK_RETURN(BuildGlobalTrunkLayout(*all_reqs, MqaV41SharedAttentionMeta::kSwaSize, dp_group_size,
+                                               TokenClampConfig{vocab_size, mm_prefix_image_token_id}, trunk));
     if (trunk.token_indices.empty()) return Status();
     if (trunk.token_indices.size() > token_capacity) {
       return Status(RET_INVALID_ARGUMENT, "Global tail rows exceed the independent token capacity");
@@ -542,7 +553,9 @@ Status DeepSeekV41TailAttentionMetadata::BuildLocalMetadata(
 #  endif
   auto append_input_ids = [this](const ForwardRequest& req, size_t start) {
     const auto& tokens = *req.forwarding_tokens;
-    input_ids_host.insert(input_ids_host.end(), tokens.begin() + start, tokens.end());
+    for (size_t i = start; i < tokens.size(); ++i) {
+      input_ids_host.push_back(ClampEmbeddingTokenId(tokens[i], vocab_size, mm_prefix_image_token_id));
+    }
     // Readers select the request's last rows, in the same batch-major order as ModelInput.
     for (size_t row = input_ids_host.size() - req.own_logits_row_num; row < input_ids_host.size(); ++row) {
       logits_indices_host.push_back(row);

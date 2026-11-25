@@ -31,7 +31,11 @@
 #include "layers/layer_workspace_manager.h"
 #include "layers/layernorm_layer.h"
 #include "layers/mhc_layer.h"
+#include "models/base/model_input.h"
 #include "models/deepseek_v41/deepseek_v41_tail_workspace.h"
+#ifdef ENABLE_KUNLUN
+#  include "cache_manager/cache_layout/deepseek_v41_cache_layout.h"
+#endif
 #include "test.h"
 #include "utils/logger.h"
 #ifdef ENABLE_KUNLUN
@@ -988,6 +992,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceR
   attention.candidate_source_layer_id = 20;
   attention.candidate_topk_blocks = 3;
   BaseModelConfig model;
+  model.vocab_size = 1000;
   model.dsa = &dsa;
   model.dsv41_attn = &attention;
   DeepSeekV41SharedAttentionMeta full_shared;
@@ -1290,6 +1295,7 @@ class DeepSeekV41GlobalTailTest : public DeepSeekV41LateLayerTailTest {
     runtime.parallel_basic_config.attn_tensor_parallel_size = 1;
     runtime.enable_non_contiguous_swa_mode = false;
     dsa.index_topk = 4;
+    model.vocab_size = 1000;
     model.dsa = &dsa;
     model.dsv41_attn = &attention;
 #  ifdef ENABLE_CUDA
@@ -1571,4 +1577,206 @@ TEST_F(DeepSeekV41GlobalTailTest, CrossDpRejectsMissingAllReqs) {
   EXPECT_FALSE(tail.prepared);
 }
 
+#endif
+
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+TEST_F(DeepSeekV41LateLayerTailTest, ClampsMmPrefixImageTokensInTailInputIds) {
+  RuntimeConfig runtime;
+  runtime.max_step_token_num = 512;
+  runtime.max_batch_size = 4;
+  runtime.max_seq_len = 2048;
+  runtime.parallel_basic_config.tensor_parallel_size = 1;
+  runtime.parallel_basic_config.attn_data_parallel_size = 1;
+  runtime.parallel_basic_config.attn_tensor_parallel_size = 1;
+  runtime.enable_non_contiguous_swa_mode = false;
+  runtime.enable_decoder_swa_bounded_replay = true;
+  runtime.attn_backend_config.block_token_num = 16;
+  runtime.attn_backend_config.block_size = 16 * 512 * sizeof(uint16_t);
+  runtime.attn_backend_config.kv_cache_dtype = TYPE_BF16;
+
+  DsaConfig dsa;
+  dsa.index_topk = 4;
+  Dsv4AttnConfig v4_attn;
+  v4_attn.sliding_window = static_cast<int>(MqaV41SharedAttentionMeta::kSwaSize);
+  v4_attn.compress_ratios = {1, 2};
+  Dsv41AttnConfig attention;
+  BaseModelConfig model;
+  model.num_layer = 2;
+  model.size_per_head = 512;
+  model.vocab_size = 129280;
+  model.mm_prefix_image_token_id = 129264;
+  model.dsa = &dsa;
+  model.dsv4_attn = &v4_attn;
+  model.dsv41_attn = &attention;
+
+  DeepSeekV41SharedAttentionMeta full_shared;
+  full_shared.layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {5});
+  full_shared.layer_kv_cache_ptr.GetPtr<int64_t>()[0] = 32;
+  full_shared.dsa.layer_indexer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {5});
+  full_shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<int64_t>()[0] = 32;
+#  ifdef ENABLE_KUNLUN
+  PipelineConfig pipeline;
+  pipeline.lower_layer_idx = 0;
+  pipeline.upper_layer_idx = 1;
+  BaseModelCacheLayout cache_layout;
+  auto swa_layout = std::make_shared<DeepSeekV41SwaCacheLayout>(model, pipeline, runtime);
+  cache_layout.RegisterBlockCacheLayout("SWA-cache", swa_layout);
+  Tensor swa_pool(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {32, swa_layout->GetBlockCacheSize()});
+#  else
+  full_shared.mla.tile_scheduler_metadatas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                                        std::vector<size_t>{1, 32, 1});
+  full_shared.mqa_v41.c1_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+  full_shared.mqa_v41.c2_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+  full_shared.mqa_v41.block_token_num = 16;
+#  endif
+
+  DeepSeekV41TailAttentionMetadata tail;
+#  ifdef ENABLE_KUNLUN
+  tail.Init(runtime, model, full_shared, 0, 2, 0, 128, &cache_layout);
+#  else
+  tail.Init(runtime, model, full_shared);
+#  endif
+
+  Stream h2d;
+  struct StreamGuard {
+    Stream& stream;
+    ~StreamGuard() {
+      StreamSynchronize(stream);
+      stream.Destroy();
+    }
+  } stream_guard{h2d};
+
+  static_assert(MqaV41SharedAttentionMeta::kSwaSize == 128, "Tail test offsets assume kSwaSize == 128");
+  constexpr size_t kSeqLen = 300;
+  constexpr size_t kTailStart = kSeqLen - MqaV41SharedAttentionMeta::kSwaSize;  // 172
+  const int mm_before_tail = kMmPrefixPadShift | 0x1111;
+  const int mm_at_tail_start = kMmPrefixPadShift | 0x2222;
+  const int mm_in_tail = kMmPrefixPadShift | 0x3333;
+  const int mm_at_tail_end = kMmPrefixPadShift | 0x4444;
+  const int oov_non_mm = 200000;
+
+  auto req = MakePrefillRequest(kSeqLen);
+  for (size_t i = 0; i < kSeqLen; ++i) {
+    (*req.forwarding_tokens)[i] = static_cast<int>(100 + i);
+  }
+  (*req.forwarding_tokens)[50] = mm_before_tail;
+  (*req.forwarding_tokens)[kTailStart] = mm_at_tail_start;
+  (*req.forwarding_tokens)[250] = mm_in_tail;
+  (*req.forwarding_tokens)[260] = oov_non_mm;
+  (*req.forwarding_tokens)[kSeqLen - 1] = mm_at_tail_end;
+#  ifdef ENABLE_KUNLUN
+  req.swa_block_base_addr = swa_pool.GetPtr<void>();
+  req.swa_pool_block_num = 32;
+#  endif
+  for (int b = 0; b < 19; ++b) {
+    req.swa_kv_cache_blocks.push_back(b + 1);
+    req.swa_kv_cache_block_idx_offsets.push_back(b);
+    req.atb_kv_cache_base_blk_ids.push_back(b + 1);
+  }
+
+  DeepSeekV41FlashAttentionMeta full;
+  full.dp_reqs = {&req};
+  full.total_dp_input_ids_len = kSeqLen;
+  full.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 19});
+#  ifndef ENABLE_KUNLUN
+  for (int ratio : {1, 2}) {
+    auto& indexer = ratio == 1 ? full.c1_indexer : full.c2_indexer;
+    auto& shared = ratio == 1 ? full_shared.c1_indexer : full_shared.c2_indexer;
+    indexer.total_dp_input_ids_len = kSeqLen;
+    indexer.max_compressed_seq_len = kSeqLen / ratio;
+    indexer.compressed_seq_len_offset_host = {0, indexer.max_compressed_seq_len};
+    indexer.compressed_seq_len_offset_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {2});
+    for (size_t t = 0; t < kSeqLen; ++t) {
+      const int visible = (t + 1) / ratio;
+      indexer.cu_seq_len_end_host.push_back(visible);
+      indexer.cu_seq_len_k_start_host.push_back(0);
+      indexer.cu_seq_len_k_end_host.push_back(visible);
+      indexer.batch_indices_host.push_back(0);
+      indexer.cu_seq_len_blocks_host.push_back((visible + 7) / 8);
+    }
+    shared.chunk_token_starts_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
+    shared.chunk_kv_token_ranges_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
+    shared.chunk_max_compressed_kv_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
+    shared.chunk_token_starts_host.GetPtr<int32_t>()[0] = 0;
+    shared.chunk_token_starts_host.GetPtr<int32_t>()[1] = kSeqLen;
+    shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[0] = 0;
+    shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[1] = indexer.max_compressed_seq_len;
+    shared.chunk_max_compressed_kv_lens_host.GetPtr<int32_t>()[0] = indexer.max_compressed_seq_len;
+    shared.compress_ratio = ratio;
+  }
+#  endif
+
+  const Status built = tail.Build(full, full_shared, runtime, h2d);
+  ASSERT_TRUE(built.OK()) << built.ToString();
+  ASSERT_EQ(tail.input_ids.shape, (std::vector<size_t>{MqaV41SharedAttentionMeta::kSwaSize}));
+
+  std::vector<int32_t> device_ids(MqaV41SharedAttentionMeta::kSwaSize, -1);
+  MemcpyAsync(device_ids.data(), tail.input_ids.GetPtr<void>(), tail.input_ids.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+              h2d);
+  StreamSynchronize(h2d);
+
+  EXPECT_EQ(device_ids[0], model.mm_prefix_image_token_id);
+  EXPECT_EQ(device_ids[1], static_cast<int32_t>(100 + kTailStart + 1));
+  EXPECT_EQ(device_ids[250 - kTailStart], model.mm_prefix_image_token_id);
+  EXPECT_EQ(device_ids[260 - kTailStart], static_cast<int32_t>(model.vocab_size - 1));
+  EXPECT_EQ(device_ids[kSeqLen - 1 - kTailStart], model.mm_prefix_image_token_id);
+  EXPECT_EQ(tail.input_ids_host, device_ids);
+
+  // Prefix cache matching relies on original hash-encoded IDs remaining untouched in forwarding_tokens.
+  EXPECT_EQ((*req.forwarding_tokens)[50], mm_before_tail);
+  EXPECT_EQ((*req.forwarding_tokens)[kTailStart], mm_at_tail_start);
+  EXPECT_EQ((*req.forwarding_tokens)[250], mm_in_tail);
+  EXPECT_EQ((*req.forwarding_tokens)[260], oov_non_mm);
+  EXPECT_EQ((*req.forwarding_tokens)[kSeqLen - 1], mm_at_tail_end);
+
+  // Also verify the decode-only-DP-group trunk path under attention DP.
+  RuntimeConfig adp_runtime = runtime;
+  adp_runtime.parallel_basic_config.tensor_parallel_size = 4;
+  adp_runtime.parallel_basic_config.attn_data_parallel_size = 4;
+  adp_runtime.parallel_basic_config.attn_tensor_parallel_size = 1;
+  DeepSeekV41TailAttentionMetadata adp_tail;
+#  ifdef ENABLE_KUNLUN
+  adp_tail.Init(adp_runtime, model, full_shared, 0, 2, 0, 3, &cache_layout);
+#  else
+  adp_tail.Init(adp_runtime, model, full_shared);
+#  endif
+  std::vector<ForwardRequest> all_reqs{req};
+  all_reqs[0].attn_dp_group_id = 0;
+  DeepSeekV41FlashAttentionMeta empty_flash;
+  const Status adp_built = adp_tail.Build(empty_flash, full_shared, adp_runtime, h2d, nullptr, &all_reqs);
+  ASSERT_TRUE(adp_built.OK()) << adp_built.ToString();
+  std::vector<int32_t> adp_device_ids(MqaV41SharedAttentionMeta::kSwaSize, -1);
+  MemcpyAsync(adp_device_ids.data(), adp_tail.input_ids.GetPtr<void>(), adp_tail.input_ids.GetTotalBytes(),
+              MEMCPY_DEVICE_TO_HOST, h2d);
+  StreamSynchronize(h2d);
+  EXPECT_EQ(adp_device_ids, device_ids);
+
+  // When mm_prefix_image_token_id == -1 (text-only), OOV prefix pad tokens clamp to vocab_size - 1.
+  BaseModelConfig text_model;
+  text_model.num_layer = model.num_layer;
+  text_model.size_per_head = model.size_per_head;
+  text_model.vocab_size = model.vocab_size;
+  text_model.mm_prefix_image_token_id = -1;
+  text_model.dsa = model.dsa;
+  text_model.dsv4_attn = model.dsv4_attn;
+  text_model.dsv41_attn = model.dsv41_attn;
+  DeepSeekV41TailAttentionMetadata text_tail;
+#  ifdef ENABLE_KUNLUN
+  text_tail.Init(runtime, text_model, full_shared, 0, 2, 0, 128, &cache_layout);
+#  else
+  text_tail.Init(runtime, text_model, full_shared);
+#  endif
+  const Status text_built = text_tail.Build(full, full_shared, runtime, h2d);
+  ASSERT_TRUE(text_built.OK()) << text_built.ToString();
+  std::vector<int32_t> text_device_ids(MqaV41SharedAttentionMeta::kSwaSize, -1);
+  MemcpyAsync(text_device_ids.data(), text_tail.input_ids.GetPtr<void>(), text_tail.input_ids.GetTotalBytes(),
+              MEMCPY_DEVICE_TO_HOST, h2d);
+  StreamSynchronize(h2d);
+  const int32_t last_vocab_id = static_cast<int32_t>(text_model.vocab_size - 1);
+  EXPECT_EQ(text_device_ids[0], last_vocab_id);
+  EXPECT_EQ(text_device_ids[1], static_cast<int32_t>(100 + kTailStart + 1));
+  EXPECT_EQ(text_device_ids[250 - kTailStart], last_vocab_id);
+  EXPECT_EQ(text_device_ids[260 - kTailStart], last_vocab_id);
+  EXPECT_EQ(text_device_ids[kSeqLen - 1 - kTailStart], last_vocab_id);
+}
 #endif
