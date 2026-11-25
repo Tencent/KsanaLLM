@@ -145,6 +145,9 @@ if(WITH_STANDALONE_TEST)
   # 在昆仑上也能跑（见测试文件里的 "CPU-only tests" 注释）⇒ 昆仑构建也编这个目标。
   if(WITH_CUDA OR WITH_KUNLUN OR WITH_DCU)
     cpp_test(qwen3_5_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/qwen3_5_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    # late-layer tail（decoder SWA bounded replay）：布局/mixed layout/indexer 的宿主侧用例与后端无关，
+    # 设备段分别在 ENABLE_CUDA / ENABLE_KUNLUN 内（Kunlun 有自己的 RestoreRows 用例）⇒ 两种构建都编。
+    cpp_test(deepseek_v41_late_layer_tail_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
   # qwen-dense 的载入期 INT8 量化（enable_mlp_int8 / enable_lm_head_int8）只有昆仑后端实现
   # （QuantizeWeightToInt8 → klx_int8_scaled_mm），测试文件本身也在 ENABLE_KUNLUN 内。
@@ -173,7 +176,6 @@ if(WITH_STANDALONE_TEST)
     cpp_test(deepseek_v41_model_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/deepseek_v41_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     # Keep the replay forward in its own process: each fixture initializes the model environment.
     cpp_test(deepseek_v41_decoder_replay_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/deepseek_v41_decoder_replay_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
-    cpp_test(deepseek_v41_late_layer_tail_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(deepseek_v41_compressor_builder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_compressor_builder_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(deepseek_v41_mqa_builder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_mqa_builder_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(kimi_linear_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/kimi_linear/kimi_linear_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

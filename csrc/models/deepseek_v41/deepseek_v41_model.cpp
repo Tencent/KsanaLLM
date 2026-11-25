@@ -247,8 +247,18 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
   // the attention module's compute is reduced to this cp_rank's local zigzag chunk. Only the
   // PREFILL row range [0, dp_context_tokens) is CP-sharded; decode rows coexist in the same
   // mqa_->Forward call (mirrors DeepSeekV4DecoderLayer::Forward's identical scatter/gather dance).
+  //
+  // Decoder SWA bounded replay: the late layers leave CP entirely. Every CP rank holds the same
+  // trunk at the switch (each attention block all-gathers its shard back to full width before the
+  // FFN), so EnterLateLayerTail gathers the same tail rows everywhere and each rank can run the
+  // whole tail redundantly against its own replicated KV pool -- no scatter, no gather, no CP
+  // metadata. At ~128 rows per request that redundancy is far cheaper than the per-layer collectives
+  // it replaces, and splitting the tail zigzag-wise is not an option anyway: the tail is the end of
+  // each sequence, and the trailing zigzag chunk belongs to one rank, so the shards would be
+  // extremely uneven.
   auto& model_input = forwarding_context.GetModelInput();
-  const bool cp_active_this_step = cp_size_ > 1 && model_input->dp_context_tokens > 0;
+  const bool cp_active_this_step =
+      cp_size_ > 1 && model_input->dp_context_tokens > 0 && !model_input->IsLateLayerTailActive();
 
   // ATTN core
   {
@@ -903,7 +913,11 @@ Status DeepSeekV41Model::EnterLateLayerTail(ForwardingContext& forwarding_contex
         full_shared.published_topk_ratio == 1,
         "decoder SWA bounded replay requires a current C1 source top-k result; do not skip its indexer");
     CREATE_BUFFER_SCOPE(topk, dsv41_attn_buffer_.topk_indices_buffer);
-    STATUS_CHECK_RETURN(tail.GatherSourceRows(topk[0], full_shared, *tail_row_gather_));
+    // Take an explicit view at the tail's own row count: under PCP the shared top-k buffer is sized for
+    // max(max_token_num, cp_full_tokens) and the CP indexer path restamps its shape, so the buffer's
+    // current shape[0] is not the publish row space. tail.local_full_tokens is.
+    Tensor full_topk = topk[0].GetView({tail.local_full_tokens, topk[0].shape[1]}, 0);
+    STATUS_CHECK_RETURN(tail.GatherSourceRows(full_topk, full_shared, *tail_row_gather_));
     input.SetLateLayerTailView(tail.input_ids, tail.layout.total_tail_tokens, tail.total_prefix_tokens,
                                tail.flash.get(), tail.shared.get(), &tail.tail_topk_indices);
   }

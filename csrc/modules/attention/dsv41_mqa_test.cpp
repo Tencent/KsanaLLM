@@ -541,7 +541,7 @@ TEST(Dsv41IndexerScratchTest, AllocatesDedicatedQForLocalAndCpProfiles) {
     ASSERT_NE(buffers.q_indexer_buffer, nullptr);
     const Tensor& q = buffers.q_indexer_buffer->PeekTensor();
     const size_t rows =
-        cp_size == 1 ? runtime.max_step_token_num : buffers.cp_full_topk_indices_buffer->PeekTensor().shape[0];
+        cp_size == 1 ? runtime.max_step_token_num : buffers.topk_indices_buffer->PeekTensor().shape[0];
     ASSERT_GE(rows, runtime.max_step_token_num);
     EXPECT_EQ(q.dtype, TYPE_BF16);
     EXPECT_EQ(q.GetElementNumber(), rows * base.dsa_config.index_n_heads * base.dsa_config.index_head_dim);

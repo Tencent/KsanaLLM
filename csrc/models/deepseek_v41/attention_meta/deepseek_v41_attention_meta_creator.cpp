@@ -144,6 +144,11 @@ void DeepSeekV41AttentionMetaCreator::PrepareLateLayerTailMetadata(
   if (builder_config.run_mode != RunMode::kMain) return;
   auto& full_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(shared_meta);
   KLLM_CHECK_WITH_INFO(full_shared.late_layer_tail != nullptr, "V4.1 tail metadata buffers are not initialized");
+  // PCP: the tail is CP-independent. DeepSeekV41DecoderLayer::Forward drops out of its CP branch for
+  // the duration of the tail (see its cp_active_this_step), so every CP rank runs the whole tail
+  // redundantly on the identical all-gathered trunk. Build it the same way as without CP;
+  // DeepSeekV41TailAttentionMetadata::Build sums the global row count from the requests rather than
+  // from the zigzag-narrowed flash meta.
   // Tail admission must be identical on every TP rank. flash_meta.dp_reqs only contains this
   // rank's DP group, so validate the whole batch's flash requests instead.
   bool has_flash_reqs = false;

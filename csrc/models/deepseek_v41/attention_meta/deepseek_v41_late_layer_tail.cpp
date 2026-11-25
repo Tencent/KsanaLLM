@@ -44,6 +44,7 @@ Status BuildLateLayerTailLayout(const std::vector<Request>& reqs, size_t window,
     base += static_cast<int64_t>(extend_len);
   }
   layout.total_tail_tokens = layout.token_indices.size();
+  layout.total_extend_tokens = static_cast<size_t>(base);
 
   KLLM_LOG_DEBUG << "deepseek_v41 late-layer tail: " << reqs.size() << " request(s), window=" << window
                  << ", tail tokens=" << layout.total_tail_tokens;

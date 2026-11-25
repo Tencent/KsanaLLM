@@ -485,7 +485,25 @@ Status DeepSeekV41TailAttentionMetadata::Build(const DeepSeekV41FlashAttentionMe
   } else {
     // The local attention layout uses this DP group's packed rows.
     STATUS_CHECK_RETURN(BuildLateLayerTailLayout(full_flash.dp_reqs, MqaV41SharedAttentionMeta::kSwaSize, layout));
-    if (!cross_dp && layout.total_tail_tokens == full_flash.total_dp_input_ids_len) return Status();
+    // The GLOBAL new-token count of this batch, summed from the requests by BuildLateLayerTailLayout
+    // rather than read off full_flash.total_dp_input_ids_len: under PCP
+    // ModelInput::PrepareCpFlashSlots has already narrowed that field to this rank's zigzag-local
+    // share, while the row space below (and the trunk gather in
+    // DeepSeekV41Model::GatherTailRowsInPlace) needs the full packed extend. The late layers run the
+    // whole tail redundantly on every CP rank -- the trunk is all-gathered back to full width at the
+    // end of each attention block -- so the tail's row space is CP-independent by construction.
+    const size_t global_full_tokens = layout.total_extend_tokens;
+    // Outside CP the narrowed field does not exist, so the two must agree; a mismatch there means the
+    // flash meta and the requests disagree about this batch. Under CP the field only holds this rank's
+    // zigzag-local share, so only a magnitude relation can be checked: the global count must cover it.
+    if (runtime_config.parallel_basic_config.attn_cp_size > 1) {
+      if (global_full_tokens < full_flash.total_dp_input_ids_len) {
+        return Status(RET_INVALID_ARGUMENT, "Tail row space is smaller than this rank's CP share");
+      }
+    } else if (global_full_tokens != full_flash.total_dp_input_ids_len) {
+      return Status(RET_INVALID_ARGUMENT, "Flash meta and the requests disagree about this batch");
+    }
+    if (!cross_dp && layout.total_tail_tokens == global_full_tokens) return Status();
     STATUS_CHECK_RETURN(BuildLocalMetadata(full_flash, full_shared, pages, h2d_stream));
   }
   if (cross_dp) {
@@ -544,9 +562,12 @@ Status DeepSeekV41TailAttentionMetadata::BuildLocalMetadata(
       for (const auto* req : page->dp_reqs) append_input_ids(*req, req->GetSkipTokenNum());
     }
   }
-  local_full_tokens = full_tokens = full_flash.total_dp_input_ids_len + decode_tokens;
+  // layout.total_extend_tokens, not full_flash.total_dp_input_ids_len: PCP narrows the latter to
+  // this rank's zigzag-local share, while the tail's row space is the global packed extend.
+  const size_t global_full_tokens = layout.total_extend_tokens;
+  local_full_tokens = full_tokens = global_full_tokens + decode_tokens;
   token_indices_host.assign(layout.token_indices.begin(), layout.token_indices.end());
-  for (size_t row = full_flash.total_dp_input_ids_len; row < local_full_tokens; ++row) {
+  for (size_t row = global_full_tokens; row < local_full_tokens; ++row) {
     token_indices_host.push_back(static_cast<int32_t>(row));
   }
   UploadTailVector(token_indices_host, token_indices, h2d_stream);

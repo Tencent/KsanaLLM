@@ -24,6 +24,7 @@
 #include "loguru.hpp"
 #include "models/base/model_input.h"
 #include "models/deepseek_v4/deepseek_v4_config.h"
+#include "models/deepseek_v41/deepseek_v41_config.h"
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/cuda_utils.h"
 #endif
@@ -313,7 +314,8 @@ class ScheduleConfigParserTest : public ::testing::Test {
 
   // 生成可指定并行度（tp/dp/cp）的临时 YAML，供 CP 配置校验单测使用。
   // 只写入触发 ParseRuntimeConfig 所需的最小字段，避免其它校验掩盖 CP 校验结果。
-  std::string CreateTempYamlConfigWithCp(size_t tensor_para_size, size_t attn_data_para_size, size_t attn_cp_size) {
+  std::string CreateTempYamlConfigWithCp(size_t tensor_para_size, size_t attn_data_para_size, size_t attn_cp_size,
+                                         int decode_grouping = 0, bool enable_swa_bounded_replay = false) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_cp_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -338,11 +340,13 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "    attn_data_para_size: " << attn_data_para_size << "\n";
     file << "  context_parallel:\n";
     file << "    attn_cp_size: " << attn_cp_size << "\n";
+    file << "    decode_grouping: " << decode_grouping << "\n";
     file << "  batch_scheduler:\n";
     file << "    max_waiting_queue_len: 100\n";
     file << "    max_token_len: 4096\n";
     file << "    max_step_tokens: 4096\n";
     file << "    max_batch_size: 32\n";
+    file << "    enable_decoder_swa_bounded_replay: " << (enable_swa_bounded_replay ? "true" : "false") << "\n";
     file << "  block_manager:\n";
     file << "    block_token_num: 16\n";
     file << "    reserved_device_memory_ratio: 0.01\n";
@@ -4294,6 +4298,100 @@ TEST_F(ScheduleConfigParserTest, CpConfigAcceptsDisabledCp) {
 
   EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 }
+
+// enable_decoder_swa_bounded_replay is incompatible with add-card decode DP grouping
+// (IsAddCardDpGrouping(): attn_cp_size > 1 && decode_grouping == 1); the tail row space and the
+// DP group offsets disagree, so the parser must reject it.
+TEST_F(ScheduleConfigParserTest, DecoderSwaBoundedReplayRejectsAddCardDecodeGrouping) {
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+  if (device_num < 2) {
+    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
+                 << " device(s) visible.";
+  }
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*decode_grouping=*/1,
+                                                     /*enable_swa_bounded_replay=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = std::make_shared<DeepSeekV41Config>();
+  model_config->moe = nullptr;
+  model_config->mla = nullptr;
+  model_config->dsv4_attn = nullptr;
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+
+  try {
+    parser_->ParseScheduleConfig(yaml_reader, *model_config);
+    FAIL() << "bounded replay must reject add-card decode DP grouping (decode_grouping=1 with attn_cp_size=2)";
+  } catch (const std::exception &error) {
+    const std::string message = error.what();
+    EXPECT_NE(message.find("does not support decode_grouping=1"), std::string::npos) << message;
+  }
+}
+
+// Control for the test above: the same topology with decode_grouping=0 must parse, so the
+// rejection is attributable to decode_grouping alone. Kunlun only: it is the one backend that has
+// wired PCP into the bounded replay path, so CUDA rejects this topology outright (see
+// DecoderSwaBoundedReplayRejectsCpOnCuda).
+#ifdef ENABLE_KUNLUN
+TEST_F(ScheduleConfigParserTest, DecoderSwaBoundedReplayAcceptsCpWithoutDecodeGrouping) {
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+  if (device_num < 2) {
+    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
+                 << " device(s) visible.";
+  }
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*decode_grouping=*/0,
+                                                     /*enable_swa_bounded_replay=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = std::make_shared<DeepSeekV41Config>();
+  model_config->moe = nullptr;
+  model_config->mla = nullptr;
+  model_config->dsv4_attn = nullptr;
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+
+  EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+}
+#endif  // ENABLE_KUNLUN
+
+// PCP + bounded replay is only wired up on Kunlun, so every other backend must reject the
+// combination at parse time instead of accepting a topology it cannot run.
+#ifdef ENABLE_CUDA
+TEST_F(ScheduleConfigParserTest, DecoderSwaBoundedReplayRejectsCpOnCuda) {
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+  if (device_num < 2) {
+    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
+                 << " device(s) visible.";
+  }
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*decode_grouping=*/0,
+                                                     /*enable_swa_bounded_replay=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = std::make_shared<DeepSeekV41Config>();
+  model_config->moe = nullptr;
+  model_config->mla = nullptr;
+  model_config->dsv4_attn = nullptr;
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+
+  try {
+    parser_->ParseScheduleConfig(yaml_reader, *model_config);
+    FAIL() << "bounded replay must reject context parallelism on non-Kunlun backends (attn_cp_size=2)";
+  } catch (const std::exception &error) {
+    const std::string message = error.what();
+    EXPECT_NE(message.find("only supported on Kunlun"), std::string::npos) << message;
+  }
+}
+#endif  // ENABLE_CUDA
 
 TEST_F(ScheduleConfigParserTest, SwaEncoderReplayAndApproxAltBothForcedOff) {
   std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, 0, false, 0, 4096, false,

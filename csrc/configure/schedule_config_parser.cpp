@@ -395,9 +395,17 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     // a per-request sliding-window slice, so the two are incompatible.
     KLLM_CHECK_WITH_INFO(!runtime_config_.enable_cuda_graph,
                          "enable_decoder_swa_bounded_replay cannot be combined with enable_cuda_graph");
-    KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_cp_size == 1,
-                         fmt::format("enable_decoder_swa_bounded_replay requires attn_cp_size 1, got {}",
-                                     runtime_config_.parallel_basic_config.attn_cp_size));
+    // PCP itself is supported: the late layers drop out of the CP path and every rank runs the whole
+    // tail redundantly (DeepSeekV41DecoderLayer::Forward). Add-card decode DP grouping is not, and
+    // the reason is specific: with EP the FFN slices the trunk at
+    // attn_dp_group_offsets_[group] (DeepSeekV41DecoderLayer::Forward's ep_dp_memcpy_active block),
+    // and those offsets are accumulated from the FULL per-group row counts. Inside the tail the trunk
+    // holds only the tail rows, so a nonzero group offset indexes past them. With a single routing
+    // group (the non-add-card case) the offset is always 0 and the slice is the whole trunk, which is
+    // exactly right.
+    KLLM_CHECK_WITH_INFO(!runtime_config_.parallel_basic_config.IsAddCardDpGrouping(),
+                         "enable_decoder_swa_bounded_replay does not support decode_grouping=1 (add-card decode DP "
+                         "grouping); the tail row space and the DP group offsets disagree");
 #if !defined(ENABLE_CUDA) && !defined(ENABLE_KUNLUN)
     KLLM_CHECK_WITH_INFO(false, "enable_decoder_swa_bounded_replay requires CUDA or Kunlun");
 #endif
@@ -408,6 +416,13 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
         runtime_config_.parallel_basic_config.attn_data_parallel_size <= 1,
         fmt::format("enable_decoder_swa_bounded_replay with attn_data_para_size {} > 1 is only supported on CUDA",
                     runtime_config_.parallel_basic_config.attn_data_parallel_size));
+#endif
+#if !defined(ENABLE_KUNLUN)
+    // Only the Kunlun backend has wired PCP into the bounded replay path.
+    KLLM_CHECK_WITH_INFO(
+        runtime_config_.parallel_basic_config.attn_cp_size <= 1,
+        fmt::format("enable_decoder_swa_bounded_replay with attn_cp_size {} > 1 is only supported on Kunlun",
+                    runtime_config_.parallel_basic_config.attn_cp_size));
 #endif
   }
 

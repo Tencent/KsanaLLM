@@ -248,8 +248,6 @@ Status Dsv41Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreatio
                                                                            {cp_full_tokens * head_dim}, weight_type);
     dsv41_attn_buffer.cp_full_rotary_pos_buffer =
         buffer_mgr->CreateBufferTensor("dsv41_attn_buffer.cp_full_rotary_pos_buffer", {cp_full_tokens}, TYPE_INT64);
-    dsv41_attn_buffer.cp_full_topk_indices_buffer = buffer_mgr->CreateBufferTensor(
-        "dsv41_attn_buffer.cp_full_topk_indices_buffer", {cp_full_tokens, index_topk}, TYPE_INT32);
     dsv41_attn_buffer.cp_full_q_buffer = buffer_mgr->CreateBufferTensor(
         "dsv41_attn_buffer.cp_full_q_buffer", {cp_full_tokens * n_local_heads * head_dim}, weight_type);
     dsv41_attn_buffer.cp_full_workspace_buffer = buffer_mgr->CreateBufferTensor(
@@ -387,7 +385,6 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
   CREATE_BUFFER_SCOPE(cp_full_q_a_tensors, dsv41_attn_buffer_.cp_full_q_a_buffer);
   CREATE_BUFFER_SCOPE(cp_full_kv_a_tensors, dsv41_attn_buffer_.cp_full_kv_a_buffer);
   CREATE_BUFFER_SCOPE(cp_full_rotary_pos_tensors, dsv41_attn_buffer_.cp_full_rotary_pos_buffer);
-  CREATE_BUFFER_SCOPE(cp_full_topk_tensors, dsv41_attn_buffer_.cp_full_topk_indices_buffer);
   CREATE_BUFFER_SCOPE(cp_full_q_tensors, dsv41_attn_buffer_.cp_full_q_buffer);
   CREATE_BUFFER_SCOPE(cp_full_workspace_tensors, dsv41_attn_buffer_.cp_full_workspace_buffer);
   auto& flash_meta = model_input->GetFlashMeta();
@@ -530,10 +527,24 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
       model_input->GetAttentionTopkOverride() ? *model_input->GetAttentionTopkOverride() : topk_indices_tensors[0];
   if (cp_active) {
     // Full-sequence indexer output: gathered prefill rows plus this rank's own decode rows (the
-    // indexer ran over indexer_x_input's exact width). RunDsv4AttentionCP scatter-selects only the
-    // prefill rows out of it.
-    const size_t topk_rows = full_context_tokens + (dp_decode_tokens > 0 ? dp_decode_tokens : 0);
-    full_topk_indices = cp_full_topk_tensors[0].GetView({topk_rows, topk_indices_tensor.shape[1]}, 0);
+    // indexer ran over indexer_x_input's exact width).
+    // The indexer writes the full-sequence rows straight into topk_indices_tensor, the buffer the late-layer tail
+    // publishes from (EnterLateLayerTail reads topk[0] and GatherSourceRows indexes it by the packed full row
+    // space). That row space is [gathered prefill rows in sequence-major order, decode rows], which is exactly
+    // the order the indexer produced, so the leading rows are the publish layout with no copy and no offset.
+    // The CP attend phases read the prefill rows from here and the decode rows at full_context_tokens.
+    // The buffer is sized max(max_token_num, cp_full_tokens) rows at creation, and topk_rows is at most the
+    // step's token count.
+    const size_t topk_rows = full_context_tokens + dp_decode_tokens;
+    // Local view only: the shared buffer's shape is left untouched (the non-CP indexer path restamps it).
+    // The tail takes its row count from tail.local_full_tokens; check that it covers exactly these rows.
+    full_topk_indices = topk_indices_tensor.GetView({topk_rows, topk_indices_tensor.shape[1]}, 0);
+    const auto& cp_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta());
+    if (cp_shared.late_layer_tail && cp_shared.late_layer_tail->prepared) {
+      KLLM_CHECK_WITH_INFO(cp_shared.late_layer_tail->local_full_tokens == topk_rows,
+                           fmt::format("Tail row count mismatch: tail.local_full_tokens={} vs cp topk_rows={}",
+                                       cp_shared.late_layer_tail->local_full_tokens, topk_rows));
+    }
   }
   if (sparse_mla_indexer_) {
     // On kv-source layers the indexer's wk consumes the compressor's published latent;
@@ -554,16 +565,8 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
                                                      /*context_use_dsa=*/true, indexer_out, forwarding_context, latent,
                                                      indexer_cp_rotary, &q_indexer_tensors[0],
                                                      &projected.index_weights));
-    // PCP: the indexer's decode rows (appended past full_context_tokens) are this rank's OWN
-    // retrieval indices -- copy them back to the local topk tensor at the decode offset the paged
-    // branch reads (Dsv4Mqa's parallel-miss lesson).
-    if (cp_active && dp_decode_tokens > 0) {
-      Tensor decode_topk_src = full_topk_indices.GetView({dp_decode_tokens, topk_indices_tensor.shape[1]},
-                                                         full_context_tokens * topk_indices_tensor.shape[1]);
-      Tensor decode_topk_dst = topk_indices_tensor.GetView({dp_decode_tokens, topk_indices_tensor.shape[1]},
-                                                           dp_context_tokens * topk_indices_tensor.shape[1]);
-      STATUS_CHECK_RETURN(copy_layer_->Forward(&decode_topk_src, &decode_topk_dst));
-    }
+    // PCP: the indexer's decode rows already sit at full_context_tokens in topk_indices_tensor, the global
+    // layout the paged decode and the late-layer publish read, so there is no copy-back.
     static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta()).published_topk_ratio =
         static_cast<int>(compress_ratio_);
   }
@@ -626,7 +629,7 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
   } else {
     STATUS_CHECK_RETURN(RunDsv4Attention(paged_dsv4_attention_layer_.get(), /*unused*/ model_input->GetFlashMeta(),
                                          mqa_meta, q_tensors[0], kv_a_tensor, attn_output, topk_indices_tensor,
-                                         dp_total_tokens, 0, q_stride, kv_stride,
+                                         dp_total_tokens, 0, 0, q_stride, kv_stride,
                                          &shared_meta.GetStandard()->layer_kv_cache_ptr));
   }
 #else
@@ -646,23 +649,29 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
     } else {
       STATUS_CHECK_RETURN(RunDsv4Attention(flash_dsv4_attention_layer_.get(), flash_meta, flash_mqa_v41, q_tensors[0],
                                            kv_a_tensor, attn_output, topk_indices_tensor, dp_context_tokens,
-                                           /*token_offset*/ 0, q_stride, kv_stride, &layer_kv_cache_ptr,
+                                           /*token_offset*/ 0, /*topk_offset*/ 0, q_stride, kv_stride,
+                                           &layer_kv_cache_ptr,
                                            &mqa_v41_shared.layer_swa_kv_cache_ptr_tensor));
     }
   }
 
   if (dp_decode_tokens > 0) {
+    // q/kv/output are in this rank's local layout (decode follows the local prefill rows), but top-k is in the
+    // global layout the indexer wrote (decode follows the full gathered prefill rows). Under CP the two offsets
+    // differ, so they advance separately.
     size_t skip_tokens = dp_context_tokens;
+    size_t topk_skip_tokens = cp_active ? full_context_tokens : dp_context_tokens;
     for (size_t i = 0; i < model_input->GetPagedMetas().size(); i++) {
       auto& paged_mqa_v41 = static_cast<DeepSeekV41PagedAttentionMeta&>(*model_input->GetPagedMetas()[i]).mqa_v41;
       const size_t current_tokens = model_input->GetPagedMetas()[i]->total_dp_input_ids_len;
 
       STATUS_CHECK_RETURN(RunDsv4Attention(paged_dsv4_attention_layer_.get(), *model_input->GetPagedMetas()[i],
                                            paged_mqa_v41, q_tensors[0], kv_a_tensor, attn_output, topk_indices_tensor,
-                                           current_tokens, skip_tokens, q_stride, kv_stride, &layer_kv_cache_ptr,
-                                           &mqa_v41_shared.layer_swa_kv_cache_ptr_tensor));
+                                           current_tokens, skip_tokens, topk_skip_tokens, q_stride, kv_stride,
+                                           &layer_kv_cache_ptr, &mqa_v41_shared.layer_swa_kv_cache_ptr_tensor));
 
       skip_tokens += current_tokens;
+      topk_skip_tokens += current_tokens;
     }
   }
 #endif
@@ -723,8 +732,9 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
 template <typename LayerT, typename MetaT>
 Status Dsv41Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta& model_input_info,
                                   MetaT& mqa_input_info, Tensor& q_tensor, Tensor& kv_tensor, Tensor& attn_output,
-                                  Tensor& topk_indices_tensor, size_t token_count, size_t token_offset, size_t q_stride,
-                                  size_t kv_stride, Tensor* layer_kv_cache_ptr, Tensor* layer_swa_kv_cache_ptr_tensor) {
+                                  Tensor& topk_indices_tensor, size_t token_count, size_t token_offset,
+                                  size_t topk_offset, size_t q_stride, size_t kv_stride, Tensor* layer_kv_cache_ptr,
+                                  Tensor* layer_swa_kv_cache_ptr_tensor) {
   Tensor current_q = q_tensor.GetView({token_count, q_stride}, token_offset * q_stride);
   Tensor current_kv = kv_tensor.GetView({token_count, kv_stride}, token_offset * kv_stride);
   Tensor current_output = attn_output.GetView({token_count, q_stride}, token_offset * q_stride);
@@ -761,7 +771,7 @@ Status Dsv41Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta
     inputs.layer_extra_kv_cache = layer_kv_cache_ptr;
 #endif
     topk_indices_view = topk_indices_tensor.GetView({token_count, topk_indices_tensor.shape[1]},
-                                                    token_offset * topk_indices_tensor.shape[1]);
+                                                    topk_offset * topk_indices_tensor.shape[1]);
     inputs.extra_indices = &topk_indices_view;
   }
   STATUS_CHECK_RETURN(attention_layer->Forward(inputs, &current_output));
@@ -966,11 +976,11 @@ Status Dsv41Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communica
 
 // Explicit template instantiations
 template Status Dsv41Mqa::RunDsv4Attention<FlashDsv4AttentionLayer, MqaV41AttentionMeta>(
-    FlashDsv4AttentionLayer*, StandardAttentionMeta&, MqaV41AttentionMeta&, Tensor&, Tensor&, Tensor&, Tensor&, size_t,
-    size_t, size_t, size_t, Tensor*, Tensor*);
+    FlashDsv4AttentionLayer*, StandardAttentionMeta&, MqaV41AttentionMeta&, Tensor&, Tensor&, Tensor&, Tensor&,
+    size_t, size_t, size_t, size_t, size_t, Tensor*, Tensor*);
 template Status Dsv41Mqa::RunDsv4Attention<PagedDsv4AttentionLayer, MqaV41AttentionMeta>(
-    PagedDsv4AttentionLayer*, StandardAttentionMeta&, MqaV41AttentionMeta&, Tensor&, Tensor&, Tensor&, Tensor&, size_t,
-    size_t, size_t, size_t, Tensor*, Tensor*);
+    PagedDsv4AttentionLayer*, StandardAttentionMeta&, MqaV41AttentionMeta&, Tensor&, Tensor&, Tensor&, Tensor&,
+    size_t, size_t, size_t, size_t, size_t, Tensor*, Tensor*);
 #endif  // ENABLE_KUNLUN
 
 }  // namespace ksana_llm

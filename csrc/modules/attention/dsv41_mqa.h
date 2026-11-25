@@ -34,8 +34,15 @@ struct Dsv41InputBuffer {
 // Buffers used in DSV4.1 MQA attention.
 // Pre-allocated once during model creation and shared across all DSV4.1 MQA layers.
 struct Dsv41AttnBuffer {
-  TensorBuffer* kv_compressed_output_buffer;  // [max_token_num, head_dim]
-  TensorBuffer* topk_indices_buffer;          // [max_token_num, index_topk]
+  // CP off: [max_token_num, head_dim]; CP on: the compressor runs at the CP group's full-sequence
+  // width and its full-width output rides this same buffer -- one allocation sized
+  // max(max_token_num, cp_full_tokens) * head_dim covers both.
+  TensorBuffer* kv_compressed_output_buffer;
+  // CP off: [max_token_num, index_topk]; CP on: rows [0, full_context_tokens) are the gathered
+  // prefill rows in sequence-major order and [full_context_tokens, +dp_decode_tokens) are this
+  // rank's decode rows -- the global packed layout the CP attend and the late-layer publish read.
+  // One allocation of max(max_token_num, cp_full_tokens) rows covers both.
+  TensorBuffer* topk_indices_buffer;
   // Scratch for SparseMlaIndexer's projected Q, mirroring Dsv4AttnBuffer::q_indexer_buffer. Sized
   // for the CP full-sequence width too, so the one allocation serves both the plain and the PCP
   // call (they are mutually exclusive within a Forward, same as kv_compressed_output_buffer).
@@ -48,7 +55,6 @@ struct Dsv41AttnBuffer {
   TensorBuffer* cp_full_q_a_buffer = nullptr;           // [cp_full_tokens, q_lora_rank]
   TensorBuffer* cp_full_kv_a_buffer = nullptr;          // [cp_full_tokens, head_dim]
   TensorBuffer* cp_full_rotary_pos_buffer = nullptr;    // [cp_full_tokens] int64
-  TensorBuffer* cp_full_topk_indices_buffer = nullptr;  // [cp_full_tokens, index_topk] int32
   TensorBuffer* cp_full_q_buffer = nullptr;             // [cp_full_tokens, n_local_heads * head_dim]
   TensorBuffer* cp_full_workspace_buffer = nullptr;     // [cp_full_tokens, hidden] (indexer/compressor)
   TensorBuffer* cp_full_expanded_q_buffer = nullptr;    // [cp_full_tokens, 64 * head_dim]
@@ -95,8 +101,8 @@ class Dsv41Mqa {
   template <typename LayerT, typename MetaT>
   Status RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta& model_input_info, MetaT& mqa_input_info,
                           Tensor& q_tensor, Tensor& kv_tensor, Tensor& attn_output, Tensor& topk_indices_tensor,
-                          size_t token_count, size_t token_offset, size_t q_stride, size_t kv_stride,
-                          Tensor* layer_kv_cache_ptr = nullptr,
+                          size_t token_count, size_t token_offset, size_t topk_offset, size_t q_stride,
+                          size_t kv_stride, Tensor* layer_kv_cache_ptr = nullptr,
                           Tensor* layer_swa_kv_cache_ptr_tensor = nullptr);
 
 #ifdef ENABLE_KUNLUN
@@ -109,9 +115,9 @@ class Dsv41Mqa {
                                   size_t local_token_count, size_t decode_token_count);
 #else
   // PCP two-phase (mirrors Dsv4Mqa::RunDsv4AttentionCP): write over the CP group's full gathered
-  // new-token set, ScatterToLocal this rank's zigzag rows, attend. Kunlun PCP is not wired up
-  // after the master SWA refactor (see rebase notes); re-landing it needs a host-geometry design
-  // on top of Dsv41MqaMeta.
+  // new-token set, ScatterToLocal this rank's zigzag rows, attend. It takes the per-axis metas
+  // directly (FlashAttentionMeta / MqaV41AttentionMeta); the Kunlun variant (ENABLE_KUNLUN branch
+  // above) goes through Dsv41MqaBatchMeta instead (see RunDsv4AttentionCPKunlun).
   Status RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicator, FlashAttentionMeta& flash_meta,
                             MqaV41AttentionMeta& mqa_meta, Tensor& full_q, Tensor& full_kv, Tensor& full_rotary_pos,
                             Tensor& full_topk_indices, Tensor& attn_output, Tensor& layer_kv_cache_ptr,

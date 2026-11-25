@@ -34,6 +34,10 @@
 #include "models/deepseek_v41/deepseek_v41_tail_workspace.h"
 #include "test.h"
 #include "utils/logger.h"
+#ifdef ENABLE_KUNLUN
+#  include "cache_manager/cache_layout/deepseek_v41_cache_layout.h"
+#  include "configure/global_context.h"
+#endif
 
 #ifdef ENABLE_KUNLUN
 #  include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
@@ -122,6 +126,9 @@ void ExpectEmptyLayout(const LateLayerTailLayout& layout) {
   EXPECT_TRUE(layout.tail_lens.empty());
   EXPECT_TRUE(layout.query_starts.empty());
   EXPECT_EQ(layout.total_tail_tokens, 0u);
+  // A partially built layout must not leave a stale extend width behind: Build sizes the whole tail
+  // row space off it, so a nonzero value here would outlive the rows it describes.
+  EXPECT_EQ(layout.total_extend_tokens, 0u);
 }
 
 #ifdef ENABLE_CUDA
@@ -473,6 +480,499 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailCapacityCoversMixedRowsAndRespectsStepB
   runtime.max_step_token_num = 64;
   EXPECT_EQ(DeepSeekV41TailAttentionMetadata::TokenCapacity(runtime), 64u);
 }
+
+// PCP: the tail row space is the GLOBAL packed extend, independent of the zigzag split.
+//
+// Under context parallelism ModelInput::PrepareCpFlashSlots narrows
+// FlashAttentionMeta::total_dp_input_ids_len to this rank's zigzag-local share, but the late layers
+// leave the CP path entirely (DeepSeekV41DecoderLayer::Forward's cp_active_this_step) and every rank
+// runs the whole tail against the identical all-gathered trunk. So the layout must keep describing
+// every request's full tail -- it is built from the requests, which no CP split touches.
+TEST_F(DeepSeekV41LateLayerTailTest, TailRowSpaceIsGlobalAndIndependentOfTheCpSplit) {
+  std::vector<ForwardRequest> reqs{MakePrefillRequest(300), MakePrefillRequest(40)};
+
+  LateLayerTailLayout layout;
+  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
+  // 128 rows of the 300-token request plus all 40 of the short one: the global count, not a half of
+  // it, whatever cp_size the step ran with.
+  EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{128, 40}));
+  EXPECT_EQ(layout.total_tail_tokens, 168u);
+  EXPECT_EQ(layout.token_indices.front(), 172);
+  EXPECT_EQ(layout.token_indices.back(), 339);
+
+  // Every tail row indexes inside the GLOBAL flash row space (340 = 300 + 40), not a zigzag-local
+  // half of it (cp_size 2 would leave 170 in full_flash.total_dp_input_ids_len). This width is what
+  // DeepSeekV41TailAttentionMetadata::Build reads instead of that narrowed field, and what
+  // BuildLocalMetadata lays the mixed row space out against -- see the Build-level CP tests below.
+  EXPECT_EQ(layout.total_extend_tokens, 340u);
+  for (const int64_t row : layout.token_indices) {
+    EXPECT_GE(row, 0);
+    EXPECT_LT(static_cast<size_t>(row), layout.total_extend_tokens);
+  }
+}
+
+#ifdef ENABLE_KUNLUN
+// PCP: Build no longer rejects attn_cp_size > 1, and it sizes the tail from the requests rather than
+// from the zigzag-narrowed flash field.
+//
+// The late layers run outside CP (DeepSeekV41DecoderLayer::Forward drops its CP branch while the tail
+// view is active), so every CP rank must produce the SAME tail metadata off the identical trunk.
+// This builds one batch twice -- once with the flash meta carrying the global new-token count
+// (cp_size 1) and once with it narrowed to a zigzag-local share, which is what
+// ModelInput::PrepareCpFlashSlots leaves behind under cp_size 2 -- and requires the two to agree row
+// for row. Before this change the second build was rejected outright.
+TEST_F(DeepSeekV41LateLayerTailTest, CpTailBuildMatchesTheNonCpBuildRowForRow) {
+  constexpr int kBlockTokens = 64;
+  constexpr int kPoolBlocks = 8;
+  constexpr size_t kExtend = 300;
+
+  auto context = std::make_shared<Context>();
+  context->global = std::make_shared<GlobalContext>(1, 1, 4, nullptr);
+  context->device = std::make_shared<DeviceContext>(1);
+
+  RuntimeConfig runtime;
+  runtime.inter_data_type = TYPE_FP32;
+  runtime.max_step_token_num = 512;
+  runtime.max_batch_size = 2;
+  runtime.parallel_basic_config.attn_data_parallel_size = 1;
+  runtime.enable_non_contiguous_swa_mode = false;
+  runtime.attn_backend_config.block_token_num = kBlockTokens;
+  runtime.attn_backend_config.block_size = 128 * 512 * sizeof(uint16_t);
+  runtime.attn_backend_config.kv_cache_dtype = TYPE_BF16;
+
+  DsaConfig dsa;
+  dsa.index_topk = 4;
+  Dsv41AttnConfig v41;
+  v41.candidate_source_layer_id = 20;
+  v41.candidate_topk_blocks = 3;
+  Dsv4AttnConfig v4;
+  v4.sliding_window = 128;
+  v4.compress_ratios = {0, 0};
+  BaseModelConfig model;
+  model.num_layer = 2;
+  model.size_per_head = 512;
+  model.dsa = &dsa;
+  model.dsv41_attn = &v41;
+  model.dsv4_attn = &v4;
+
+  class TailCacheLayout : public BaseModelCacheLayout {
+   public:
+    TailCacheLayout(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config) {
+      PipelineConfig pipeline;
+      pipeline.lower_layer_idx = 0;
+      pipeline.upper_layer_idx = 1;
+      RegisterBlockCacheLayout("SWA-cache",
+                               std::make_shared<DeepSeekV41SwaCacheLayout>(model_config, pipeline, runtime_config));
+    }
+  };
+
+  Tensor swa_pool(LOCATION_DEVICE, TYPE_BF16, {kPoolBlocks, 128, 512});
+
+  // Builds the tail for one (cp_size, flash row count) pair. Everything else is identical, so any
+  // difference in the result comes from the narrowed field alone.
+  auto build_once = [&](size_t cp_size, size_t flash_rows, DeepSeekV41TailAttentionMetadata& tail, Stream& h2d) {
+    runtime.parallel_basic_config.attn_cp_size = cp_size;
+    DeepSeekV41SharedAttentionMeta full_shared;
+    TailCacheLayout layout(model, runtime);
+    full_shared.shared_mqa_v41.Init(runtime, model, /*layer_num_on_node=*/2, /*layer_start_on_node=*/0, layout);
+    full_shared.shared_indexer.Init(runtime, model, /*layer_num_on_node=*/2, /*max_table_block_num=*/kPoolBlocks,
+                                    /*rank=*/0);
+    full_shared.layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {5});
+    full_shared.dsa.layer_indexer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {5});
+    TailCacheLayout tail_layout(model, runtime);
+    tail.Init(runtime, model, full_shared, /*rank=*/0, /*layer_num_on_node=*/2, /*layer_start_on_node=*/0,
+              /*max_table_block_num=*/kPoolBlocks, &tail_layout);
+
+    ForwardRequest req = MakePrefillRequest(100 + kExtend);
+    req.kv_cached_token_num = 100;
+    req.swa_kv_cache_blocks = {0, 1, 2, 3, 4, 5, 6};
+    req.swa_kv_cache_block_idx_offsets = {0, 1, 2, 3, 4, 5, 6};
+    req.swa_block_base_addr = swa_pool.GetPtr<void>();
+    req.swa_pool_block_num = kPoolBlocks;
+
+    DeepSeekV41FlashAttentionMeta full;
+    full.dp_reqs = {&req};
+    // The only difference between the two builds: under CP this field holds this rank's share.
+    full.total_dp_input_ids_len = flash_rows;
+    full.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 7});
+    return tail.Build(full, full_shared, runtime, h2d, nullptr);
+  };
+
+  Stream h2d_plain;
+  Stream h2d_cp;
+  struct StreamGuard {
+    Stream& first;
+    Stream& second;
+    ~StreamGuard() {
+      StreamSynchronize(first);
+      StreamSynchronize(second);
+      first.Destroy();
+      second.Destroy();
+    }
+  } streams{h2d_plain, h2d_cp};
+
+  DeepSeekV41TailAttentionMetadata plain;
+  const Status plain_built = build_once(/*cp_size=*/1, /*flash_rows=*/kExtend, plain, h2d_plain);
+  if (!plain_built.OK()) StreamSynchronize(h2d_plain);
+  ASSERT_TRUE(plain_built.OK()) << plain_built.ToString();
+
+  // cp_size 2 zigzag-splits 300 new tokens into 150 per rank; that is what the flash meta carries.
+  DeepSeekV41TailAttentionMetadata cp;
+  const Status cp_built = build_once(/*cp_size=*/2, /*flash_rows=*/kExtend / 2, cp, h2d_cp);
+  if (!cp_built.OK()) StreamSynchronize(h2d_cp);
+  ASSERT_TRUE(cp_built.OK()) << cp_built.ToString();
+
+  EXPECT_TRUE(cp.prepared);
+  // The tail still covers the request's global row space, not the 150-row local share.
+  EXPECT_EQ(cp.full_tokens, kExtend);
+  EXPECT_EQ(cp.full_tokens, plain.full_tokens);
+  EXPECT_EQ(cp.layout.total_tail_tokens, plain.layout.total_tail_tokens);
+  EXPECT_EQ(cp.layout.token_indices, plain.layout.token_indices);
+  EXPECT_EQ(cp.layout.tail_lens, plain.layout.tail_lens);
+  EXPECT_EQ(cp.layout.query_starts, plain.layout.query_starts);
+  // The mixed row space (tail rows + decode rows) and its width must agree rank for rank.
+  EXPECT_EQ(cp.token_indices_host, plain.token_indices_host);
+  EXPECT_EQ(cp.local_full_tokens, plain.local_full_tokens);
+  EXPECT_EQ(cp.total_prefix_tokens, plain.total_prefix_tokens);
+  EXPECT_EQ(cp.input_ids_host, plain.input_ids_host);
+  EXPECT_EQ(cp.logits_indices_host, plain.logits_indices_host);
+
+  // A flash field larger than the requests' global new-token count is inconsistent on every path:
+  // outside CP the two must be equal, and under CP the field is this rank's zigzag-local share -- a
+  // subset of the global count, so it can never exceed it. Both must fail loudly (e.g. a regression
+  // that zigzag-splits the full forwarding_tokens length instead of the new-token count) instead of
+  // letting every rank run the same wrong tail silently.
+  DeepSeekV41TailAttentionMetadata inflated_plain;
+  const Status inflated_plain_built =
+      build_once(/*cp_size=*/1, /*flash_rows=*/kExtend + 1, inflated_plain, h2d_plain);
+  if (!inflated_plain_built.OK()) StreamSynchronize(h2d_plain);
+  ASSERT_FALSE(inflated_plain_built.OK());
+
+  DeepSeekV41TailAttentionMetadata inflated_cp;
+  const Status inflated_cp_built = build_once(/*cp_size=*/2, /*flash_rows=*/kExtend + 1, inflated_cp, h2d_cp);
+  if (!inflated_cp_built.OK()) StreamSynchronize(h2d_cp);
+  ASSERT_FALSE(inflated_cp_built.OK());
+  EXPECT_NE(inflated_cp_built.ToString().find("CP share"), std::string::npos);
+}
+#endif
+
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+// Direct coverage for the two consistency guards of DeepSeekV41TailAttentionMetadata::Build --
+// under CP the flash field carries this rank's zigzag-local share and may fall short of the
+// requests' global new-token count but never exceed it; outside CP the flash field and the requests
+// must agree exactly -- and for the mixed row space (flash tail rows plus decode bucket rows) that
+// is laid out off that same global count. Every other input is a valid batch, so each failure is
+// attributable to the guard under test.
+namespace {
+
+constexpr size_t kGuardPrefix = 100;  // cached prefix of the flash request
+constexpr size_t kGuardExtend = 300;  // its new tokens: above the window, so the tail keeps 128 rows
+constexpr size_t kGuardTailRows = MqaV41SharedAttentionMeta::kSwaSize;
+constexpr size_t kGuardDecodeTokens = 3;  // 2 + 1 rows from two paged decode buckets
+constexpr size_t kGuardMixedRows = kGuardTailRows + kGuardDecodeTokens;
+constexpr size_t kGuardCapacity = 512;  // roomy capacity for the guards that do not constrain it
+
+struct GuardModelConfigs {
+  DsaConfig dsa;
+  Dsv41AttnConfig v41;
+  Dsv4AttnConfig v4;
+  BaseModelConfig model;
+
+  GuardModelConfigs() {
+    dsa.index_topk = 4;
+    v41.candidate_source_layer_id = 20;
+    v41.candidate_topk_blocks = 3;
+    v4.sliding_window = 128;
+    v4.compress_ratios = {0, 0};
+    model.num_layer = 2;
+    model.size_per_head = 512;
+    model.dsa = &dsa;
+    model.dsv41_attn = &v41;
+    model.dsv4_attn = &v4;
+  }
+};
+
+RuntimeConfig MakeGuardRuntime(size_t cp_size, size_t max_step_tokens) {
+  RuntimeConfig runtime;
+  runtime.inter_data_type = TYPE_FP32;
+  runtime.max_step_token_num = max_step_tokens;
+  runtime.max_batch_size = 4;
+  // Dsv4IndexerMeta sizes its logits chunk from max_seq_len, which must be the longest real sequence.
+  runtime.max_seq_len = kGuardPrefix + kGuardExtend;
+  runtime.parallel_basic_config.attn_data_parallel_size = 1;
+  runtime.parallel_basic_config.attn_cp_size = cp_size;
+  runtime.enable_non_contiguous_swa_mode = false;
+  runtime.attn_backend_config.block_token_num = 64;
+  runtime.attn_backend_config.block_size = 128 * 512 * sizeof(uint16_t);
+  runtime.attn_backend_config.kv_cache_dtype = TYPE_BF16;
+  return runtime;
+}
+
+// A decode request whose new tokens sit in SWA pool block 1 under a 64-token block size.
+ForwardRequest MakeGuardDecodeRequest(size_t decode_len) {
+  ForwardRequest req = MakePrefillRequest(64 + decode_len);
+  req.kv_cached_token_num = 64;
+  return req;
+}
+
+#ifdef ENABLE_KUNLUN
+constexpr int kGuardPoolBlocks = 8;
+
+class GuardCacheLayout : public BaseModelCacheLayout {
+ public:
+  GuardCacheLayout(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config) {
+    PipelineConfig pipeline;
+    pipeline.lower_layer_idx = 0;
+    pipeline.upper_layer_idx = 1;
+    RegisterBlockCacheLayout("SWA-cache",
+                             std::make_shared<DeepSeekV41SwaCacheLayout>(model_config, pipeline, runtime_config));
+  }
+};
+#endif
+
+// Runs one full tail Build with every guard-relevant input explicit: `flash_rows` is what
+// full_flash.total_dp_input_ids_len carries, `max_step_tokens` becomes the tail's independent
+// token capacity, and `with_decode` appends two paged buckets.
+class TailGuardHarness {
+ public:
+#ifdef ENABLE_KUNLUN
+  TailGuardHarness() {
+    context = std::make_shared<Context>();
+    context->global = std::make_shared<GlobalContext>(1, 1, 4, nullptr);
+    context->device = std::make_shared<DeviceContext>(1);
+    swa_pool = Tensor(LOCATION_DEVICE, TYPE_BF16, {kGuardPoolBlocks, 128, 512});
+  }
+#endif
+
+  Status Build(size_t cp_size, size_t flash_rows, size_t max_step_tokens, bool with_decode,
+               DeepSeekV41TailAttentionMetadata& tail, Stream& h2d) {
+    RuntimeConfig runtime = MakeGuardRuntime(cp_size, max_step_tokens);
+    ForwardRequest req = MakePrefillRequest(kGuardPrefix + kGuardExtend);
+    req.kv_cached_token_num = kGuardPrefix;
+    // Declared beside the flash request so they outlive the pages that point at them: Build runs
+    // after the pages are assembled, and the buckets' dp_reqs must stay valid until it returns.
+    ForwardRequest decode_two = MakeGuardDecodeRequest(2);
+    ForwardRequest decode_one = MakeGuardDecodeRequest(1);
+
+    DeepSeekV41SharedAttentionMeta full_shared;
+    DeepSeekV41FlashAttentionMeta full;
+    full.dp_reqs = {&req};
+    // The field under test: the requests themselves sum to kGuardExtend new tokens.
+    full.total_dp_input_ids_len = flash_rows;
+    full.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 7});
+
+#ifdef ENABLE_KUNLUN
+    req.swa_kv_cache_blocks = {0, 1, 2, 3, 4, 5, 6};
+    req.swa_kv_cache_block_idx_offsets = {0, 1, 2, 3, 4, 5, 6};
+    req.swa_block_base_addr = swa_pool.GetPtr<void>();
+    req.swa_pool_block_num = kGuardPoolBlocks;
+
+    GuardCacheLayout full_layout(configs.model, runtime);
+    full_shared.shared_mqa_v41.Init(runtime, configs.model, /*layer_num_on_node=*/2,
+                                    /*layer_start_on_node=*/0, full_layout);
+    full_shared.shared_indexer.Init(runtime, configs.model, /*layer_num_on_node=*/2,
+                                    /*max_table_block_num=*/kGuardPoolBlocks, /*rank=*/0);
+    full_shared.layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {5});
+    full_shared.dsa.layer_indexer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {5});
+    GuardCacheLayout tail_layout(configs.model, runtime);
+    tail.Init(runtime, configs.model, full_shared, /*rank=*/0, /*layer_num_on_node=*/2,
+              /*layer_start_on_node=*/0, /*max_table_block_num=*/kGuardPoolBlocks, &tail_layout);
+#else
+    req.swa_kv_cache_blocks = {7, 8};
+    req.swa_kv_cache_block_idx_offsets = {0, 1};
+    full_shared.mla.tile_scheduler_metadatas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                                          std::vector<size_t>{1, 32, 1});
+    full_shared.mqa_v41.c1_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+    full_shared.mqa_v41.c2_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+    full_shared.mqa_v41.block_token_num = 256;
+    full_shared.layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {3});
+    full_shared.dsa.layer_indexer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {3});
+    tail.Init(runtime, configs.model, full_shared);
+    // Host traces of the source layers' indexer metadata, as the standard builders leave them.
+    for (int ratio : {1, 2}) {
+      auto& indexer = ratio == 1 ? full.c1_indexer : full.c2_indexer;
+      auto& shared = ratio == 1 ? full_shared.c1_indexer : full_shared.c2_indexer;
+      indexer.total_dp_input_ids_len = kGuardExtend;
+      indexer.max_compressed_seq_len = (kGuardPrefix + kGuardExtend) / ratio;
+      indexer.compressed_seq_len_offset_host = {0, indexer.max_compressed_seq_len};
+      indexer.compressed_seq_len_offset_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {2});
+      for (size_t t = 0; t < kGuardExtend; ++t) {
+        const int visible = static_cast<int>((kGuardPrefix + t + 1) / ratio);
+        indexer.cu_seq_len_end_host.push_back(visible);
+        indexer.cu_seq_len_k_start_host.push_back(0);
+        indexer.cu_seq_len_k_end_host.push_back(visible);
+        indexer.batch_indices_host.push_back(0);
+        indexer.cu_seq_len_blocks_host.push_back((visible + 7) / 8);
+      }
+      shared.chunk_token_starts_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
+      shared.chunk_kv_token_ranges_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
+      shared.chunk_max_compressed_kv_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
+      shared.chunk_token_starts_host.GetPtr<int32_t>()[0] = 0;
+      shared.chunk_token_starts_host.GetPtr<int32_t>()[1] = static_cast<int32_t>(kGuardExtend);
+      shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[0] = 0;
+      shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[1] = indexer.max_compressed_seq_len;
+      shared.chunk_max_compressed_kv_lens_host.GetPtr<int32_t>()[0] = indexer.max_compressed_seq_len;
+      shared.compress_ratio = ratio;
+    }
+#endif
+
+    std::vector<std::unique_ptr<PagedAttentionMeta>> pages;
+    if (with_decode) {
+#ifdef ENABLE_KUNLUN
+      for (ForwardRequest* decode : {&decode_two, &decode_one}) {
+        decode->swa_kv_cache_blocks = {0, 1};
+        decode->swa_kv_cache_block_idx_offsets = {0, 1};
+        decode->swa_block_base_addr = swa_pool.GetPtr<void>();
+        decode->swa_pool_block_num = kGuardPoolBlocks;
+      }
+#endif
+      auto two = std::make_unique<DeepSeekV41PagedAttentionMeta>();
+      two->q_seq_len = 2;
+      two->total_dp_input_ids_len = 2;
+      two->dp_reqs = {&decode_two};
+#ifndef ENABLE_KUNLUN
+      two->mqa_v41.raw_out_loc_host = {31, 32};
+#endif
+      pages.push_back(std::move(two));
+      auto one = std::make_unique<DeepSeekV41PagedAttentionMeta>();
+      one->q_seq_len = 1;
+      one->total_dp_input_ids_len = 1;
+      one->dp_reqs = {&decode_one};
+#ifndef ENABLE_KUNLUN
+      one->mqa_v41.raw_out_loc_host = {51};
+#endif
+      pages.push_back(std::move(one));
+    }
+    return tail.Build(full, full_shared, runtime, h2d, with_decode ? &pages : nullptr);
+  }
+
+ private:
+  GuardModelConfigs configs;
+#ifdef ENABLE_KUNLUN
+  std::shared_ptr<Context> context;
+  Tensor swa_pool;
+#endif
+};
+
+}  // namespace
+
+// The CP guard: full_flash.total_dp_input_ids_len is this rank's zigzag-local share under CP, so
+// it may fall short of the requests' global new-token count but must never exceed it.
+TEST_F(DeepSeekV41LateLayerTailTest, TailBuildCpShareMustNotExceedTheRequestRowSpace) {
+  TailGuardHarness harness;
+  Stream h2d;
+  struct StreamGuard {
+    Stream& stream;
+    ~StreamGuard() {
+      StreamSynchronize(stream);
+      stream.Destroy();
+    }
+  } stream_guard{h2d};
+
+  // A proper zigzag-local share (cp_size 2 halves the 300 new tokens) and the degenerate equal
+  // case both stay within the global row space and build the whole tail.
+  DeepSeekV41TailAttentionMetadata half_share;
+  Status built = harness.Build(/*cp_size=*/2, kGuardExtend / 2, kGuardCapacity, /*with_decode=*/false, half_share, h2d);
+  if (!built.OK()) StreamSynchronize(h2d);
+  ASSERT_TRUE(built.OK()) << built.ToString();
+  EXPECT_TRUE(half_share.prepared);
+  EXPECT_EQ(half_share.full_tokens, kGuardExtend);
+  EXPECT_EQ(half_share.layout.total_tail_tokens, kGuardTailRows);
+
+  DeepSeekV41TailAttentionMetadata full_share;
+  built = harness.Build(/*cp_size=*/2, kGuardExtend, kGuardCapacity, /*with_decode=*/false, full_share, h2d);
+  if (!built.OK()) StreamSynchronize(h2d);
+  ASSERT_TRUE(built.OK()) << built.ToString();
+  EXPECT_TRUE(full_share.prepared);
+  EXPECT_EQ(full_share.layout.total_tail_tokens, kGuardTailRows);
+
+  // One row above the requests' global count is inconsistent on every rank and must fail loudly.
+  DeepSeekV41TailAttentionMetadata inflated;
+  const Status inflated_built =
+      harness.Build(/*cp_size=*/2, kGuardExtend + 1, kGuardCapacity, /*with_decode=*/false, inflated, h2d);
+  if (!inflated_built.OK()) StreamSynchronize(h2d);
+  ASSERT_FALSE(inflated_built.OK());
+  EXPECT_NE(inflated_built.ToString().find("CP share"), std::string::npos);
+  EXPECT_FALSE(inflated.prepared);
+}
+
+// The non-CP guard: without the zigzag split the flash field and the requests must agree exactly,
+// in both directions.
+TEST_F(DeepSeekV41LateLayerTailTest, TailBuildFlashCountMustMatchTheRequestsOutsideCp) {
+  TailGuardHarness harness;
+  Stream h2d;
+  struct StreamGuard {
+    Stream& stream;
+    ~StreamGuard() {
+      StreamSynchronize(stream);
+      stream.Destroy();
+    }
+  } stream_guard{h2d};
+
+  DeepSeekV41TailAttentionMetadata tail;
+  const Status built = harness.Build(/*cp_size=*/1, kGuardExtend, kGuardCapacity, /*with_decode=*/false, tail, h2d);
+  if (!built.OK()) StreamSynchronize(h2d);
+  ASSERT_TRUE(built.OK()) << built.ToString();
+  EXPECT_TRUE(tail.prepared);
+  EXPECT_EQ(tail.full_tokens, kGuardExtend);
+  EXPECT_EQ(tail.layout.total_tail_tokens, kGuardTailRows);
+
+  for (size_t rows : {kGuardExtend + 1, kGuardExtend - 1}) {
+    DeepSeekV41TailAttentionMetadata mismatched;
+    const Status mismatch =
+        harness.Build(/*cp_size=*/1, rows, kGuardCapacity, /*with_decode=*/false, mismatched, h2d);
+    if (!mismatch.OK()) StreamSynchronize(h2d);
+    ASSERT_FALSE(mismatch.OK());
+    EXPECT_NE(mismatch.ToString().find("disagree about this batch"), std::string::npos);
+    EXPECT_FALSE(mismatched.prepared);
+  }
+}
+
+// The decode rows are appended to the mixed row space at the GLOBAL flash row count, which is the
+// one number PCP narrows. Reading the zigzag-narrowed field here would start the decode rows inside
+// the prefill row space and alias real tail rows, so this builds the same batch with the field
+// holding the global count (cp_size 1) and this rank's local share (cp_size 2) and requires the two
+// mixed layouts to be identical.
+TEST_F(DeepSeekV41LateLayerTailTest, MixedTailRowsFollowTheGlobalFlashRowSpaceWithDecodeBuckets) {
+  TailGuardHarness harness;
+  Stream h2d;
+  struct StreamGuard {
+    Stream& stream;
+    ~StreamGuard() {
+      StreamSynchronize(stream);
+      stream.Destroy();
+    }
+  } stream_guard{h2d};
+
+  DeepSeekV41TailAttentionMetadata plain;
+  const Status built = harness.Build(/*cp_size=*/1, kGuardExtend, kGuardCapacity, /*with_decode=*/true, plain, h2d);
+  if (!built.OK()) StreamSynchronize(h2d);
+  ASSERT_TRUE(built.OK()) << built.ToString();
+  EXPECT_TRUE(plain.prepared);
+  EXPECT_EQ(plain.full_tokens, kGuardExtend + kGuardDecodeTokens);
+  EXPECT_EQ(plain.local_full_tokens, kGuardExtend + kGuardDecodeTokens);
+  ASSERT_EQ(plain.token_indices_host.size(), kGuardMixedRows);
+  // The 128 flash tail rows stay inside the global prefill row space...
+  for (size_t r = 0; r < kGuardTailRows; ++r) {
+    EXPECT_LT(static_cast<size_t>(plain.token_indices_host[r]), kGuardExtend) << "tail row " << r;
+  }
+  // ...and the 3 decode rows follow it contiguously, never overlapping those rows.
+  for (size_t d = 0; d < kGuardDecodeTokens; ++d) {
+    EXPECT_EQ(static_cast<size_t>(plain.token_indices_host[kGuardTailRows + d]), kGuardExtend + d);
+  }
+
+  // cp_size 2 with the flash field narrowed to this rank's half: the mixed layout must not move.
+  DeepSeekV41TailAttentionMetadata cp;
+  const Status cp_built =
+      harness.Build(/*cp_size=*/2, kGuardExtend / 2, kGuardCapacity, /*with_decode=*/true, cp, h2d);
+  if (!cp_built.OK()) StreamSynchronize(h2d);
+  ASSERT_TRUE(cp_built.OK()) << cp_built.ToString();
+  EXPECT_TRUE(cp.prepared);
+  EXPECT_EQ(cp.full_tokens, plain.full_tokens);
+  EXPECT_EQ(cp.local_full_tokens, plain.local_full_tokens);
+  EXPECT_EQ(cp.token_indices_host, plain.token_indices_host);
+}
+#endif
 
 #ifdef ENABLE_CUDA
 TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceRows) {

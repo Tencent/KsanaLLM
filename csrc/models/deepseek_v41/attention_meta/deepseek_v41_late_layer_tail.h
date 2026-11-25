@@ -28,6 +28,10 @@ struct LateLayerTailLayout {
   std::vector<int32_t> query_starts;
   // Total number of tail rows == token_indices.size().
   size_t total_tail_tokens = 0;
+  // Total new-token count of `reqs`: the width of the packed extend layout `token_indices` indexes
+  // into. Summed from the requests, so it is the GLOBAL count even under PCP, where
+  // FlashAttentionMeta::total_dp_input_ids_len has been narrowed to one rank's zigzag-local share.
+  size_t total_extend_tokens = 0;
 
   // Fully retained queries can still read the SWA history written by earlier steps.
   int32_t SwaFloor(size_t index, const ForwardRequest& request) const {
@@ -39,6 +43,7 @@ struct LateLayerTailLayout {
     tail_lens.clear();
     query_starts.clear();
     total_tail_tokens = 0;
+    total_extend_tokens = 0;
   }
 };
 
