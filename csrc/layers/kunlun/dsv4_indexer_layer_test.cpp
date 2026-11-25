@@ -5,6 +5,9 @@
 #include "layers/kunlun/dsv4_indexer_layer.h"
 #include "layers/kunlun/dsv4_indexer_meta.h"
 
+#include <infer_ops.h>
+#include <xpu/refactor/customized_api.h>
+
 #include <algorithm>
 #include <any>
 #include <cmath>
@@ -17,6 +20,7 @@
 
 #include "configure/global_context.h"
 #include "device/device_context.h"
+#include "device/kunlun/kunlun_device_context_impl.h"
 #include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #include "layers/position_encoding.h"
 #include "test.h"
@@ -98,7 +102,7 @@ class Dsv4IndexerLayerTest : public testing::Test {
   // One fixture exercises both scoring paths with real request/chunk metadata.
   void CheckForward(uint32_t ratio, const std::vector<int32_t>& final_lens, const std::vector<int>& widths = {1, 1},
                     int split_q = 0, bool padded_table = false, int stride_padding = 0, bool shared_blocks = false,
-                    int64_t launch_limit = 0) {
+                    int64_t launch_limit = 0, const std::vector<size_t>& empty_rows = {}) {
     ASSERT_EQ(final_lens.size(), kRows);
     ASSERT_EQ(widths.size(), kRows);
     const size_t rows = widths[0] + widths[1];
@@ -155,6 +159,15 @@ class Dsv4IndexerLayerTest : public testing::Test {
       ratio_meta.max_seq_kv = *std::max_element(lengths.begin(), lengths.end());
     } else {
       ASSERT_EQ(ratio_meta.seq_lens_host, lengths);
+    }
+    if (!empty_rows.empty()) {
+      for (size_t row : empty_rows) {
+        ASSERT_LT(row, rows);
+        lengths[row] = 0;
+      }
+      ratio_meta.seq_lens_host = lengths;
+      ratio_meta.seq_lens_tensor = Upload(lengths, TYPE_INT32);
+      ratio_meta.max_seq_kv = *std::max_element(lengths.begin(), lengths.end());
     }
     meta.positions_tensor = Upload(std::vector<int64_t>(rows, 1), TYPE_INT64);
     auto* cache_ptrs = meta.layer_kv_cache_ptr_tensor.GetPtr<void*>();
@@ -236,10 +249,19 @@ TYPED_TEST(Dsv4IndexerLayerTest, SelectsTopkAndMapsCacheRows) {
 
 TYPED_TEST(Dsv4IndexerLayerTest, MapsShortRowsAndPreservesTopkBoundary) {
   for (int32_t ratio : {1, 2}) {
-    for (const std::vector<int32_t>& lengths : {std::vector<int32_t>{0, 0}, {0, 3}, {3, kTopk}, {3, kTopk + 1}}) {
+    for (const std::vector<int32_t>& lengths :
+         {std::vector<int32_t>{0, 0}, {0, 3}, {3, kTopk}, {3, kTopk + 1}, {0, kTopk + 1}, {kTopk + 1, 0}}) {
       SCOPED_TRACE(testing::Message() << "ratio=" << ratio << " lengths=" << lengths[0] << "," << lengths[1]);
       this->CheckForward(ratio, {ratio * lengths[0], ratio * lengths[1]});
     }
+  }
+}
+
+TYPED_TEST(Dsv4IndexerLayerTest, EmptyRowsPreserveOtherQueries) {
+  for (int32_t ratio : {1, 2}) {
+    // Mix leading, interior and trailing empty rows with scored queries.
+    // Nonempty rows retain their original causal positions and logits stride.
+    this->CheckForward(ratio, {ratio * 600, ratio * kKvLen}, {3, 3}, 0, false, 0, false, 0, {0, 2, 5});
   }
 }
 
@@ -412,6 +434,58 @@ TYPED_TEST(Dsv4IndexerLayerTest, RejectsUnsupportedRatiosAndMissingMetadata) {
   params.indexer_meta = nullptr;
   EXPECT_THROW(static_cast<typename TestFixture::BaseLayer&>(this->layer_).Forward(params, nullptr),
                std::runtime_error);
+}
+
+TEST(Dsv4IndexerTopkKernelTest, LightningTopkWithRatio1MatchesFastTopkDynamicOnPrecompressedLengths) {
+  auto context = std::make_shared<Context>();
+  context->device = std::make_shared<DeviceContext>(1);
+  auto* xctx = static_cast<xdnn::Context*>(
+      context->device->ext->GetXdnnContext(context->device->GetPrimaryComputeStream().Get()));
+
+  // Simulate C2 pre-compressed lengths ((pos + 1) / 2): exact kTopk and > kTopk with non-monotonic scores
+  // plus high out-of-bounds sentinels beyond each row's valid length.
+  const std::vector<int32_t> compressed_lens{kTopk, kTopk + 17, 600, kKvLen};
+  const int rows = static_cast<int>(compressed_lens.size());
+  constexpr int stride = kKvLen;
+  std::vector<float> host_scores(static_cast<size_t>(rows) * stride, 0.0f);
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < stride; ++c) {
+      host_scores[static_cast<size_t>(r) * stride + c] =
+          c < compressed_lens[r] ? std::sin(0.37f * (c + 1) + 1.1f * r) + 0.001f * c : 1e6f;
+    }
+  }
+
+  Tensor scores(LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(rows), static_cast<size_t>(stride)});
+  Tensor lengths(LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(rows)});
+  Tensor fast_out(LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(rows), static_cast<size_t>(kTopk)});
+  Tensor lightning_out(LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(rows), static_cast<size_t>(kTopk)});
+  Memcpy(scores.GetPtr<void>(), host_scores.data(), scores.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+  Memcpy(lengths.GetPtr<void>(), compressed_lens.data(), lengths.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+
+  const int ret_fast = infer_ops::fast_topk_dynamic<float>(xctx, scores.GetPtr<float>(), fast_out.GetPtr<int32_t>(),
+                                                           lengths.GetPtr<int32_t>(), rows, stride, kTopk);
+  ASSERT_EQ(ret_fast, 0);
+  const int ret_li1 = xdnn::lightning_indexer_topk<float, int32_t, int32_t>(
+      xctx, scores.GetPtr<float>(), lengths.GetPtr<int32_t>(), lightning_out.GetPtr<int32_t>(), rows, stride, kTopk,
+      /*compress_ratio=*/1);
+  ASSERT_EQ(ret_li1, 0);
+  // SDK only supports compress_ratio in {1, 4}; passing 2 fails with INVALID_PARAM (ret=1).
+  const int ret_li2 = xdnn::lightning_indexer_topk<float, int32_t, int32_t>(
+      xctx, scores.GetPtr<float>(), lengths.GetPtr<int32_t>(), lightning_out.GetPtr<int32_t>(), rows, stride, kTopk,
+      /*compress_ratio=*/2);
+  EXPECT_NE(ret_li2, 0);
+  StreamSynchronize(context->device->GetPrimaryComputeStream());
+
+  std::vector<int32_t> expected(rows * kTopk), actual(rows * kTopk);
+  Memcpy(expected.data(), fast_out.GetPtr<void>(), fast_out.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(actual.data(), lightning_out.GetPtr<void>(), lightning_out.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  for (int r = 0; r < rows; ++r) {
+    std::vector<int32_t> ref_row(expected.begin() + r * kTopk, expected.begin() + (r + 1) * kTopk);
+    std::vector<int32_t> cur_row(actual.begin() + r * kTopk, actual.begin() + (r + 1) * kTopk);
+    std::sort(ref_row.begin(), ref_row.end());
+    std::sort(cur_row.begin(), cur_row.end());
+    EXPECT_EQ(cur_row, ref_row) << "row " << r << " compressed_len=" << compressed_lens[r];
+  }
 }
 
 }  // namespace

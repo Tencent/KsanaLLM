@@ -17,7 +17,7 @@ placeholders restored, with the tokenizer stripped of its added vocabulary (reci
 import functools
 import json
 import re
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 # deepseek-recipe ASSISTANT_SPECIAL_TOKENS: grounding tokens stay special in assistant content and reasoning.
 GROUNDING_TOKENS = ("<｜ref｜>", "<｜/ref｜>", "<｜box｜>", "<｜/box｜>", "<｜point｜>", "<｜/point｜>", "<｜polygon｜>",
@@ -35,16 +35,20 @@ class DsmlPromptTokenizer:
         self._plain = tokenizers.Tokenizer.from_str(json.dumps(spec))
         self._ids = {text: int(i) for text, i in tokenizer.get_added_vocab().items()}
         spellings = sorted(self._ids, key=len, reverse=True)
-        self._special = re.compile("|".join(map(re.escape, spellings)))
+        self._special = re.compile("|".join(map(re.escape, spellings)) or r"(?!)")
         self._placeholder = {text: chr(_PLACEHOLDER_BASE + i) for i, text in enumerate(spellings)}
         self._spelling = {p: text for text, p in self._placeholder.items()}
-        self._placeholders = re.compile("[" + "".join(self._placeholder.values()) + "]")
+        # CPython keeps non-BMP literals as linear alternatives. These placeholders
+        # are contiguous, so one range avoids checking every spelling per character.
+        self._placeholders = re.compile(
+            f"[{chr(_PLACEHOLDER_BASE)}-{chr(_PLACEHOLDER_BASE + len(spellings) - 1)}]"
+            if spellings else r"(?!)")
 
     @staticmethod
     def get(tokenizer) -> Optional["DsmlPromptTokenizer"]:
         """The prompt tokenizer for ``tokenizer``, or None when it is not a fast tokenizer that adds no tokens
         of its own (the rendered prompt carries BOS); the caller then encodes the string as before."""
-        if not hasattr(tokenizer, "backend_tokenizer") or tokenizer.encode("", add_special_tokens=True):
+        if not hasattr(tokenizer, "backend_tokenizer"):
             return None
         return _cached(tokenizer)
 
@@ -73,16 +77,29 @@ class DsmlPromptTokenizer:
         return self._placeholders.sub(lambda m: self._spelling[m.group()], prompt)
 
     def encode(self, prompt: str) -> List[int]:
-        ids, pos = [], 0
-        for match in self._special.finditer(prompt):
-            ids += self._encode_plain(prompt[pos:match.start()]) + [self._ids[match.group()]]
-            pos = match.end()
-        return ids + self._encode_plain(prompt[pos:])
+        return self.encode_with_text(prompt)[0]
 
-    def _encode_plain(self, text: str) -> List[int]:
-        return self._plain.encode(self.restore(text), add_special_tokens=False).ids if text else []
+    def encode_with_text(self, prompt: str) -> Tuple[List[int], str]:
+        """Encode an escaped prompt and restore its text without a second full-text scan."""
+        ids, parts, pos = [], [], 0
+        for match in self._special.finditer(prompt):
+            text = self.restore(prompt[pos:match.start()])
+            if text:
+                ids.extend(self._plain.encode(text, add_special_tokens=False).ids)
+            marker = match.group()
+            ids.append(self._ids[marker])
+            parts.extend((text, marker))
+            pos = match.end()
+        text = self.restore(prompt[pos:])
+        if text:
+            ids.extend(self._plain.encode(text, add_special_tokens=False).ids)
+        parts.append(text)
+        return ids, "".join(parts)
 
 
 @functools.lru_cache(maxsize=4)
-def _cached(tokenizer) -> DsmlPromptTokenizer:
+def _cached(tokenizer) -> Optional[DsmlPromptTokenizer]:
+    # Check eligibility only once, alongside construction, in the tokenizer worker.
+    if tokenizer.encode("", add_special_tokens=True):
+        return None
     return DsmlPromptTokenizer(tokenizer)

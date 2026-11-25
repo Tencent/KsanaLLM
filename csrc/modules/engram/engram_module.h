@@ -110,12 +110,12 @@ struct EngramStepRequest {
 //   wkv remains column-parallel.
 //
 // Token ordering (read this before wiring it up):
-//   The requests handed to SubmitStep must describe every token of the residual buffer, in
-//   the same order -- the sum of token_num must equal residual[0].shape[0]. The module does
+//   The requests handed to SubmitStep must describe the full batch in token order. The
+//   residual contains a contiguous range of that batch starting at token_offset. The module does
 //   not slice by data-parallel group: under DP it also computes the positions owned by other
 //   groups, which is wasted work but harmless, because those slots are cleared afterwards
 //   anyway. Getting this correspondence wrong produces wrong output with no error, so
-//   ApplyLayer checks the token count against the residual buffer and fails loudly.
+//   ApplyLayer checks the residual's token range against the staged batch.
 //
 // Streams:
 //   SubmitStep and ApplyLayer both take the forwarding context so the module can pick its own
@@ -173,15 +173,21 @@ class EngramModule {
 
   // Apply the engram update for `layer_idx` onto `residual`, in place.
   //
-  // `residual` is the model's residual buffer, shaped [token_num, hc_mult * hidden_units].
+  // `residual` is a slice view covering `[token_offset, token_offset + gate_tokens)` of the
+  // staged batch, shaped `[gate_tokens, hc_mult * hidden_units]`.
+  // `input_ids` (when non-null) is the full-batch 1-D `TYPE_INT32` tensor (NOT pre-sliced by
+  // `token_offset`); ApplyLayer indexes it starting at `token_offset`, requiring
+  // `token_offset + gate_tokens <= input_ids->shape[0]`. `SubmitStep` also describes the full
+  // batch.
+  //
   // Blocks until this layer's gathered rows are ready, then runs the wkv projection and fuses
   // the gated value into the residual. Kunlun INT8 WKV consumes FP16 table rows directly;
   // FP8 tables are dequantized to BF16.
   //
-  // Fails if `layer_idx` was not added, if SubmitStep was not called, or if the token count
-  // does not match the residual buffer.
+  // Fails if `layer_idx` was not added, if SubmitStep was not called, or if the residual's
+  // token range exceeds the staged batch.
   Status ApplyLayer(int layer_idx, std::vector<Tensor>& residual, ForwardingContext& forwarding_context,
-                    const Tensor* input_ids = nullptr, int32_t image_token_id = -1);
+                    const Tensor* input_ids = nullptr, int32_t image_token_id = -1, size_t token_offset = 0);
 
   // Wait for every outstanding gather to finish, then release the step's staging and buffers.
   //

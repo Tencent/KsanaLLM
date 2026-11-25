@@ -195,13 +195,20 @@ Status ComputePagedMqaLogits(xdnn::Context* xctx, const Tensor* q, const float* 
   return Status();
 }
 
+// Precondition: `lengths` and `max_kv_len` are already in compressed KV units
+// (`floor((pos + 1) / compress_ratio_)` from Dsv4IndexerRatioMeta). In
+// `xdnn::lightning_indexer_topk`, its `compress_ratio` argument divides
+// *uncompressed* `lengths` internally (`lengths[i] / compress_ratio`) and only
+// supports {1, 4} (passing 2 fails with ret=1). Passing 1 applies top-k 1:1 on
+// the pre-compressed lengths for both C1 and C2, matching `infer_ops::fast_topk_dynamic`.
 template <typename Workspace>
-Status SelectTopK(xdnn::Context* xctx, const Tensor* cu_seq_len_end, int64_t rows, int max_kv_len,
-                  const Workspace& workspace, int index_topk, Tensor* output, const char* what) {
-  const int ret = infer_ops::fast_topk_dynamic<float>(xctx, workspace.logits_ptr, output->GetPtr<int32_t>(),
-                                                      cu_seq_len_end->GetPtr<int32_t>(), rows, max_kv_len, index_topk);
+Status SelectTopK(xdnn::Context* xctx, const Tensor* lengths, int64_t rows, int max_kv_len, const Workspace& workspace,
+                  int index_topk, Tensor* output, const char* what) {
+  const int ret = xdnn::lightning_indexer_topk<float, int32_t, int32_t>(
+      xctx, workspace.logits_ptr, lengths->GetPtr<int32_t>(), output->GetPtr<int32_t>(), rows, max_kv_len, index_topk,
+      /*compress_ratio=*/1);
   if (ret != 0) {
-    return Status(RET_INFER_FAILED, fmt::format("{}: top-k failed, ret={}", what, ret));
+    return Status(RET_INFER_FAILED, fmt::format("{}: Lightning top-k failed, ret={}", what, ret));
   }
   return Status();
 }

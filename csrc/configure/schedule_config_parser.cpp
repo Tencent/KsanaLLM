@@ -395,6 +395,9 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     // a per-request sliding-window slice, so the two are incompatible.
     KLLM_CHECK_WITH_INFO(!runtime_config_.enable_cuda_graph,
                          "enable_decoder_swa_bounded_replay cannot be combined with enable_cuda_graph");
+    KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_cp_size == 1,
+                         fmt::format("enable_decoder_swa_bounded_replay requires attn_cp_size 1, got {}",
+                                     runtime_config_.parallel_basic_config.attn_cp_size));
 #if !defined(ENABLE_CUDA) && !defined(ENABLE_KUNLUN)
     KLLM_CHECK_WITH_INFO(false, "enable_decoder_swa_bounded_replay requires CUDA or Kunlun");
 #endif

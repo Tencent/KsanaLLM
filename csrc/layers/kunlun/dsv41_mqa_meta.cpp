@@ -9,6 +9,8 @@
 
 #include "configure/environment.h"
 #include "device/device_utils.h"
+#include "models/base/attention_meta/attention_meta.h"
+#include "models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -48,8 +50,7 @@ void Dsv41MqaMeta::Init(const RuntimeConfig& runtime_config, const BaseModelConf
   raw_out_loc_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
   window_indices_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_ * window_capacity_});
   // DSpark has one query per decode token.
-  query_start_loc_tensor_ =
-      Tensor(LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ * GetDecodeTokenNumThreshold() + 1});
+  query_start_loc_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ * GetDecodeTokenNumThreshold() + 1});
   kv_len_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
   // PCP attend plan storage is only written by PreparePcp, which runs when attn_cp_size > 1; skip it otherwise.
   pcp_enabled_ = runtime_config.parallel_basic_config.attn_cp_size > 1;
@@ -72,9 +73,8 @@ void Dsv41MqaMeta::Init(const RuntimeConfig& runtime_config, const BaseModelConf
     const auto offsets = swa_layout->GetKvCacheLayerOffsets(layer, "swa");
     KLLM_CHECK(offsets.k_offset == offsets.v_offset);
     swa_layer_offsets_[layer] = offsets.k_offset;
-    // Each layer owns its zero row inside the reserved block, so the cleared state is tracked per layer and only
-    // reset here: the SWA pool (and therefore the row) is stable for the lifetime of this owner.
-    layers_[layer].zero_row_cleared = false;
+    // The pool is stable for this owner's lifetime; normal SWA has no reserved row to clear.
+    layers_[layer].zero_row_needs_clear = zero_row_reserved_;
     layers_[layer].compress_ratio = model_config.dsv4_attn->compress_ratios[layer_start_on_node + layer];
     if (const auto compress_ratio = layers_[layer].compress_ratio; compress_ratio > 0) {
       KLLM_CHECK_WITH_INFO(
@@ -99,7 +99,6 @@ void Dsv41MqaMeta::Partition(const std::vector<ForwardRequest>& requests, uint32
   meta.requests.clear();
   meta.query_spans.clear();
   meta.noncausal = noncausal;
-  meta.zero_floor_row = false;
   meta.prepared = false;
   meta.token_num = 0;
   size_t max_extend = 0;
@@ -145,24 +144,30 @@ void Dsv41MqaMeta::Partition(const std::vector<ForwardRequest>& requests, uint32
   meta.layers = &layers_;
 }
 
-void Dsv41MqaMeta::PartitionReplay(const std::vector<ForwardRequest*>& requests,
-                                    const std::vector<int32_t>& query_starts,
-                                    const std::vector<int32_t>& query_lens,
-                                    const std::vector<int32_t>& replay_floors, Dsv41MqaBatchMeta& meta) {
-  KLLM_CHECK(requests.size() == query_starts.size() && requests.size() == query_lens.size() &&
-             requests.size() == replay_floors.size());
-  meta.requests.assign(requests.begin(), requests.end());
+void Dsv41MqaMeta::PartitionReplay(const std::vector<ForwardRequest*>& requests, const LateLayerTailLayout& layout,
+                                   Dsv41MqaBatchMeta& meta,
+                                   const std::vector<std::unique_ptr<PagedAttentionMeta>>* pages) {
+  KLLM_CHECK(requests.size() == layout.tail_lens.size() && requests.size() == layout.query_starts.size());
+  meta.requests.clear();
   meta.query_spans.clear();
   meta.noncausal = false;
-  meta.zero_floor_row = !requests.empty();
   meta.prepared = false;
   meta.token_num = 0;
-  for (size_t i = 0; i < requests.size(); ++i) {
-    KLLM_CHECK(requests[i] != nullptr && replay_floors[i] >= 0 && query_starts[i] >= replay_floors[i] &&
-               query_lens[i] >= 0 &&
-               static_cast<size_t>(query_starts[i] + query_lens[i]) == requests[i]->forwarding_tokens->size());
-    meta.query_spans.push_back({query_starts[i], query_lens[i], replay_floors[i]});
-    meta.token_num += static_cast<size_t>(query_lens[i]);
+  auto append = [&](const ForwardRequest* request, int32_t start, int32_t length, int32_t floor) {
+    meta.requests.push_back(request);
+    meta.query_spans.push_back({start, length, floor});
+    meta.token_num += static_cast<size_t>(length);
+  };
+  for (size_t r = 0; r < requests.size(); ++r) {
+    append(requests[r], layout.query_starts[r], layout.tail_lens[r], layout.SwaFloor(r, *requests[r]));
+  }
+  if (pages) {
+    for (const auto& page : *pages) {
+      for (const auto* request : page->dp_reqs) {
+        append(request, static_cast<int32_t>(request->GetSkipTokenNum()),
+               static_cast<int32_t>(request->GetInputIdsLength()), 0);
+      }
+    }
   }
   meta.window_width = Dsv41MqaBatchMeta::kSwaWindow;
   // Same bounded cursor as Partition: the tail and the full batch share the *same owner* only when replay is
@@ -185,8 +190,8 @@ void Dsv41MqaMeta::PartitionReplay(const std::vector<ForwardRequest*>& requests,
   meta.raw_out_loc_tensor = view(raw_out_loc_tensor_, max_token_num_, {meta.token_num});
   meta.window_indices_tensor =
       view(window_indices_tensor_, window_elements, {meta.token_num, size_t(meta.window_width)});
-  meta.query_start_loc_tensor = view(query_start_loc_tensor_, query_loc_elements, {requests.size() + 1});
-  meta.kv_len_tensor = view(kv_len_tensor_, max_token_num_, {requests.size()});
+  meta.query_start_loc_tensor = view(query_start_loc_tensor_, query_loc_elements, {meta.requests.size() + 1});
+  meta.kv_len_tensor = view(kv_len_tensor_, max_token_num_, {meta.requests.size()});
   meta.layers = &layers_;
 }
 
@@ -261,7 +266,6 @@ void Dsv41MqaMeta::Prepare(Dsv41MqaBatchMeta& meta, const Tensor& compressed_cac
     const int replay_floor =
         replay ? meta.query_spans[request_index].replay_floor : (zero_row_reserved_ ? bound_floor : 0);
     KLLM_CHECK(prefix >= 0 && query_start >= replay_floor && extend > 0);
-    if (replay_floor > 0) meta.zero_floor_row = true;
     // Adjacent queries share most of their window. Resolve each visible logical
     // position once, including discontinuities between physical SWA blocks, then
     // copy each query's slice instead of calling PoolRow for every window column.
@@ -300,8 +304,8 @@ void Dsv41MqaMeta::Prepare(Dsv41MqaBatchMeta& meta, const Tensor& compressed_cac
       meta.slot_mapping_host.push_back(write_slot);
       meta.raw_out_loc_host.push_back(write_slot / swa_rows_per_block_ * block_token_num_ + pos % block_token_num_);
       const int visible_end = meta.noncausal ? absolute_end : pos + 1;
-      const int logical_first = std::max(0, meta.noncausal ? query_start - Dsv41MqaBatchMeta::kSwaWindow
-                                                           : pos - Dsv41MqaBatchMeta::kSwaWindow + 1);
+      const int logical_first = std::max(
+          0, meta.noncausal ? query_start - Dsv41MqaBatchMeta::kSwaWindow : pos - Dsv41MqaBatchMeta::kSwaWindow + 1);
       if (meta.noncausal) meta.kv_len_host.push_back(visible_end - logical_first);
       auto* window = meta.window_indices_host.data() + window_offset;
       const int missing = std::max(0, replay_floor - logical_first);

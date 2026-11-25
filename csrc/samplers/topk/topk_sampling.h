@@ -29,7 +29,6 @@ class TopkSampling : public BaseSampling {
   void* atb_executors_ptr_ = nullptr;
 #endif  // ENABLE_ACL
 #ifdef ENABLE_KUNLUN
-  void* argmax_int64_buffer_ = nullptr;  // pre-allocated: sizeof(int64_t) * max_batch_size
   uint64_t philox_seed_ = 0;
   // Advance across sampling calls; do not reset per request to avoid reusing random numbers.
   uint64_t philox_offset_ = 0;

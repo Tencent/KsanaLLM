@@ -300,7 +300,7 @@ class Dsv41MqaTest : public testing::Test {
   // Initialise environment / block manager / cache for a specific compress_ratio (0, 1 or 2).
   // Replaces the usual SetUp() since cache layout depends on compress_ratios.
   void InitWithRatio(uint32_t compress_ratio, DataType state_dtype = kCompressorStateType, size_t cp_size = 1,
-                     bool bounded_replay = false) {
+                     bool bounded_replay = false, size_t max_tokens = 32) {
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../examples/ksana_llm_deepseekv2.yaml";
@@ -388,8 +388,8 @@ class Dsv41MqaTest : public testing::Test {
     runtime_config.inter_data_type = TYPE_BF16;
     runtime_config.mtp_step_num = 0;
     runtime_config.max_batch_size = 4;
-    runtime_config.max_seq_len = 32;
-    runtime_config.max_step_token_num = 32;
+    runtime_config.max_seq_len = max_tokens;
+    runtime_config.max_step_token_num = max_tokens;
     runtime_config.enable_prefix_caching = true;
     runtime_config.parallel_basic_config.tensor_parallel_size = cp_size;
     runtime_config.parallel_basic_config.attn_tensor_parallel_size = cp_size;
@@ -777,12 +777,12 @@ TEST_F(Dsv41MqaTest, ForwardZeroPadsAttentionDpRowsOutsideOwnGroup) {
   slots->Init(runtime_config);
   inflight->RegisterResource("compressor_slot", slots);
   model->SetInflightResourceManager(inflight.get());
-#ifndef ENABLE_KUNLUN
+#  ifndef ENABLE_KUNLUN
   ASSERT_TRUE(model->forwarding_context_->GetModelInput()
                   ->shared_attention_meta->GetMqaV41()
                   ->ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4)
                   .OK());
-#endif
+#  endif
   // TP=1 in this fixture, so the communicator is only used as the ADP-path predicate. The
   // constructor skips the custom/TRT layers when tp_size == 1.
   Tensor comm_input(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {4, 512});
@@ -796,28 +796,29 @@ TEST_F(Dsv41MqaTest, ForwardZeroPadsAttentionDpRowsOutsideOwnGroup) {
   slots->Alloc(req.req_id);
   std::vector<float> output;
 
-  auto run_and_check_zero_pad = [&](size_t group_id, std::vector<int> offsets, size_t dp_ctx_tokens,
-                                    size_t own_begin, size_t own_end) {
+  auto run_and_check_zero_pad = [&](size_t group_id, std::vector<int> offsets, size_t dp_ctx_tokens, size_t own_begin,
+                                    size_t own_end) {
     {
       CREATE_BUFFER_SCOPE(reduce, model->forwarding_context_->buffers_->shared_buffer);
       Stream& stream = context->device->GetPrimaryComputeStream();
       MemsetAsync(reduce[0].GetPtr<void>(), 0x3f, 4u * 512u * sizeof(uint16_t), stream);
       StreamSynchronize(stream);
     }
-    ASSERT_TRUE(model->Run({req}, output, /*cp=*/nullptr, /*cp_collective_active=*/false,
-                    [&](ModelInput& input) {
-                    input.attn_dp_group_id_ = group_id;
-                    input.attn_dp_group_offsets_ = offsets;
-                    input.dp_context_tokens = dp_ctx_tokens;
-                  }).OK());
+    ASSERT_TRUE(model
+                    ->Run({req}, output, /*cp=*/nullptr, /*cp_collective_active=*/false,
+                          [&](ModelInput& input) {
+                            input.attn_dp_group_id_ = group_id;
+                            input.attn_dp_group_offsets_ = offsets;
+                            input.dp_context_tokens = dp_ctx_tokens;
+                          })
+                    .OK());
     CREATE_BUFFER_SCOPE(reduce, model->forwarding_context_->buffers_->shared_buffer);
     std::vector<uint16_t> raw(4u * 512u, 0xffffu);
     Memcpy(raw.data(), reduce[0].GetPtr<void>(), raw.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
     for (size_t row = 0; row < 4; ++row) {
       if (row >= own_begin && row < own_end) continue;
       for (size_t col = 0; col < 512; ++col) {
-        ASSERT_EQ(raw[row * 512 + col], 0u)
-            << "group=" << group_id << " row=" << row << " col=" << col;
+        ASSERT_EQ(raw[row * 512 + col], 0u) << "group=" << group_id << " row=" << row << " col=" << col;
       }
     }
   };
@@ -835,9 +836,10 @@ TEST_F(Dsv41MqaTest, ForwardZeroPadsAttentionDpRowsOutsideOwnGroup) {
 }
 
 // Enabling the bounded-replay path makes ParseFromRequests hand the whole request list to the
-// attention-meta creator, which then builds the per-DP-group trunk tail metadata.
+// attention-meta creator, which skips short single-DP prompts (all rows fit in the SWA window)
+// and builds the tail metadata once a prompt exceeds the window.
 TEST_F(Dsv41MqaTest, LateLayerTailMetadataBuildsUnderBoundedReplay) {
-  InitWithRatio(0, kCompressorStateType, /*cp_size=*/1, /*bounded_replay=*/true);
+  InitWithRatio(0, kCompressorStateType, /*cp_size=*/1, /*bounded_replay=*/true, /*max_tokens=*/256);
   ASSERT_FALSE(HasFatalFailure());
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
   weight->Init(0);
@@ -847,25 +849,34 @@ TEST_F(Dsv41MqaTest, LateLayerTailMetadataBuildsUnderBoundedReplay) {
   slots->Init(runtime_config);
   inflight->RegisterResource("compressor_slot", slots);
   model->SetInflightResourceManager(inflight.get());
-#ifndef ENABLE_KUNLUN
+#  ifndef ENABLE_KUNLUN
   ASSERT_TRUE(model->forwarding_context_->GetModelInput()
                   ->shared_attention_meta->GetMqaV41()
                   ->ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4)
                   .OK());
-#endif
-  std::vector<int> tokens = {233, 1681, 321, 42};
+#  endif
+  std::vector<int> short_tokens = {233, 1681, 321, 42};
   std::vector<FlexibleCachedCopyTask> tasks;
   EmbeddingSlice slice;
-  auto request = MakeRequest(tokens, tasks, slice);
-  slots->Alloc(request.req_id);
+  auto short_request = MakeRequest(short_tokens, tasks, slice);
+  slots->Alloc(short_request.req_id);
   std::vector<float> output;
-  ASSERT_TRUE(model->Run({request}, output).OK());
-  auto& tail = static_cast<DeepSeekV41SharedAttentionMeta&>(
-                   *model->forwarding_context_->GetModelInput()->shared_attention_meta)
-                   .late_layer_tail;
+  ASSERT_TRUE(model->Run({short_request}, output).OK());
+  auto& tail =
+      static_cast<DeepSeekV41SharedAttentionMeta&>(*model->forwarding_context_->GetModelInput()->shared_attention_meta)
+          .late_layer_tail;
   ASSERT_NE(tail, nullptr);
+  EXPECT_FALSE(tail->prepared);
+  slots->Free(short_request.req_id);
+
+  std::vector<int> long_tokens(130, 42);
+  auto long_request = MakeRequest(long_tokens, tasks, slice);
+  slots->Alloc(long_request.req_id);
+  ASSERT_TRUE(model->Run({long_request}, output).OK());
   EXPECT_TRUE(tail->prepared);
-  slots->Free(request.req_id);
+  EXPECT_EQ(tail->full_tokens, long_tokens.size());
+  EXPECT_EQ(tail->layout.total_tail_tokens, MqaV41SharedAttentionMeta::kSwaSize);
+  slots->Free(long_request.req_id);
 }
 
 // Attention-DP allocates a private per-rank reduce buffer while plain TP keeps reusing the

@@ -36,10 +36,12 @@ inline int V41SwaPoolTokenPosWithFloor(const std::vector<int>& swa_block_ids,
                                : V41SwaPoolTokenPos(swa_block_ids, swa_block_idx_offsets, token_pos, block_token_num);
 }
 
-// CPU payload for tail queries; every SWA row is floored in absolute token coordinates.
+#ifdef ENABLE_CUDA
+// NVIDIA CPU payload for tail queries; every SWA row is floored in absolute token coordinates.
 Status BuildMqaV41TailHost(const std::vector<ForwardRequest*>& reqs, const LateLayerTailLayout& layout,
                          int block_token_num, std::vector<int32_t>& raw_out_loc,
                          std::vector<int32_t>& swa_indices);
+#endif
 
 // Prepares per-batch V4.1 MQA metadata for the flash (prefill) path.
 void PrepareMqaV41Flash(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttentionMeta& mqa_shared,

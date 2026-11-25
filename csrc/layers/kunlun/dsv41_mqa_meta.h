@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
@@ -11,6 +12,9 @@
 #include "utils/tensor.h"
 
 namespace ksana_llm {
+
+struct LateLayerTailLayout;
+struct PagedAttentionMeta;
 
 struct Dsv41MqaLayerMeta {
   void* swa_cache = nullptr;
@@ -27,11 +31,8 @@ struct Dsv41MqaLayerMeta {
   int64_t compressed_block_token_num = 0;
   int64_t compressed_rows_per_block = 0;
 
-  // Bounded replay maps its below-floor window columns onto this layer's row 0 of the reserved physical SWA
-  // block 0. That block is never bound to a request and only this clear writes it, so the row stays zero for the
-  // rest of the process: clearing once per layer (not per step) is enough. Every layer has its own base address
-  // (`swa_cache`), so the flag has to be per layer, not per batch.
-  mutable bool zero_row_cleared = false;
+  // Replay reserves SWA row 0; clear it once per layer when attention first uses this pool.
+  mutable bool zero_row_needs_clear = false;
 };
 
 // Views and persistent H2D staging for all requests in one DP group.
@@ -46,8 +47,6 @@ struct Dsv41MqaBatchMeta {
 
   static constexpr Type type = Type::kDecode;
   bool noncausal = false;
-  // Some window column falls below the replay floor and reads the reserved zero row, so it has to be zeroed.
-  bool zero_floor_row = false;
   // Preparation was enqueued for this batch; Prepare skips repeated calls.
   // This does not indicate device completion.
   bool prepared = false;
@@ -113,10 +112,10 @@ class Dsv41MqaMeta {
   void Partition(const std::vector<ForwardRequest>& requests, uint32_t attn_dp_group_id, bool noncausal,
                  Dsv41MqaBatchMeta& meta);
 
-  // Binds independent owner views for a replay tail and records each request's absolute query span.
-  void PartitionReplay(const std::vector<ForwardRequest*>& requests, const std::vector<int32_t>& query_starts,
-                       const std::vector<int32_t>& query_lens, const std::vector<int32_t>& replay_floors,
-                       Dsv41MqaBatchMeta& meta);
+  // Builds flash tail spans followed by the unchanged decode spans.
+  void PartitionReplay(const std::vector<ForwardRequest*>& requests, const LateLayerTailLayout& layout,
+                       Dsv41MqaBatchMeta& meta,
+                       const std::vector<std::unique_ptr<PagedAttentionMeta>>* pages = nullptr);
 
   // Enqueues preparation once per Partition; repeated calls are no-ops.
   void Prepare(Dsv41MqaBatchMeta& meta, const Tensor& compressed_cache_ptr_tensor, Stream& stream);

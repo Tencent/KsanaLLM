@@ -30,7 +30,7 @@ class DeepSeekV41AttentionMetaCreator : public AttentionMetaCreator {
   std::unique_ptr<FlashAttentionMetaBuilder> CreateFlashBuilder(const AttentionBuilderConfig& config) override;
   std::unique_ptr<PagedAttentionMetaBuilder> CreatePagedBuilder(const AttentionBuilderConfig& config) override;
   void PrepareLateLayerTailMetadata(const FlashAttentionMeta& flash_meta, SharedAttentionMeta& shared_meta,
-                                   const AttentionBuilderConfig& builder_config, bool batch_shared,
+                                   const AttentionBuilderConfig& builder_config,
                                    const std::vector<std::unique_ptr<PagedAttentionMeta>>& page_metas,
                                    const std::vector<ForwardRequest>& forward_reqs) override;
 

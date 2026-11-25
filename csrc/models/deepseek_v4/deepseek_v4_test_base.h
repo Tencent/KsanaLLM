@@ -29,7 +29,9 @@
 
 namespace ksana_llm {
 
-class DeepSeekV4TestBase : public testing::Test {
+// V4 and V4.1 share the environment, cache allocation and sampling setup.
+template <typename Model>
+class DeepSeekV4TestBaseT : public testing::Test {
  protected:
   static constexpr int kDeviceId = 0;
   static inline const std::vector<int> kInputIds = {
@@ -80,6 +82,8 @@ class DeepSeekV4TestBase : public testing::Test {
     env->ParseConfig(config_path, model_path_);
     env->UpdateModelConfig();
     model_config = std::dynamic_pointer_cast<DeepSeekV4Config>(env->GetBaseModelConfig());
+    ConfigureTestConfig();
+    if (HasFatalFailure()) return;
 
     BatchSchedulerConfig batch_scheduler_config;
     env->GetBatchSchedulerConfig(batch_scheduler_config);
@@ -153,6 +157,9 @@ class DeepSeekV4TestBase : public testing::Test {
   // Subclasses populate to enable DSpark; default leaves it disabled.
   virtual void ConfigureDspark(DsparkConfig* /*dspark*/) {}
 
+  // Subclasses adjust model and scheduling settings before cache and weight creation.
+  virtual void ConfigureTestConfig() {}
+
   // Skip / fail-fast when the model checkpoint isn't on disk. Caller must return after invoking.
   void CheckModelPathOrSkip() {
     if (std::filesystem::exists(model_config->path)) return;
@@ -163,11 +170,11 @@ class DeepSeekV4TestBase : public testing::Test {
     EXPECT_TRUE(std::filesystem::exists(model_config->path));
   }
 
-  std::shared_ptr<DeepSeekV4Model> CreateModel(std::shared_ptr<BaseWeight>* out_weight) {
+  std::shared_ptr<Model> CreateModel(std::shared_ptr<BaseWeight>* out_weight) {
     auto dsv4_weight = LoadTestWeights(*model_config, runtime_config, context);
     *out_weight = dsv4_weight;
     auto weight = dsv4_weight;
-    auto model = std::make_shared<DeepSeekV4Model>(runtime_config, kDeviceId, context, weight, block_cache_layout_);
+    auto model = std::make_shared<Model>(runtime_config, kDeviceId, context, weight, block_cache_layout_);
     model->RegisterInflightResources(*inflight_resource_mgr_);
     model->SetInflightResourceManager(inflight_resource_mgr_.get());
     auto* slot_resource = inflight_resource_mgr_->GetTypedResource<CompressorSlotResource>("compressor_slot");
@@ -253,8 +260,7 @@ class DeepSeekV4TestBase : public testing::Test {
   }
 
   // kMain forward + sampling. Returns the sampler for reuse in later phases.
-  std::shared_ptr<Sampler> RunMainForwardAndSample(std::shared_ptr<DeepSeekV4Model> model,
-                                                   std::shared_ptr<BaseWeight> weight,
+  std::shared_ptr<Sampler> RunMainForwardAndSample(std::shared_ptr<Model> model, std::shared_ptr<BaseWeight> weight,
                                                    std::vector<ForwardRequest>& forward_reqs,
                                                    const std::vector<int>& input_ids,
                                                    std::vector<std::vector<int>>* out_tokens_per_req) {
@@ -287,7 +293,7 @@ class DeepSeekV4TestBase : public testing::Test {
   }
 
   // Pad forwarding_tokens with dspark_block_size noise tokens, run kDSpark, per-step ForwardHead + Sampling.
-  void RunDSparkPhase(std::shared_ptr<DeepSeekV4Model> model, std::shared_ptr<BaseWeight> weight,
+  void RunDSparkPhase(std::shared_ptr<Model> model, std::shared_ptr<BaseWeight> weight,
                       std::vector<ForwardRequest>& forward_reqs, std::shared_ptr<Sampler> sampler,
                       std::vector<std::vector<int>>* out_draft_tokens_per_req) {
     const size_t block_size = model_config->dspark_config.dspark_block_size;
@@ -350,12 +356,14 @@ class DeepSeekV4TestBase : public testing::Test {
     }
   }
 
-  void Finalize(std::shared_ptr<DeepSeekV4Model>& model, std::shared_ptr<BaseWeight>& weight) {
+  void Finalize(std::shared_ptr<Model>& model, std::shared_ptr<BaseWeight>& weight) {
     model.reset();
     weight.reset();
     StreamSynchronize(context->device->GetMemoryManageStream());
     DeviceSynchronize();
   }
 };
+
+using DeepSeekV4TestBase = DeepSeekV4TestBaseT<DeepSeekV4Model>;
 
 }  // namespace ksana_llm

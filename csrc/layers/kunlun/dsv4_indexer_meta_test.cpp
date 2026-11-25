@@ -371,7 +371,7 @@ TEST_F(Dsv4IndexerMetaTest, PartitionMixedBatchMatchesStandardRoutingAndPreserve
 TEST_F(Dsv4IndexerMetaTest, ReplayTailDerivesPositionsAndChunkBoundsFromQueryLength) {
   auto request = Request(5, 9);
   Dsv4IndexerBatchMeta meta;
-  owner_.PartitionReplay({&request}, {10}, {4}, meta);
+  owner_.BindBatchViews({&request}, Dsv4IndexerBatchMeta::Type::kPrefill, meta, {4});
   Prepare(meta);
   EXPECT_EQ(meta.query_lens, (std::vector<int32_t>{4}));
   EXPECT_EQ(Read<int64_t>(meta.positions_tensor), (std::vector<int64_t>{10, 11, 12, 13}));
@@ -379,7 +379,6 @@ TEST_F(Dsv4IndexerMetaTest, ReplayTailDerivesPositionsAndChunkBoundsFromQueryLen
   EXPECT_EQ(meta.ratio_metas[1].seq_lens_host, (std::vector<int32_t>{5, 6, 6, 7}));
   EXPECT_EQ(meta.ratio_metas[0].chunk_lod_host, (std::vector<int32_t>{0, 4, 0, 14}));
   EXPECT_EQ(meta.ratio_metas[1].chunk_lod_host, (std::vector<int32_t>{0, 4, 0, 7, 0, 14}));
-  EXPECT_THROW(owner_.PartitionReplay({&request}, {9}, {4}, meta), std::runtime_error);
 }
 
 TEST_F(Dsv4IndexerMetaTest, PartitionPrefillOnlyClearsDecodeBucket) {
@@ -825,7 +824,7 @@ TEST_F(Dsv4IndexerMetaTest, ShardedReplayUsesItsRankAndAbsoluteTailPositions) {
   ConfigureSharding(3);
   auto request = Request(30000, 1024);
   Dsv4IndexerBatchMeta meta;
-  owner_.PartitionReplay({&request}, {30512}, {512}, meta);
+  owner_.BindBatchViews({&request}, Dsv4IndexerBatchMeta::Type::kPrefill, meta, {512});
   Prepare(meta);
   EXPECT_EQ(meta.positions_host.front(), 30512);
   for (const auto& ratio : meta.ratio_metas) {
@@ -883,7 +882,7 @@ TEST_F(Dsv4IndexerMetaTest, TailInitUsesExplicitRankWithIndependentReplayBuffers
     tail.Init(runtime_, model_, full_shared, rank, 2, 0, 3, &cache_layout);
     auto& replay = tail.shared->shared_indexer;
     Dsv4IndexerBatchMeta replay_batch;
-    replay.PartitionReplay({&request}, {30512}, {512}, replay_batch);
+    replay.BindBatchViews({&request}, Dsv4IndexerBatchMeta::Type::kPrefill, replay_batch, {512});
     replay.Prepare(replay_batch, context_->device->GetH2DStream());
     StreamSynchronize(context_->device->GetH2DStream());
     EXPECT_NE(replay_batch.positions_tensor.GetPtr<void>(), full_batch.positions_tensor.GetPtr<void>());

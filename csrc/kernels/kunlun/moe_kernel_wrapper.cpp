@@ -635,14 +635,30 @@ struct MoeW4A8TuningConfig {
 
 // Offline-tuned token ranges for DeepSeek V4.1 EP4 on P800. tokens includes
 // top-k expansion (main=6, draft=3); shapes outside these ranges use the legacy path.
-MoeW4A8TuningConfig GetMoeW4A8TuningConfig(int64_t tokens, int64_t n, int64_t k, int64_t num_experts) {
+// The small-token and extended-prefill rules require 12 SDNN resources.
+MoeW4A8TuningConfig GetMoeW4A8TuningConfig(int64_t tokens, int64_t n, int64_t k, int64_t num_experts, int nsdnn) {
   MoeW4A8TuningConfig config;
   const bool fc1 = n == 4608 && k == 5120;
   const bool fc2 = n == 5120 && k == 2304;
   if (num_experts == 96 && tokens % 6 == 0) {
     const int64_t input_tokens = tokens / 6;
-    if (input_tokens < 32 || input_tokens > 8192) return config;
+    const bool full_sdnn = nsdnn == 12;
+    const int64_t min_tokens = full_sdnn && fc2 ? 8 : 32;
+    const int64_t max_tokens = full_sdnn ? 12288 : 8192;
+    if (input_tokens < min_tokens || input_tokens > max_tokens) return config;
+    if (full_sdnn && input_tokens <= 128 && (fc1 || fc2)) {
+      // Small-token operator measurements favor no grouping. Keep FC1 below
+      // 32 input tokens on the legacy path because balanced routing regressed.
+      config.recommended_tokens = 32;
+      config.group_mode = xblas::GroupMode::NO_SORT_NO_GROUP;
+      return config;
+    }
     if (fc1) {
+      if (input_tokens > 8192) {
+        // Two-group scheduling: the larger hint is faster in the upper band.
+        config.recommended_tokens = input_tokens <= 8961 ? 144 : 256;
+        return config;
+      }
       if (input_tokens <= 448) {
         config.recommended_tokens = 128;
         config.group_mode = xblas::GroupMode::DYNAMIC_SORT_THREE_GROUP;
@@ -673,7 +689,7 @@ int XpuMoeW4A8FcFusion(xdnn::Context* ctx, const int8_t* input, const void* weig
     const int4_t* w_int4 = reinterpret_cast<const int4_t*>(weight);
 
     if constexpr (std::is_same_v<T, bfloat16>) {
-      const auto config = GetMoeW4A8TuningConfig(tokens, n, k, num_experts);
+      const auto config = GetMoeW4A8TuningConfig(tokens, n, k, num_experts, ctx->nsdnn());
       if (config.recommended_tokens > 0 && topk == 1 && m_total == tokens && ctx->dev().type() == xdnn::kXPU3 &&
           ctx->ncluster() == 12) {
         xblas::NdScaleTensor<2, const int8_t, const float> a{input,     nullptr, {m_total, k}, {k, 1},

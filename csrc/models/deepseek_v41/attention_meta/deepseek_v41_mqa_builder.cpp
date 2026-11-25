@@ -167,40 +167,29 @@ void AssignV41TileSchedulerAndNumSplits(MqaV41AttentionMeta& mqa_meta, MqaV41Sha
 
 // ── Public API ───────────────────────────────────────────────────────────────
 
+#ifdef ENABLE_CUDA
 Status BuildMqaV41TailHost(const std::vector<ForwardRequest*>& reqs, const LateLayerTailLayout& layout,
-                         int block_token_num, std::vector<int32_t>& raw_out_loc,
-                         std::vector<int32_t>& swa_indices) {
+                           int block_token_num, std::vector<int32_t>& raw_out_loc, std::vector<int32_t>& swa_indices) {
   raw_out_loc.clear();
   swa_indices.clear();
-  if (block_token_num <= 0 || reqs.size() != layout.tail_lens.size() || reqs.size() != layout.swa_floors.size()) {
+  if (block_token_num <= 0 || reqs.size() != layout.tail_lens.size() || reqs.size() != layout.query_starts.size()) {
     return Status(RET_INVALID_ARGUMENT, "Invalid V4.1 tail SWA layout");
   }
   constexpr int window = static_cast<int>(MqaV41SharedAttentionMeta::kSwaSize);
   for (size_t r = 0; r < reqs.size(); ++r) {
     const auto* req = reqs[r];
     if (req == nullptr || !req->forwarding_tokens || layout.tail_lens[r] < 0 || layout.tail_lens[r] > window ||
-        layout.swa_floors[r] < 0 ||
-        static_cast<size_t>(layout.swa_floors[r]) + layout.tail_lens[r] != req->forwarding_tokens->size()) {
+        layout.query_starts[r] < 0 ||
+        static_cast<size_t>(layout.query_starts[r]) + layout.tail_lens[r] != req->forwarding_tokens->size()) {
       raw_out_loc.clear();
       swa_indices.clear();
-      return Status(RET_INVALID_ARGUMENT, "Tail SWA floor does not match the request's absolute tail positions");
+      return Status(RET_INVALID_ARGUMENT, "Tail query start does not match the request's absolute tail positions");
     }
     const auto& blocks = req->swa_kv_cache_blocks;
     const auto& offsets = req->swa_kv_cache_block_idx_offsets;
-    if (blocks.size() != offsets.size()) {
-      raw_out_loc.clear();
-      swa_indices.clear();
-      return Status(RET_INVALID_ARGUMENT, "Tail SWA block ids and offsets must have equal lengths");
-    }
-    for (size_t b = 1; b < offsets.size(); ++b) {
-      if (offsets[b] != offsets[b - 1] + 1) {
-        raw_out_loc.clear();
-        swa_indices.clear();
-        return Status(RET_INVALID_ARGUMENT, "Tail SWA requires contiguous block offsets");
-      }
-    }
+    const int32_t swa_floor = layout.SwaFloor(r, *req);
     for (int t = 0; t < layout.tail_lens[r]; ++t) {
-      const int pos = layout.swa_floors[r] + t;
+      const int pos = layout.query_starts[r] + t;
       const int write_slot = V41SwaPoolTokenPos(blocks, offsets, pos, block_token_num);
       if (write_slot < 0) {
         raw_out_loc.clear();
@@ -210,8 +199,7 @@ Status BuildMqaV41TailHost(const std::vector<ForwardRequest*>& reqs, const LateL
       raw_out_loc.push_back(write_slot);
       for (int column = 0; column < window; ++column) {
         const int kv_pos = pos - (window - 1) + column;
-        swa_indices.push_back(V41SwaPoolTokenPosWithFloor(blocks, offsets, kv_pos, block_token_num,
-                                                         layout.swa_floors[r]));
+        swa_indices.push_back(V41SwaPoolTokenPosWithFloor(blocks, offsets, kv_pos, block_token_num, swa_floor));
       }
     }
   }
@@ -222,6 +210,7 @@ Status BuildMqaV41TailHost(const std::vector<ForwardRequest*>& reqs, const LateL
   }
   return Status();
 }
+#endif
 
 void PrepareMqaV41Flash(MqaV41AttentionMeta& mqa_meta, MqaV41SharedAttentionMeta& mqa_shared,
                         const FlashAttentionMeta& flash_meta, const AttentionBuilderConfig& config) {

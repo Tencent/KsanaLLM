@@ -171,6 +171,8 @@ if(WITH_STANDALONE_TEST)
     cpp_test(hy_v3_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/hy_v3/hy_v3_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(kimi_linear_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/kimi_linear/kimi_linear_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(deepseek_v41_model_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/deepseek_v41_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    # Keep the replay forward in its own process: each fixture initializes the model environment.
+    cpp_test(deepseek_v41_decoder_replay_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/deepseek_v41_decoder_replay_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(deepseek_v41_late_layer_tail_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(deepseek_v41_compressor_builder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_compressor_builder_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(deepseek_v41_mqa_builder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_mqa_builder_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

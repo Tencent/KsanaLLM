@@ -9,10 +9,12 @@
 
 namespace ksana_llm {
 
+#ifdef ENABLE_CUDA
 // Select Q rows and nonempty chunks without rebasing any compressed KV range or candidate block id.
 Status BuildV41TailIndexerHost(const IndexerAttentionMeta& full_meta, const IndexerSharedAttentionMeta& full_shared,
                                const LateLayerTailLayout& layout, IndexerAttentionMeta& tail_meta,
                                IndexerSharedAttentionMeta& tail_shared);
+#endif
 
 // Flash (prefill) attention input builder for DeepSeekV4.1.
 // Adds MLA / DSA / indexer / compressor / MQA-specific steps on top of the standard flash builder.

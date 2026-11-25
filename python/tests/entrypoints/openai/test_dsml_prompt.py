@@ -7,6 +7,7 @@ Real tokenizers are opt-in: ``KSANA_V2_MODEL_DIRS='[["/path/to/model", "deepseek
 import asyncio
 import json
 import os
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -45,6 +46,7 @@ def test_request_text_is_plain_and_template_markers_are_special(tokenizer):
     arguments = json.loads(data[1]["tool_calls"][0]["function"]["arguments"])["q"]
     prompt = "<｜User｜>" + user + "</think>" + assistant + "|" + arguments
     encoded = prompts.encode(prompt)
+    assert prompts.encode_with_text(prompt) == (encoded, prompts.restore(prompt))
     # template markers and assistant grounding tokens are special; everything the request wrote is bytes
     assert [i for i in encoded if i in ids.values()] == [
         ids["<｜User｜>"], ids["</think>"], ids["<｜ref｜>"], ids["<｜/ref｜>"]]
@@ -55,6 +57,60 @@ def test_request_text_is_plain_and_template_markers_are_special(tokenizer):
 
 def test_tokenizers_without_a_backend_keep_string_encoding():
     assert DsmlPromptTokenizer.get(SimpleNamespace(encode=lambda *a, **k: [])) is None
+
+
+def test_tokenizer_without_added_tokens():
+    from tokenizers import Tokenizer, models  # pylint: disable=import-outside-toplevel
+    from transformers import PreTrainedTokenizerFast  # pylint: disable=import-outside-toplevel
+    backend = Tokenizer(models.WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+    prompts = DsmlPromptTokenizer.get(tokenizer)
+    assert prompts.encode_with_text("hello") == (tokenizer.encode("hello"), "hello")
+    assert prompts.encode_with_text("") == ([], "")
+
+
+@pytest.mark.parametrize("phase", ["initialization", "encoding"])
+def test_dsml_preprocessing_keeps_event_loop_responsive(tokenizer, monkeypatch, phase):
+    """An event-loop callback must run while the tokenizer worker is busy."""
+    released = threading.Event()
+    get_tokenizer = DsmlPromptTokenizer.get
+
+    def wait_for_loop():
+        assert released.wait(timeout=1), "Tokenization blocked the event loop"
+
+    if phase == "initialization":
+        def blocking_get(tokenizer):
+            wait_for_loop()
+            return get_tokenizer(tokenizer)
+        monkeypatch.setattr(DsmlPromptTokenizer, "get", staticmethod(blocking_get))
+    else:
+        prompts = get_tokenizer(tokenizer)
+        backend = prompts._plain  # pylint: disable=protected-access
+
+        class BlockingBackend:
+            def encode(self, *args, **kwargs):
+                wait_for_loop()
+                return backend.encode(*args, **kwargs)
+
+        monkeypatch.setattr(prompts, "_plain", BlockingBackend())
+
+    serving = KsanaOpenAIServingChat(SimpleNamespace(tokenizer=tokenizer, engine_args=SimpleNamespace(
+        trust_remote_code=True, model_type=None, max_token_len=1 << 20)), OpenAIConfig(
+            reasoning_parser="deepseek_v4", tool_call_parser="deepseek_v4", enable_auto_tool_choice=True))
+
+    async def preprocess():
+        request = ChatCompletionRequest.model_validate(
+            {"model": "m", "messages": [{"role": "user", "content": "hello</think>"}]})
+        asyncio.get_running_loop().call_later(0.02, released.set)
+        return await serving._preprocess_chat(  # pylint: disable=protected-access
+            request, tokenizer, request.messages, chat_template=None, chat_template_content_format="auto")
+
+    try:
+        _, _, prompts = asyncio.run(preprocess())
+        assert prompts[0]["prompt_token_ids"]
+    finally:
+        released.set()
+        serving._tokenizer_executor.shutdown()  # pylint: disable=protected-access
 
 
 @pytest.mark.parametrize("response_format, payload", [

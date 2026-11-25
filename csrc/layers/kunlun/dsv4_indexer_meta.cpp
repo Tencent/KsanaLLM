@@ -89,25 +89,13 @@ void Dsv4IndexerMeta::Partition(const std::vector<ForwardRequest>& requests, uin
   }
 }
 
-void Dsv4IndexerMeta::PartitionReplay(const std::vector<ForwardRequest*>& requests,
-                                      const std::vector<int32_t>& query_starts, const std::vector<int32_t>& query_lens,
-                                      Dsv4IndexerBatchMeta& meta) {
-  KLLM_CHECK(requests.size() == query_starts.size() && requests.size() == query_lens.size());
-  for (size_t i = 0; i < requests.size(); ++i) {
-    KLLM_CHECK(requests[i] != nullptr && query_starts[i] >= 0 && query_lens[i] >= 0 &&
-               static_cast<size_t>(query_starts[i] + query_lens[i]) == requests[i]->forwarding_tokens->size());
-  }
-  // The overrides make BindBatchViews size positions/chunks for the tail rows on the first pass.
-  BindBatchViews(requests, Dsv4IndexerBatchMeta::Type::kPrefill, meta, &query_lens);
-}
-
 void Dsv4IndexerMeta::BindBatchViews(const std::vector<ForwardRequest*>& requests, Dsv4IndexerBatchMeta::Type type,
-                                     Dsv4IndexerBatchMeta& meta, const std::vector<int32_t>* query_lens) {
+                                   Dsv4IndexerBatchMeta& meta, const std::vector<int32_t>& query_lens) {
   meta = Dsv4IndexerBatchMeta();
   meta.type = type;
   meta.attn_head_dim = attn_head_dim_;
   meta.requests = requests;
-  if (query_lens != nullptr) meta.query_lens = *query_lens;
+  meta.query_lens = query_lens;
   for (size_t i = 0; i < meta.ratio_metas.size(); ++i) meta.ratio_metas[i].compress_ratio = i + 1;
   meta.layer_kv_cache_ptr_tensor = layer_kv_cache_ptr_tensor_;
   // An empty prefill bucket has no block table (zero pages), but retains the shared cache pointer view.

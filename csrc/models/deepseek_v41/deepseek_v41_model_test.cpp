@@ -10,6 +10,9 @@
 
 #include "configure/environment.h"
 #include "models/base/model_input.h"
+#ifdef ENABLE_CUDA
+#  include "models/deepseek_v41/deepseek_v41_test_base.h"
+#endif
 #include "models/deepseek_v41/deepseek_v41_config_parser.h"
 #include "modules/engram/engram_hash.h"
 #include "nlohmann/json.hpp"
@@ -137,55 +140,6 @@ TEST_F(DeepSeekV41ModelTest, ForwardRequestFieldsForEngram) {
   EXPECT_EQ(req.forwarding_tokens->data()[0], 1);
   EXPECT_EQ(req.forwarding_tokens->data()[4], 5);
   EXPECT_EQ(req.kv_cached_token_num, 10);
-}
-
-TEST_F(DeepSeekV41ModelTest, TailReadersAcceptGenerationButRejectMissingPromptRows) {
-  ForwardRequest req;
-  req.forwarding_tokens = std::make_shared<std::vector<int>>(300, 0);
-  std::vector<ForwardRequest*> reqs{&req};
-  LateLayerTailLayout layout;
-  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
-  EXPECT_TRUE(ValidateLateLayerTailReaders(reqs, layout).OK());
-  req.own_logits_row_num = 128;
-  EXPECT_TRUE(ValidateLateLayerTailReaders(reqs, layout).OK());
-  req.own_logits_row_num = 129;
-  EXPECT_FALSE(ValidateLateLayerTailReaders(reqs, layout).OK());
-  req.own_logits_row_num = 1;
-  req.logits_custom_length = 2;
-  EXPECT_FALSE(ValidateLateLayerTailReaders(reqs, layout).OK());
-  req.logits_custom_length = 0;
-  auto targets = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
-  targets->emplace("transformer", TargetDescribe{});
-  req.request_target = targets;
-  EXPECT_FALSE(ValidateLateLayerTailReaders(reqs, layout).OK());
-  req.request_target.reset();
-  req.prefix_cache_len = 290;
-  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
-  EXPECT_EQ(layout.tail_lens[0], 10);
-  EXPECT_TRUE(ValidateLateLayerTailReaders(reqs, layout).OK());
-  req.own_logits_row_num = 11;
-  EXPECT_FALSE(ValidateLateLayerTailReaders(reqs, layout).OK());
-}
-
-TEST_F(DeepSeekV41ModelTest, TailReadersRejectRemoteKvAndIntermediateChunks) {
-  ForwardRequest req;
-  req.forwarding_tokens = std::make_shared<std::vector<int>>(300, 0);
-  std::vector<ForwardRequest*> reqs{&req};
-  LateLayerTailLayout layout;
-  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
-  req.kv_to_remote = true;
-  EXPECT_FALSE(ValidateLateLayerTailReaders(reqs, layout).OK());
-  req.kv_to_remote = false;
-  req.kv_from_remote = true;
-  EXPECT_FALSE(ValidateLateLayerTailReaders(reqs, layout).OK());
-  req.kv_from_remote = false;
-  req.is_last_prefill_step = false;
-  EXPECT_FALSE(ValidateLateLayerTailReaders(reqs, layout).OK());
-  req.sampling_token_num = req.own_logits_row_num = 0;
-  EXPECT_TRUE(ValidateLateLayerTailReaders(reqs, layout).OK());
-  req.is_last_prefill_step = true;
-  req.flexible_cache_len = 8;
-  EXPECT_FALSE(ValidateLateLayerTailReaders(reqs, layout).OK());
 }
 
 TEST_F(DeepSeekV41ModelTest, EmptyForwardingTokensHasZeroLength) {
@@ -343,6 +297,12 @@ TEST_F(DeepSeekV41ModelTest, BuildEngramRequestsHistorySizeClamping) {
   EXPECT_EQ(results[0].token_num, 1u);
   EXPECT_EQ(results[0].token_ids[0], 100);
 }
+
+#ifdef ENABLE_CUDA
+class DeepSeekV41Test : public DeepSeekV41TestBase {};
+
+TEST_F(DeepSeekV41Test, ForwardFP8Test) { RunForward(); }
+#endif
 
 }  // namespace
 }  // namespace ksana_llm

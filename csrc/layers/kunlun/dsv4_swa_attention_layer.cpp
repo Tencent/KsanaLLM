@@ -111,7 +111,7 @@ Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context
   // block 0. That block is never bound to a request and only this clear writes it, so the row stays zero for the
   // rest of the process: each layer clears its own row exactly once. Clearing per step (or per batch) would add
   // one kernel launch per late layer per step for a row that is already zero.
-  if (meta.zero_floor_row && !layer.zero_row_cleared) {
+  if (layer.zero_row_needs_clear) {
     auto* zero_ctx = static_cast<xpytorch::xpu::api::Context*>(
         context->device->ext->GetXpuKernelContext(context->device->GetPrimaryComputeStream().Get()));
     const int zero_ret =
@@ -120,7 +120,7 @@ Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context
       return Status(RET_INFER_FAILED,
                     fmt::format("Dsv4SwaAttentionLayer: clearing replay zero SWA row failed, ret={}", zero_ret));
     }
-    layer.zero_row_cleared = true;
+    layer.zero_row_needs_clear = false;
   }
   const int64_t batch_num = meta.kv_len_host.size();
   auto* attn_ctx = static_cast<xdnn::Context*>(context->device->ext->GetMultiStreamContext());

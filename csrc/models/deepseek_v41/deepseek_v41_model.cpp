@@ -6,16 +6,15 @@
 
 #include <algorithm>
 #include <filesystem>
-#include <functional>
 #include <numeric>
+#include <optional>
+#include <type_traits>
+#include <utility>
 
 #ifdef ENABLE_CUDA
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/gather/gather.h"
 #  include "device/nvidia/cuda_utils.h"
-#elif defined(ENABLE_KUNLUN)
-#  include "kernels/kunlun/basic_kernel_wrapper.h"
 #endif
-
 #include "configure/environment.h"
 #include "device/device_utils.h"
 #include "layers/assemble_tokens_hidden_layer.h"
@@ -213,9 +212,9 @@ Status DeepSeekV41DecoderLayer::ForwardSequenceParallel(bool multi_token, Forwar
 
 #endif
 
-// LCOV_EXCL_START
 Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                                        ForwardingContext& forwarding_context, bool apply_prev_post, bool defer_post) {
+                                        ForwardingContext& forwarding_context, bool apply_prev_post, bool defer_post,
+                                        const std::function<Status()>& before_ffn) {
 #ifdef ENABLE_KUNLUN
   if (sp_communicator_ && sp_communicator_->IsActive()) {
     return ForwardSequenceParallel(is_multi_token_forward, forwarding_context, apply_prev_post, defer_post);
@@ -362,7 +361,14 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
 
   // ==================== FFN block start ====================
   // Attention post + FFN pre/norm.
-  STATUS_CHECK_RETURN(post_attention_mhc_->PostPreShiftForwardWithNorm(hidden_buffer_tensors_0, residual_buffer));
+  if (before_ffn) {
+    // Complete the full attention residual before selecting tail rows and preparing FFN coefficients.
+    STATUS_CHECK_RETURN(post_attention_mhc_->PostForward(hidden_buffer_tensors_0, residual_buffer));
+    STATUS_CHECK_RETURN(before_ffn());
+    STATUS_CHECK_RETURN(post_attention_mhc_->PreShiftForwardWithNorm(residual_buffer, hidden_buffer_tensors_0, false));
+  } else {
+    STATUS_CHECK_RETURN(post_attention_mhc_->PostPreShiftForwardWithNorm(hidden_buffer_tensors_0, residual_buffer));
+  }
 
   const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
   const int dp_token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
@@ -395,11 +401,11 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
         hidden_buffer_tensors_0[0].GetTotalBytes() >= dp_bytes,
         fmt::format("V4.1 EP+DP slice out of range: hidden row bytes={}, bytes={}, hidden_buffer_0={}B",
                     hidden_row_bytes, dp_bytes, hidden_buffer_tensors_0[0].GetTotalBytes()));
-    KLLM_CHECK_WITH_INFO(reduce_buffer_tensors[0].GetTotalBytes() >= dp_bytes_offset + dp_bytes,
-                         fmt::format("V4.1 EP+DP slice out of range: offset={}, bytes={}, reduce_buffer={}B ("
-                                     "dp_token_offset={} must leave room for the own-group rows)",
-                                     dp_bytes_offset, dp_bytes, reduce_buffer_tensors[0].GetTotalBytes(),
-                                     dp_token_offset));
+    KLLM_CHECK_WITH_INFO(
+        reduce_buffer_tensors[0].GetTotalBytes() >= dp_bytes_offset + dp_bytes,
+        fmt::format("V4.1 EP+DP slice out of range: offset={}, bytes={}, reduce_buffer={}B ("
+                    "dp_token_offset={} must leave room for the own-group rows)",
+                    dp_bytes_offset, dp_bytes, reduce_buffer_tensors[0].GetTotalBytes(), dp_token_offset));
     PROFILE_EVENT_SCOPE(Dsv41LayerForward, fmt::format("Dsv41LayerForward_Memcpy_seq{}", residual_buffer[0].shape[0]),
                         rank_);
     std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
@@ -548,7 +554,6 @@ Status DeepSeekV41DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_ten
   }
   return Status();
 }
-// LCOV_EXCL_STOP
 
 /**************************************************************************
  * DeepSeekV41Model
@@ -588,7 +593,6 @@ void DeepSeekV41Model::RegisterInflightResources(InflightResourceManager& mgr) {
   mgr.RegisterResource("compressor_slot", std::move(slot_res));
 }
 
-// LCOV_EXCL_START
 Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
                                       ModelCreationConfig& model_creation_config) {
   const DataType weight_type = model_creation_config.attn_config.layer_info.base_cfg->weight_data_type;
@@ -610,8 +614,7 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
   v41_config_ = std::dynamic_pointer_cast<DeepSeekV41Config>(base_model_config_);
   KLLM_CHECK_WITH_INFO(v41_config_ != nullptr, "DeepSeekV41Model requires a DeepSeekV41Config");
 
-  Mhc::CreateBuffers(CommonModel::GetBufferManager(), *creation_context.base_cfg->mhc, creation_context,
-                     mhc_buffers_);
+  Mhc::CreateBuffers(CommonModel::GetBufferManager(), *creation_context.base_cfg->mhc, creation_context, mhc_buffers_);
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
   if (creation_context.runtime_config.enable_shared_expert_moe_overlap) {
@@ -691,15 +694,15 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
                                      layer) == v41_config_->engram_config.engram_layer_ids.end(),
                            "decoder SWA bounded replay does not support Engram layers after the KV source boundary");
     }
+#ifdef ENABLE_CUDA
     const size_t tail_tokens = max_token_num;
     const size_t capture_layers =
         base_model_config_->dspark ? base_model_config_->dspark->dspark_target_layer_ids.size() : 0;
     // Each row move consumes its scratch before the next one reuses it.
     const size_t hidden_bytes = V41TailWorkspaceBytes(base_model_config_->hidden_units, GetTypeSize(weight_type));
-    const size_t row_bytes =
-        std::max({V41TailWorkspaceBytes(hidden_bytes, base_model_config_->mhc->hc_mult),
-                  V41TailWorkspaceBytes(hidden_bytes, capture_layers),
-                  V41TailWorkspaceBytes(base_model_config_->mhc->hc_mult, sizeof(float))});
+    const size_t row_bytes = std::max({V41TailWorkspaceBytes(hidden_bytes, base_model_config_->mhc->hc_mult),
+                                       V41TailWorkspaceBytes(hidden_bytes, capture_layers),
+                                       V41TailWorkspaceBytes(base_model_config_->mhc->hc_mult, sizeof(float))});
     const size_t workspace_bytes = V41TailWorkspaceBytes(tail_tokens, row_bytes);
     const bool shared_workspace = CanShareV41TailWorkspace(creation_context.runtime_config, pipeline_config_);
     std::shared_ptr<Tensor> workspace;
@@ -707,18 +710,22 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
       // Retain the Tensor object: later layer creation may replace its device backing.
       workspace = creation_context.workspace_mgr->GetWorkspace(workspace_bytes);
     } else {
-      workspace = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
-                                           std::vector<size_t>{workspace_bytes});
+      workspace =
+          std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, std::vector<size_t>{workspace_bytes});
     }
     tail_row_workspace_.Init(tail_tokens, row_bytes, std::move(workspace));
     KLLM_LOG_INFO << "V4.1 tail row workspace: logical_bytes=" << workspace_bytes << " shared=" << shared_workspace;
-#ifdef ENABLE_KUNLUN
-    tail_row_gather_ = std::make_unique<GatherFirstDimLayer>();
-    tail_row_gather_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
-    // Copying back must stay a kernel on this runtime, which CopyLayer already encapsulates.
-    tail_row_copy_ = std::make_unique<CopyLayer>();
-    tail_row_copy_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
+#else
+    const size_t hc_mult = base_model_config_->mhc->hc_mult;
+    const size_t tail_tokens = DeepSeekV41TailAttentionMetadata::TokenCapacity(creation_context.runtime_config);
+    const size_t residual_bytes = tail_tokens * hidden_units * hc_mult * GetTypeSize(weight_type);
+    const size_t pre_bytes = tail_tokens * hc_mult * sizeof(float);
+    tail_buffers_.residual = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {residual_bytes});
+    tail_buffers_.pre = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {pre_bytes});
 #endif
+    tail_row_gather_ = std::make_unique<GatherFirstDimLayer>();
+    STATUS_CHECK_RETURN(
+        tail_row_gather_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank));
   }
   KLLM_LOG_INFO << "deepseek_v41: late_layer_start=" << late_layer_start_
                 << " bounded_replay=" << creation_context.runtime_config.enable_decoder_swa_bounded_replay;
@@ -809,51 +816,44 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
 
   return Status();
 }
-// LCOV_EXCL_STOP
 
+#ifdef ENABLE_CUDA
 Status DeepSeekV41Model::GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41TailAttentionMetadata& tail,
                                                Stream& stream) {
-#ifdef ENABLE_CUDA
-  const auto usage = tail_row_workspace_.ValidateGather(tensor, tail.full_tokens, tail.trunk_tail_tokens);
+  const Tensor& indices = tail.trunk_tail_tokens != 0 ? tail.trunk_token_indices : tail.token_indices;
+  const size_t compact_tokens = indices.shape[0];
+  const auto usage = tail_row_workspace_.ValidateGather(tensor, tail.full_tokens, compact_tokens);
   const Tensor& workspace = tail_row_workspace_.GetTensor();
   StreamWaitEvent(stream, tail.ready_event);
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GatherFirstDim(
-      tensor.GetPtr<void>(), tail.trunk_token_indices.GetPtr<int>(), tail.trunk_tail_tokens, usage.row_bytes,
-      workspace.GetPtr<void>(), stream.Get()));
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GatherFirstDim(tensor.GetPtr<void>(), indices.GetPtr<int>(),
+                                                            compact_tokens, usage.row_bytes, workspace.GetPtr<void>(),
+                                                            stream.Get()));
   MemcpyAsync(tensor.GetPtr<void>(), workspace.GetPtr<void>(), usage.compact_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
-  tensor.shape[0] = tail.trunk_tail_tokens;
+  tensor.shape[0] = compact_tokens;
   return Status();
-#elif defined(ENABLE_KUNLUN)
-  const Tensor& workspace = tail_row_workspace_.GetTensor();
-  KLLM_CHECK_WITH_INFO(tail_row_gather_ != nullptr, "Tail gather layer is not initialized");
-  KLLM_CHECK_WITH_INFO(tensor.shape.size() == 2 && tensor.shape[0] == tail.full_tokens,
-                       "Tail gather requires the full packed row layout");
-  const size_t row_bytes = tensor.shape[1] * GetTypeSize(tensor.dtype);
-  const size_t bytes = tail.mixed_layout.token_indices.size() * row_bytes;
-  KLLM_CHECK_WITH_INFO(bytes <= workspace.GetTotalBytes(), "Tail row workspace overflow");
-  StreamWaitEvent(stream, tail.ready_event);
-  Tensor compact(workspace.location, tensor.dtype, {tail.mixed_layout.token_indices.size(), tensor.shape[1]},
-                 workspace.GetPtr<void>());
-  // Gather into the scratch workspace, then copy back with CopyLayer. A DMA issued right after a kernel can read
-  // that kernel's output before it is written on this runtime, so the copy-back must stay a kernel: CopyLayer
-  // launches XpuCopy here, which shares the in-stream FIFO with the gather.
-  KLLM_CHECK_WITH_INFO(tail_row_copy_ != nullptr, "Tail copy layer is not initialized");
-  STATUS_CHECK_RETURN(tail_row_gather_->Forward(&tensor, &tail.token_indices, &compact));
-  STATUS_CHECK_RETURN(tail_row_copy_->Forward(&compact, &tensor));
-  return Status();
-#else
-  KLLM_THROW("decoder SWA bounded replay requires CUDA or Kunlun");
+}
 #endif
+
+namespace {
+
+template <typename TailBuffers, typename Visitor>
+auto ForEachLateLayerTailBuffer(Tensor& residual, TensorBuffer* h_pre_buffer, TailBuffers& buffers, Visitor&& visit) {
+  CREATE_BUFFER_SCOPE(pre, h_pre_buffer);
+  const std::pair<Tensor&, Tensor&> pairs[] = {{residual, buffers.residual}, {pre[0], buffers.pre}};
+  constexpr bool returns_status = std::is_same_v<decltype(visit(residual, buffers.residual)), Status>;
+  for (auto& [active, buffer] : pairs) {
+    if constexpr (returns_status) {
+      STATUS_CHECK_RETURN(visit(active, buffer));
+    } else {
+      visit(active, buffer);
+    }
+  }
+  if constexpr (returns_status) {
+    return Status();
+  }
 }
 
-void DeepSeekV41Model::RestoreTailRows(Tensor& tensor, const Tensor& full_view,
-                                       const DeepSeekV41TailAttentionMetadata& tail, Stream& stream) {
-#ifdef ENABLE_CUDA
-  tail_row_workspace_.ValidateRestore(tensor, full_view, tail.full_tokens, tail.trunk_tail_tokens);
-#endif
-  tail.RestoreRows(tensor, full_view, tail_row_workspace_.GetTensor(), stream,
-                   forwarding_context_ != nullptr ? forwarding_context_->GetContext().get() : nullptr);
-}
+}  // namespace
 
 Status DeepSeekV41Model::EnterLateLayerTail(ForwardingContext& forwarding_context, std::vector<Tensor>& residual_buffer,
                                             size_t dspark_slots) {
@@ -862,51 +862,52 @@ Status DeepSeekV41Model::EnterLateLayerTail(ForwardingContext& forwarding_contex
   auto& tail = *full_shared.late_layer_tail;
   KLLM_CHECK_WITH_INFO(tail.prepared && !input.IsLateLayerTailActive(),
                        "Tail metadata must be prepared before switching");
-  KLLM_CHECK_WITH_INFO(tail.layout.Empty() || full_shared.published_topk_ratio == 1,
+  KLLM_CHECK_WITH_INFO(tail.layout.total_tail_tokens == 0 || full_shared.published_topk_ratio == 1,
                        "decoder SWA bounded replay requires a current C1 source top-k result; do not skip its indexer");
-  Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+  KLLM_CHECK_WITH_INFO(dspark_slots == 0, "DSpark target layers must be captured after the late-layer tail switch");
+  Stream& stream = context_->device->GetPrimaryComputeStream();
+  StreamWaitEvent(stream, tail.ready_event);
 #ifdef ENABLE_CUDA
-  // Preflight every borrow before any source row is compacted in place.
-  const size_t compact_tokens = tail.trunk_tail_tokens;
-  KLLM_CHECK_WITH_INFO(tail.trunk_token_indices.shape.size() == 1 &&
-                           tail.trunk_token_indices.shape[0] == compact_tokens,
-                       "Tail trunk row counts must agree before switching");
+  // Validate both borrows before compacting either live buffer in the shared workspace.
+  const size_t compact_tokens = tail.trunk_tail_tokens != 0 ? tail.trunk_tail_tokens : tail.token_indices.shape[0];
   tail_row_workspace_.ValidateGather(residual_buffer[0], tail.full_tokens, compact_tokens);
   {
     CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
     tail_row_workspace_.ValidateGather(pre[0], tail.full_tokens, compact_tokens);
   }
-  if (dspark_slots != 0) {
-    tail_row_workspace_.ValidateGather(dspark_hidden_tensor_, tail.full_tokens, compact_tokens);
-  }
 #endif
-  if (!tail.layout.Empty()) {
-    CREATE_BUFFER_SCOPE(topk, dsv41_attn_buffer_.topk_indices_buffer);
-#ifdef ENABLE_KUNLUN
-    STATUS_CHECK_RETURN(tail.GatherSourceRows(topk[0], full_shared, *tail_row_gather_, stream));
+#ifndef ENABLE_CUDA
+  const Tensor& trunk_indices = tail.trunk_tail_tokens != 0 ? tail.trunk_token_indices : tail.token_indices;
+#endif
+  STATUS_CHECK_RETURN(ForEachLateLayerTailBuffer(residual_buffer[0], mhc_buffers_.h_pre_buffer, tail_buffers_,
+                                                 [&](Tensor& active, Tensor& buffer) {
+#ifdef ENABLE_CUDA
+                                                   STATUS_CHECK_RETURN(GatherTailRowsInPlace(active, tail, stream));
+                                                   buffer = active;
 #else
-    STATUS_CHECK_RETURN(tail.GatherSourceRows(topk[0], full_shared, stream));
+        KLLM_CHECK_WITH_INFO(active.shape.size() == 2 && active.shape[0] == tail.full_tokens,
+                             "Tail gather requires the full packed row layout");
+        const size_t row_bytes = active.shape[1] * GetTypeSize(active.dtype);
+        KLLM_CHECK_WITH_INFO(trunk_indices.shape[0] * row_bytes <= buffer.GetTotalBytes(),
+                             "Tail state buffer capacity exceeded");
+        Tensor compact = buffer;
+        STATUS_CHECK_RETURN(tail_row_gather_->Forward(&active, &trunk_indices, &compact));
+        active = compact;
 #endif
-  }
-  STATUS_CHECK_RETURN(GatherTailRowsInPlace(residual_buffer[0], tail, stream));
-  {
-    CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
-    STATUS_CHECK_RETURN(GatherTailRowsInPlace(pre[0], tail, stream));
-  }
-  if (dspark_slots != 0) {
-    const size_t targets = base_model_config_->dspark->dspark_target_layer_ids.size();
-    dspark_hidden_tensor_.shape = {tail.full_tokens, targets * base_model_config_->hidden_units};
-    STATUS_CHECK_RETURN(GatherTailRowsInPlace(dspark_hidden_tensor_, tail, stream));
-  }
+                                                   return Status();
+                                                 }));
   input.input_ids = tail.input_ids;
-  input.attn_dp_group_offsets_ = tail.trunk_group_offsets;
-  if (!tail.layout.Empty()) {
-    input.dp_context_tokens = tail.layout.total_tail_tokens;
-    input.dp_total_prefix_len = tail.total_prefix_tokens;
-    input.SetLateLayerTailView(tail.flash.get(), tail.shared.get(), &tail.topk_indices);
-    forwarding_context.GetAttentionForwardContext().forward_shape.shape[11] = tail.total_prefix_tokens;
+  if (tail.trunk_tail_tokens != 0) input.attn_dp_group_offsets_ = tail.trunk_group_offsets;
+  if (tail.layout.total_tail_tokens != 0) {
+    KLLM_CHECK_WITH_INFO(
+        full_shared.published_topk_ratio == 1,
+        "decoder SWA bounded replay requires a current C1 source top-k result; do not skip its indexer");
+    CREATE_BUFFER_SCOPE(topk, dsv41_attn_buffer_.topk_indices_buffer);
+    STATUS_CHECK_RETURN(tail.GatherSourceRows(topk[0], full_shared, *tail_row_gather_));
+    input.SetLateLayerTailView(tail.input_ids, tail.layout.total_tail_tokens, tail.total_prefix_tokens,
+                               tail.flash.get(), tail.shared.get(), &tail.tail_topk_indices);
   }
-  KLLM_LOG_DEBUG << "V4.1 enter late tail: " << tail.full_tokens << " -> " << tail.trunk_tail_tokens;
+  KLLM_LOG_DEBUG << "V4.1 enter late tail: " << tail.full_tokens << " -> " << tail.token_indices.shape[0];
   return Status();
 }
 
@@ -953,15 +954,16 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
   const size_t num_target_layers = use_dspark ? base_model_config_->dspark->dspark_target_layer_ids.size() : 0;
   auto& input = *forwarding_context.GetModelInput();
   auto* tail = static_cast<DeepSeekV41SharedAttentionMeta&>(*input.shared_attention_meta).late_layer_tail.get();
+  const int tail_boundary_layer = tail && tail->prepared ? late_layer_start_ - 1 : -1;
   const size_t hidden_bytes = base_model_config_->hidden_units * GetTypeSize(residual_buffer[0].dtype);
   const size_t dst_pitch = num_target_layers * hidden_bytes;
   size_t dspark_slot = 0;
   bool apply_prev_post = false;
 #ifdef ENABLE_KUNLUN
   SpCommunicator::StepScope sp_scope(sp_communicator_.get());
-  // Tail row selection, Engram updates and DSpark capture need the full residual before this layer.
+  // The tail boundary and DSpark capture need a materialized residual; Engram gates local rows.
   const auto requires_full_residual = [&](int layer_idx) {
-    return (tail && tail->prepared && layer_idx == late_layer_start_) || engram_module_.HasLayer(layer_idx) ||
+    return layer_idx == tail_boundary_layer ||
            (use_dspark && base_model_config_->dspark->dspark_target_layer_ids.count(layer_idx) > 0);
   };
 #endif
@@ -980,16 +982,26 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
       STATUS_CHECK_RETURN(MaterializeSequenceParallel(residual_buffer[0]));
     }
 #endif
-    if (tail && tail->prepared && layer_idx == late_layer_start_) {
-      STATUS_CHECK_RETURN(EnterLateLayerTail(forwarding_context, residual_buffer, dspark_slot));
-    }
     // Engram first: it adds this layer's gathered n-gram bias to the residual stream before
     // anything reads that residual. The gather itself was kicked off by SubmitStep at the top
     // of LayerForward.
     if (engram_module_.HasLayer(layer_idx)) {
       const Tensor* input_ids = engram_needs_image_mask ? &input.input_ids : nullptr;
-      STATUS_CHECK_RETURN(engram_module_.ApplyLayer(layer_idx, residual_buffer, forwarding_context, input_ids,
-                                                    v41_config_->image_token_id));
+#ifdef ENABLE_KUNLUN
+      KLLM_CHECK_WITH_INFO(!apply_prev_post, "Engram requires completed FFN post");
+      auto& sp = *sp_communicator_;
+      if (sp.IsActive()) {
+        std::vector<Tensor> local_residual{sp.InputBuffer().GetView({sp.ValidRows(), residual_buffer[0].shape[1]})};
+        STATUS_CHECK_RETURN(engram_module_.ApplyLayer(layer_idx, local_residual, forwarding_context, input_ids,
+                                                      v41_config_->image_token_id,
+                                                      std::min(sp.RowOffset(), sp.Rows())));
+      } else {
+#endif
+        STATUS_CHECK_RETURN(engram_module_.ApplyLayer(layer_idx, residual_buffer, forwarding_context, input_ids,
+                                                      v41_config_->image_token_id));
+#ifdef ENABLE_KUNLUN
+      }
+#endif
     }
 
     // Then capture the hidden states of the DSpark target layers, reduce-mean over the hc axis
@@ -1002,16 +1014,23 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
       ++dspark_slot;
     }
 
+    std::function<Status()> before_ffn;
+    if (layer_idx == tail_boundary_layer) {
+      before_ffn = [&] { return EnterLateLayerTail(forwarding_context, residual_buffer, dspark_slot); };
+    }
     bool defer_post = false;
 #ifdef ENABLE_KUNLUN
     const int next_layer = layer_idx + 1;
-    // Engram, capture and row switches require completed residuals.
-    defer_post =
-        next_layer <= forwarding_context.GetPipelineConfig().upper_layer_idx && !requires_full_residual(next_layer);
-    STATUS_CHECK_RETURN(BeginSequenceParallel(residual_buffer[0], forwarding_context, /*seed_pre=*/layer_idx != 0));
+    // Engram also reads completed residuals, but can keep them in local SP storage.
+    defer_post = !before_ffn && next_layer <= forwarding_context.GetPipelineConfig().upper_layer_idx &&
+                 !requires_full_residual(next_layer) && !engram_module_.HasLayer(next_layer);
+    // Materialize the source layer for the row switch; subsequent layers may re-enter SP over the tail.
+    if (!before_ffn) {
+      STATUS_CHECK_RETURN(BeginSequenceParallel(residual_buffer[0], forwarding_context, /*seed_pre=*/layer_idx != 0));
+    }
 #endif
     STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context,
-                                                    apply_prev_post, defer_post));
+                                                    apply_prev_post, defer_post, before_ffn));
     apply_prev_post = defer_post;
   }
 
@@ -1026,66 +1045,41 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
   PROFILE_EVENT_SCOPE(DS_LayerForward_, "DS_LayerForward", forwarding_context.GetCurrentRank());
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
 
+  struct TailViewGuard {
+    DeepSeekV41Model& model;
+    Tensor& residual;
+    ModelInput& input;
+    const Tensor full_ids = input.input_ids;
+    const size_t full_context_tokens = input.dp_context_tokens;
+    const size_t full_prefix_tokens = input.dp_total_prefix_len;
+    const std::vector<int> full_attn_dp_group_offsets = input.attn_dp_group_offsets_;
+    LateLayerTailBuffers full_buffers;
+
+    TailViewGuard(DeepSeekV41Model& model, Tensor& residual, ForwardingContext& context)
+        : model(model), residual(residual), input(*context.GetModelInput()) {
+      ForEachLateLayerTailBuffer(residual, model.mhc_buffers_.h_pre_buffer, full_buffers,
+                                 [](const Tensor& active, Tensor& full) { full = active; });
+      full_buffers.pre.shape = {full_buffers.residual.shape[0], model.base_model_config_->mhc->hc_mult};
+    }
+
+    ~TailViewGuard() {
+      input.SetLateLayerTailView(full_ids, full_context_tokens, full_prefix_tokens, nullptr, nullptr, nullptr);
+      input.attn_dp_group_offsets_ = full_attn_dp_group_offsets;
+      ForEachLateLayerTailBuffer(residual, model.mhc_buffers_.h_pre_buffer, full_buffers,
+                                 [](Tensor& active, const Tensor& full) { active = full; });
+    }
+  };
+  std::optional<TailViewGuard> view_guard;
+
   if (run_mode == RunMode::kMain) {
     std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
     auto& input = *forwarding_context.GetModelInput();
     auto* tail = static_cast<DeepSeekV41SharedAttentionMeta&>(*input.shared_attention_meta).late_layer_tail.get();
-    const bool has_tail = tail && tail->prepared;
-    const Tensor full_residual = residual_buffer[0];
-    const Tensor full_ids = input.input_ids;
-    const size_t full_context_tokens = input.dp_context_tokens;
-    const size_t full_prefix_tokens = input.dp_total_prefix_len;
-    const auto full_attn_dp_group_offsets = input.attn_dp_group_offsets_;
-    const auto full_forward_shape = forwarding_context.GetAttentionForwardContext().forward_shape.shape;
-    Tensor full_pre;
-    if (has_tail) {
+    if (tail && tail->prepared) {
       KLLM_CHECK_WITH_INFO(!forwarding_context.GetForwardingBuffers()->HasExternalNextStepHiddenBuffer(),
                            "decoder SWA bounded replay cannot export full prompt hidden states");
-      CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
-      full_pre = pre[0];
-      full_pre.shape = {full_residual.shape[0], base_model_config_->mhc->hc_mult};
-      if (dspark_layer_) {
-        const size_t targets = base_model_config_->dspark->dspark_target_layer_ids.size();
-        dspark_hidden_tensor_.shape = {full_residual.shape[0], targets * base_model_config_->hidden_units};
-#ifdef ENABLE_KUNLUN
-        auto* xpu_ctx =
-            static_cast<xpytorch::xpu::api::Context*>(forwarding_context.GetContext()->device->ext->GetXpuKernelContext(
-                forwarding_context.GetContext()->device->GetPrimaryComputeStream().Get()));
-        const int64_t elements = static_cast<int64_t>(dspark_hidden_tensor_.GetElementNumber());
-        int clear_ret = 0;
-        if (dspark_hidden_tensor_.dtype == TYPE_BF16) {
-          clear_ret = XpuConstant<bfloat16>(xpu_ctx, dspark_hidden_tensor_.GetPtr<bfloat16>(), elements,
-                                            static_cast<bfloat16>(0));
-        } else if (dspark_hidden_tensor_.dtype == TYPE_FP16) {
-          clear_ret =
-              XpuConstant<float16>(xpu_ctx, dspark_hidden_tensor_.GetPtr<float16>(), elements, static_cast<float16>(0));
-        } else if (dspark_hidden_tensor_.dtype == TYPE_FP32) {
-          clear_ret = XpuConstant<float>(xpu_ctx, dspark_hidden_tensor_.GetPtr<float>(), elements, 0.0f);
-        } else {
-          KLLM_THROW(fmt::format("Unsupported DSpark capture dtype {}", dspark_hidden_tensor_.dtype));
-        }
-        KLLM_CHECK_WITH_INFO(clear_ret == 0, "Failed to clear DSpark replay capture buffer");
-#else
-        MemsetAsync(dspark_hidden_tensor_.GetPtr<void>(), 0, dspark_hidden_tensor_.GetTotalBytes(),
-                    forwarding_context.GetContext()->device->GetPrimaryComputeStream());
-#endif
-      }
+      view_guard.emplace(*this, residual_buffer[0], forwarding_context);
     }
-    struct TailViewGuard {
-      std::function<void()> restore;
-      ~TailViewGuard() { restore(); }
-    } view_guard{[&] {
-      if (!has_tail) return;
-      input.SetLateLayerTailView(nullptr, nullptr, nullptr);
-      input.input_ids = full_ids;
-      input.dp_context_tokens = full_context_tokens;
-      input.dp_total_prefix_len = full_prefix_tokens;
-      input.attn_dp_group_offsets_ = full_attn_dp_group_offsets;
-      forwarding_context.GetAttentionForwardContext().forward_shape.shape = full_forward_shape;
-      residual_buffer[0] = full_residual;
-      CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
-      pre[0].shape = full_pre.shape;
-    }};
 
     // Engram SubmitStep: async hash + gather for every engram layer of this step. Only the
     // main path hashes: the DSpark stages have no engram layers.
@@ -1100,6 +1094,7 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
       STATUS_CHECK_RETURN(engram_module_.SubmitStep(requests, forwarding_context));
     }
 
+    size_t dspark_slot = 0;
     // EndStep must run even when a decoder layer fails, otherwise the next request sees an
     // open Engram step and stale asynchronous buffers.
     Status engram_end_status;
@@ -1114,7 +1109,6 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
         }
       } engram_step_guard{engram_active ? &engram_module_ : nullptr, engram_end_status};
 
-      size_t dspark_slot = 0;
       const Status decoder_status =
           ForwardDecoderLayers(forwarding_context, residual_buffer, is_multi_token_forward, dspark_slot);
       if (!decoder_status.OK()) {
@@ -1126,6 +1120,9 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
     const bool use_dspark = base_model_config_->dspark != nullptr && dspark_layer_ != nullptr;
     const size_t num_target_layers = use_dspark ? base_model_config_->dspark->dspark_target_layer_ids.size() : 0;
     if (context_->global->IsSamplingNode() && num_target_layers > 0) {
+      KLLM_CHECK_WITH_INFO(
+          !view_guard || dspark_slot == num_target_layers,
+          fmt::format("DSpark replay captured {} of {} target layers", dspark_slot, num_target_layers));
       const size_t token_num = residual_buffer[0].shape[0];
       dspark_hidden_tensor_.shape = {token_num, num_target_layers * base_model_config_->hidden_units};
       dspark_hidden_tensor_.dtype = residual_buffer[0].dtype;
@@ -1135,17 +1132,6 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
            layer_idx <= forwarding_context.GetPipelineConfig().upper_nextn_layer_idx; ++layer_idx) {
         STATUS_CHECK_RETURN(dspark_layers_[layer_idx]->InjectKVForward(forwarding_context));
       }
-    }
-    if (tail && tail->prepared) {
-      Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
-      CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
-#ifdef ENABLE_CUDA
-      const size_t compact_tokens = tail->trunk_tail_tokens;
-      tail_row_workspace_.ValidateRestore(residual_buffer[0], full_residual, tail->full_tokens, compact_tokens);
-      tail_row_workspace_.ValidateRestore(pre[0], full_pre, tail->full_tokens, compact_tokens);
-#endif
-      RestoreTailRows(residual_buffer[0], full_residual, *tail, stream);
-      RestoreTailRows(pre[0], full_pre, *tail, stream);
     }
   } else if ((run_mode == RunMode::kNextN && draft_model_) ||
              (run_mode == RunMode::kDSpark && !dspark_layers_.empty())) {
@@ -1197,6 +1183,49 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
 void DeepSeekV41Model::FoldHiddenBeforeLmHead(std::vector<Tensor>& input_tensors,
                                               std::vector<Tensor>& workspace_tensors, const RunMode run_mode) {
   nextn_final_shift_mhc_->FinalShiftForward(input_tensors, input_tensors, &workspace_tensors[0]);
+}
+
+Status DeepSeekV41Model::LmHead(ForwardingContext& forwarding_context, std::shared_ptr<BaseWeight>& base_weight,
+                                std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
+  auto& input = *forwarding_context.GetModelInput();
+  auto* tail = static_cast<DeepSeekV41SharedAttentionMeta&>(*input.shared_attention_meta).late_layer_tail.get();
+  if (run_mode != RunMode::kMain || !tail || !tail->prepared) {
+    return CommonModel::LmHead(forwarding_context, base_weight, forward_reqs, run_mode);
+  }
+  auto& residual = GetHiddenUnitBufferTensors(forwarding_context)[0];
+  KLLM_CHECK_WITH_INFO(tail->logits_indices_host.size() == input.logits_idx_uint64_tensor.GetElementNumber(),
+                       "Compact tail logits must preserve the original sampling row count");
+  // Forward rebinds residual storage; only the persistent mHC pre view needs restoring.
+  struct PreViewGuard {
+    TensorBuffer* buffer;
+    Tensor full_pre;
+
+    explicit PreViewGuard(TensorBuffer* buffer) : buffer(buffer) {
+      CREATE_BUFFER_SCOPE(pre, buffer);
+      full_pre = pre[0];
+    }
+
+    ~PreViewGuard() {
+      CREATE_BUFFER_SCOPE(pre, buffer);
+      pre[0] = full_pre;
+    }
+  } guard{mhc_buffers_.h_pre_buffer};
+  // Late layers write in place; rebuild the compact views over the same tail storage.
+  ForEachLateLayerTailBuffer(residual, mhc_buffers_.h_pre_buffer, tail_buffers_,
+                             [&](Tensor& active, const Tensor& buffer) {
+                               const auto dtype = active.dtype;
+                               const size_t width = active.shape[1];
+                               active = buffer;
+                               active.dtype = dtype;
+                               active.shape = {tail->input_ids.shape[0], width};
+                             });
+  // The original full-row indices are no longer read after the decoder; reuse their storage for the head.
+  if (!tail->logits_indices_host.empty()) {
+    MemcpyAsync(input.logits_idx_uint64_tensor.GetPtr<void>(), tail->logits_indices_host.data(),
+                input.logits_idx_uint64_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetPrimaryComputeStream());
+  }
+  return CommonModel::LmHead(forwarding_context, base_weight, forward_reqs, run_mode);
 }
 
 Status DeepSeekV41Model::ForwardHead(std::vector<ForwardRequest>& forward_reqs, size_t step_index,

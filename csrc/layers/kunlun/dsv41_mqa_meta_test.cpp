@@ -17,6 +17,7 @@
 #include "layers/dspark_layer.h"
 #include "layers/flash_dsv4_attention_layer.h"
 #include "layers/paged_dsv4_attention_layer.h"
+#include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
 #include "test.h"
 
 namespace ksana_llm {
@@ -400,8 +401,6 @@ TEST_F(Dsv41MqaMetaTest, CumulativeTokenViewsFillCapacityAndResetReusesStorage) 
   EXPECT_EQ(second.window_indices_tensor.GetPtr<int32_t>(), first.window_indices_tensor.GetPtr<int32_t>() + 128 * 128);
   EXPECT_EQ(second.query_start_loc_tensor.GetPtr<int32_t>(), first.query_start_loc_tensor.GetPtr<int32_t>() + 2);
   EXPECT_EQ(second.kv_len_tensor.GetPtr<int32_t>(), first.kv_len_tensor.GetPtr<int32_t>() + 1);
-  EXPECT_EQ(meta_.positions_tensor_.shape[0], runtime_.max_step_token_num);
-  EXPECT_EQ(meta_.window_indices_tensor_.shape[0], runtime_.max_step_token_num * 128);
 
   meta_.Prepare(first, compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
   meta_.Prepare(second, compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
@@ -427,9 +426,14 @@ TEST_F(Dsv41MqaMetaTest, ReplayPartitionBindsTailAndDecodeSpansIntoIndependentVi
   Init();
   auto prompt = ReplayRequest(300, {3, 1, 4}, 2);
   auto decode = ReplayRequest(5, {6}, 0);
+  prompt.kv_cached_token_num = 0;
+  decode.kv_cached_token_num = 4;
+  const std::vector<ForwardRequest*> requests{&prompt, &decode};
+  LateLayerTailLayout layout;
+  ASSERT_TRUE(BuildLateLayerTailLayout(requests, 128, layout).OK());
   Dsv41MqaBatchMeta batch;
   meta_.ResetCursor();
-  meta_.PartitionReplay({&prompt, &decode}, {172, 4}, {128, 1}, {172, 0}, batch);
+  meta_.PartitionReplay(requests, layout, batch);
 
   ASSERT_EQ(batch.requests.size(), 2u);
   EXPECT_EQ(batch.requests[0], &prompt);
@@ -447,8 +451,6 @@ TEST_F(Dsv41MqaMetaTest, ReplayPartitionBindsTailAndDecodeSpansIntoIndependentVi
   EXPECT_EQ(batch.window_width, 128);
   EXPECT_FALSE(batch.noncausal);
   EXPECT_FALSE(batch.prepared);
-  // The window reaches below the replay floor, so the reserved zero row has to stay cleared.
-  EXPECT_TRUE(batch.zero_floor_row);
 
   EXPECT_EQ(batch.positions_tensor.shape, (std::vector<size_t>{129}));
   EXPECT_EQ(batch.slot_mapping_tensor.shape, (std::vector<size_t>{129}));
@@ -460,15 +462,126 @@ TEST_F(Dsv41MqaMetaTest, ReplayPartitionBindsTailAndDecodeSpansIntoIndependentVi
   EXPECT_EQ(batch.layers->size(), 2u);
 }
 
+TEST_F(Dsv41MqaMetaTest, TailBuildKeepsPackedPromptAndDecodeRows) {
+  runtime_.parallel_basic_config.attn_cp_size = 1;
+  runtime_.max_step_token_num = 512;
+  runtime_.max_seq_len = 512;
+  runtime_.max_chunked_kv_tokens = 512;
+  DsaConfig dsa;
+  dsa.index_topk = 4;
+  model_.dsa = &dsa;
+  MqaCacheLayout cache_layout(model_, runtime_);
+  DeepSeekV41SharedAttentionMeta full_shared;
+  full_shared.layer_kv_cache_ptr = compressed_cache_ptr_tensor_;
+  full_shared.dsa.layer_indexer_kv_cache_ptr = compressed_cache_ptr_tensor_;
+  DeepSeekV41TailAttentionMetadata tail;
+  tail.Init(runtime_, model_, full_shared, 0, 2, 0, 20, &cache_layout);
+
+  auto prompt = ReplayRequest(300, {3, 1, 4}, 2);
+  prompt.kv_cached_token_num = 0;
+  auto short_prompt = Request(7, 5, {2});
+  prompt.sampling_token_num = prompt.own_logits_row_num = 2;
+  short_prompt.sampling_token_num = short_prompt.own_logits_row_num = 3;
+  for (auto* req : {&prompt, &short_prompt}) req->atb_kv_cache_base_blk_ids = {1, 2, 3, 4, 5};
+  std::iota(prompt.forwarding_tokens->begin(), prompt.forwarding_tokens->end(), 0);
+  std::iota(short_prompt.forwarding_tokens->begin(), short_prompt.forwarding_tokens->end(), 1000);
+  auto decode = Request(4, 2, {6});
+  decode.sampling_token_num = decode.own_logits_row_num = 2;
+  std::iota(decode.forwarding_tokens->begin(), decode.forwarding_tokens->end(), 2000);
+  std::vector<std::unique_ptr<PagedAttentionMeta>> pages;
+  pages.push_back(std::make_unique<DeepSeekV41PagedAttentionMeta>());
+  pages.back()->dp_reqs = {&decode};
+  pages.back()->total_dp_input_ids_len = 2;
+
+  std::vector<int32_t> expected_ids(128);
+  std::iota(expected_ids.begin(), expected_ids.end(), 172);
+  expected_ids.insert(expected_ids.end(), {1007, 1008, 1009, 1010, 1011, 2004, 2005});
+  std::vector<int32_t> expected_rows(128);
+  std::iota(expected_rows.begin(), expected_rows.end(), 172);
+  expected_rows.insert(expected_rows.end(), {300, 301, 302, 303, 304, 305, 306});
+  DeepSeekV41FlashAttentionMeta full;
+  full.dp_reqs = {&prompt, &short_prompt};
+  full.total_dp_input_ids_len = 305;
+  const Status status = tail.Build(full, full_shared, runtime_, context_->device->GetH2DStream(), &pages);
+  StreamSynchronize(context_->device->GetH2DStream());
+  ASSERT_TRUE(status.OK()) << status.ToString();
+  ASSERT_TRUE(tail.prepared);
+  EXPECT_EQ(tail.layout.tail_lens.size(), full.dp_reqs.size());
+  EXPECT_EQ(tail.layout.total_tail_tokens, 133u);
+  EXPECT_EQ(tail.full_tokens, 307u);
+  EXPECT_EQ(tail.input_ids_host, expected_ids);
+  EXPECT_EQ(tail.token_indices_host, expected_rows);
+  EXPECT_EQ(Download<int32_t>(tail.input_ids), expected_ids);
+  EXPECT_EQ(Download<int32_t>(tail.token_indices), expected_rows);
+  const std::vector<uint64_t> expected_logits{126, 127, 130, 131, 132, 133, 134};
+  EXPECT_EQ(tail.logits_indices_host, expected_logits);
+  const auto& indexer = static_cast<DeepSeekV41FlashAttentionMeta&>(*tail.flash).indexer;
+  EXPECT_EQ(indexer.requests, (std::vector<ForwardRequest*>{&prompt, &short_prompt}));
+  EXPECT_EQ(indexer.query_lens, (std::vector<int32_t>{128, 5}));
+  EXPECT_EQ(indexer.layer_kv_cache_ptr_tensor.GetPtr<void>(), compressed_cache_ptr_tensor_.GetPtr<void>());
+  EXPECT_EQ(tail.shared->mqa_v41.requests, (std::vector<const ForwardRequest*>{&prompt, &short_prompt, &decode}));
+  EXPECT_EQ(tail.shared->mqa_v41.query_start_loc_host, (std::vector<int32_t>{0, 128, 133, 135}));
+  EXPECT_EQ(tail.shared->mqa_v41.query_spans[1].start, 7);
+  EXPECT_EQ(tail.shared->mqa_v41.query_spans[1].replay_floor, 0);
+  // The short request's first query retains its seven cached SWA rows.
+  for (int pos = 0; pos < 8; ++pos) {
+    EXPECT_EQ(tail.shared->mqa_v41.window_indices_host[128 * 128 + pos], 2 * kPoolStride + pos);
+  }
+
+  prompt.is_last_prefill_step = short_prompt.is_last_prefill_step = false;
+  prompt.sampling_token_num = prompt.own_logits_row_num = 0;
+  short_prompt.sampling_token_num = short_prompt.own_logits_row_num = 0;
+  ASSERT_TRUE(tail.Build(full, full_shared, runtime_, context_->device->GetH2DStream(), &pages).OK());
+  StreamSynchronize(context_->device->GetH2DStream());
+  EXPECT_EQ(tail.logits_indices_host, (std::vector<uint64_t>{133, 134}));
+
+  ASSERT_TRUE(tail.Build(full, full_shared, runtime_, context_->device->GetH2DStream()).OK());
+  StreamSynchronize(context_->device->GetH2DStream());
+  ASSERT_TRUE(tail.prepared);
+  EXPECT_EQ(Download<int32_t>(tail.token_indices),
+            std::vector<int32_t>(expected_rows.begin(), expected_rows.begin() + 133));
+
+  // A remote DP group changes trunk rows and IDs, while attention still uses the local packed rows.
+  RuntimeConfig dp_runtime = runtime_;
+  dp_runtime.parallel_basic_config.tensor_parallel_size = 2;
+  dp_runtime.parallel_basic_config.attn_tensor_parallel_size = 1;
+  dp_runtime.parallel_basic_config.attn_data_parallel_size = 2;
+  for (auto* req : {&prompt, &short_prompt, &decode}) req->attn_dp_group_id = 1;
+  const std::vector<ForwardRequest> all_reqs{Request(0, 5), prompt, short_prompt, decode};
+  ASSERT_TRUE(tail.Build(full, full_shared, dp_runtime, context_->device->GetH2DStream(), &pages, &all_reqs).OK());
+  ASSERT_TRUE(tail.prepared);
+  EXPECT_EQ(tail.local_full_tokens, 307u);
+  EXPECT_EQ(tail.full_tokens, 312u);
+  EXPECT_EQ(tail.trunk_group_offsets, (std::vector<int32_t>{0, 5}));
+  EXPECT_EQ(tail.logits_indices_host, (std::vector<uint64_t>{4, 138, 139}));
+  EXPECT_EQ(Download<int32_t>(tail.token_indices), expected_rows);
+  std::vector<int32_t> global_ids(5, 1);
+  global_ids.insert(global_ids.end(), expected_ids.begin(), expected_ids.end());
+  EXPECT_EQ(Download<int32_t>(tail.input_ids), global_ids);
+
+  full.dp_reqs = {&prompt};
+  full.total_dp_input_ids_len = 300;
+  full_shared.dsa.layer_indexer_kv_cache_ptr = Tensor{};
+  EXPECT_FALSE(tail.Build(full, full_shared, runtime_, context_->device->GetH2DStream(), &pages).OK());
+  EXPECT_FALSE(tail.prepared);
+  EXPECT_TRUE(tail.input_ids_host.empty());
+  EXPECT_TRUE(tail.token_indices_host.empty());
+}
+
 // Prepare must keep absolute positions and visibility lengths so RoPE and the compressed KV range stay on
 // the prompt's real coordinates, while columns below the replay floor read the reserved zero row.
 TEST_F(Dsv41MqaMetaTest, ReplayPartitionPrepareKeepsAbsoluteCoordinatesAndZeroFloorsBelowWindow) {
   Init();
   auto prompt = ReplayRequest(300, {3, 1, 4}, 2);
   auto decode = ReplayRequest(5, {6}, 0);
+  prompt.kv_cached_token_num = 0;
+  decode.kv_cached_token_num = 4;
+  const std::vector<ForwardRequest*> requests{&prompt, &decode};
+  LateLayerTailLayout layout;
+  ASSERT_TRUE(BuildLateLayerTailLayout(requests, 128, layout).OK());
   Dsv41MqaBatchMeta batch;
   meta_.ResetCursor();
-  meta_.PartitionReplay({&prompt, &decode}, {172, 4}, {128, 1}, {172, 0}, batch);
+  meta_.PartitionReplay(requests, layout, batch);
   meta_.Prepare(batch, compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
   ASSERT_TRUE(batch.prepared);
 
@@ -481,7 +594,6 @@ TEST_F(Dsv41MqaMetaTest, ReplayPartitionPrepareKeepsAbsoluteCoordinatesAndZeroFl
   EXPECT_EQ(batch.kv_len_host, (std::vector<int32_t>{300, 5}));
   EXPECT_EQ(batch.max_seq_q, 128);
   EXPECT_EQ(batch.max_seq_kv, 300);
-  EXPECT_TRUE(batch.zero_floor_row);
 
   const int32_t row_172 = 3 * kPoolStride + 44;  // pool row of absolute position 172
   const int32_t row_299 = 4 * kPoolStride + 43;  // pool row of absolute position 299
@@ -524,10 +636,16 @@ TEST_F(Dsv41MqaMetaTest, ReplayPartitionAdvancesCursorPerBucketAndResetReusesSto
   Init();
   auto prompt = ReplayRequest(300, {3, 1, 4}, 2);
   auto decode = ReplayRequest(5, {6}, 0);
+  prompt.kv_cached_token_num = 0;
+  decode.kv_cached_token_num = 4;
+  const std::vector<ForwardRequest*> requests{&prompt, &decode};
+  LateLayerTailLayout layout;
+  ASSERT_TRUE(BuildLateLayerTailLayout(requests, 128, layout).OK());
   Dsv41MqaBatchMeta first, second;
   meta_.ResetCursor();
-  meta_.PartitionReplay({&prompt, &decode}, {172, 4}, {128, 1}, {172, 0}, first);
-  meta_.PartitionReplay({&decode}, {4}, {1}, {0}, second);
+  meta_.PartitionReplay(requests, layout, first);
+  ASSERT_TRUE(BuildLateLayerTailLayout(std::vector<ForwardRequest*>{&decode}, 128, layout).OK());
+  meta_.PartitionReplay({&decode}, layout, second);
 
   EXPECT_EQ(second.positions_tensor.GetPtr<int64_t>(), first.positions_tensor.GetPtr<int64_t>() + 129);
   EXPECT_EQ(second.slot_mapping_tensor.GetPtr<int64_t>(), first.slot_mapping_tensor.GetPtr<int64_t>() + 129);
@@ -540,30 +658,11 @@ TEST_F(Dsv41MqaMetaTest, ReplayPartitionAdvancesCursorPerBucketAndResetReusesSto
 
   meta_.ResetCursor();
   Dsv41MqaBatchMeta reused;
-  meta_.PartitionReplay({&decode}, {4}, {1}, {0}, reused);
+  meta_.PartitionReplay({&decode}, layout, reused);
   EXPECT_EQ(reused.positions_tensor.GetPtr<void>(), first.positions_tensor.GetPtr<void>());
   EXPECT_EQ(reused.window_indices_tensor.GetPtr<void>(), first.window_indices_tensor.GetPtr<void>());
   EXPECT_EQ(reused.query_start_loc_tensor.GetPtr<void>(), first.query_start_loc_tensor.GetPtr<void>());
   EXPECT_EQ(reused.token_num, 1u);
-}
-
-TEST_F(Dsv41MqaMetaTest, RejectsInconsistentReplaySpans) {
-  Init();
-  auto prompt = ReplayRequest(300, {3, 1, 4}, 2);
-  Dsv41MqaBatchMeta batch;
-  // Every request needs its own start, length and floor.
-  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {172}, {128, 1}, {172}, batch), std::runtime_error);
-  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {172, 300}, {128}, {172}, batch), std::runtime_error);
-  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {172}, {128}, {172, 0}, batch), std::runtime_error);
-  // A null request cannot carry a span.
-  EXPECT_THROW(meta_.PartitionReplay({nullptr}, {172}, {128}, {172}, batch), std::runtime_error);
-  // The floor is an absolute position the span must start at or after.
-  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {172}, {128}, {-1}, batch), std::runtime_error);
-  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {100}, {200}, {172}, batch), std::runtime_error);
-  // The span has to end exactly at the request's absolute end.
-  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {172}, {127}, {172}, batch), std::runtime_error);
-  EXPECT_THROW(meta_.PartitionReplay({&prompt}, {300}, {-1}, {0}, batch), std::runtime_error);
-  EXPECT_FALSE(batch.prepared);
 }
 
 TEST_F(Dsv41MqaMetaTest, RejectsUnsupportedSwaLayout) {
@@ -617,6 +716,36 @@ TEST_F(Dsv41MqaMetaTest, PrefillThenDecodeMatchesWindowSinkAndInverseRope) {
   Zero(swa_cache_tensor_);
   CheckStep<PagedDsv4AttentionLayer>(0, 130);
   CheckStep<PagedDsv4AttentionLayer>(130, 3);
+}
+
+TEST_F(Dsv41MqaMetaTest, ReservedZeroRowsClearOnceAndNormalRowsStayUntouched) {
+  const std::vector<uint16_t> marker(kHeadDim, kunlun_host::Fp32ToHalf<float16>(9.0f));
+  for (bool replay : {false, true}) {
+    SCOPED_TRACE(replay);
+    runtime_.enable_swa_encoder_replay = replay;
+    Init();
+    auto write_markers = [&] {
+      for (int row : {0, kBlockTokens}) {
+        Memcpy(swa_cache_tensor_.GetPtr<uint16_t>() + row * kHeadDim, marker.data(), marker.size() * sizeof(uint16_t),
+               MEMCPY_HOST_TO_DEVICE);
+      }
+    };
+    auto expect_rows = [&](const std::vector<uint16_t>& expected) {
+      const auto cache = Download<uint16_t>(swa_cache_tensor_);
+      for (int row : {0, kBlockTokens}) {
+        EXPECT_EQ(std::vector<uint16_t>(cache.begin() + row * kHeadDim, cache.begin() + (row + 1) * kHeadDim),
+                  expected);
+      }
+    };
+    write_markers();
+    CheckStep<PagedDsv4AttentionLayer>(0, 1);
+    expect_rows(replay ? std::vector<uint16_t>(kHeadDim, 0) : marker);
+
+    // Dirty the reserved rows deliberately: the next batch must not launch another clear.
+    write_markers();
+    CheckStep<PagedDsv4AttentionLayer>(1, 1);
+    expect_rows(marker);
+  }
 }
 
 TEST_F(Dsv41MqaMetaTest, DSparkMatchesNoncausalReference) {
@@ -950,7 +1079,6 @@ TEST_F(Dsv41MqaMetaTest, PrefixTailBelowReleasedSwaFloorReadsZeroRow) {
   meta_.ResetCursor();
   Prepare({request}, batch);
   ASSERT_TRUE(batch.prepared);
-  EXPECT_TRUE(batch.zero_floor_row);
   ASSERT_EQ(batch.host_prefix_tail_rows.size(), static_cast<size_t>(Dsv41MqaBatchMeta::kPrefixTailStride));
   // Entries 0 .. kPrefixTailStride-2 hold the documented positions prefix-127 .. prefix-1: all below the released
   // floor, so they read the reserved zero row. The final entry (position == prefix, the query start) is not a

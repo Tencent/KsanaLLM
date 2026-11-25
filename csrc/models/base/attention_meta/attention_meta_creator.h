@@ -89,7 +89,6 @@ class AttentionMetaCreator {
   virtual void PrepareLateLayerTailMetadata(const FlashAttentionMeta& /*flash_meta*/,
                                            SharedAttentionMeta& /*shared_meta*/,
                                            const AttentionBuilderConfig& /*builder_config*/,
-                                           bool /*batch_shared*/,
                                            const std::vector<std::unique_ptr<PagedAttentionMeta>>& /*page_metas*/,
                                            const std::vector<ForwardRequest>& /*forward_reqs*/) {}
 

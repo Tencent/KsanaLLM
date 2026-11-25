@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "configure/global_context.h"
@@ -146,6 +147,62 @@ TEST_F(EngramLayerTest, GateMatchesReferenceAndPreservesImageRowsInPlace) {
                   .OK());
   std::copy_n(residual.begin() + kHcMult * kHidden, kHcMult * kHidden, gated.begin() + kHcMult * kHidden);
   EXPECT_EQ(Download(hidden), gated);
+}
+
+TEST_F(EngramLayerTest, LocalGateMatchesFullBatchWithUnevenAndEmptyShards) {
+  for (auto [tokens, hidden] : {std::pair<size_t, size_t>{13, kHidden}, {13, 5120}, {132, 5120}, {133, 5120}}) {
+    const size_t residual_width = kHcMult * hidden, kv_width = (kHcMult + 1) * hidden;
+    constexpr int32_t image_token_id = 7;
+    RuntimeConfig config;
+    config.inter_data_type = TYPE_BF16;
+    ASSERT_TRUE(layer_.Init({tokens, kHcMult, hidden}, config, context_, 0).OK());
+    ASSERT_TRUE(layer_
+                    .SetWorkspaceBuffer(std::make_shared<Tensor>(LOCATION_DEVICE, TYPE_BYTES,
+                                                                 std::vector<size_t>{layer_.GetWorkspaceSize()}))
+                    .OK());
+
+    auto values = [](size_t count, float phase) {
+      std::vector<uint16_t> result(count);
+      for (size_t i = 0; i < count; ++i) {
+        result[i] = kunlun_host::Fp32ToBf16Rounded(std::sin(i * 0.17f + phase));
+      }
+      return result;
+    };
+    const auto residual = values(tokens * residual_width, 0.1f);
+    Tensor kv = Upload(values(tokens * kv_width, 0.3f), TYPE_BF16, {tokens, kv_width});
+    Tensor qw = Upload(values(residual_width, 0.5f), TYPE_BF16, {kHcMult, hidden});
+    Tensor kw = Upload(values(residual_width, 0.7f), TYPE_BF16, {kHcMult, hidden});
+    std::vector<int32_t> ids(tokens, 3);
+    ids[0] = ids[4] = ids[tokens - 1] = image_token_id;
+    Tensor input_ids = Upload(ids, TYPE_INT32, {tokens});
+    auto& stream = context_->device->GetPrimaryComputeStream();
+
+    for (bool masked : {false, true}) {
+      Tensor full = Upload(residual, TYPE_BF16, {tokens, residual_width});
+      ASSERT_TRUE(layer_
+                      .Gate(full.GetPtr<void>(), kv.GetPtr<void>(), qw.GetPtr<void>(), kw.GetPtr<void>(),
+                            full.GetPtr<void>(), tokens, kHcMult, hidden, 1e-6f, stream,
+                            masked ? input_ids.GetPtr<int32_t>() : nullptr, image_token_id)
+                      .OK());
+      const auto expected = Download(full);
+      for (size_t world : {size_t{4}, tokens + 3}) {
+        Tensor local = Upload(residual, TYPE_BF16, {tokens, residual_width});
+        const size_t shard_rows = (tokens + world - 1) / world;
+        for (size_t rank = 0; rank < world; ++rank) {
+          const size_t offset = std::min(rank * shard_rows, tokens);
+          const size_t rows = std::min(shard_rows, tokens - offset);
+          Tensor shard = local.GetView({rows, residual_width}, offset * residual_width);
+          Tensor local_kv = kv.GetView({rows, kv_width}, offset * kv_width);
+          ASSERT_TRUE(layer_
+                          .Gate(shard.GetPtr<void>(), local_kv.GetPtr<void>(), qw.GetPtr<void>(), kw.GetPtr<void>(),
+                                shard.GetPtr<void>(), rows, kHcMult, hidden, 1e-6f, stream,
+                                masked ? input_ids.GetPtr<int32_t>() + offset : nullptr, image_token_id)
+                          .OK());
+        }
+        EXPECT_EQ(Download(local), expected) << "hidden=" << hidden << " world=" << world << " masked=" << masked;
+      }
+    }
+  }
 }
 
 }  // namespace

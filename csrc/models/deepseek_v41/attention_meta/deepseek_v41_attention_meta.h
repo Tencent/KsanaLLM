@@ -16,7 +16,6 @@
 #include "utils/status.h"
 
 #ifdef ENABLE_KUNLUN
-#  include "layers/gather_first_dim_layer.h"
 #  include "layers/kunlun/compressor_v41_meta.h"
 #  include "layers/kunlun/dsv41_mqa_meta.h"
 #  include "layers/kunlun/dsv4_indexer_meta.h"
@@ -26,6 +25,7 @@ namespace ksana_llm {
 
 // Forward declarations.
 class CompressorSlotResource;
+class GatherFirstDimLayer;
 struct Context;
 struct DeepSeekV41TailAttentionMetadata;
 
@@ -252,56 +252,64 @@ struct DeepSeekV41PagedAttentionMeta : public PagedAttentionMeta {
 // Independent query storage; the source's compressed cache and block table remain shared.
 struct DeepSeekV41TailAttentionMetadata {
   LateLayerTailLayout layout;
-  LateLayerMixedLayout mixed_layout;
-  std::vector<int32_t> raw_out_loc_host;
   std::unique_ptr<DeepSeekV41SharedAttentionMeta> shared;
   std::unique_ptr<FlashAttentionMeta> flash;
   Tensor token_indices;
-  // Global packed-tail row map for the trunk/residual stream (all DP groups). `token_indices`
-  // above stays this DP group's map for the top-k/candidate migration.
   Tensor trunk_token_indices;
   Tensor input_ids;
-  Tensor topk_indices;
+  Tensor tail_topk_indices;
   std::vector<int32_t> token_indices_host;
-  std::vector<int32_t> trunk_token_starts;
-  std::vector<int32_t> trunk_tail_lens;
-  std::vector<int32_t> trunk_group_offsets;
+  std::vector<int32_t> trunk_token_indices_host;
   std::vector<int32_t> input_ids_host;
+  std::vector<uint64_t> logits_indices_host;
+#ifdef ENABLE_CUDA
+  std::vector<int32_t> raw_out_loc_host;
   std::vector<int64_t> positions_host;
-  std::vector<int64_t> rotary_mask_host;
   std::vector<int32_t> swa_indices_host;
+#endif
   bool prepared = false;
-  bool source_rows_ready = false;
   size_t full_tokens = 0;
   size_t local_full_tokens = 0;
   size_t trunk_tail_tokens = 0;
-  size_t total_prefix_tokens = 0;
   size_t token_capacity = 0;
-  size_t batch_capacity = 0;
+  std::vector<int32_t> trunk_token_starts;
+  std::vector<int32_t> trunk_tail_lens;
+  std::vector<int32_t> trunk_group_offsets;
+  size_t total_prefix_tokens = 0;
   Event ready_event{};
-  bool event_initialized = false;
 
   ~DeepSeekV41TailAttentionMetadata();
+
+  static size_t TokenCapacity(const RuntimeConfig& runtime_config);
+
   // Rank and layer-level arguments only feed the Kunlun metadata (Dsv41MqaMeta / Dsv4IndexerMeta);
   // CUDA builds its tail metadata from `full_shared` alone and may keep calling the three-argument form.
   void Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config,
             const DeepSeekV41SharedAttentionMeta& full_shared, int rank = 0, int layer_num_on_node = 0,
             int layer_start_on_node = 0, size_t max_table_block_num = 0, BaseModelCacheLayout* cache_layout = nullptr);
+  // Build tail replay metadata for the current batch.
   Status Build(const DeepSeekV41FlashAttentionMeta& full_flash, const DeepSeekV41SharedAttentionMeta& full_shared,
                const RuntimeConfig& runtime_config, Stream& h2d_stream,
                const std::vector<std::unique_ptr<PagedAttentionMeta>>* pages = nullptr,
                const std::vector<ForwardRequest>* all_reqs = nullptr);
-  // Must run after the source layers, on their compute stream, before the first tail reader.
-#ifdef ENABLE_KUNLUN
   Status GatherSourceRows(const Tensor& full_topk, const DeepSeekV41SharedAttentionMeta& full_shared,
-                          GatherFirstDimLayer& gather, Stream& compute_stream);
-#else
-  Status GatherSourceRows(const Tensor& full_topk, const DeepSeekV41SharedAttentionMeta& full_shared,
-                          Stream& compute_stream);
-#endif
+                          GatherFirstDimLayer& gather);
+#ifdef ENABLE_CUDA
   void RestoreRows(Tensor& rows, const Tensor& full_view, const Tensor& workspace, Stream& compute_stream,
                    Context* context = nullptr) const;
+#endif
   void Reset();
+
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+
+ private:
+  Status BuildLocalMetadata(const DeepSeekV41FlashAttentionMeta& full_flash,
+                            const DeepSeekV41SharedAttentionMeta& full_shared,
+                            const std::vector<std::unique_ptr<PagedAttentionMeta>>* pages, Stream& h2d_stream);
+  Status BuildAttentionMetadata(const DeepSeekV41FlashAttentionMeta& full_flash,
+                                const DeepSeekV41SharedAttentionMeta& full_shared,
+                                const std::vector<std::unique_ptr<PagedAttentionMeta>>* pages, Stream& h2d_stream);
+#endif
 };
 
 }  // namespace ksana_llm

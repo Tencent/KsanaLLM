@@ -4,54 +4,154 @@
 
 #include "models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
+#include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.h"
 
 #include <algorithm>
 #include <cstdint>
-#include <iterator>
+#include <initializer_list>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #ifdef ENABLE_CUDA
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/gather/gather.h"
 #  include "device/nvidia/cuda_utils.h"
+#  include "kernels/nvidia/triton_args.h"
+#  include "kernels/nvidia/triton_wrapper.h"
+#  include "utils/singleton.h"
 #endif
 #include "device/device_context.h"
+#include "layers/assemble_tokens_hidden_layer.h"
+#include "layers/gather_first_dim_layer.h"
 #include "layers/layer_workspace_manager.h"
+#include "layers/layernorm_layer.h"
+#include "layers/mhc_layer.h"
 #include "models/deepseek_v41/deepseek_v41_tail_workspace.h"
 #include "test.h"
 #include "utils/logger.h"
+
+#ifdef ENABLE_KUNLUN
+#  include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
+#endif
 
 using namespace ksana_llm;
 
 namespace {
 
-// A fresh prefill request: `len` forwarding tokens, nothing cached, so
-// GetInputIdsLength() == len.
-ForwardRequest MakePrefillRequest(size_t len) {
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+bfloat16 ToBf16(float value) {
+#  ifdef ENABLE_KUNLUN
+  return kunlun_host::Fp32ToBf16Rounded(value);
+#  else
+  return static_cast<bfloat16>(value);
+#  endif
+}
+
+float FromBf16(bfloat16 value) {
+#  ifdef ENABLE_KUNLUN
+  return kunlun_host::HalfToFp32<bfloat16>(value);
+#  else
+  return static_cast<float>(value);
+#  endif
+}
+
+std::shared_ptr<Context> MakeContext() {
+  auto context = std::make_shared<Context>();
+  context->global = std::make_shared<GlobalContext>(1, 1, 1, nullptr);
+  context->device = std::make_shared<DeviceContext>(1);
+  return context;
+}
+
+struct ScopedStream {
+  Stream stream;
+  Stream* compute = nullptr;
+  ~ScopedStream() {
+    StreamSynchronize(stream);
+    if (compute) StreamSynchronize(*compute);
+    stream.Destroy();
+  }
+};
+
+template <typename T>
+Tensor Upload(const std::vector<T>& host, DataType dtype, const std::vector<size_t>& shape, Stream& stream) {
+  Tensor tensor(MemoryLocation::LOCATION_DEVICE, dtype, shape);
+  MemcpyAsync(tensor.GetPtr<void>(), host.data(), tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
+  StreamSynchronize(stream);
+  return tensor;
+}
+
+template <typename T>
+std::vector<T> Download(const Tensor& tensor, Stream& stream) {
+  std::vector<T> host(tensor.GetElementNumber());
+  MemcpyAsync(host.data(), tensor.GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST, stream);
+  StreamSynchronize(stream);
+  return host;
+}
+
+#endif
+
+template <typename T = int64_t>
+std::vector<T> RowRange(T begin, T end) {
+  std::vector<T> rows(end - begin);
+  std::iota(rows.begin(), rows.end(), begin);
+  return rows;
+}
+
+ForwardRequest MakePrefillRequest(size_t len, size_t cached = 0, size_t prefix = 0, uint32_t group = 0) {
   ForwardRequest req;
   req.forwarding_tokens = std::make_shared<std::vector<int>>(len, 0);
-  req.kv_cached_token_num = 0;
-  req.prefix_cache_len = 0;
+  req.kv_cached_token_num = cached;
+  req.prefix_cache_len = prefix;
+  req.attn_dp_group_id = group;
   return req;
 }
 
-ForwardRequest MakeDecodeRequest(size_t cached_tokens, size_t decode_tokens) {
-  ForwardRequest req;
-  req.forwarding_tokens = std::make_shared<std::vector<int>>(cached_tokens + decode_tokens, 0);
-  for (size_t i = 0; i < req.forwarding_tokens->size(); ++i) {
-    (*req.forwarding_tokens)[i] = static_cast<int>(i + 1);
-  }
-  req.kv_cached_token_num = cached_tokens;
-  req.prefix_cache_len = 0;
+ForwardRequest MakeDecodeRequest(size_t cached, size_t tokens, uint32_t group = 0) {
+  auto req = MakePrefillRequest(cached + tokens, cached, 0, group);
+  std::iota(req.forwarding_tokens->begin(), req.forwarding_tokens->end(), 1);
   return req;
 }
+
+void ExpectEmptyLayout(const LateLayerTailLayout& layout) {
+  EXPECT_TRUE(layout.token_indices.empty());
+  EXPECT_TRUE(layout.tail_lens.empty());
+  EXPECT_TRUE(layout.query_starts.empty());
+  EXPECT_EQ(layout.total_tail_tokens, 0u);
+}
+
+#ifdef ENABLE_CUDA
+Tensor HostIntTensor(std::initializer_list<int32_t> values) {
+  Tensor tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {values.size()});
+  std::copy(values.begin(), values.end(), tensor.GetPtr<int32_t>());
+  return tensor;
+}
+
+bool CanRunMhcAotKernel(const std::string& kernel_name, const std::unordered_map<std::string, std::string>& keys,
+                        std::string& skip_reason) {
+  int device = 0;
+  int major = 0;
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+  if (major < 9) {
+    skip_reason = "mHC AOT cubins target SM90+; skipping on compute capability " + std::to_string(major);
+    return false;
+  }
+  const auto wrapper = Singleton<TritonWrapper>::GetInstance();
+  if (!wrapper->FindTritonKernel(kernel_name, keys).has_value()) {
+    skip_reason = "mHC AOT kernel " + kernel_name + " not found under " + wrapper->GetKernelsDir();
+    return false;
+  }
+  return true;
+}
+#endif
 
 }  // namespace
 
-// The layout uses packed extend rows but absolute request positions for SWA floors.
 class DeepSeekV41LateLayerTailTest : public testing::Test {
  protected:
   void SetUp() override { InitLoguru(); }
@@ -69,16 +169,16 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceSharesOnlyAuditedStreamTopolog
   const auto expect_private = [&](const RuntimeConfig& changed) {
     EXPECT_FALSE(CanShareV41TailWorkspace(changed, pipeline));
   };
-  for (size_t ParallelismBasicConfig::*field : {&ParallelismBasicConfig::attn_cp_size,
-                                               &ParallelismBasicConfig::attn_data_parallel_size,
-                                               &ParallelismBasicConfig::expert_world_size}) {
+  for (size_t ParallelismBasicConfig::*field :
+       {&ParallelismBasicConfig::attn_cp_size, &ParallelismBasicConfig::attn_data_parallel_size,
+        &ParallelismBasicConfig::expert_world_size}) {
     auto changed = runtime;
     changed.parallel_basic_config.*field = 2;
     expect_private(changed);
   }
-  for (bool RuntimeConfig::*flag : {&RuntimeConfig::enable_cuda_graph,
-                                    &RuntimeConfig::enable_shared_expert_moe_dispatch_overlap,
-                                    &RuntimeConfig::enable_shared_expert_moe_overlap}) {
+  for (bool RuntimeConfig::*flag :
+       {&RuntimeConfig::enable_cuda_graph, &RuntimeConfig::enable_shared_expert_moe_dispatch_overlap,
+        &RuntimeConfig::enable_shared_expert_moe_overlap}) {
     auto changed = runtime;
     changed.*flag = true;
     expect_private(changed);
@@ -192,207 +292,114 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceFollowsOwnerBackingReplacement
   EXPECT_THROW(workspace.ValidateGather(new_region, 8, 8), std::runtime_error);
 }
 
-// A prompt that fits in the window keeps every row and starts at row 0.
-TEST_F(DeepSeekV41LateLayerTailTest, ShortPromptKeepsAllRows) {
-  std::vector<ForwardRequest> reqs{MakePrefillRequest(5)};
-
-  LateLayerTailLayout layout;
-  const Status status = BuildLateLayerTailLayout(reqs, 128, layout);
-  ASSERT_TRUE(status.OK()) << status.ToString();
-
-  EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{5}));
-  EXPECT_EQ(layout.tail_starts, (std::vector<int32_t>{0}));
-  EXPECT_EQ(layout.swa_floors, (std::vector<int32_t>{0}));
-  EXPECT_EQ(layout.token_indices, (std::vector<int64_t>{0, 1, 2, 3, 4}));
-  EXPECT_EQ(layout.total_tail_tokens, 5u);
-  EXPECT_FALSE(layout.Empty());
-}
-
-// A long prompt keeps only its last window rows; for an uncached prompt tail_starts equals the floor.
-TEST_F(DeepSeekV41LateLayerTailTest, LongPromptKeepsSlidingWindowTail) {
-  std::vector<ForwardRequest> reqs{MakePrefillRequest(300)};
-
-  LateLayerTailLayout layout;
-  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
-
-  EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{128}));
-  EXPECT_EQ(layout.tail_starts, (std::vector<int32_t>{172}));
-  EXPECT_EQ(layout.swa_floors, (std::vector<int32_t>{172}));
-  ASSERT_EQ(layout.token_indices.size(), 128u);
-  EXPECT_EQ(layout.total_tail_tokens, 128u);
-  // Rows are the tail of the request, and stay absolute (no rebasing to 0).
-  EXPECT_EQ(layout.token_indices.front(), 172);
-  EXPECT_EQ(layout.token_indices.back(), 299);
-}
-
-// Requests are packed back to back, so a request that is fully kept shifts the next one's
-// offsets: the tail of a request is absolute within the batch, not within the request.
-TEST_F(DeepSeekV41LateLayerTailTest, BatchedRequestsKeepPerRequestTail) {
-  std::vector<ForwardRequest> reqs{MakePrefillRequest(5), MakePrefillRequest(300)};
-
-  LateLayerTailLayout layout;
-  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
-
-  EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{5, 128}));
-  EXPECT_EQ(layout.tail_starts, (std::vector<int32_t>{0, 172}));
-  EXPECT_EQ(layout.swa_floors, (std::vector<int32_t>{0, 172}));
-  EXPECT_EQ(layout.total_tail_tokens, 133u);
-  ASSERT_EQ(layout.token_indices.size(), 133u);
-  // First request: all 5 rows.
-  EXPECT_EQ(layout.token_indices.front(), 0);
-  EXPECT_EQ(layout.token_indices[4], 4);
-  // Second request starts at row 5 of the batch; its tail therefore starts at 5 + 172.
-  EXPECT_EQ(layout.token_indices[5], 177);
-  EXPECT_EQ(layout.token_indices.back(), 5 + 299);
-}
-
-TEST_F(DeepSeekV41LateLayerTailTest, CachedPrefixKeepsAbsoluteFloor) {
-  auto short_extend = MakePrefillRequest(300);
-  short_extend.kv_cached_token_num = 250;
-  auto long_extend = MakePrefillRequest(400);
-  long_extend.prefix_cache_len = 100;
-  std::vector<ForwardRequest> reqs{short_extend, long_extend};
-
-  LateLayerTailLayout layout;
-  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
-  EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{50, 128}));
-  EXPECT_EQ(layout.tail_starts, (std::vector<int32_t>{0, 172}));
-  EXPECT_EQ(layout.swa_floors, (std::vector<int32_t>{250, 272}));
-  EXPECT_EQ(layout.total_tail_tokens, 178u);
-  ASSERT_EQ(layout.token_indices.size(), 178u);
-  EXPECT_EQ(layout.token_indices.front(), 0);
-  EXPECT_EQ(layout.token_indices[49], 49);
-  EXPECT_EQ(layout.token_indices[50], 222);
-  EXPECT_EQ(layout.token_indices.back(), 349);
-}
-
-TEST_F(DeepSeekV41LateLayerTailTest, MixedLayoutRetainsAllDecodeBucketsAfterFlashTail) {
-  std::vector<ForwardRequest> reqs{MakePrefillRequest(300), MakePrefillRequest(17)};
-  LateLayerTailLayout tail;
-  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, tail).OK());
-  LateLayerMixedLayout mixed;
-  ASSERT_TRUE(BuildLateLayerMixedLayout(tail, 317, 5, mixed).OK());
-  EXPECT_EQ(mixed.tail_flash_tokens, 145u);
-  ASSERT_EQ(mixed.token_indices.size(), 150u);
-  EXPECT_EQ(mixed.token_indices.front(), 172);
-  EXPECT_EQ(mixed.token_indices[144], 316);
-  EXPECT_EQ(mixed.token_indices[145], 317);
-  EXPECT_EQ(mixed.token_indices.back(), 321);
-}
-
-TEST_F(DeepSeekV41LateLayerTailTest, EachChunkKeepsItsOwnTailAndShortLastChunkIsNotPadded) {
-  for (auto lengths : {std::pair<size_t, size_t>{256, 0}, {512, 256}, {529, 512}}) {
-    auto req = MakePrefillRequest(lengths.first);
-    req.kv_cached_token_num = lengths.second;
-    req.is_last_prefill_step = lengths.first == 529;
-    req.own_logits_row_num = req.is_last_prefill_step ? 1 : 0;
-    req.sampling_token_num = req.own_logits_row_num;
-    std::vector<ForwardRequest*> reqs{&req};
-    LateLayerTailLayout tail;
-    ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, tail).OK());
-    EXPECT_EQ(tail.tail_lens[0], lengths.first == 529 ? 17 : 128);
-    EXPECT_EQ(tail.swa_floors[0], lengths.first == 529 ? 512 : lengths.first - 128);
-    EXPECT_TRUE(ValidateLateLayerTailReaders(reqs, tail).OK());
+TEST_F(DeepSeekV41LateLayerTailTest, LayoutPreservesWindowBoundariesAndCachedQueryPositions) {
+  struct Case {
+    size_t length, cached, prefix, window;
+    int64_t row_begin, row_end;
+    int32_t query_start, swa_floor;
+  };
+  for (const auto& c : std::vector<Case>{
+           {5, 0, 0, 128, 0, 5, 0, 0},
+           {300, 0, 0, 128, 172, 300, 172, 172},
+           {300, 250, 0, 128, 0, 50, 250, 0},
+           {400, 0, 100, 128, 172, 300, 272, 272},
+           {513, 0, 512, 128, 0, 1, 512, 0},
+           {529, 0, 512, 128, 0, 17, 512, 0},
+           {576, 0, 512, 128, 0, 64, 512, 0},
+           {639, 0, 512, 128, 0, 127, 512, 0},
+           {640, 0, 512, 128, 0, 128, 512, 0},
+           {768, 0, 512, 128, 128, 256, 640, 640},
+           {5, 0, 0, std::numeric_limits<size_t>::max(), 0, 5, 0, 0},
+           {5, 0, 0, 1, 4, 5, 4, 4},
+       }) {
+    SCOPED_TRACE(testing::Message() << "length=" << c.length << " cached=" << c.cached << " prefix=" << c.prefix
+                                    << " window=" << c.window);
+    const auto req = MakePrefillRequest(c.length, c.cached, c.prefix);
+    LateLayerTailLayout layout;
+    ASSERT_TRUE(BuildLateLayerTailLayout(std::vector<const ForwardRequest*>{&req}, c.window, layout).OK());
+    EXPECT_EQ(layout.token_indices, RowRange(c.row_begin, c.row_end));
+    EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{static_cast<int32_t>(c.row_end - c.row_begin)}));
+    EXPECT_EQ(layout.query_starts, (std::vector<int32_t>{c.query_start}));
+    EXPECT_EQ(layout.total_tail_tokens, static_cast<size_t>(c.row_end - c.row_begin));
+    EXPECT_EQ(layout.SwaFloor(0, req), c.swa_floor);
   }
 }
 
-TEST_F(DeepSeekV41LateLayerTailTest, ShortChunkMatrixRetainsOnlyActualExtendRows) {
-  for (size_t extend : {size_t{1}, size_t{17}, size_t{64}, size_t{127}, size_t{128}, size_t{256}}) {
-    auto req = MakePrefillRequest(512 + extend);
-    req.prefix_cache_len = 512;
-    std::vector<ForwardRequest*> reqs{&req};
-    LateLayerTailLayout tail;
-    ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, tail).OK());
-    const size_t selected = std::min(extend, size_t{128});
-    ASSERT_EQ(tail.total_tail_tokens, selected);
-    EXPECT_EQ(tail.token_indices.front(), extend - selected);
-    EXPECT_EQ(tail.token_indices.back(), extend - 1);
-    EXPECT_EQ(tail.swa_floors[0], 512 + extend - selected);
-    LateLayerMixedLayout mixed;
-    ASSERT_TRUE(BuildLateLayerMixedLayout(tail, extend, 3, mixed).OK());
-    EXPECT_EQ(mixed.token_indices.size(), selected + 3);
-    EXPECT_EQ(mixed.token_indices[selected], extend);
-    EXPECT_EQ(mixed.token_indices.back(), extend + 2);
+TEST_F(DeepSeekV41LateLayerTailTest, BatchedLayoutUsesPackedExtendRows) {
+  for (bool cached : {false, true}) {
+    SCOPED_TRACE(cached);
+    const std::vector<ForwardRequest> reqs =
+        cached ? std::vector<ForwardRequest>{MakePrefillRequest(300, 250), MakePrefillRequest(400, 0, 100)}
+               : std::vector<ForwardRequest>{MakePrefillRequest(5), MakePrefillRequest(300)};
+    LateLayerTailLayout layout;
+    ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
+    auto expected = RowRange<int64_t>(0, cached ? 50 : 5);
+    const auto second = RowRange<int64_t>(cached ? 222 : 177, cached ? 350 : 305);
+    expected.insert(expected.end(), second.begin(), second.end());
+    EXPECT_EQ(layout.token_indices, expected);
+    EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{cached ? 50 : 5, 128}));
+    EXPECT_EQ(layout.query_starts, (std::vector<int32_t>{cached ? 250 : 0, cached ? 272 : 172}));
+    EXPECT_EQ(layout.total_tail_tokens, expected.size());
   }
 }
 
-TEST_F(DeepSeekV41LateLayerTailTest, EmptyExtendAndExtremeWindowPreserveLayoutContract) {
-  auto empty = MakePrefillRequest(10);
-  empty.prefix_cache_len = 10;
-  auto active = MakePrefillRequest(5);
-  std::vector<ForwardRequest*> reqs{&empty, &active};
-  LateLayerTailLayout tail;
-  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, std::numeric_limits<size_t>::max(), tail).OK());
-  EXPECT_EQ(tail.tail_lens, (std::vector<int32_t>{0, 5}));
-  EXPECT_EQ(tail.swa_floors, (std::vector<int32_t>{10, 0}));
-  EXPECT_EQ(tail.token_indices, (std::vector<int64_t>{0, 1, 2, 3, 4}));
-  empty.sampling_token_num = empty.own_logits_row_num = 0;
-  EXPECT_TRUE(ValidateLateLayerTailReaders(reqs, tail).OK());
-  empty.sampling_token_num = empty.own_logits_row_num = 1;
-  EXPECT_FALSE(ValidateLateLayerTailReaders(reqs, tail).OK());
-  empty.sampling_token_num = empty.own_logits_row_num = 0;
-  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 1, tail).OK());
-  EXPECT_EQ(tail.token_indices, (std::vector<int64_t>{4}));
-  reqs = {&active, nullptr};
-  EXPECT_FALSE(BuildLateLayerTailLayout(reqs, 128, tail).OK());
-  EXPECT_TRUE(tail.token_indices.empty());
-  EXPECT_TRUE(tail.tail_lens.empty());
-  EXPECT_TRUE(tail.tail_starts.empty());
-  EXPECT_TRUE(tail.swa_floors.empty());
-  EXPECT_EQ(tail.total_tail_tokens, 0u);
+TEST_F(DeepSeekV41LateLayerTailTest, EachPrefillChunkKeepsItsOwnUnpaddedTail) {
+  for (const auto& lengths : {std::pair<size_t, size_t>{256, 0}, {512, 256}, {529, 512}}) {
+    SCOPED_TRACE(lengths.first);
+    auto req = MakePrefillRequest(lengths.first, lengths.second);
+    const bool last_chunk = lengths.first == 529;
+    std::vector<ForwardRequest*> reqs{&req};
+    LateLayerTailLayout layout;
+    ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
+    EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{last_chunk ? 17 : 128}));
+    EXPECT_EQ(layout.query_starts,
+              (std::vector<int32_t>{last_chunk ? 512 : static_cast<int32_t>(lengths.first - 128)}));
+  }
 }
 
-// A zero window would make every request contribute nothing, which is never a valid request.
-TEST_F(DeepSeekV41LateLayerTailTest, ZeroWindowIsRejected) {
-  std::vector<ForwardRequest> reqs{MakePrefillRequest(5)};
-
+TEST_F(DeepSeekV41LateLayerTailTest, RebuildReplacesPreviousRowsAndAcceptsEmptyBatch) {
   LateLayerTailLayout layout;
-  const Status status = BuildLateLayerTailLayout(reqs, 0, layout);
-  EXPECT_FALSE(status.OK());
-  EXPECT_TRUE(layout.Empty());
-}
-
-// Reusing a layout must not leave the previous batch's rows behind.
-TEST_F(DeepSeekV41LateLayerTailTest, RebuildClearsPreviousLayout) {
-  LateLayerTailLayout layout;
-  std::vector<ForwardRequest> long_reqs{MakePrefillRequest(300)};
-  ASSERT_TRUE(BuildLateLayerTailLayout(long_reqs, 128, layout).OK());
+  ASSERT_TRUE(BuildLateLayerTailLayout({MakePrefillRequest(300)}, 128, layout).OK());
   ASSERT_EQ(layout.total_tail_tokens, 128u);
-
-  std::vector<ForwardRequest> short_reqs{MakePrefillRequest(3)};
-  ASSERT_TRUE(BuildLateLayerTailLayout(short_reqs, 128, layout).OK());
-
+  ASSERT_TRUE(BuildLateLayerTailLayout({MakePrefillRequest(3)}, 128, layout).OK());
+  EXPECT_EQ(layout.token_indices, RowRange<int64_t>(0, 3));
   EXPECT_EQ(layout.tail_lens, (std::vector<int32_t>{3}));
-  EXPECT_EQ(layout.tail_starts, (std::vector<int32_t>{0}));
-  EXPECT_EQ(layout.swa_floors, (std::vector<int32_t>{0}));
-  EXPECT_EQ(layout.token_indices, (std::vector<int64_t>{0, 1, 2}));
+  EXPECT_EQ(layout.query_starts, (std::vector<int32_t>{0}));
   EXPECT_EQ(layout.total_tail_tokens, 3u);
+  ASSERT_TRUE(BuildLateLayerTailLayout(std::vector<ForwardRequest>{}, 128, layout).OK());
+  ExpectEmptyLayout(layout);
 }
 
-TEST_F(DeepSeekV41LateLayerTailTest, MissingTokensRejectsAndClearsLayout) {
-  LateLayerTailLayout layout;
-  ASSERT_TRUE(BuildLateLayerTailLayout({MakePrefillRequest(5)}, 128, layout).OK());
-  EXPECT_FALSE(BuildLateLayerTailLayout({ForwardRequest{}}, 128, layout).OK());
-  EXPECT_TRUE(layout.Empty());
-  EXPECT_TRUE(layout.swa_floors.empty());
+TEST_F(DeepSeekV41LateLayerTailTest, InvalidInputsClearPreviousAndPartiallyBuiltLayout) {
+  auto valid = MakePrefillRequest(5);
+  ForwardRequest missing_tokens;
+  for (int invalid_case : {0, 1, 2}) {
+    SCOPED_TRACE(invalid_case);
+    LateLayerTailLayout layout;
+    ASSERT_TRUE(BuildLateLayerTailLayout(std::vector<ForwardRequest*>{&valid}, 128, layout).OK());
+    const std::vector<ForwardRequest*> reqs{&valid, invalid_case == 1 ? nullptr : &missing_tokens};
+    EXPECT_FALSE(BuildLateLayerTailLayout(reqs, invalid_case == 0 ? 0 : 128, layout).OK());
+    ExpectEmptyLayout(layout);
+  }
 }
 
-TEST_F(DeepSeekV41LateLayerTailTest, TailChunksRemoveEmptyAndUnselectedQueryChunks) {
+TEST_F(DeepSeekV41LateLayerTailTest, TailChunksRetainSourceCoordinatesAndRejectInvalidRows) {
   LateLayerTailLayout layout;
   layout.token_indices = {3, 4, 8, 9};
-  layout.total_tail_tokens = 4;
+  layout.total_tail_tokens = layout.token_indices.size();
   LateLayerTailChunks chunks;
   ASSERT_TRUE(BuildLateLayerTailChunks(layout, {0, 0, 3, 5, 8, 10}, chunks).OK());
   EXPECT_EQ(chunks.token_starts, (std::vector<int32_t>{0, 2, 4}));
   EXPECT_EQ(chunks.source_chunks, (std::vector<size_t>{2, 4}));
-  layout.token_indices = {4, 3};
-  layout.total_tail_tokens = 2;
-  EXPECT_FALSE(BuildLateLayerTailChunks(layout, {0, 10}, chunks).OK());
-  layout.token_indices = {10};
-  layout.total_tail_tokens = 1;
-  EXPECT_FALSE(BuildLateLayerTailChunks(layout, {0, 10}, chunks).OK());
+  for (const auto& rows : {std::vector<int64_t>{4, 3}, {10}}) {
+    SCOPED_TRACE(testing::PrintToString(rows));
+    layout.token_indices = rows;
+    layout.total_tail_tokens = rows.size();
+    EXPECT_FALSE(BuildLateLayerTailChunks(layout, {0, 10}, chunks).OK());
+  }
 }
 
+#ifdef ENABLE_CUDA
 TEST_F(DeepSeekV41LateLayerTailTest, TailIndexerPreservesFullCompressedHistoryAndChunkCoordinates) {
   IndexerAttentionMeta full;
   full.total_dp_input_ids_len = 6;
@@ -405,15 +412,9 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailIndexerPreservesFullCompressedHistoryAn
   full.compressed_seq_len_offset_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {3});
   full.max_compressed_seq_len = 103;
   IndexerSharedAttentionMeta full_shared;
-  full_shared.chunk_token_starts_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {3});
-  full_shared.chunk_kv_token_ranges_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {4});
-  full_shared.chunk_max_compressed_kv_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
-  const int32_t starts[] = {0, 0, 6};
-  const int32_t ranges[] = {0, 0, 0, 126};
-  const int32_t maxima[] = {0, 103};
-  std::copy(std::begin(starts), std::end(starts), full_shared.chunk_token_starts_host.GetPtr<int32_t>());
-  std::copy(std::begin(ranges), std::end(ranges), full_shared.chunk_kv_token_ranges_host.GetPtr<int32_t>());
-  std::copy(std::begin(maxima), std::end(maxima), full_shared.chunk_max_compressed_kv_lens_host.GetPtr<int32_t>());
+  full_shared.chunk_token_starts_host = HostIntTensor({0, 0, 6});
+  full_shared.chunk_kv_token_ranges_host = HostIntTensor({0, 0, 0, 126});
+  full_shared.chunk_max_compressed_kv_lens_host = HostIntTensor({0, 103});
   LateLayerTailLayout layout;
   layout.token_indices = {1, 2, 5};
   layout.total_tail_tokens = 3;
@@ -442,10 +443,41 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailIndexerPreservesFullCompressedHistoryAn
   tail_shared.chunk_max_compressed_kv_lens_host.shape = {3};
   EXPECT_FALSE(BuildV41TailIndexerHost(full, full_shared, layout, tail, tail_shared).OK());
 }
+#endif
+
+TEST_F(DeepSeekV41LateLayerTailTest, ShortBatchSkipsTailBeforePreparingBackendMetadata) {
+  DeviceContext device(1);
+  DeepSeekV41TailAttentionMetadata tail;
+  tail.shared = std::make_unique<DeepSeekV41SharedAttentionMeta>();
+  tail.flash = std::make_unique<DeepSeekV41FlashAttentionMeta>();
+  EventCreateWithFlags(&tail.ready_event, EVENT_DISABLE_TIMING);
+  Stream& stream = device.GetH2DStream();
+  for (size_t extend : {size_t{1}, size_t{64}, size_t{128}}) {
+    SCOPED_TRACE(extend);
+    auto req = MakePrefillRequest(512 + extend, 512);
+    DeepSeekV41FlashAttentionMeta full;
+    full.dp_reqs = {&req};
+    full.total_dp_input_ids_len = extend;
+    ASSERT_TRUE(tail.Build(full, *tail.shared, RuntimeConfig{}, stream).OK());
+    EXPECT_FALSE(tail.prepared);
+    EXPECT_TRUE(tail.input_ids_host.empty());
+  }
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, TailCapacityCoversMixedRowsAndRespectsStepBudget) {
+  RuntimeConfig runtime;
+  runtime.max_batch_size = 4;
+  runtime.max_step_token_num = 8192;
+  EXPECT_LE(3 * 128 + GetDecodeTokenNumThreshold(), DeepSeekV41TailAttentionMetadata::TokenCapacity(runtime));
+  EXPECT_LT(DeepSeekV41TailAttentionMetadata::TokenCapacity(runtime), runtime.max_step_token_num);
+  runtime.max_step_token_num = 64;
+  EXPECT_EQ(DeepSeekV41TailAttentionMetadata::TokenCapacity(runtime), 64u);
+}
 
 #ifdef ENABLE_CUDA
 TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceRows) {
   RuntimeConfig runtime;
+  runtime.inter_data_type = TYPE_BF16;
   runtime.max_step_token_num = 512;
   runtime.max_batch_size = 2;
   runtime.parallel_basic_config.attn_data_parallel_size = 1;
@@ -464,28 +496,26 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceR
   full_shared.mqa_v41.c1_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
   full_shared.mqa_v41.c2_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
   full_shared.mqa_v41.block_token_num = 256;
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+  full_shared.mqa_v41.reuse_sm120_swa_metadata = true;
+#  endif
   full_shared.layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {3});
   full_shared.dsa.layer_indexer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {3});
   DeepSeekV41TailAttentionMetadata tail;
   tail.Init(runtime, model, full_shared);
   void* indices_backing = tail.token_indices.GetPtr<void>();
   void* rotary_backing = tail.shared->rotary_embedding_pos.GetPtr<void>();
-  void* topk_backing = tail.topk_indices.GetPtr<void>();
-  Stream h2d;
-  Stream compute;
-  struct StreamGuard {
-    Stream& first;
-    Stream& second;
-    ~StreamGuard() {
-      StreamSynchronize(first);
-      StreamSynchronize(second);
-      first.Destroy();
-      second.Destroy();
-    }
-  } streams{h2d, compute};
+  void* topk_backing = tail.tail_topk_indices.GetPtr<void>();
+  auto context = MakeContext();
+  GatherFirstDimLayer gather;
+  ASSERT_TRUE(gather.Init({}, runtime, context, 0).OK());
+  Stream& compute = context->device->GetPrimaryComputeStream();
+  ScopedStream transfers;
+  transfers.compute = &compute;
+  Stream& h2d = transfers.stream;
   for (size_t extend : {size_t{300}, size_t{5}, size_t{350}}) {
-    auto req = MakePrefillRequest(100 + extend);
-    req.prefix_cache_len = 100;
+    SCOPED_TRACE(extend);
+    auto req = MakePrefillRequest(100 + extend, 0, 100);
     req.swa_kv_cache_blocks = {7, 8};
     req.swa_kv_cache_block_idx_offsets = {0, 1};
     DeepSeekV41FlashAttentionMeta full;
@@ -507,211 +537,323 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceR
         indexer.batch_indices_host.push_back(0);
         indexer.cu_seq_len_blocks_host.push_back((visible + 7) / 8);
       }
-      shared.chunk_token_starts_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
-      shared.chunk_kv_token_ranges_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
-      shared.chunk_max_compressed_kv_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
-      shared.chunk_token_starts_host.GetPtr<int32_t>()[0] = 0;
-      shared.chunk_token_starts_host.GetPtr<int32_t>()[1] = extend;
-      shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[0] = 0;
-      shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[1] = indexer.max_compressed_seq_len;
-      shared.chunk_max_compressed_kv_lens_host.GetPtr<int32_t>()[0] = indexer.max_compressed_seq_len;
+      shared.chunk_token_starts_host = HostIntTensor({0, static_cast<int32_t>(extend)});
+      shared.chunk_kv_token_ranges_host = HostIntTensor({0, static_cast<int32_t>(indexer.max_compressed_seq_len)});
+      shared.chunk_max_compressed_kv_lens_host = HostIntTensor({static_cast<int32_t>(indexer.max_compressed_seq_len)});
       shared.compress_ratio = ratio;
     }
-    auto decode_two = MakePrefillRequest(606);
-    decode_two.kv_cached_token_num = 604;
-    auto decode_one = MakePrefillRequest(600);
-    decode_one.kv_cached_token_num = 599;
+    auto decode_two = MakeDecodeRequest(604, 2);
+    auto decode_one = MakeDecodeRequest(599, 1);
     std::vector<std::unique_ptr<PagedAttentionMeta>> pages;
     if (extend != 5) {
-      auto two = std::make_unique<DeepSeekV41PagedAttentionMeta>();
-      two->q_seq_len = 2;
-      two->total_dp_input_ids_len = 2;
-      two->dp_reqs = {&decode_two};
-      two->mqa_v41.raw_out_loc_host = {31, 32};
-      pages.push_back(std::move(two));
-      auto one = std::make_unique<DeepSeekV41PagedAttentionMeta>();
-      one->q_seq_len = 1;
-      one->total_dp_input_ids_len = 1;
-      one->dp_reqs = {&decode_one};
-      one->mqa_v41.raw_out_loc_host = {51};
-      pages.push_back(std::move(one));
+      for (const auto& entry :
+           {std::pair<ForwardRequest*, std::vector<int32_t>>{&decode_two, {31, 32}}, {&decode_one, {51}}}) {
+        auto page = std::make_unique<DeepSeekV41PagedAttentionMeta>();
+        page->q_seq_len = page->total_dp_input_ids_len = entry.second.size();
+        page->dp_reqs = {entry.first};
+        page->mqa_v41.raw_out_loc_host = entry.second;
+        pages.push_back(std::move(page));
+      }
     }
     const size_t decoded = pages.empty() ? 0 : 3;
     const Status built = tail.Build(full, full_shared, runtime, h2d, &pages);
     if (!built.OK()) StreamSynchronize(h2d);
     ASSERT_TRUE(built.OK()) << built.ToString();
+    if (extend <= 128) {
+      EXPECT_FALSE(tail.prepared);
+      continue;
+    }
     ASSERT_TRUE(tail.prepared);
-    EXPECT_FALSE(tail.source_rows_ready);
+    EXPECT_EQ(tail.logits_indices_host, (std::vector<uint64_t>{127, 129, 130}));
     EXPECT_EQ(tail.token_indices.GetPtr<void>(), indices_backing);
     EXPECT_EQ(tail.shared->rotary_embedding_pos.GetPtr<void>(), rotary_backing);
-    EXPECT_EQ(tail.topk_indices.GetPtr<void>(), topk_backing);
+    EXPECT_EQ(tail.tail_topk_indices.GetPtr<void>(), topk_backing);
     auto& tail_flash = static_cast<DeepSeekV41FlashAttentionMeta&>(*tail.flash);
     EXPECT_EQ(tail_flash.block_table.GetPtr<void>(), full.block_table.GetPtr<void>());
     EXPECT_EQ(tail.shared->layer_kv_cache_ptr.GetPtr<void>(), full_shared.layer_kv_cache_ptr.GetPtr<void>());
-    EXPECT_EQ(tail_flash.c2_indexer.compressed_seq_len_offset_tensor.GetPtr<void>(),
-              full.c2_indexer.compressed_seq_len_offset_tensor.GetPtr<void>());
+    EXPECT_EQ(tail_flash.c1_indexer.compressed_seq_len_offset_tensor.GetPtr<void>(),
+              full.c1_indexer.compressed_seq_len_offset_tensor.GetPtr<void>());
+    EXPECT_EQ(tail.shared->c2_indexer.cu_seq_len_end_tensor.GetPtr<void>(false), nullptr);
     EXPECT_EQ(tail.full_tokens, extend + decoded);
     EXPECT_EQ(tail.shared->c1_indexer.dp_decode_tokens, decoded);
     EXPECT_EQ(tail.input_ids.shape[0], tail.layout.total_tail_tokens + decoded);
     EXPECT_EQ(tail_flash.rotary_embedding_pos.shape[0], tail.layout.total_tail_tokens);
     if (decoded) {
-      EXPECT_EQ(tail.raw_out_loc_host[tail.layout.total_tail_tokens], 31);
-      EXPECT_EQ(tail.raw_out_loc_host.back(), 51);
+      ASSERT_GE(tail.raw_out_loc_host.size(), tail.layout.total_tail_tokens + decoded);
+      EXPECT_EQ((std::vector<int32_t>(tail.raw_out_loc_host.end() - decoded, tail.raw_out_loc_host.end())),
+                (std::vector<int32_t>{31, 32, 51}));
     }
-    Tensor full_topk(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {extend + decoded, 4});
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+    StreamSynchronize(h2d);
+    EXPECT_EQ(tail_flash.mqa_v41.sm120_swa_indices_tensor.GetPtr<void>(),
+              tail_flash.mqa_v41.swa_block_indices_tensor.GetPtr<void>());
+    EXPECT_EQ(Download<int32_t>(tail_flash.mqa_v41.sm120_swa_lengths_tensor, compute), RowRange<int32_t>(1, 129));
+#  endif
+    const auto source_topk = RowRange<int32_t>(0, (extend + decoded) * 4);
+    const auto source_candidates = RowRange<int32_t>(1000, 1000 + (extend + decoded) * 3);
+    Tensor full_topk = Upload(source_topk, TYPE_INT32, {extend + decoded, 4}, compute);
     full_shared.dsa.hierarchical_candidate_blocks =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {extend + decoded, 3});
-    std::vector<int32_t> source_topk((extend + decoded) * 4);
-    std::vector<int32_t> source_candidates((extend + decoded) * 3);
-    for (size_t i = 0; i < source_topk.size(); ++i) source_topk[i] = static_cast<int32_t>(i);
-    for (size_t i = 0; i < source_candidates.size(); ++i) source_candidates[i] = static_cast<int32_t>(1000 + i);
-    MemcpyAsync(full_topk.GetPtr<void>(), source_topk.data(), full_topk.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-                compute);
-    MemcpyAsync(full_shared.dsa.hierarchical_candidate_blocks.GetPtr<void>(), source_candidates.data(),
-                source_candidates.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, compute);
-    const Status migrated = tail.GatherSourceRows(full_topk, full_shared, compute);
+        Upload(source_candidates, TYPE_INT32, {extend + decoded, 3}, compute);
+    StreamWaitEvent(compute, tail.ready_event);
+    const Status migrated = tail.GatherSourceRows(full_topk, full_shared, gather);
     StreamSynchronize(compute);
     ASSERT_TRUE(migrated.OK()) << migrated.ToString();
-    EXPECT_TRUE(tail.source_rows_ready);
-    std::vector<int32_t> result_topk(tail.mixed_layout.token_indices.size() * 4);
-    std::vector<int32_t> result_candidates(tail.mixed_layout.token_indices.size() * 3);
-    MemcpyAsync(result_topk.data(), tail.topk_indices.GetPtr<void>(), result_topk.size() * sizeof(int32_t),
-                MEMCPY_DEVICE_TO_HOST, compute);
-    MemcpyAsync(result_candidates.data(), tail.shared->dsa.hierarchical_candidate_blocks.GetPtr<void>(),
-                result_candidates.size() * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST, compute);
-    StreamSynchronize(compute);
-    for (size_t row = 0; row < tail.mixed_layout.token_indices.size(); ++row) {
+    const auto result_topk = Download<int32_t>(tail.tail_topk_indices, compute);
+    const auto result_candidates = Download<int32_t>(tail.shared->dsa.hierarchical_candidate_blocks, compute);
+    ASSERT_EQ(result_topk.size(), tail.token_indices_host.size() * 4);
+    ASSERT_EQ(result_candidates.size(), tail.token_indices_host.size() * 3);
+    for (size_t row = 0; row < tail.token_indices_host.size(); ++row) {
       for (size_t column = 0; column < 4; ++column) {
-        EXPECT_EQ(result_topk[row * 4 + column], source_topk[tail.mixed_layout.token_indices[row] * 4 + column]);
+        EXPECT_EQ(result_topk[row * 4 + column], source_topk[tail.token_indices_host[row] * 4 + column]);
       }
       for (size_t column = 0; column < 3; ++column) {
-        EXPECT_EQ(result_candidates[row * 3 + column],
-                  source_candidates[tail.mixed_layout.token_indices[row] * 3 + column]);
+        EXPECT_EQ(result_candidates[row * 3 + column], source_candidates[tail.token_indices_host[row] * 3 + column]);
       }
     }
     EXPECT_EQ(full.c1_indexer.total_dp_input_ids_len, extend);
   }
   tail.Reset();
   EXPECT_FALSE(tail.prepared);
-  EXPECT_FALSE(tail.source_rows_ready);
   Tensor stale_topk(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 4});
-  EXPECT_FALSE(tail.GatherSourceRows(stale_topk, full_shared, compute).OK());
+  EXPECT_FALSE(tail.GatherSourceRows(stale_topk, full_shared, gather).OK());
 }
 
-// The trunk row map spans every attention-DP group, while each group's attention tail stays
-// local. Under ADP the node-wide request list is passed to Build(), so it must (a) accept that
-// list, (b) pad trailing empty groups, (c) let a group with no prefill rows join the global map,
-// and (d) reject out-of-order and oversized global layouts.
-TEST_F(DeepSeekV41LateLayerTailTest, GlobalTrunkLayoutAcrossAttentionDpGroups) {
+#endif
+
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+TEST_F(DeepSeekV41LateLayerTailTest, SourceAttentionPostThenTailFfnPrePreservesRows) {
+  constexpr size_t kRows = 307, kHidden = 5120, kHc = 4;
+#  ifdef ENABLE_CUDA
+  std::string skip_reason;
+  if (!CanRunMhcAotKernel("mhc_apply_pre_with_norm_kernel",
+                          {{"hidden_size", ConvertToString(kHidden)},
+                           {"norm_eps", ConvertToString(1e-6f)},
+                           {"mhc_mult", ConvertToString(kHc)}},
+                          skip_reason)) {
+    GTEST_SKIP() << skip_reason;
+  }
+#  endif
   RuntimeConfig runtime;
-  runtime.max_step_token_num = 512;
-  runtime.max_batch_size = 4;
-  runtime.parallel_basic_config.tensor_parallel_size = 4;
-  runtime.parallel_basic_config.attn_data_parallel_size = 4;
-  runtime.parallel_basic_config.attn_tensor_parallel_size = 1;
-  runtime.enable_non_contiguous_swa_mode = false;
+  runtime.inter_data_type = TYPE_BF16;
+  runtime.max_step_token_num = kRows;
+  auto context = MakeContext();
+  Stream& stream = context->device->GetPrimaryComputeStream();
+  std::vector<bfloat16> residual(kRows * kHc * kHidden), attention(kRows * kHidden);
+  std::vector<float> pre(kRows * kHc), post(kRows * kHc), comb(kRows * kHc * kHc);
+  for (size_t i = 0; i < residual.size(); ++i) residual[i] = ToBf16(0.05f * (static_cast<int>((i * 7) % 23) - 11));
+  for (size_t i = 0; i < attention.size(); ++i) attention[i] = ToBf16(0.03f * (static_cast<int>((i * 11) % 19) - 9));
+  for (size_t i = 0; i < pre.size(); ++i) {
+    pre[i] = 0.1f * (1 + (i * 3) % 9);
+    post[i] = 0.2f * (1 + (i * 5) % 7);
+  }
+  for (size_t i = 0; i < comb.size(); ++i) comb[i] = (i / kHc) % kHc == i % kHc ? 0.7f : 0.1f;
+  Tensor full = Upload(residual, TYPE_BF16, {kRows, kHc * kHidden}, stream);
+  Tensor split = Upload(residual, TYPE_BF16, {kRows, kHc * kHidden}, stream);
+  Tensor attn = Upload(attention, TYPE_BF16, {kRows, kHidden}, stream);
+  Tensor full_pre = Upload(pre, TYPE_FP32, {kRows, kHc}, stream);
+  Tensor full_post = Upload(post, TYPE_FP32, {kRows, kHc}, stream);
+  Tensor full_comb = Upload(comb, TYPE_FP32, {kRows, kHc * kHc}, stream);
+  Tensor weight = Upload(std::vector<bfloat16>(kHidden, ToBf16(1.0f)), TYPE_BF16, {kHidden}, stream);
+  // A long prompt's tail, a short prompt and two decode rows stay in packed order.
+  std::vector<int32_t> selected(135);
+  std::iota(selected.begin(), selected.begin() + 128, 172);
+  std::iota(selected.begin() + 128, selected.end(), 300);
+  Tensor rows = Upload(selected, TYPE_INT32, {selected.size()}, stream);
+  MhcLayer mhc;
+  ASSERT_TRUE(mhc.Init({1e-6f, uint32_t{kHc}, uint32_t{20}, 1e-6f, uint32_t{kHidden}}, runtime, context, 0).OK());
+  Tensor full_ffn(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kRows, kHidden});
+#  ifdef ENABLE_KUNLUN
+  ASSERT_TRUE(
+      mhc.ForwardPostApplyWithNormShift(&attn, &full_pre, &full_post, &full_comb, &weight, &full, &full_ffn).OK());
+#  else
+  ASSERT_TRUE(mhc.ForwardPost(&attn, &full_post, &full_comb, &full).OK());
+  ASSERT_TRUE(mhc.ForwardApplyWithNormShift(&full, &full_pre, &weight, &full_ffn).OK());
+#  endif
+  ASSERT_TRUE(mhc.ForwardPost(&attn, &full_post, &full_comb, &split).OK());
+  GatherFirstDimLayer gather;
+  ASSERT_TRUE(gather.Init({}, runtime, context, 0).OK());
+  Tensor compact(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {selected.size(), kHc * kHidden});
+  Tensor compact_pre(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {selected.size(), kHc});
+  Tensor compact_ffn(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {selected.size(), kHidden});
+  Tensor expected(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {selected.size(), kHidden});
+  ASSERT_TRUE(gather.Forward(&split, &rows, &compact).OK());
+  ASSERT_TRUE(gather.Forward(&full_pre, &rows, &compact_pre).OK());
+  ASSERT_TRUE(mhc.ForwardApplyWithNormShift(&compact, &compact_pre, &weight, &compact_ffn).OK());
+  ASSERT_TRUE(gather.Forward(&full_ffn, &rows, &expected).OK());
+  const auto actual_host = Download<bfloat16>(compact_ffn, stream);
+  const auto expected_host = Download<bfloat16>(expected, stream);
+  double error = 0, reference = 0;
+  for (size_t i = 0; i < actual_host.size(); ++i) {
+    const double value = FromBf16(expected_host[i]), difference = FromBf16(actual_host[i]) - value;
+    error += difference * difference;
+    reference += value * value;
+  }
+  ASSERT_GT(reference, 0);
+  EXPECT_LT(error, 3e-3 * 3e-3 * reference);
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, CompactHeadPreservesSampledRowsWithMatchingShiftCoefficients) {
+  constexpr size_t kRows = 12, kHidden = 4096, kHc = 4;
+#  ifdef ENABLE_CUDA
+  std::string skip_reason;
+  if (!CanRunMhcAotKernel("mhc_apply_pre_kernel",
+                          {{"hidden_size", ConvertToString(kHidden)}, {"mhc_mult", ConvertToString(kHc)}},
+                          skip_reason)) {
+    GTEST_SKIP() << skip_reason;
+  }
+#  endif
+  RuntimeConfig runtime;
+  runtime.inter_data_type = TYPE_BF16;
+  runtime.max_step_token_num = kRows;
+  auto context = MakeContext();
+  Stream& stream = context->device->GetPrimaryComputeStream();
+  std::vector<bfloat16> hidden(kRows * kHc * kHidden);
+  std::vector<float> pre(kRows * kHc);
+  for (size_t i = 0; i < hidden.size(); ++i) {
+    hidden[i] = ToBf16(0.05f * (static_cast<int>((i * 7) % 23) - 11));
+  }
+  for (size_t i = 0; i < pre.size(); ++i) pre[i] = 0.1f * (1 + (i * 3) % 9);
+  Tensor full = Upload(hidden, TYPE_BF16, {kRows, kHc * kHidden}, stream);
+  Tensor full_pre = Upload(pre, TYPE_FP32, {kRows, kHc}, stream);
+  // Two prompt tails followed by all decode rows; select several logits per request.
+  Tensor rows = Upload(std::vector<int32_t>{2, 3, 7, 8, 9, 10, 11}, TYPE_INT32, {7}, stream);
+  Tensor full_logits = Upload(std::vector<uint64_t>{3, 8, 9, 10, 11}, TYPE_UINT64, {5}, stream);
+  Tensor compact(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {7, kHc * kHidden});
+  Tensor compact_pre(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {7, kHc});
+  GatherFirstDimLayer gather;
+  ASSERT_TRUE(gather.Init({}, runtime, context, 0).OK());
+  ASSERT_TRUE(gather.Forward(&full, &rows, &compact).OK());
+  ASSERT_TRUE(gather.Forward(&full_pre, &rows, &compact_pre).OK());
+  MhcLayer shift;
+  ASSERT_TRUE(shift.Init({1e-6f, uint32_t{kHc}, uint32_t{20}, 1e-6f, uint32_t{kHidden}}, runtime, context, 0).OK());
+  LayernormLayer norm;
+  ASSERT_TRUE(norm.Init({1e-6f}, runtime, context, 0).OK());
+  Tensor weight = Upload(std::vector<bfloat16>(kHidden, ToBf16(1.0f)), TYPE_BF16, {kHidden}, stream);
+  AssembleTokensHiddenLayer assemble;
+  ASSERT_TRUE(assemble.Init({}, runtime, context, 0).OK());
+  auto head_rows = [&](const Tensor& residual, const Tensor& coefficients, const Tensor& logits) {
+    Tensor folded(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {residual.shape[0], kHidden});
+    EXPECT_TRUE(shift.ForwardApplyShift(&residual, &coefficients, &folded).OK());
+    EXPECT_TRUE(norm.Forward(&folded, &weight, &folded).OK());
+    Tensor selected(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {5, kHidden});
+    EXPECT_TRUE(assemble.Forward(&folded, &logits, &selected).OK());
+    return Download<uint16_t>(selected, stream);
+  };
+  const auto expected = head_rows(full, full_pre, full_logits);
+  Tensor compact_logits = Upload(std::vector<uint64_t>{1, 3, 4, 5, 6}, TYPE_UINT64, {5}, stream);
+  EXPECT_EQ(head_rows(compact, compact_pre, compact_logits), expected);
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, UnsupportedReadersSkipTailAcrossPrefillAndDecodeGroups) {
+  RuntimeConfig runtime;
+  BaseModelConfig model;
+  DeepSeekV41AttentionMetaCreator creator({model, runtime, 0, 0, 0, GetDecodeTokenNumThreshold(), false, 0});
+  DeepSeekV41SharedAttentionMeta shared;
+  // Rejection must happen before Build(), which requires initialized backend buffers.
+  shared.late_layer_tail = std::make_unique<DeepSeekV41TailAttentionMetadata>();
+  DeepSeekV41FlashAttentionMeta flash;
+  Event event;
+  const std::vector<std::string> kv_types;
+  const std::unordered_map<std::string, std::vector<KvCacheLayerOffsets>> kv_offsets;
+  AttentionBuilderConfig config{model,    runtime,    false, false, 0,       0,     0,
+                                kv_types, kv_offsets, 0,     0,     nullptr, event, event};
+  for (bool decode : {false, true}) {
+    for (bool custom_logits : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "decode=" << decode << " custom_logits=" << custom_logits);
+      std::vector<ForwardRequest> reqs{MakePrefillRequest(300),
+                                       decode ? MakeDecodeRequest(64, 1, 1) : MakePrefillRequest(300, 0, 0, 1)};
+      if (custom_logits) {
+        reqs.back().logits_custom_length = 2;
+      } else {
+        auto targets = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+        targets->emplace("transformer", TargetDescribe{});
+        reqs.back().request_target = targets;
+      }
+      flash.dp_reqs = {&reqs.front()};
+      ASSERT_NO_THROW(creator.PrepareLateLayerTailMetadata(flash, shared, config, {}, reqs));
+      EXPECT_FALSE(shared.late_layer_tail->prepared);
+    }
+  }
+}
+
+// The trunk spans all DP groups even when the local group has no flash rows.
+class DeepSeekV41GlobalTailTest : public DeepSeekV41LateLayerTailTest {
+ protected:
+  void SetUp() override {
+    DeepSeekV41LateLayerTailTest::SetUp();
+    full_shared.late_layer_tail = std::make_unique<DeepSeekV41TailAttentionMetadata>();
+    auto& tail = *full_shared.late_layer_tail;
+    runtime.max_step_token_num = 512;
+    runtime.max_batch_size = 4;
+    runtime.parallel_basic_config.tensor_parallel_size = 4;
+    runtime.parallel_basic_config.attn_data_parallel_size = 4;
+    runtime.parallel_basic_config.attn_tensor_parallel_size = 1;
+    runtime.enable_non_contiguous_swa_mode = false;
+    dsa.index_topk = 4;
+    model.dsa = &dsa;
+    model.dsv41_attn = &attention;
+#  ifdef ENABLE_CUDA
+    full_shared.mla.tile_scheduler_metadatas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                                          std::vector<size_t>{1, 32, 1});
+    full_shared.mqa_v41.c1_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+    full_shared.mqa_v41.c2_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+    full_shared.mqa_v41.block_token_num = 256;
+    tail.Init(runtime, model, full_shared);
+#  else
+    // Only global row buffers are needed; avoid constructing Kunlun attention layers.
+    tail.token_capacity = DeepSeekV41TailAttentionMetadata::TokenCapacity(runtime);
+    tail.shared = std::make_unique<DeepSeekV41SharedAttentionMeta>();
+    tail.flash = std::make_unique<DeepSeekV41FlashAttentionMeta>();
+    tail.trunk_token_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {tail.token_capacity});
+    tail.input_ids = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {tail.token_capacity});
+    tail.token_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {tail.token_capacity});
+    tail.tail_topk_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {tail.token_capacity, dsa.index_topk});
+    EventCreateWithFlags(&tail.ready_event, EVENT_DISABLE_TIMING);
+#  endif
+  }
+
+  RuntimeConfig runtime;
   DsaConfig dsa;
-  dsa.index_topk = 4;
   Dsv41AttnConfig attention;
   BaseModelConfig model;
-  model.dsa = &dsa;
-  model.dsv41_attn = &attention;
   DeepSeekV41SharedAttentionMeta full_shared;
-  full_shared.mla.tile_scheduler_metadatas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                                                        std::vector<size_t>{1, 32, 1});
-  full_shared.mqa_v41.c1_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
-  full_shared.mqa_v41.c2_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
-  full_shared.mqa_v41.block_token_num = 256;
-  DeepSeekV41TailAttentionMetadata tail;
-  tail.Init(runtime, model, full_shared);
-  Stream h2d;
-  struct StreamGuard {
-    Stream& stream;
-    ~StreamGuard() {
-      StreamSynchronize(stream);
-      stream.Destroy();
-    }
-  } stream_guard{h2d};
-
-  // Two groups have prefill rows and the other two are empty. The local group has no prefill
-  // rows, so this also exercises the decode-only group that still publishes the global trunk rows.
-  std::vector<ForwardRequest> all_reqs;
-  all_reqs.push_back(MakePrefillRequest(5));
-  all_reqs.back().attn_dp_group_id = 0;
-  all_reqs.push_back(MakePrefillRequest(6));
-  all_reqs.back().attn_dp_group_id = 1;
   DeepSeekV41FlashAttentionMeta empty_flash;
-  const Status built = tail.Build(empty_flash, full_shared, runtime, h2d, nullptr, &all_reqs);
-  ASSERT_TRUE(built.OK()) << built.ToString();
+  ScopedStream transfers;
+};
+
+TEST_F(DeepSeekV41GlobalTailTest, EmptyLocalGroupPublishesGlobalRowsAndPadsEmptyGroups) {
+  auto& tail = *full_shared.late_layer_tail;
+  const std::vector<ForwardRequest> reqs{MakePrefillRequest(5), MakePrefillRequest(6, 0, 0, 1)};
+  const Status status = tail.Build(empty_flash, full_shared, runtime, transfers.stream, nullptr, &reqs);
+  ASSERT_TRUE(status.OK()) << status.ToString();
   EXPECT_TRUE(tail.prepared);
   EXPECT_EQ(tail.local_full_tokens, 0u);
   EXPECT_EQ(tail.full_tokens, 11u);
   EXPECT_EQ(tail.trunk_tail_tokens, 11u);
   EXPECT_EQ(tail.trunk_group_offsets, (std::vector<int32_t>{0, 5, 11, 11}));
-  EXPECT_EQ(tail.trunk_token_indices.shape[0], 11u);
   EXPECT_EQ(tail.input_ids.shape[0], 11u);
+  EXPECT_EQ(Download<int32_t>(tail.trunk_token_indices, transfers.stream), RowRange<int32_t>(0, 11));
+}
 
-  // A request from an earlier group after a later one violates the packed group order.
-  std::vector<ForwardRequest> out_of_order;
-  out_of_order.push_back(MakePrefillRequest(5));
-  out_of_order.back().attn_dp_group_id = 1;
-  out_of_order.push_back(MakePrefillRequest(6));
-  out_of_order.back().attn_dp_group_id = 0;
-  EXPECT_FALSE(tail.Build(empty_flash, full_shared, runtime, h2d, nullptr, &out_of_order).OK());
-
-  // The global map must fit the independent tail capacity: five 200-token prompts keep
-  // 5 * min(200, 128) = 640 rows, which exceeds the 512-row capacity.
-  std::vector<ForwardRequest> oversized;
-  for (uint32_t group_id : {0u, 1u, 2u, 3u, 3u}) {
-    oversized.push_back(MakePrefillRequest(200));
-    oversized.back().attn_dp_group_id = group_id;
-  }
-  EXPECT_FALSE(tail.Build(empty_flash, full_shared, runtime, h2d, nullptr, &oversized).OK());
-
-  // Missing node-wide all_reqs under ADP must fail loudly instead of silently degrading to 1 group.
-  EXPECT_FALSE(tail.Build(empty_flash, full_shared, runtime, h2d, nullptr, nullptr).OK());
-
-  // (a) Decode before flash within the same DP group must be rejected rather than misaligning trunk rows.
-  std::vector<ForwardRequest> decode_before_flash;
-  decode_before_flash.push_back(MakeDecodeRequest(16, 1));
-  decode_before_flash.back().attn_dp_group_id = 0;
-  decode_before_flash.push_back(MakePrefillRequest(5));
-  decode_before_flash.back().attn_dp_group_id = 0;
-  EXPECT_FALSE(tail.Build(empty_flash, full_shared, runtime, h2d, nullptr, &decode_before_flash).OK());
-
-  // (b) Batch-wide invalid mode (non-contiguous SWA) must reject decode-only DP groups too,
-  // avoiding a desync where flash groups reject while decode-only groups set prepared=true.
-  RuntimeConfig non_contig_runtime = runtime;
-  non_contig_runtime.enable_non_contiguous_swa_mode = true;
-  EXPECT_FALSE(tail.Build(empty_flash, full_shared, non_contig_runtime, h2d, nullptr, &all_reqs).OK());
-  EXPECT_FALSE(tail.prepared);
-
-  // (c) Mixed flash + decode across groups with distinct window truncation lengths:
-  // group 0: flash(200 -> tail 128 at [72, 200)) + two decode(1) requests at [200, 202)
-  // group 1: flash(5   -> tail 5   at [202, 207)) + decode(1) at [207, 208)
-  std::vector<ForwardRequest> mixed_reqs;
-  mixed_reqs.push_back(MakePrefillRequest(200));
-  mixed_reqs.back().attn_dp_group_id = 0;
-  mixed_reqs.push_back(MakeDecodeRequest(32, 1));
-  mixed_reqs.back().attn_dp_group_id = 0;
-  mixed_reqs.push_back(MakeDecodeRequest(48, 1));
-  mixed_reqs.back().attn_dp_group_id = 0;
-  mixed_reqs.push_back(MakePrefillRequest(5));
-  mixed_reqs.back().attn_dp_group_id = 1;
-  mixed_reqs.push_back(MakeDecodeRequest(64, 1));
-  mixed_reqs.back().attn_dp_group_id = 1;
-  ASSERT_EQ(mixed_reqs[1].GetType(), ForwardRequestType::kPage);
-  ASSERT_EQ(mixed_reqs[2].GetType(), ForwardRequestType::kPage);
-  ASSERT_EQ(mixed_reqs[4].GetType(), ForwardRequestType::kPage);
-  const Status mixed_built = tail.Build(empty_flash, full_shared, runtime, h2d, nullptr, &mixed_reqs);
-  ASSERT_TRUE(mixed_built.OK()) << mixed_built.ToString();
+TEST_F(DeepSeekV41GlobalTailTest, MixedPrefillAndDecodePreservesTrunkAndLogitsRows) {
+  auto& tail = *full_shared.late_layer_tail;
+  // Group 0 keeps [72, 202); group 1 keeps [202, 208), including every decode row.
+  std::vector<ForwardRequest> reqs{MakePrefillRequest(200), MakeDecodeRequest(32, 1), MakeDecodeRequest(48, 1),
+                                   MakePrefillRequest(5, 0, 0, 1), MakeDecodeRequest(64, 1, 1)};
+  for (size_t index : {1u, 2u, 4u}) ASSERT_EQ(reqs[index].GetType(), ForwardRequestType::kPage);
+  ASSERT_TRUE(tail.Build(empty_flash, full_shared, runtime, transfers.stream, nullptr, &reqs).OK());
   EXPECT_EQ(tail.full_tokens, 208u);
   EXPECT_EQ(tail.trunk_tail_tokens, 136u);
   EXPECT_EQ(tail.trunk_token_starts, (std::vector<int32_t>{72, 200, 201, 202, 207}));
   EXPECT_EQ(tail.trunk_tail_lens, (std::vector<int32_t>{128, 1, 1, 5, 1}));
   EXPECT_EQ(tail.trunk_group_offsets, (std::vector<int32_t>{0, 130, 136, 136}));
+  EXPECT_EQ(Download<int32_t>(tail.trunk_token_indices, transfers.stream), RowRange<int32_t>(72, 208));
+  for (auto& req : reqs) req.own_logits_row_num = 1;
+  ASSERT_TRUE(tail.Build(empty_flash, full_shared, runtime, transfers.stream, nullptr, &reqs).OK());
+  EXPECT_EQ(tail.logits_indices_host, (std::vector<uint64_t>{127, 128, 129, 134, 135}));
 }
 
+#  ifdef ENABLE_CUDA
 TEST_F(DeepSeekV41LateLayerTailTest, SharedTailWorkspaceMatchesPrivateRowsAfterGrowthAndOverwrite) {
   constexpr size_t full_tokens = 12;
   constexpr size_t max_row_bytes = 4 * 5120 * sizeof(uint16_t);
@@ -730,9 +872,9 @@ TEST_F(DeepSeekV41LateLayerTailTest, SharedTailWorkspaceMatchesPrivateRowsAfterG
   EXPECT_GE(shared_workspace.GetTensor().GetTotalBytes(), requested_bytes);
   EXPECT_GT(shared_workspace.GetTensor().GetTotalBytes(), original_bytes);
   V41TailWorkspace private_workspace;
-  private_workspace.Init(full_tokens, max_row_bytes,
-                         std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
-                                                  std::vector<size_t>{logical_bytes}));
+  private_workspace.Init(
+      full_tokens, max_row_bytes,
+      std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, std::vector<size_t>{logical_bytes}));
   Tensor indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {full_tokens});
   Stream compute;
   struct StreamGuard {
@@ -743,8 +885,8 @@ TEST_F(DeepSeekV41LateLayerTailTest, SharedTailWorkspaceMatchesPrivateRowsAfterG
     }
   } stream_guard{compute};
   const std::vector<uint8_t> canary(guard_bytes, 0xd7);
-  for (const auto& geometry : std::vector<std::pair<DataType, size_t>>{
-           {TYPE_BF16, 4 * 5120}, {TYPE_BF16, 3 * 5120}, {TYPE_FP32, 4}}) {
+  for (const auto& geometry :
+       std::vector<std::pair<DataType, size_t>>{{TYPE_BF16, 4 * 5120}, {TYPE_BF16, 3 * 5120}, {TYPE_FP32, 4}}) {
     SCOPED_TRACE(geometry.second);
     const size_t row_bytes = geometry.second * GetTypeSize(geometry.first);
     Tensor shared_rows(MemoryLocation::LOCATION_DEVICE, geometry.first, {full_tokens, geometry.second});
@@ -755,8 +897,6 @@ TEST_F(DeepSeekV41LateLayerTailTest, SharedTailWorkspaceMatchesPrivateRowsAfterG
       SCOPED_TRACE(step);
       DeepSeekV41TailAttentionMetadata tail;
       tail.full_tokens = full_tokens;
-      tail.mixed_layout.full_flash_tokens = 10;
-      tail.mixed_layout.decode_tokens = 2;
       if (step == 1) {
         for (int i = 0; i < 10; ++i) tail.layout.token_indices.push_back(i);
         tail.layout.tail_lens = {10};
@@ -765,16 +905,15 @@ TEST_F(DeepSeekV41LateLayerTailTest, SharedTailWorkspaceMatchesPrivateRowsAfterG
         tail.layout.tail_lens = {2, 3};
       }
       tail.layout.total_tail_tokens = tail.layout.token_indices.size();
-      tail.mixed_layout.token_indices = tail.layout.token_indices;
-      tail.mixed_layout.token_indices.insert(tail.mixed_layout.token_indices.end(), {10, 11});
-      const size_t compact_tokens = tail.mixed_layout.token_indices.size();
+      tail.token_indices_host.assign(tail.layout.token_indices.begin(), tail.layout.token_indices.end());
+      tail.token_indices_host.insert(tail.token_indices_host.end(), {10, 11});
+      const size_t compact_tokens = tail.token_indices_host.size();
       tail.trunk_tail_tokens = compact_tokens;
       tail.trunk_tail_lens = tail.layout.tail_lens;
       tail.trunk_tail_lens.push_back(2);
       tail.trunk_token_starts = step == 1 ? std::vector<int32_t>{0, 10}
-                                        : (step == 2 ? std::vector<int32_t>{10} : std::vector<int32_t>{2, 7, 10});
-      const std::vector<int> row_indices(tail.mixed_layout.token_indices.begin(),
-                                         tail.mixed_layout.token_indices.end());
+                                          : (step == 2 ? std::vector<int32_t>{10} : std::vector<int32_t>{2, 7, 10});
+      const std::vector<int> row_indices(tail.token_indices_host.begin(), tail.token_indices_host.end());
       std::vector<uint8_t> input(full_tokens * row_bytes);
       for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<uint8_t>((i * 17 + step * 31) % 251 + 1);
       std::vector<uint8_t> expected(input.size(), 0);
@@ -785,15 +924,15 @@ TEST_F(DeepSeekV41LateLayerTailTest, SharedTailWorkspaceMatchesPrivateRowsAfterG
                   compute);
       MemcpyAsync(shared_workspace.GetTensor().GetPtr<uint8_t>() + logical_bytes, canary.data(), guard_bytes,
                   MEMCPY_HOST_TO_DEVICE, compute);
-      for (auto pair : {std::make_pair(&shared_rows, &shared_workspace),
-                        std::make_pair(&private_rows, &private_workspace)}) {
+      for (auto pair :
+           {std::make_pair(&shared_rows, &shared_workspace), std::make_pair(&private_rows, &private_workspace)}) {
         Tensor& rows = *pair.first;
         V41TailWorkspace& workspace = *pair.second;
         MemcpyAsync(rows.GetPtr<void>(), input.data(), input.size(), MEMCPY_HOST_TO_DEVICE, compute);
         const auto usage = workspace.ValidateGather(rows, full_tokens, compact_tokens);
         CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GatherFirstDim(rows.GetPtr<void>(), indices.GetPtr<int>(),
-                                                                 compact_tokens, usage.row_bytes,
-                                                                 workspace.GetTensor().GetPtr<void>(), compute.Get()));
+                                                                  compact_tokens, usage.row_bytes,
+                                                                  workspace.GetTensor().GetPtr<void>(), compute.Get()));
         MemcpyAsync(rows.GetPtr<void>(), workspace.GetTensor().GetPtr<void>(), usage.compact_bytes,
                     MEMCPY_DEVICE_TO_DEVICE, compute);
         rows.shape[0] = compact_tokens;
@@ -825,8 +964,6 @@ TEST_F(DeepSeekV41LateLayerTailTest, RestoreRowsPreservesOwningBufferAndPackedOu
   tail.layout.token_indices = {2, 3, 7, 8, 9};
   tail.layout.tail_lens = {2, 3};
   tail.layout.total_tail_tokens = 5;
-  tail.mixed_layout.full_flash_tokens = 10;
-  tail.mixed_layout.decode_tokens = 2;
   tail.trunk_token_starts = {2, 7, 10};
   tail.trunk_tail_lens = {2, 3, 2};
   tail.trunk_tail_tokens = 7;
@@ -864,58 +1001,74 @@ TEST_F(DeepSeekV41LateLayerTailTest, RestoreRowsPreservesOwningBufferAndPackedOu
     EXPECT_EQ(restored, expected);
   }
 }
-#endif
+#  endif
 
-#ifdef ENABLE_KUNLUN
-TEST_F(DeepSeekV41LateLayerTailTest, Bf16RestoreUsesExactBytesAndPreservesAllBits) {
-  DeepSeekV41TailAttentionMetadata tail;
-  tail.layout.token_indices = {2, 3, 7, 8, 9};
-  tail.layout.tail_lens = {2, 3};
-  tail.layout.total_tail_tokens = 5;
-  tail.mixed_layout.full_flash_tokens = 10;
-  tail.mixed_layout.decode_tokens = 2;
-  Tensor rows(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {12, 8});
-  Tensor full = rows;
-  const size_t bytes = 7 * 8 * sizeof(uint16_t);
-  Tensor workspace(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {bytes + 32});
-  Context context;
-  context.device = std::make_shared<DeviceContext>(1);
-  Stream stream;
-  struct Cleanup {
-    Stream& stream;
-    ~Cleanup() {
-      StreamSynchronize(stream);
-      stream.Destroy();
+TEST_F(DeepSeekV41GlobalTailTest, CreatorAdmitsWindowAndShortChunkLogitsAtTheirBoundaries) {
+  auto& tail = *full_shared.late_layer_tail;
+  DeepSeekV41AttentionMetaCreator creator({model, runtime, 0, 0, 0, GetDecodeTokenNumThreshold(), false, 0});
+  Event event;
+  const std::vector<std::string> kv_types;
+  const std::unordered_map<std::string, std::vector<KvCacheLayerOffsets>> kv_offsets;
+  AttentionBuilderConfig config{model,      runtime, false, false,         0,     0,    0, kv_types,
+                                kv_offsets, 0,       0,     MakeContext(), event, event};
+  struct Case {
+    size_t cached, logits;
+    bool admitted;
+  };
+  for (const auto& c : {Case{0, 128, true}, {0, 129, false}, {290, 10, true}, {290, 11, false}}) {
+    SCOPED_TRACE(testing::Message() << "cached=" << c.cached << " logits=" << c.logits);
+    tail.Reset();
+    auto req = MakePrefillRequest(300, c.cached, 0, 1);
+    req.force_flash_attention = true;
+    req.own_logits_row_num = req.sampling_token_num = c.logits;
+    const std::vector<ForwardRequest> reqs{MakePrefillRequest(5), req};
+    if (c.admitted) {
+      ASSERT_NO_THROW(creator.PrepareLateLayerTailMetadata(empty_flash, full_shared, config, {}, reqs));
+    } else {
+      EXPECT_THROW(creator.PrepareLateLayerTailMetadata(empty_flash, full_shared, config, {}, reqs),
+                   std::runtime_error);
     }
-  } cleanup{stream};
-  std::vector<uint16_t> compact(7 * 8);
-  for (size_t i = 0; i < compact.size(); ++i) compact[i] = static_cast<uint16_t>(i * 1171);
-  std::vector<uint8_t> guard(bytes + 32, 0xa7);
-  MemcpyAsync(workspace.GetPtr<void>(), guard.data(), guard.size(), MEMCPY_HOST_TO_DEVICE, stream);
-  MemcpyAsync(rows.GetPtr<void>(), compact.data(), bytes, MEMCPY_HOST_TO_DEVICE, stream);
-  rows.shape = {7, 8};
-  tail.RestoreRows(rows, full, workspace, stream, &context);
-  std::vector<uint16_t> actual(12 * 8), expected(12 * 8, 0);
-  std::copy(compact.begin() + 5 * 8, compact.end(), expected.begin() + 10 * 8);
-  for (size_t i = 0; i < 5; ++i) {
-    std::copy_n(compact.begin() + i * 8, 8, expected.begin() + tail.layout.token_indices[i] * 8);
+    StreamSynchronize(config.context->device->GetH2DStream());
+    EXPECT_EQ(tail.prepared, c.admitted);
+    if (c.admitted) {
+      EXPECT_EQ(tail.logits_indices_host.size(), 1 + c.logits);
+    }
   }
-  MemcpyAsync(actual.data(), rows.GetPtr<void>(), actual.size() * 2, MEMCPY_DEVICE_TO_HOST, stream);
-  MemcpyAsync(guard.data(), workspace.GetPtr<void>(), guard.size(), MEMCPY_DEVICE_TO_HOST, stream);
-  StreamSynchronize(stream);
-  EXPECT_EQ(actual, expected);
-  EXPECT_EQ(rows.GetPtr<void>(), full.GetPtr<void>());
-  EXPECT_TRUE(std::all_of(guard.begin() + bytes, guard.end(), [](uint8_t byte) { return byte == 0xa7; }));
-  context.device->ext->GetXpuKernelContext(nullptr);
 }
+
+TEST_F(DeepSeekV41GlobalTailTest, InvalidGlobalLayoutsResetPreparedState) {
+  auto& tail = *full_shared.late_layer_tail;
+  const std::vector<ForwardRequest> valid{MakePrefillRequest(5), MakePrefillRequest(6, 0, 0, 1)};
+  struct Case {
+    const char* name;
+    std::vector<ForwardRequest> reqs;
+  };
+  for (const auto& c : std::vector<Case>{
+           {"out of order groups", {MakePrefillRequest(5, 0, 0, 1), MakePrefillRequest(6)}},
+           {"tail exceeds capacity",
+            {MakePrefillRequest(200), MakePrefillRequest(200, 0, 0, 1), MakePrefillRequest(200, 0, 0, 2),
+             MakePrefillRequest(200, 0, 0, 3), MakePrefillRequest(200, 0, 0, 3)}},
+           {"decode before prefill", {MakeDecodeRequest(16, 1), MakePrefillRequest(5)}},
+       }) {
+    SCOPED_TRACE(c.name);
+    ASSERT_TRUE(tail.Build(empty_flash, full_shared, runtime, transfers.stream, nullptr, &valid).OK());
+    ASSERT_TRUE(tail.prepared);
+    StreamSynchronize(transfers.stream);
+    EXPECT_FALSE(tail.Build(empty_flash, full_shared, runtime, transfers.stream, nullptr, &c.reqs).OK());
+    EXPECT_FALSE(tail.prepared);
+  }
+}
+
+TEST_F(DeepSeekV41GlobalTailTest, CrossDpRejectsMissingAllReqs) {
+  auto& tail = *full_shared.late_layer_tail;
+  const std::vector<ForwardRequest> valid{MakePrefillRequest(5), MakePrefillRequest(6, 0, 0, 1)};
+  ASSERT_TRUE(tail.Build(empty_flash, full_shared, runtime, transfers.stream, nullptr, &valid).OK());
+  ASSERT_TRUE(tail.prepared);
+  StreamSynchronize(transfers.stream);
+  const Status status = tail.Build(empty_flash, full_shared, runtime, transfers.stream);
+  EXPECT_FALSE(status.OK());
+  EXPECT_EQ(status.GetCode(), RET_INVALID_ARGUMENT);
+  EXPECT_FALSE(tail.prepared);
+}
+
 #endif
-
-// No requests is a no-op, not a failure: a step can legitimately have no prefill batch.
-TEST_F(DeepSeekV41LateLayerTailTest, EmptyBatchProducesEmptyLayout) {
-  std::vector<ForwardRequest> reqs;
-
-  LateLayerTailLayout layout;
-  ASSERT_TRUE(BuildLateLayerTailLayout(reqs, 128, layout).OK());
-  EXPECT_TRUE(layout.Empty());
-  EXPECT_EQ(layout.total_tail_tokens, 0u);
-}

@@ -167,8 +167,7 @@ struct EngramModule::Impl {
       }
       step_buffers_prepared = true;
       KLLM_LOG_INFO << "Engram KV buffers: rank_major=" << (kv_layout.type == EngramKvLayoutType::kRankMajor)
-                    << " ranks=" << kv_layout.rank_count << " max_tokens=" << config.max_token_num
-                    << " private_bytes="
+                    << " ranks=" << kv_layout.rank_count << " max_tokens=" << config.max_token_num << " private_bytes="
                     << (reuse_kv_workspace ? 0 : kv_capacity_elements * GetTypeSize(TYPE_BF16) * (permute ? 2 : 1))
                     << " shared_workspace=" << reuse_kv_workspace;
     }
@@ -423,8 +422,8 @@ Status EngramModule::Impl::AllGatherKvSlice(Tensor& local, ForwardingContext& fo
 EngramModule::EngramModule() : impl_(std::make_unique<Impl>()) {}
 EngramModule::~EngramModule() = default;
 
-bool EngramModule::CanReuseKvWorkspace(const EngramModuleConfig& config,
-                                      const LayerCreationContext& creation_context, bool backend_supports_reuse) {
+bool EngramModule::CanReuseKvWorkspace(const EngramModuleConfig& config, const LayerCreationContext& creation_context,
+                                       bool backend_supports_reuse) {
   const auto* base = creation_context.base_cfg;
   const auto& runtime = creation_context.runtime_config;
   const auto& parallel = runtime.parallel_basic_config;
@@ -501,20 +500,20 @@ Status EngramModule::Init(const EngramModuleConfig& config, LayerCreationContext
 
   impl_->compute_layer = std::make_shared<EngramLayer>();
 #ifdef ENABLE_KUNLUN
-  STATUS_CHECK_RETURN(impl_->compute_layer->Init(
-      {std::any(static_cast<size_t>(config.max_token_num)), std::any(static_cast<size_t>(impl_->hc_mult)),
-       std::any(impl_->hidden_units)},
-      creation_context.runtime_config, creation_context.context, creation_context.rank));
+  STATUS_CHECK_RETURN(
+      impl_->compute_layer->Init({std::any(static_cast<size_t>(config.max_token_num)),
+                                  std::any(static_cast<size_t>(impl_->hc_mult)), std::any(impl_->hidden_units)},
+                                 creation_context.runtime_config, creation_context.context, creation_context.rank));
   STATUS_CHECK_RETURN(impl_->compute_layer->SetWorkspaceBuffer(
       creation_context.workspace_mgr->GetWorkspace(impl_->compute_layer->GetWorkspaceSize())));
 #else
-  STATUS_CHECK_RETURN(impl_->compute_layer->Init({}, creation_context.runtime_config, creation_context.context,
-                                               creation_context.rank));
+  STATUS_CHECK_RETURN(
+      impl_->compute_layer->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank));
 #endif
 
   const EngramKvLayout candidate{EngramKvLayoutType::kRankMajor, impl_->tp_size_};
-  if (config.allow_rank_major_kv && impl_->compute_layer->SupportsKvLayout(
-                                       candidate, impl_->hc_mult, static_cast<int>(impl_->hidden_units))) {
+  if (config.allow_rank_major_kv &&
+      impl_->compute_layer->SupportsKvLayout(candidate, impl_->hc_mult, static_cast<int>(impl_->hidden_units))) {
     impl_->kv_layout = candidate;
   }
   impl_->reuse_kv_workspace =
@@ -771,7 +770,7 @@ Status EngramModule::SubmitStep(const std::vector<EngramStepRequest>& requests, 
 }
 
 Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, ForwardingContext& forwarding_context,
-                                const Tensor* input_ids, int32_t image_token_id) {
+                                const Tensor* input_ids, int32_t image_token_id, size_t token_offset) {
   if (impl_->kv_workspace_failed) {
     return Status(RET_RUNTIME_FAILED, "Engram workspace cannot be reused after an incomplete collective or gate");
   }
@@ -795,12 +794,19 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
     impl_->step_error = true;
     return Status(RetCode::RET_INVALID_ARGUMENT, "engram expects a 2-D residual buffer");
   }
-  if (residual[0].shape[0] != impl_->step_tokens) {
+  const size_t gate_tokens = residual[0].shape[0];
+  if (token_offset > impl_->step_tokens || gate_tokens > impl_->step_tokens - token_offset) {
     impl_->step_error = true;
     return Status(RetCode::RET_INVALID_ARGUMENT,
-                  fmt::format("residual has {} tokens but SubmitStep staged {}; they must describe the same tokens in "
-                              "the same order",
-                              residual[0].shape[0], impl_->step_tokens));
+                  fmt::format("residual has {} tokens at offset {} but SubmitStep staged {}; they must describe the "
+                              "same tokens in the same order",
+                              gate_tokens, token_offset, impl_->step_tokens));
+  }
+  // Rank-major gate addressing uses the full live batch as its per-rank stride.
+  if (impl_->kv_layout.type == EngramKvLayoutType::kRankMajor &&
+      (token_offset != 0 || gate_tokens != impl_->step_tokens)) {
+    impl_->step_error = true;
+    return Status(RET_INVALID_ARGUMENT, "Rank-major Engram KV requires the full residual batch");
   }
   if (residual[0].shape[1] != static_cast<size_t>(impl_->hc_mult) * impl_->hidden_units) {
     impl_->step_error = true;
@@ -941,13 +947,24 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
   }
 
   failure_log.EnterGate();
-  KLLM_CHECK_WITH_INFO(input_ids == nullptr || (input_ids->dtype == TYPE_INT32 && input_ids->shape[0] == tokens),
-                       "Engram VL input_ids must be int32 and token-aligned");
+  KLLM_CHECK_WITH_INFO(input_ids == nullptr || (input_ids->dtype == TYPE_INT32 && !input_ids->shape.empty() &&
+                                                token_offset + gate_tokens <= input_ids->shape[0]),
+                       fmt::format("Engram VL input_ids must be full-batch int32 covering [{}, {}), got shape[0]={}",
+                                   token_offset, token_offset + gate_tokens,
+                                   input_ids != nullptr && !input_ids->shape.empty() ? input_ids->shape[0] : 0));
+  // All ranks have already finished the full-batch collectives (AllReduceInPlace and
+  // AllGatherKvSlice) above; GateWithLayout only launches rank-local kernels with no
+  // cross-rank communication, so empty-shard ranks can safely skip the local gate.
+  if (gate_tokens == 0) {
+    impl_->kv_workspace_failed = false;
+    return Status();
+  }
+  Tensor kv = impl_->dev_kv.GetView({gate_tokens, kv_width}, token_offset * kv_width);
   Status gate_status = impl_->compute_layer->GateWithLayout(
-      residual[0].GetPtr<void>(), impl_->dev_kv.GetPtr<void>(), layer.q_weight.GetPtr<void>(),
-      layer.k_weight.GetPtr<void>(), residual[0].GetPtr<void>(), static_cast<int>(tokens), impl_->hc_mult,
-      static_cast<int>(impl_->hidden_units), impl_->layernorm_eps, stream,
-      input_ids == nullptr ? nullptr : input_ids->GetPtr<int32_t>(), image_token_id, impl_->kv_layout);
+      residual[0].GetPtr<void>(), kv.GetPtr<void>(), layer.q_weight.GetPtr<void>(), layer.k_weight.GetPtr<void>(),
+      residual[0].GetPtr<void>(), static_cast<int>(gate_tokens), impl_->hc_mult, static_cast<int>(impl_->hidden_units),
+      impl_->layernorm_eps, stream, input_ids == nullptr ? nullptr : input_ids->GetPtr<int32_t>() + token_offset,
+      image_token_id, impl_->kv_layout);
   if (!gate_status.OK()) {
     impl_->step_error = true;
     failure_log.RecordFailure(gate_status);

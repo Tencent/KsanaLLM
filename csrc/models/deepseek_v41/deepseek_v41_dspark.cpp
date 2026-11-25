@@ -129,11 +129,6 @@ Status DeepSeekV41DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& fo
   const int64_t num_blocks = meta.layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[0];
   const Tensor& positions_tensor = shared.rotary_embedding_pos;
 #endif
-  if (model_input->IsLateLayerTailActive()) {
-    KLLM_CHECK_WITH_INFO(
-        meta.raw_out_loc_tensor.shape[0] == dp_total_tokens && positions_tensor.shape[0] == dp_total_tokens,
-        "DSpark tail injection requires aligned hidden, positions and SWA write slots");
-  }
   const int32_t* raw_out_loc_ptr = meta.raw_out_loc_tensor.GetPtr<int32_t>();
   const int64_t* positions_ptr = positions_tensor.GetPtr<int64_t>();
 

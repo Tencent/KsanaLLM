@@ -32,14 +32,14 @@ late layer 只写 SWA KV，而 decode 阶段只会读到每个请求最后 128 �
 | 降低 prefill 计算量（TTFT / TPOT） | decoder bounded replay：late layer 只算尾部窗口行 |
 | 保证 prefix cache 命中后结果正确 | encoder replay：释放前段 SWA 块 + 重建窗口 |
 
-非目标：不改变 KV cache 的容量规划，不改变 source layer 的全量计算，不引入新的 cache 精度损失来源。
+非目标：不改变 KV cache 的容量规划，不改变 source layer 的全量 attention/KV/indexer 计算，不引入新的 cache 精度损失来源。
 
 ### 1.3 名词
 
 | 名词 | 含义 |
 | --- | --- |
 | tail | 每个请求在本 step 需要 late layer 计算的那几行（= 最后 `window` 行，V4.1 为 128） |
-| floor（`swa_floors`） | 每个请求 tail 的**绝对**起始位置 = `seq_len - tail_len` |
+| floor（`SwaFloor(i, req)`） | 裁剪请求为 tail 的绝对起点，完整保留的短请求为 0 |
 | zero row | 低于 floor 的窗口列所指向的、物理 block 0 的保留首行 |
 | encoder replay | 前缀命中场景下，为读侧重建 SWA 窗口 |
 | decoder bounded replay | prefill/verify 场景下，late layer 只计算 tail 行 |
@@ -48,20 +48,27 @@ late layer 只写 SWA KV，而 decode 阶段只会读到每个请求最后 128 �
 ## 2. 总体方案
 
 ```text
-layer 0 .. late_layer_start-1   （KV source / index source）
+layer 0 .. late_layer_start-2   （KV source / index source）
      │  全量计算，产出 attention KV、压缩 KV、indexer top-k
      ▼
-  tail 截取（GatherTailRowsInPlace）
+layer late_layer_start-1       （最后一个 KV source，本 checkpoint 为 20）
+     │  全量 attention，完成 attention mHC post
+     ▼
+  tail 截取（EnterLateLayerTail）
      │  residual_buffer[0]、pre[0]、dspark_hidden_tensor_ 压缩成 tail 行
+     ▼
+  source 层 FFN pre/norm + MoE  （只算 tail）
      ▼
 layer late_layer_start .. 39    （late layers）
      │  只对 tail 行做 attention（窗口 = 最后 128 行 + 允许越过 floor 的零行）
      ▼
-  restore（RestoreTailRows）
-     │  tail 行按原布局散射回 full 输出，未计算的行保持清零
+  compact head（LmHead）
+     │  shift-mHC、norm 与 logits gather 使用 compact 行
      ▼
   后续 decode / 采样
 ```
+
+切换边界拆开 attention post 与 FFN pre/norm，后者只计算 tail 行。Kunlun 在这个 source 层前 materialize SP residual，该层使用完整 residual 路径；后续层可重新进入 tail 上的 SP。
 
 两个开关互相独立，但存在**单向依赖**：
 
@@ -109,20 +116,18 @@ source layer 会正常重建窗口内的 KV；但 **late layer 的可见性边�
 | --- | --- |
 | `token_indices` | 在本 step packed extend 布局中的行下标（按请求顺序） |
 | `tail_lens` | 每个请求的 tail 行数 |
-| `tail_starts` | tail 在 **本 step extend** 内的起始偏移 |
-| `swa_floors` | tail 的**绝对**起始位置 = `forwarding_tokens.size() - tail_len` |
+| `query_starts` | tail 的**绝对**起始位置 = `forwarding_tokens.size() - tail_len` |
 | `total_tail_tokens` | `token_indices.size()` |
 
-注意 `tail_starts` 与 `swa_floors` 的区别：前者是批内偏移，后者是模型坐标；**存在 cached prefix 时二者不相等**，构造 attention 窗口必须用 `swa_floors`。
+`query_starts` 是绝对 query 起点；只有 `req.GetInputIdsLength() > tail_lens[i]` 时才裁掉行，此时 SWA floor 等于 query 起点，否则为 0，保留已有 SWA 历史。整批没有裁掉行时直接使用完整 forward。
 
 ### 4.2 mixed 布局：tail 行 + 全部 decode 行
 
 昆仑的 MQA 是**整个 DP batch 一份 meta**，所以 tail 不能伪装成旧的 flash bucket，而是与 decode 行合并成一个统一 batch：
 
 ```text
-LateLayerMixedLayout
-  token_indices  = [flash tail 行 ...] ++ [全部 decode 行 ...]
-  full_flash_tokens / tail_flash_tokens / decode_tokens
+token_indices_host = [flash tail 行 ...] ++ [全部 decode 行 ...]
+decode 行号从 full_flash_tokens 开始，连续追加 decode_tokens 行
 ```
 
 构造顺序必须与 module 侧一致：
@@ -134,7 +139,7 @@ Dsv41MqaMeta::PartitionReplay(flash 请求 + 各 page 请求,
 
 | 请求类型 | `query_start` | `replay_floor` |
 | --- | --- | --- |
-| flash tail | `swa_floors[i]` | `swa_floors[i]` |
+| flash tail | `query_starts[i]` | `SwaFloor(i, req)` |
 | decode | `seq_len - extend` | **0** |
 
 decode 的 floor 必须为 0：decode 行需要看自己的完整历史窗口（最多 128），套上 flash 的 floor 会把历史整段替换成零行。
@@ -175,9 +180,9 @@ window_begin   = max(replay_floor, query_start - 128 + 1)    实际存在的 SWA
 | 阶段 | 入口 | 说明 |
 | --- | --- | --- |
 | 进入 | `DeepSeekV41Model::EnterLateLayerTail` | 压缩 `residual_buffer[0]`、`pre[0]`、`dspark_hidden_tensor_` 三块张量 |
-| 退出 | `RestoreTailRows` → `DeepSeekV41TailAttentionMetadata::RestoreRows` | tail 行按 `token_indices` 散射回 full 布局，未计算区间清零 |
+| 输出 | `DeepSeekV41Model::LmHead` | 使用 compact residual、对应的 `pre` 与 compact logits 索引，shift-mHC 和 norm 只处理保留行 |
 
-`RestoreRows` 的关键约束：`layout.token_indices.size() == layout.total_tail_tokens`，且循环结束时 `packed_tail == total_tail_tokens`（否则 decode 段会从错误的 compact offset 拷贝）。CUDA 与 Kunlun 两个分支各有一份断言。
+采样节点的 shift-mHC 和 norm 不混合 token 行，logits 只读取保留的行，未计算行不作为输出使用。head 前将 compact 索引写入现有 `logits_idx_uint64_tensor`，head 结束或失败时恢复原始 hidden tensor 视图，无需 scatter。含自定义 reader 的批次在 tail metadata 入口回退到完整 forward。
 
 ### 4.5 zero row：为什么需要、什么时候可以清
 
@@ -232,7 +237,6 @@ tail 持有**独立的** owner 实例（`DeepSeekV41TailAttentionMetadata::Init`
 | --- | --- |
 | tail gather | `GatherFirstDimLayer`（`XpuIndexSelect`） |
 | 拷回原 tensor | `CopyLayer`（内部 `XpuCopy`） |
-| `RestoreRows` 的搬移/清零 | `XpuCopy` / `XpuConstant` |
 | DSpark capture buffer 清零 | `XpuConstant` |
 
 H2D metadata 上传仍用 `MemcpyAsync` + event（kernel 无法读 host 指针），这是正确用法。
@@ -259,7 +263,8 @@ H2D metadata 上传仍用 `MemcpyAsync` + event（kernel 无法读 host 指针�
 | --- | --- |
 | 仅 `deepseek_v41` | 依赖 V4.1 的 SWA + 压缩 KV 结构 |
 | 不能与 `enable_cuda_graph` 同开 | replay 的 batch 形状是动态的 |
-| `attn_data_para_size <= 1` | 跨 DP 的窗口重建未支持 |
+| 非 CUDA 后端要求 `attn_data_para_size <= 1` | CUDA 保留跨 DP 的全局 tail 行映射；昆仑仅支持单个 attention DP group |
+| `attn_cp_size == 1` | CP 的 zigzag-local 行布局不符合 tail 的完整行布局约定，在配置阶段拒绝 |
 | 必须 contiguous SWA | V4.1 MQA flash 路径要求块偏移连续 |
 | 不支持 PD 分离 | 窗口重建依赖单进程内 cache 状态 |
 | 不支持 `enable_flexible_caching` | 跨实例 cache 拷贝会绕过私有绑定 |
@@ -288,7 +293,7 @@ H2D metadata 上传仍用 `MemcpyAsync` + event（kernel 无法读 host 指针�
 | 主题 | 文件 |
 | --- | --- |
 | tail / mixed 布局 | `csrc/models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail.{h,cpp}` |
-| 进入/退出 tail | `csrc/models/deepseek_v41/deepseek_v41_model.cpp`（`EnterLateLayerTail`、`GatherTailRowsInPlace`、`RestoreTailRows`） |
+| 进入/退出 tail | `csrc/models/deepseek_v41/deepseek_v41_model.cpp`（`EnterLateLayerTail`、`LmHead`） |
 | tail metadata 总控 | `csrc/models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.{h,cpp}` |
 | MQA owner | `csrc/layers/kunlun/dsv41_mqa_meta.{h,cpp}` |
 | indexer owner | `csrc/layers/kunlun/dsv4_indexer_meta.{h,cpp}` |

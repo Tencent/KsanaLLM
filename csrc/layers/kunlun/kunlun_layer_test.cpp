@@ -387,12 +387,11 @@ TEST_F(KunlunLayerTest, ArgMaxTest) {
               context_->device->GetMemoryManageStream());
   StreamSynchronize(context_->device->GetMemoryManageStream());
 
-  // ArgMax on Kunlun requires xpukernel::Context* (not xdnn::Context*) and a pre-allocated int64 buffer.
+  // The xpukernel context carries the stream used by ArgMax.
   void* raw_xpuctx = context_->device->ext->GetXpuKernelContext(stream.Get());
-  Tensor buffer_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {static_cast<size_t>(kBatch)});
 
-  Status status = ArgMax<float>(input_tensor.GetPtr<float>(), kBatch, kVocab, result_tensor.GetPtr<uint32_t>(), stream,
-                                raw_xpuctx, buffer_tensor.GetPtr<void>());
+  Status status =
+      ArgMax<float>(input_tensor.GetPtr<float>(), kBatch, kVocab, result_tensor.GetPtr<uint32_t>(), stream, raw_xpuctx);
   ASSERT_TRUE(status.OK()) << "ArgMax failed: " << status.ToString();
   StreamSynchronize(stream);
 
@@ -2191,7 +2190,7 @@ void RunMoeW8A8GatedScenario(const std::shared_ptr<Context>& context, DataType d
     Memcpy(h_out_bits.data(), out_tensor.GetPtr<void>(), h_out_bits.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
     for (size_t i = 0; i < h_out.size(); ++i) {
       const float actual = dtype == TYPE_BF16 ? kunlun_host::HalfToFp32<bfloat16>(h_out_bits[i])
-                                             : kunlun_host::HalfToFp32<float16>(h_out_bits[i]);
+                                              : kunlun_host::HalfToFp32<float16>(h_out_bits[i]);
       const float expected = h_out[i] + h_shared[i];
       const float tolerance = (dtype == TYPE_BF16 ? 0.02f : 0.003f) * (std::fabs(expected) + 1.f);
       EXPECT_NEAR(actual, expected, tolerance) << "shared output index " << i;

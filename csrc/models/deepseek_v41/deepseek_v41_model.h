@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -10,9 +11,7 @@
 
 #include "layers/copy_layer.h"
 #include "layers/dspark_layer.h"
-#ifdef ENABLE_KUNLUN
-#  include "layers/gather_first_dim_layer.h"
-#endif
+#include "layers/gather_first_dim_layer.h"
 #include "models/base/attention_meta/attention_meta_creator.h"
 #include "models/common/common_model.h"
 #include "models/communicator/cp_communicator.h"
@@ -64,7 +63,8 @@ class DeepSeekV41DecoderLayer {
   ~DeepSeekV41DecoderLayer() = default;
 
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                 ForwardingContext& forwarding_context, bool apply_prev_post = false, bool defer_post = false);
+                 ForwardingContext& forwarding_context, bool apply_prev_post = false, bool defer_post = false,
+                 const std::function<Status()>& before_ffn = {});
 
  private:
 #ifdef ENABLE_KUNLUN
@@ -190,6 +190,9 @@ class DeepSeekV41Model : public CommonModel {
   void FoldHiddenBeforeLmHead(std::vector<Tensor>& input_tensors, std::vector<Tensor>& workspace_tensors,
                               const RunMode run_mode) override;
 
+  Status LmHead(ForwardingContext& forwarding_context, std::shared_ptr<BaseWeight>& base_weight,
+                std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) override;
+
   // Main-path decoder loop shared by every call site: DSpark target capture, engram
   // ApplyLayer and the layer forward. Does NOT call engram SubmitStep / EndStep.
   Status ForwardDecoderLayers(ForwardingContext& forwarding_context, std::vector<Tensor>& residual_buffer,
@@ -229,19 +232,18 @@ class DeepSeekV41Model : public CommonModel {
   // Base address of the current step's [batch_size, V] logits row within logits_tensor.
   float* dspark_step_logits_ptr_ = nullptr;
 
-  // Index of the last KV source layer; the layers after it are the "late layers" that
-  // decoder SWA bounded replay may restrict to the tail window.
+  // First layer after the last KV source; replay also narrows the source layer's FFN to the tail.
   int late_layer_start_ = 0;
+#ifdef ENABLE_CUDA
   V41TailWorkspace tail_row_workspace_;
-#ifdef ENABLE_KUNLUN
-  // Kunlun stages the gather in the workspace and copies back with CopyLayer, because a D2D memcpy issued right
-  // after a kernel may read that kernel's output before it is written on this runtime.
-  std::unique_ptr<GatherFirstDimLayer> tail_row_gather_;
-  std::unique_ptr<CopyLayer> tail_row_copy_;
-#endif
   Status GatherTailRowsInPlace(Tensor& tensor, const DeepSeekV41TailAttentionMetadata& tail, Stream& stream);
-  void RestoreTailRows(Tensor& tensor, const Tensor& full_view, const DeepSeekV41TailAttentionMetadata& tail,
-                       Stream& stream);
+#endif
+  struct LateLayerTailBuffers {
+    Tensor residual;
+    Tensor pre;
+  } tail_buffers_;
+  std::unique_ptr<GatherFirstDimLayer> tail_row_gather_;
+
   Status EnterLateLayerTail(ForwardingContext& forwarding_context, std::vector<Tensor>& residual_buffer,
                             size_t dspark_slots);
 

@@ -5,7 +5,6 @@
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
 
 #include <algorithm>
-#include <limits>
 
 #include "models/base/attention_meta/dsa_attention_meta_builder.h"
 #include "models/base/attention_meta/indexer_attention_meta_builder.h"
@@ -17,6 +16,7 @@ namespace ksana_llm {
 
 using namespace attention_meta_builder_detail;
 
+#ifdef ENABLE_CUDA
 Status BuildV41TailIndexerHost(const IndexerAttentionMeta& full_meta, const IndexerSharedAttentionMeta& full_shared,
                                const LateLayerTailLayout& layout, IndexerAttentionMeta& tail_meta,
                                IndexerSharedAttentionMeta& tail_shared) {
@@ -88,6 +88,7 @@ Status BuildV41TailIndexerHost(const IndexerAttentionMeta& full_meta, const Inde
   tail_shared.dp_decode_tokens = 0;
   return Status();
 }
+#endif
 
 // ── Flash builder ──────────────────────────────────────────────────────────
 

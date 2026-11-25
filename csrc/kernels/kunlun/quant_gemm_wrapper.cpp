@@ -5,11 +5,13 @@
 #include "kernels/kunlun/quant_gemm_wrapper.h"
 
 #include <infer_ops.h>
-#include <xpu/runtime.h>
 #include <xblas_legacy_api.h>
 #include <xpu/refactor/util/int4.h>          // ::int4_t (global struct for INT4 packed type)
 #include <xpu/refactor/util/int4_wo_int8.h>  // ::int4_wo_int8 (global struct for W4A8 GEMM type marker)
+#include <xpu/runtime.h>
 #include <xpu/xdnn.h>
+
+#include <type_traits>
 
 namespace xblas = baidu::xpu::xblas;
 
@@ -26,6 +28,15 @@ template <typename T>
 int XpuPerTokenQuantInt8(xdnn::Context* ctx, const T* input, int8_t* output_q, float* output_scale, int64_t m,
                          int64_t n) {
   xdnn::ctx_guard guard(ctx);
+  if constexpr (std::is_same_v<T, bfloat16>) {
+    // Validated BF16 coverage. Preserve the forced-SDNN path for tails,
+    // The SDK still selects SDNN when XINFER_QUANT_SDNN=1; force_sdnn=false
+    // lets an explicit XINFER_QUANT_SDNN=0 select its smallm/bigm backend.
+    if (m > 0 && n >= 512 && n % 256 == 0) {
+      return infer_ops::quant2d<xdnn_t<T>>(ctx, xcast(input), output_q, output_scale, m, n,
+                                           /*ldn=*/-1, /*force_sdnn=*/false);
+    }
+  }
   return infer_ops::quant2d<xdnn_t<T>>(ctx, xcast(input), output_q, output_scale, m, n,
                                        /*ldn=*/-1, /*force_sdnn=*/kXdnnQuant);
 }

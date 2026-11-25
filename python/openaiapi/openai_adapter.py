@@ -167,6 +167,10 @@ class KsanaOpenAIServing:
         self._tokenize_prompt_input_or_inputs_async = make_async(
             self._tokenize_prompt_input_or_inputs,
             executor=self._tokenizer_executor)
+        self._get_dsml_prompt_tokenizer_async = make_async(
+            DsmlPromptTokenizer.get, executor=self._tokenizer_executor)
+        self._encode_dsml_prompt_async = make_async(
+            DsmlPromptTokenizer.encode_with_text, executor=self._tokenizer_executor)
         
         self._model_info = self._extract_model_info()
 
@@ -841,7 +845,7 @@ class KsanaOpenAIServing:
         request_prompt: Union[str, list[int]]
         # DeepSeek DSML prompts: request text is plain text, only the template's markers are special tokens.
         dsml = self.use_deepseek_v32_encoding or self.use_deepseek_v4_encoding or self.use_deepseek_v41_encoding
-        dsml_tokenizer = DsmlPromptTokenizer.get(tokenizer) if dsml else None
+        dsml_tokenizer = await self._get_dsml_prompt_tokenizer_async(tokenizer) if dsml else None
         escape = dsml_tokenizer.escape if dsml_tokenizer is not None else (lambda value: value)
 
         if self.use_kimi_k3_encoding:
@@ -989,8 +993,7 @@ class KsanaOpenAIServing:
             )
         dsml_prompt_ids = None
         if dsml_tokenizer is not None and isinstance(request_prompt, str):
-            dsml_prompt_ids = dsml_tokenizer.encode(request_prompt)
-            request_prompt = dsml_tokenizer.restore(request_prompt)
+            dsml_prompt_ids, request_prompt = await self._encode_dsml_prompt_async(dsml_tokenizer, request_prompt)
         if(getattr(request, 'debug_mode', False)):
             logger.info(f"original messages: {messages}")
             logger.info(f"apply hf chat template Prompt text: {request_prompt}")

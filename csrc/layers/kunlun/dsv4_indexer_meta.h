@@ -89,18 +89,13 @@ class Dsv4IndexerMeta {
   void Partition(const std::vector<ForwardRequest>& requests, uint32_t attn_dp_group_id, Dsv4IndexerBatchMeta& prefill,
                  std::vector<Dsv4IndexerBatchMeta>& decode);
 
-  // Builds a prefill view for the absolute tail ranges selected by decoder bounded replay.
-  void PartitionReplay(const std::vector<ForwardRequest*>& requests, const std::vector<int32_t>& query_starts,
-                       const std::vector<int32_t>& query_lens, Dsv4IndexerBatchMeta& meta);
+  // Binds one routed bucket; query_lens optionally selects each request's tail range for replay.
+  void BindBatchViews(const std::vector<ForwardRequest*>& requests, Dsv4IndexerBatchMeta::Type type,
+                      Dsv4IndexerBatchMeta& meta, const std::vector<int32_t>& query_lens = {});
 
   void Prepare(Dsv4IndexerBatchMeta& meta, Stream& stream);
 
  private:
-  // Binds shared tensor views to one routed bucket; prefill also prepares chunk layouts.
-  // query_lens optionally selects each request's tail range (decoder replay).
-  void BindBatchViews(const std::vector<ForwardRequest*>& requests, Dsv4IndexerBatchMeta::Type type,
-                      Dsv4IndexerBatchMeta& meta, const std::vector<int32_t>* query_lens = nullptr);
-
   void PreparePrefillChunks(const Dsv4IndexerBatchMeta& meta, Dsv4IndexerRatioMeta& ratio_meta);
 
   struct RatioStorage {

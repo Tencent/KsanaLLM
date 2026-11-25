@@ -622,7 +622,11 @@ class ModelInput {
   }
   bool IsLateLayerTailActive() const { return attention_flash_override_ != nullptr; }
   Tensor* GetAttentionTopkOverride() const { return attention_topk_override_; }
-  void SetLateLayerTailView(FlashAttentionMeta* flash, SharedAttentionMeta* shared, Tensor* topk) {
+  void SetLateLayerTailView(const Tensor& ids, size_t context_tokens, size_t prefix_tokens,
+                           FlashAttentionMeta* flash, SharedAttentionMeta* shared, Tensor* topk) {
+    input_ids = ids;
+    dp_context_tokens = context_tokens;
+    dp_total_prefix_len = prefix_tokens;
     attention_flash_override_ = flash;
     attention_shared_override_ = shared;
     attention_topk_override_ = topk;

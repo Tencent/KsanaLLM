@@ -49,7 +49,6 @@ TopkSampling::TopkSampling(size_t max_batch_size, size_t max_vocab_size, RandSta
   atb_executor_.Init(rank, max_batch_size);
   atb_executors_ptr_ = &atb_executor_;
 #elif defined(ENABLE_KUNLUN)
-  Malloc(&argmax_int64_buffer_, sizeof(int64_t) * max_batch_size);
   // Two float[batch, vocab] buffers for probs/renorm_probs, plus bool[batch] sampling validity flags.
   workspace_size_ = 2 * sizeof(float) * max_batch_size * max_vocab_size + sizeof(bool) * max_batch_size;
   Malloc(&workspace_, workspace_size_);
@@ -63,11 +62,6 @@ TopkSampling::~TopkSampling() {
   if (workspace_size_ > 0) {
     Free(workspace_);
   }
-#ifdef ENABLE_KUNLUN
-  if (argmax_int64_buffer_) {
-    Free(argmax_int64_buffer_);
-  }
-#endif
 }
 
 Status TopkSampling::RunSampling(float* logits, uint32_t* output_token, const SamplingConfig* sampling_config,
@@ -86,7 +80,7 @@ Status TopkSampling::RunSampling(float* logits, uint32_t* output_token, const Sa
            nullptr, atb_executors_ptr_);
 #  elif defined(ENABLE_KUNLUN)
     ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token, stream,
-           sampling_device_parameter.device_ctx, argmax_int64_buffer_);
+           sampling_device_parameter.device_ctx);
 #  else
     ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token, stream);
 #  endif
