@@ -420,6 +420,8 @@ class KsanaPlugin(object):
                 return await self._native_encoder.preprocess_async(
                     ksana_python_input, executor=executor, req_ctx=req_ctx, **kwargs)
             except EncoderError as error:
+                # error_code carries the engine RetCode; RET_INVALID_ARGUMENT (2000) is
+                # mapped to a 400 response by the OpenAI error handler.
                 raise KsanaEngineError(str(error), error.ret_code) from error
         else:
             await asyncio.get_running_loop().run_in_executor(

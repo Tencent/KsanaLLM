@@ -14,12 +14,33 @@ import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.error import HTTPError
 
 import msgpack
 
 from .config import EncoderConfig, encoder_settings, validate_embedding_store_bytes
 from .model import EncoderError, load_adapter, load_image_bytes, processor_digest
 from .status import RET_INVALID_ARGUMENT, RET_REQUEST_TERMINATED
+
+
+def _record_url(record):
+    """Best-effort URL for error messages; never log data/base64 payloads."""
+    if not isinstance(record, dict):
+        return ""
+    url = record.get("url")
+    if isinstance(url, dict):
+        url = url.get("url")
+    if isinstance(url, str):
+        return url
+    source = record.get("source")
+    if isinstance(source, dict):
+        nested = source.get("url")
+        if isinstance(nested, str):
+            return nested
+        return "<source.data>" if source.get("data") is not None else ""
+    if record.get("data") is not None:
+        return "<data>"
+    return ""
 
 
 class CallerPlanner:
@@ -62,7 +83,7 @@ class CallerPlanner:
             self.active -= 1
             self.condition.notify_all()
 
-    def _one(self, record, namespace, cancelled, stats, stats_lock):
+    def _one(self, record, namespace, cancelled, stats, stats_lock, index=0):
         # Inline single-image work uses the same slots as pool workers.
         while not self.slots.acquire(timeout=0.05):
             self.check(cancelled)
@@ -71,7 +92,32 @@ class CallerPlanner:
         try:
             self.check(cancelled)
             started = time.perf_counter_ns()
-            raw = load_image_bytes(record, max_bytes=self.max_image_bytes)
+            try:
+                raw = load_image_bytes(record, max_bytes=self.max_image_bytes)
+            except HTTPError as error:
+                # Mirror sglang's wording: "404 Client Error: Not Found for url: ...".
+                # Bad client input -> RET_INVALID_ARGUMENT -> HTTP 400 in the OpenAI layer.
+                url = error.url if isinstance(error.url, str) else _record_url(record)
+                raise EncoderError(
+                    f"An exception occurred while loading IMAGE data at index {index}: "
+                    f"Error while loading data {url}: {error.code} Client Error: {error.reason} for url: {url}",
+                    RET_INVALID_ARGUMENT,
+                ) from error
+            except OSError as error:
+                # DNS/connect failures and timeouts are client-input problems. load_image_bytes
+                # keeps the original OSError type (its proxy tests rely on that); we wrap it
+                # here so the OpenAI layer can map it to 400. ValueError (e.g. oversized image
+                # or malformed data URL) is deliberately left untouched for existing callers.
+                raise EncoderError(
+                    f"An exception occurred while loading IMAGE data at index {index}: "
+                    f"Error while loading data {_record_url(record)}: {error}",
+                    RET_INVALID_ARGUMENT,
+                ) from error
+            except EncoderError as error:
+                raise EncoderError(
+                    f"An exception occurred while loading IMAGE data at index {index}: {error}",
+                    error.ret_code,
+                ) from error
             if not raw:
                 raise EncoderError('Image content is empty', RET_INVALID_ARGUMENT)
             loaded = time.perf_counter_ns()
@@ -122,8 +168,8 @@ class CallerPlanner:
 
         try:
             if len(images) <= 1 or self.workers == 1:
-                for image in images:
-                    collect(self._one(image, namespace, cancelled, stats, stats_lock))
+                for index, image in enumerate(images):
+                    collect(self._one(image, namespace, cancelled, stats, stats_lock, index))
             else:
                 # Sliding index window bounds queued/completed raw buffers, even if
                 # the first source stalls. Never create an executor per request.
@@ -132,7 +178,7 @@ class CallerPlanner:
                     while next_index < min(len(images), index + self.workers):
                         self.check(cancelled)
                         pending[next_index] = self.pool.submit(
-                            self._one, images[next_index], namespace, cancelled, stats, stats_lock)
+                            self._one, images[next_index], namespace, cancelled, stats, stats_lock, next_index)
                         next_index += 1
                     collect(pending[index].result())
                     del pending[index]

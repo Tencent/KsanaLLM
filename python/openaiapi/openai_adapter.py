@@ -1210,6 +1210,13 @@ def register_all_routes(app, adapter: OpenAIAdapter):
 
     @app.exception_handler(Exception)  # pylint: disable=broad-except
     async def _generic_error_handler(_req: Request, exc: Exception):
+        # Engine errors carry a RetCode in error_code. RET_INVALID_ARGUMENT (2000) means bad
+        # client input (e.g. an image URL returning 404), so answer 400 with the concrete
+        # failure message instead of hiding it behind a generic 500.
+        from ksana_encoder.status import RET_INVALID_ARGUMENT
+
+        if getattr(exc, "error_code", None) == RET_INVALID_ARGUMENT:
+            return _make_openai_error_json(str(exc), "invalid_request_error", 400)
         logger.exception("Unhandled exception in request")
         return _make_openai_error_json("Internal server error", "internal_server_error", 500)
 

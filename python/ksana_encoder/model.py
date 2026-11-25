@@ -172,7 +172,7 @@ def load_image_bytes(record: Dict[str, Any], *, max_bytes=None) -> bytes:
                 else:
                     response = urlopen(url, timeout=30)
                 with response:
-                    return checked(response.read() if max_bytes is None else response.read(max_bytes + 1))
+                    data = response.read() if max_bytes is None else response.read(max_bytes + 1)
             except Exception as exc:
                 # Never log the proxy URL itself: KSANA_IMAGE_PROXY may embed
                 # credentials. The image URL is user-supplied and safe to log.
@@ -181,6 +181,9 @@ def load_image_bytes(record: Dict[str, Any], *, max_bytes=None) -> bytes:
                     url, "KSANA_IMAGE_PROXY" if via_proxy else "direct", exc,
                 )
                 raise
+            # Keep checked() outside the try so an oversized image is not logged as a
+            # download failure and its ValueError keeps its original type.
+            return checked(data)
         if url.startswith("file://"):
             url = url[7:]
         with Path(url).open('rb') as source:
