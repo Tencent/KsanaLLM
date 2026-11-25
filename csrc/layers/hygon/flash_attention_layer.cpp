@@ -68,13 +68,15 @@ Status FlashAttentionLayer::ForwardT(const CudaForwardParams& p, Tensor* output)
   const Status attention_status = AttenVarlen<SCALAR_T, CACHE_T, KV_DTYPE>(
       p.qkv->GetPtr<void>(), p.rotary_embedding_pos->GetPtr<void>(), p.rotary_embedding_mask->GetPtr<void>(),
       output->GetPtr<void>(), p.token_offset->GetPtr<void>(), this->rotary_embedding_cuda_, total_tokens, p.max_tokens,
-      p.batch_size, this->num_heads_, this->num_kv_heads_, this->head_size_, this->stride_size_, this->k_scale_,
-      this->v_scale_, this->tensor_para_size_, this->is_causal_, this->rank_, this->block_token_num_, k_list, v_list,
-      p.prefix_offset->GetPtr<void>(), p.kv_cache_offset->GetPtr<void>(), this->layer_index_, this->layernorm_eps_,
-      this->use_qk_norm_, p.query_layernorm_weight->GetPtr<void>(), p.key_layernorm_weight->GetPtr<void>(), p.use_cache,
-      this->context_->device->GetPrimaryComputeStream().Get(), k_cache_ptr, v_cache_ptr, block_table_ptr,
-      kv_cache_block_num, max_blocks_per_seq, input_without_prefix_offset, precomputed_dense_cu_seqlens,
-      p.max_forwarding_tokens, this->no_rope_, this->enable_blocked_multi_token_forwarding_kv_, p.has_cached_prefix);
+      p.total_k_tokens, p.batch_size, this->num_heads_, this->num_kv_heads_, this->head_size_, this->stride_size_,
+      this->k_scale_, this->v_scale_, this->tensor_para_size_, this->is_causal_, this->rank_, this->block_token_num_,
+      k_list, v_list, p.prefix_offset->GetPtr<void>(), p.kv_cache_offset->GetPtr<void>(), this->layer_index_,
+      this->layernorm_eps_, this->use_qk_norm_, p.query_layernorm_weight->GetPtr<void>(),
+      p.key_layernorm_weight->GetPtr<void>(), p.use_cache, this->context_->device->GetPrimaryComputeStream().Get(),
+      k_cache_ptr, v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq, input_without_prefix_offset,
+      precomputed_dense_cu_seqlens, p.max_forwarding_tokens, this->no_rope_,
+      this->enable_blocked_multi_token_forwarding_kv_, p.require_graph_safe_attention, p.use_qwen_paged_fa,
+      p.has_cached_prefix);
 
   STATUS_CHECK_RETURN(attention_status);
 
@@ -84,6 +86,9 @@ Status FlashAttentionLayer::ForwardT(const CudaForwardParams& p, Tensor* output)
 }
 
 Status FlashAttentionLayer::Forward(const CudaForwardParams& p, Tensor* output, const LayerExecContext& exec_ctx) {
+  if (kv_cache_dtype_ == TYPE_FP8_E5M2 && inter_data_type_ == TYPE_BF16) {
+    return ForwardT<bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2>(p, output);
+  }
   DISPATCH_BY_DTYPE_AND_KVTYPE(inter_data_type_, kv_cache_dtype_, ForwardT, p, output);
 }
 

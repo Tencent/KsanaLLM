@@ -8,7 +8,9 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -83,6 +85,33 @@ struct SamplingConfig {
   // Check and adjust sampling config arguments.
   Status VerifyArgs();
 };
+
+// BF16 values may bypass FP32 logits processing only for an unmodified greedy request.
+inline bool IsPlainGreedySamplingConfig(const SamplingConfig* config) {
+  return config != nullptr && config->topk == 1 && config->num_beams == 1 && config->num_return_sequences == 1 &&
+         config->topp == 1.0f && config->temperature == 1.0f && config->repetition_penalty == 1.0f &&
+         config->logprobs_num == 0 && config->no_repeat_ngram_size == 0 && config->encoder_no_repeat_ngram_size == 0 &&
+         config->decoder_no_repeat_ngram_size == 0 && !config->enable_structured_output &&
+         config->json_schema.empty() && config->regex.empty() && config->grammar.empty() &&
+         config->structural_tag.empty();
+}
+
+// The producer and sampler share the same row/greedy contract.
+template <typename Request>
+std::optional<size_t> GetContiguousGreedyLogitsRows(const std::vector<Request>& requests) {
+  if (requests.empty()) return std::nullopt;
+  size_t rows = 0;
+  for (const auto& req : requests) {
+    if (!IsPlainGreedySamplingConfig(req.sampling_config) || req.logits_custom_length != 0 ||
+        req.sampling_token_num == 0 || req.logits_offset != rows ||
+        (req.request_target != nullptr && !req.request_target->empty()) ||
+        req.sampling_token_num > std::numeric_limits<size_t>::max() - rows) {
+      return std::nullopt;
+    }
+    rows += req.sampling_token_num;
+  }
+  return rows;
+}
 
 typedef std::tuple<std::vector<int>, std::vector<std::vector<std::pair<int, float>>>, float> OutputTuple;
 

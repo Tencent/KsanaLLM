@@ -25,6 +25,9 @@ struct SamplingRequest {
 
   // The logits buf and offset.
   float* logits_buf = nullptr;
+
+  // Frozen with this forward result; the model may already be executing its next step.
+  DataType logits_dtype = TYPE_FP32;
   float* prompt_scores_buf = nullptr;
   size_t prompt_scores_capacity = 0;
   // Full result offset, frozen per sampling batch; logits_offset counts deduplicated rows.

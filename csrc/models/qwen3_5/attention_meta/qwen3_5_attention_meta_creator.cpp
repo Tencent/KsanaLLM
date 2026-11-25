@@ -40,7 +40,7 @@ std::unique_ptr<SharedAttentionMeta> Qwen35AttentionMetaCreator::CreateSharedAtt
   // GDN 布局 + state 池随 meta 构建（KimiK3 同款：几何从 block_cache_layout 的
   // "mamba-state" 注册布局取，mamba_state_buffer 在 SharedAttentionMeta::Init 分配）。
   meta->InitGdnStatePool(config_.model_config, config_.runtime_config, config_.block_cache_layout,
-                         allocate_state_pool_);
+                         allocate_state_pool_ && !config_.is_speculative_draft);
   return meta;
 }
 
@@ -55,8 +55,8 @@ void Qwen35SharedAttentionMeta::InitGdnStatePool(const BaseModelConfig& model_co
   block_layout = static_cast<GdnBlockLayout*>(block_cache_layout->GetBlockCacheLayout("mamba-state").get());
   const size_t total_bytes = block_layout->TotalBytes();
   // 先打印再分配：分配失败（-705）时这行是唯一能看到实际请求量的地方，故必须在 Tensor 之前。
-  // allocate=false 表示本次只借几何（第二个 model_input 槽共享 primary 的池，见
-  // AttachQwen35SharedMetaToAllSlots），不重复分配。
+  // allocate=false 表示本次只借几何：build-ahead 第二槽共享 primary 的池，
+  // 只执行 FA 的 MTP 草稿槽不消费 GDN state。
   KLLM_LOG_INFO << fmt::format("Qwen35 GDN state pool (meta): slots={} (+1 NULL) bytes={} ({} MB) allocate={}",
                                block_layout->GetNumSlots() - 1, total_bytes, total_bytes >> 20, allocate_state_buffer);
   if (allocate_state_buffer) {

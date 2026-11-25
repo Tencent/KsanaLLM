@@ -15,6 +15,9 @@
 
 namespace ksana_llm {
 
+// INT8 matrices/experts use one FP32 scale per output channel, independent of the backend layout.
+bool HasValidQwenInt8ChannelScales(const Tensor& weight, const Tensor& scales);
+
 // BF16/FP16 位级转换：loader shift 还原与测试造数共用（模块内私有工具）。
 inline float Bf16BitsToFloat(uint16_t bits) {
   uint32_t u = static_cast<uint32_t>(bits) << 16;
@@ -172,6 +175,10 @@ class Qwen35WeightLoader : public BaseModelWeightLoader {
 
   // 所有权重入 map 后，把 FP8 权重绑定到各自 FP32 block scale。
   Status BindFp8WeightScales(std::unordered_map<std::string, Tensor>& weights);
+  bool IsW8A8() const;
+  Status BindGdnInt8WeightScales(std::unordered_map<std::string, Tensor>& weights);
+  Status MergeInt8Projections(std::unordered_map<std::string, Tensor>& weights, const std::string& first,
+                              const std::string& second, const std::string& merged, int dev_rank);
 
   // HF 名为 q_norm/k_norm，MHA 查 query_layernorm/key_layernorm，注册别名。
   bool RegisterFaLayerNormAlias(const std::string& canonical_name,

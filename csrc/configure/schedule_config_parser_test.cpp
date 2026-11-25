@@ -814,8 +814,8 @@ TEST_F(ScheduleConfigParserTest, PromptScorePipelineRequiresAsyncAndExcludesBuil
 }
 
 TEST_F(ScheduleConfigParserTest, PromptScoreLateFreezeWaitUs) {
-  EXPECT_EQ(BatchSchedulerConfig{}.prompt_score_late_freeze_wait_us, 500);
-  const std::vector<std::pair<std::string, int64_t>> cases = {{"", 500},
+  EXPECT_EQ(BatchSchedulerConfig{}.prompt_score_late_freeze_wait_us, 0);
+  const std::vector<std::pair<std::string, int64_t>> cases = {{"", 0},
                                                               {"500", 500},
                                                               {"0", 0},
                                                               {"250", 250},
@@ -1046,6 +1046,44 @@ TEST_F(ScheduleConfigParserTest, BatchSharedKeptForGdnModel) {
   CacheManagerConfig cache_config;
   parser_->GetCacheManagerConfig(cache_config);
   EXPECT_TRUE(cache_config.enable_batch_shared);
+}
+
+TEST_F(ScheduleConfigParserTest, SparseSnapshotsAreBackendSelectedAndResetBetweenModels) {
+  for (const bool prefix : {false, true}) {
+    for (const int split : {0, 256}) {
+      parser_->Reset();
+      const std::string path = CreateTempYamlConfig(prefix, split);
+      YamlReader reader;
+      ASSERT_TRUE(reader.LoadFile(path).OK());
+      auto model = MakeDenseModelConfig();
+      model->num_key_value_heads = 1;
+      model->max_training_seq_len = 4096;
+      model->use_linear_attn = true;
+      GdnConfig gdn;
+      model->gdn = &gdn;
+      ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+      // Reuse the same parser without Reset: a previous Qwen model must not enable another model's policy.
+      for (const std::string type : {"qwen3_5_moe", "other_linear_model", "qwen3_5_moe_text"}) {
+        SCOPED_TRACE(type + "/prefix=" + std::to_string(prefix) + "/split=" + std::to_string(split));
+        model->type = type;
+        ASSERT_TRUE(parser_->UpdateModelConfig(*model).OK());
+        CacheManagerConfig cache;
+        ASSERT_TRUE(parser_->GetCacheManagerConfig(cache).OK());
+        bool expected = false;
+#ifdef ENABLE_DCU
+        expected = prefix && type != "other_linear_model";
+#endif
+        EXPECT_EQ(cache.linear_attn_sparse_snapshot_enabled, expected);
+        EXPECT_EQ(cache.linear_attn_prefill_snapshot_enabled, expected && split == 0);
+      }
+      model->gdn = nullptr;
+      ASSERT_TRUE(parser_->UpdateModelConfig(*model).OK());
+      CacheManagerConfig cache;
+      ASSERT_TRUE(parser_->GetCacheManagerConfig(cache).OK());
+      EXPECT_FALSE(cache.linear_attn_sparse_snapshot_enabled);
+      EXPECT_FALSE(cache.linear_attn_prefill_snapshot_enabled);
+    }
+  }
 }
 
 // 未改写的视觉模型开 split fuse 仍降成纯文本，split fuse 本身保留。
@@ -4950,23 +4988,44 @@ TEST_F(ScheduleConfigParserTest, KdaMtpGraphRestrictionKeepsOrdinaryModesAndToke
 #endif
 
 #ifdef ENABLE_DCU
+namespace {
+// YAML injection uses setenv(overwrite=0), so each case needs its own clean environment.
+class DcuGraphEnvGuard {
+ public:
+  DcuGraphEnvGuard() {
+    for (const char *name :
+         {"KSANA_DCU_GRAPH_DECODE_MODE", "KSANA_DCU_GRAPH_PREFILL_MODE", "KSANA_DCU_GRAPH_CAPTURE_POLICY",
+          "KSANA_DCU_GRAPH_CAPTURE_MODE", "KSANA_DCU_GRAPH_MAX_DECODE_BATCH_SIZE",
+          "KSANA_DCU_GRAPH_STARTUP_PREFILL_TOKEN_SIZES", "KSANA_DCU_GRAPH_MAX_PREFILL_TOKENS",
+          "KSANA_DCU_GRAPH_WARMUP_STEPS", "KSANA_DCU_GRAPH_MAX_CACHED_PROGRAMS"}) {
+      guards_.push_back(std::make_unique<EnvGuard>(name));
+      unsetenv(name);
+    }
+  }
+
+ private:
+  std::vector<std::unique_ptr<EnvGuard>> guards_;
+};
+}  // namespace
+
 TEST_F(ScheduleConfigParserTest, DcuGraphModeMatrixPreservesPrefixAndSplitFuse) {
   const std::vector<std::pair<std::string, GraphExecutionMode>> modes = {{"disabled", GraphExecutionMode::DISABLED},
                                                                          {"piecewise", GraphExecutionMode::PIECEWISE}};
   for (const bool enabled : {false, true})
     for (const auto &mode : modes) {
       SCOPED_TRACE(mode.first + (enabled ? "/on" : "/off"));
+      DcuGraphEnvGuard env_guard;
       parser_->Reset();
       const std::string path = CreateTempYamlConfig(true, 256);
       YamlReader reader;
       ASSERT_TRUE(reader.LoadFile(path).OK());
       auto root = reader.GetRootNode();
       root["setting"]["global"]["enable_cuda_graph"] = enabled;
-      auto graph = root["setting"]["graph_execution"];
-      graph["prefill_mode"] = mode.first;
-      graph["decode_mode"] = "disabled";
-      graph["capture_policy"] = "startup";
-      graph["max_prefill_tokens"] = 510;
+      auto graph = root["setting"]["environment_variable_config"]["hygon"];
+      graph["KSANA_DCU_GRAPH_PREFILL_MODE"] = mode.first;
+      graph["KSANA_DCU_GRAPH_DECODE_MODE"] = "disabled";
+      graph["KSANA_DCU_GRAPH_CAPTURE_POLICY"] = "startup";
+      graph["KSANA_DCU_GRAPH_MAX_PREFILL_TOKENS"] = 510;
       {
         std::ofstream file(path);
         file << root;
@@ -4987,27 +5046,60 @@ TEST_F(ScheduleConfigParserTest, DcuGraphModeMatrixPreservesPrefixAndSplitFuse) 
     }
 }
 
+TEST_F(ScheduleConfigParserTest, DcuLazyDecodeModesParseWithoutChangingPrefix) {
+  for (const auto &mode : std::vector<std::pair<std::string, GraphExecutionMode>>{
+           {"full", GraphExecutionMode::FULL}, {"piecewise", GraphExecutionMode::PIECEWISE}}) {
+    DcuGraphEnvGuard env_guard;
+    parser_->Reset();
+    const std::string path = CreateTempYamlConfig(true, 0);
+    YamlReader reader;
+    ASSERT_TRUE(reader.LoadFile(path).OK());
+    auto root = reader.GetRootNode();
+    root["setting"]["global"]["enable_cuda_graph"] = true;
+    auto graph = root["setting"]["environment_variable_config"]["hygon"];
+    graph["KSANA_DCU_GRAPH_PREFILL_MODE"] = "disabled";
+    graph["KSANA_DCU_GRAPH_DECODE_MODE"] = mode.first;
+    graph["KSANA_DCU_GRAPH_CAPTURE_POLICY"] = "lazy";
+    graph["KSANA_DCU_GRAPH_MAX_DECODE_BATCH_SIZE"] = 24;
+    {
+      std::ofstream file(path);
+      file << root;
+    }
+    ASSERT_TRUE(reader.LoadFile(path).OK());
+    auto model = MakeDenseModelConfig();
+    model->num_key_value_heads = 1;
+    model->max_training_seq_len = 4096;
+    ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+    ASSERT_TRUE(parser_->UpdateModelConfig(*model).OK());
+    RuntimeConfig runtime;
+    ASSERT_TRUE(parser_->GetRuntimeConfig(runtime).OK());
+    EXPECT_TRUE(runtime.enable_prefix_caching);
+    EXPECT_EQ(runtime.graph_execution.decode_mode, mode.second);
+    EXPECT_EQ(runtime.graph_execution.capture_policy, GraphCapturePolicy::LAZY);
+    EXPECT_EQ(runtime.graph_execution.max_decode_batch_size, 24u);
+  }
+}
+
 TEST_F(ScheduleConfigParserTest, DcuGraphInvalidFieldsReportTheirOwnReason) {
-  for (const auto &bad :
-       std::vector<std::pair<std::string, std::string>>{{"prefill_mode", "unknown"},
-                                                        {"prefill_mode", "full"},
-                                                        {"prefill_mode", "full_and_piecewise"},
-                                                        {"decode_mode", "full"},
-                                                        {"capture_policy", "lazy"},
-                                                        {"prefill_attention_mode", "dense_varlen"},
-                                                        {"enable_prefill", "true"},
-                                                        {"max_decode_batch_size", "256"},
-                                                        {"decode_mode", "unknown"},
-                                                        {"capture_mode", "unknown"},
-                                                        {"capture_policy", "unknown"},
-                                                        {"max_cached_programs", "0"},
-                                                        {"full_prefill_max_attention_shape_ratio", "0.5"}}) {
+  for (const auto &bad : std::vector<std::pair<std::string, std::string>>{
+           {"KSANA_DCU_GRAPH_PREFILL_MODE", "unknown"},
+           {"KSANA_DCU_GRAPH_PREFILL_MODE", "full"},
+           {"KSANA_DCU_GRAPH_DECODE_MODE", "unknown"},
+           {"KSANA_DCU_GRAPH_CAPTURE_MODE", "unknown"},
+           {"KSANA_DCU_GRAPH_CAPTURE_POLICY", "unknown"},
+           {"KSANA_DCU_GRAPH_MAX_CACHED_PROGRAMS", "0"},
+           {"KSANA_DCU_GRAPH_MAX_PREFILL_TOKENS", "-1"},
+           {"KSANA_DCU_GRAPH_WARMUP_STEPS", "1x"},
+           {"KSANA_DCU_GRAPH_MAX_DECODE_BATCH_SIZE", "18446744073709551616"},
+           {"KSANA_DCU_GRAPH_STARTUP_PREFILL_TOKEN_SIZES", "64,0"},
+           {"KSANA_DCU_GRAPH_STARTUP_PREFILL_TOKEN_SIZES", "64,"}}) {
+    DcuGraphEnvGuard env_guard;
     parser_->Reset();
     const std::string path = CreateTempYamlConfig(false, 0);
     YamlReader reader;
     ASSERT_TRUE(reader.LoadFile(path).OK());
     auto root = reader.GetRootNode();
-    root["setting"]["graph_execution"][bad.first] = bad.second;
+    root["setting"]["environment_variable_config"]["hygon"][bad.first] = bad.second;
     {
       std::ofstream file(path);
       file << root;
@@ -5023,6 +5115,98 @@ TEST_F(ScheduleConfigParserTest, DcuGraphInvalidFieldsReportTheirOwnReason) {
       EXPECT_NE(std::string(error.what()).find(bad.first), std::string::npos) << error.what();
     }
   }
+}
+
+TEST_F(ScheduleConfigParserTest, DcuGraphEnvironmentDefaultsFollowScheduler) {
+  DcuGraphEnvGuard env_guard;
+  YamlReader reader;
+  ASSERT_TRUE(reader.LoadFile(CreateTempYamlConfig(false, 0)).OK());
+  auto model = MakeDenseModelConfig();
+  model->num_key_value_heads = 1;
+  model->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+  RuntimeConfig runtime;
+  BatchSchedulerConfig schedule;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime).OK());
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(schedule).OK());
+  const auto &graph = runtime.graph_execution;
+  EXPECT_EQ(graph.decode_mode, GraphExecutionMode::DISABLED);
+  EXPECT_EQ(graph.prefill_mode, GraphExecutionMode::DISABLED);
+  EXPECT_EQ(graph.capture_policy, GraphCapturePolicy::STARTUP);
+  EXPECT_EQ(graph.capture_mode, GraphCaptureMode::GLOBAL);
+  EXPECT_EQ(graph.max_decode_batch_size, schedule.max_batch_size);
+  EXPECT_TRUE(graph.startup_prefill_token_sizes.empty());
+  EXPECT_EQ(graph.max_prefill_tokens, 2048u);
+  EXPECT_EQ(graph.warmup_steps, 1u);
+  EXPECT_EQ(graph.max_cached_programs, 256u);
+}
+
+TEST_F(ScheduleConfigParserTest, DcuGraphEnvironmentRespectsShellAndInjectionSwitch) {
+  for (const bool inject : {false, true}) {
+    DcuGraphEnvGuard env_guard;
+    parser_->Reset();
+    const std::string path = CreateTempYamlConfig(false, 0);
+    YamlReader reader;
+    ASSERT_TRUE(reader.LoadFile(path).OK());
+    auto root = reader.GetRootNode();
+    auto env = root["setting"]["environment_variable_config"];
+    env["enable_env_setup"] = inject;
+    env["hygon"]["KSANA_DCU_GRAPH_DECODE_MODE"] = "piecewise";
+    env["hygon"]["KSANA_DCU_GRAPH_CAPTURE_POLICY"] = "lazy";
+    env["hygon"]["KSANA_DCU_GRAPH_MAX_DECODE_BATCH_SIZE"] = "24";
+    setenv("KSANA_DCU_GRAPH_DECODE_MODE", "full", 1);
+    {
+      std::ofstream file(path);
+      file << root;
+    }
+    ASSERT_TRUE(reader.LoadFile(path).OK());
+    auto model = MakeDenseModelConfig();
+    model->num_key_value_heads = 1;
+    model->max_training_seq_len = 4096;
+    ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+    RuntimeConfig runtime;
+    BatchSchedulerConfig schedule;
+    ASSERT_TRUE(parser_->GetRuntimeConfig(runtime).OK());
+    ASSERT_TRUE(parser_->GetBatchSchedulerConfig(schedule).OK());
+    EXPECT_EQ(runtime.graph_execution.decode_mode, GraphExecutionMode::FULL);
+    EXPECT_EQ(runtime.graph_execution.capture_policy, inject ? GraphCapturePolicy::LAZY : GraphCapturePolicy::STARTUP);
+    EXPECT_EQ(runtime.graph_execution.max_decode_batch_size, inject ? 24u : schedule.max_batch_size);
+  }
+}
+
+TEST_F(ScheduleConfigParserTest, DcuGraphEnvironmentParsesCaptureSizesAndLimits) {
+  DcuGraphEnvGuard env_guard;
+  const std::string path = CreateTempYamlConfig(false, 0);
+  YamlReader reader;
+  ASSERT_TRUE(reader.LoadFile(path).OK());
+  auto root = reader.GetRootNode();
+  auto env = root["setting"]["environment_variable_config"]["hygon"];
+  env["KSANA_DCU_GRAPH_CAPTURE_MODE"] = "stream";
+  env["KSANA_DCU_GRAPH_PREFILL_MODE"] = "piecewise";
+  env["KSANA_DCU_GRAPH_STARTUP_PREFILL_TOKEN_SIZES"] = "256, 64,128,64";
+  env["KSANA_DCU_GRAPH_MAX_PREFILL_TOKENS"] = "8192";
+  env["KSANA_DCU_GRAPH_WARMUP_STEPS"] = "0";
+  env["KSANA_DCU_GRAPH_MAX_CACHED_PROGRAMS"] = "512";
+  {
+    std::ofstream file(path);
+    file << root;
+  }
+  ASSERT_TRUE(reader.LoadFile(path).OK());
+  auto model = MakeDenseModelConfig();
+  model->num_key_value_heads = 1;
+  model->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+  RuntimeConfig runtime;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime).OK());
+  EXPECT_EQ(runtime.graph_execution.capture_mode, GraphCaptureMode::THREAD_LOCAL);
+  EXPECT_EQ(runtime.graph_execution.prefill_mode, GraphExecutionMode::PIECEWISE);
+  EXPECT_EQ(runtime.graph_execution.startup_prefill_token_sizes, (std::vector<size_t>{64, 128, 256}));
+  EXPECT_EQ(runtime.graph_execution.max_prefill_tokens, 8192u);
+  EXPECT_EQ(runtime.graph_execution.warmup_steps, 0u);
+  EXPECT_EQ(runtime.graph_execution.max_cached_programs, 512u);
+  setenv("KSANA_DCU_GRAPH_DECODE_MODE", "full", 1);
+  setenv("KSANA_DCU_GRAPH_MAX_DECODE_BATCH_SIZE", "0", 1);
+  EXPECT_THROW(GraphExecutionConfig::FromEnv(32), std::runtime_error);
 }
 
 TEST_F(ScheduleConfigParserTest, DcuKvDtypeResolutionRetainsSharedPrefixFallback) {
@@ -5056,6 +5240,38 @@ TEST_F(ScheduleConfigParserTest, DcuKvDtypeResolutionRetainsSharedPrefixFallback
       EXPECT_EQ(runtime_config.attn_backend_config.kv_cache_dtype,
                 prefix ? TYPE_FP16 : (dtype == "fp8_e4m3" ? TYPE_FP8_E4M3 : TYPE_FP8_E5M2));
     }
+}
+
+TEST_F(ScheduleConfigParserTest, DcuQwenPrefixKeepsEffectiveE5m2KvDtype) {
+  for (const std::string type : {"qwen3_5_moe", "qwen3_5_moe_text"}) {
+    SCOPED_TRACE(type);
+    parser_->Reset();
+    const std::string path = CreateTempYamlConfig(true, 0, false, 0, 4096, true);
+    YamlReader reader;
+    ASSERT_TRUE(reader.LoadFile(path).OK());
+    auto root = reader.GetRootNode();
+    root["setting"]["quantization_config"]["kv_cache"]["dtype"] = "fp8_e5m2";
+    {
+      std::ofstream file(path);
+      file << root;
+    }
+    ASSERT_TRUE(reader.LoadFile(path).OK());
+    auto model = MakeDenseModelConfig();
+    model->type = type;
+    model->num_key_value_heads = 1;
+    model->max_training_seq_len = 4096;
+    model->weight_data_type = TYPE_BF16;
+    ASSERT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+    ASSERT_TRUE(parser_->UpdateModelConfig(*model).OK());
+    const std::string model_dir =
+        reader.GetScalar<std::string>(reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+    ASSERT_NO_THROW(parser_->UpdateMembers(model_dir, *model));
+    RuntimeConfig runtime;
+    ASSERT_TRUE(parser_->GetRuntimeConfig(runtime).OK());
+    EXPECT_EQ(runtime.attn_backend_config.kv_cache_dtype_str, "fp8_e5m2");
+    EXPECT_EQ(runtime.attn_backend_config.kv_cache_dtype, TYPE_FP8_E5M2);
+    EXPECT_EQ(GetTypeSize(runtime.attn_backend_config.kv_cache_dtype), 1u);
+  }
 }
 
 TEST_F(ScheduleConfigParserTest, DcuFlexibleCacheConfigurationPreservesTheSharedOption) {

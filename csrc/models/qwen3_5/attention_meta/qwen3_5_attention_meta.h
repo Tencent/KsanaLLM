@@ -48,6 +48,14 @@ struct GdnPrefillMetaDevBuf {
 // 全层复用（同一次 forward 内各层 cu_seqlens/slots 相同）。device 缓冲带指纹
 // 复用：匹配时跳过重建与 H2D。
 struct GdnPrefillMetaCache {
+#ifdef ENABLE_DCU
+  Tensor chunk_indices_i64_buf;
+  Tensor chunk_offsets_i64_buf;
+  Tensor conv_initial_u8_buf;
+  std::vector<int64_t> host_chunk_indices_i64;
+  std::vector<int64_t> host_chunk_offsets_i64;
+#endif
+
   bool valid = false;
   int num_tokens = 0;
   int chunk_size = 0;
@@ -95,6 +103,8 @@ struct Qwen35SharedAttentionMeta : public StandardSharedAttentionMeta {
     int32_t swa_mem_id;    // 快照池 mem block id（>=0）
     int32_t src_row = 0;   // MTP：FA 块末对应的 working 源版本行（非 MTP 恒 0）
   };
+  // FULL graph replay does not revisit host task selection; execute these copies around the graph.
+  bool snapshot_tasks_outside_graph = false;
   std::vector<GdnSnapshotTask> snapshot_restore_tasks;  // forward 开头：快照 → working
   std::vector<GdnSnapshotTask> snapshot_publish_tasks;  // forward 末尾：working → 快照
   GdnBlockLayout* snapshot_layout = nullptr;            // "SWA-cache" 布局（is_snapshot）；null = 特性关
@@ -141,6 +151,12 @@ struct Qwen35FlashAttentionMeta : public FlashAttentionMeta {
 
   std::vector<int32_t> host_slots;  // prefill slots（decode 在 paged builder 侧）
   std::vector<int32_t> prefill_host_slots;
+  struct PrefillSnapshot {
+    int32_t sequence_index;
+    int32_t token_count;
+    int32_t swa_mem_id;
+  };
+  std::vector<PrefillSnapshot> prefill_snapshots;
   std::vector<int32_t> host_cu_seqlens = {0};
   // has_initial（int32）的 host staging：H2D 异步拷贝的源必须活到拷贝完成，故放成员
   // （与 host_slots/host_cu_seqlens 同款），不能是 builder 的局部变量。

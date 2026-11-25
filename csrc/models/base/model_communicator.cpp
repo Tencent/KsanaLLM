@@ -5,6 +5,7 @@
 #include "models/base/model_communicator.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "configure/environment.h"
 #include "utils/singleton.h"
@@ -111,11 +112,24 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
   hccl_all_gather_layer_ = std::make_shared<HcclAllGatherLayer>();
   hccl_all_gather_layer_->Init({}, runtime_config, context, rank);
 #elif defined(ENABLE_DCU)
+  tp_size_ = context_->global->GetTensorParallelSize();
+  size_t max_bytes = 0;
+  const auto base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
+  if (base_cfg != nullptr) {
+    const size_t max_decode_hidden_bytes = static_cast<size_t>(runtime_config.max_batch_size) *
+                                           static_cast<size_t>(base_cfg->hidden_units) * sizeof(uint16_t);
+    const size_t local_vocab_size =
+        (static_cast<size_t>(base_cfg->vocab_size) + static_cast<size_t>(tp_size_) - 1) / tp_size_;
+    const size_t max_decode_logits_bytes =
+        static_cast<size_t>(runtime_config.max_batch_size) * local_vocab_size * sizeof(uint16_t);
+    max_bytes = std::max(max_decode_hidden_bytes, max_decode_logits_bytes);
+    max_bytes = (max_bytes + 15) / 16 * 16;
+  }
   rccl_all_reduce_sum_layer_ = std::make_shared<RcclAllReduceSumLayer>();
-  rccl_all_reduce_sum_layer_->Init({}, runtime_config, context_, rank_);
-
+  rccl_all_reduce_sum_layer_->Init({max_bytes, static_cast<size_t>(runtime_config.max_batch_size)}, runtime_config,
+                                   context_, rank_);
   rccl_all_gather_layer_ = std::make_shared<RcclAllGatherLayer>();
-  rccl_all_gather_layer_->Init({}, runtime_config, context_, rank_);
+  rccl_all_gather_layer_->Init({rccl_all_reduce_sum_layer_->GetCustomCollectives()}, runtime_config, context_, rank_);
 #elif defined(ENABLE_KUNLUN)
   bkcl_all_reduce_sum_layer_ = std::make_shared<BkclAllReduceSumLayer>();
   bkcl_all_reduce_sum_layer_->Init({}, runtime_config, context_, rank_);
@@ -178,6 +192,12 @@ Status ModelCommunicator::InitializeWorkspace(const std::shared_ptr<LayerWorkspa
         manager->GetWorkspace(low_precision_all_reduce_sum_layer_->GetWorkspaceSize()));
   }
   return Status();
+}
+#endif
+
+#ifdef ENABLE_DCU
+bool ModelCommunicator::PrepareDecodeGraphCollective() {
+  return rccl_all_reduce_sum_layer_->PrepareDecodeGraphCollective();
 }
 #endif
 
@@ -289,7 +309,8 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
     StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
   }
 #elif defined(ENABLE_DCU)
-  STATUS_CHECK_RETURN(rccl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
+  STATUS_CHECK_RETURN(
+      rccl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors, is_multi_token_forward, use_custom));
   if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
     EventRecord(comm_finish_event_, context_->device->GetCommStream());
     StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);

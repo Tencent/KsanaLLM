@@ -1,7 +1,7 @@
 /* Copyright 2026 Tencent Inc.  All rights reserved.
 
 DCU attention initialization using the shared parameter pack.
-Supports default RoPE, NO_ROPE and LEARNED_ABSOLUTE positions. Learned absolute
+Supports default RoPE, text mRoPE, NO_ROPE and LEARNED_ABSOLUTE positions. Learned absolute
 embeddings are applied by EmbLookupLayer, so attention uses its no-RoPE path.
 Other position encodings and custom attention scale/temperature are unsupported.
 ==============================================================================*/
@@ -51,23 +51,25 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
   block_size_ = runtime_config.attn_backend_config.block_size;
   block_token_num_ = runtime_config.attn_backend_config.block_token_num;
   enable_qk_pre_norm_before_rotary_pos_ = std::any_cast<const bool>(parameters[parameter_index + 7]);
+  use_qk_norm_ = use_qk_norm_ || enable_qk_pre_norm_before_rotary_pos_;
 
   if (num_heads_ <= 0 || num_kv_heads_ <= 0 || num_heads_ % num_kv_heads_ != 0 || head_size_ == 0) {
     return Status(RET_INVALID_ARGUMENT, "DCU attention requires positive compatible head geometry.");
   }
-  if (kv_cache_dtype_ != inter_data_type_ || k_scale_ != 1.0f || v_scale_ != 1.0f) {
-    return Status(RET_INVALID_ARGUMENT, "DCU attention requires unscaled KV cache with the model activation dtype.");
-  }
-  if (enable_qk_pre_norm_before_rotary_pos_) {
-    return Status(RET_NOT_IMPLEMENTED, "DCU attention does not support QK pre-normalization before RoPE.");
+  const bool bf16_e5m2 = inter_data_type_ == TYPE_BF16 && kv_cache_dtype_ == TYPE_FP8_E5M2;
+  if ((kv_cache_dtype_ != inter_data_type_ && !bf16_e5m2) || k_scale_ != 1.0f || v_scale_ != 1.0f) {
+    return Status(RET_INVALID_ARGUMENT, "DCU attention requires unscaled activation KV or BF16/E5M2 KV.");
   }
   attn_scale_ = 1.0f / std::sqrt(static_cast<float>(head_size_));
   if (position_encoding == PositionEncoding::ROPE) {
     RoPEScalingFactor rope_scaling_factor_config = std::any_cast<const RoPEScalingFactor>(parameters[parameter_index]);
-    if (rope_scaling_factor_config.type != "default" || rope_scaling_factor_config.use_deepseek_rope ||
+    // Text mRoPE repeats the scalar position on all three axes. The current
+    // text-only attention metadata therefore uses the ordinary rotary kernel.
+    const bool text_mrope = rope_scaling_factor_config.type == "mrope";
+    if ((rope_scaling_factor_config.type != "default" && !text_mrope) || rope_scaling_factor_config.use_deepseek_rope ||
         rope_scaling_factor_config.use_deepseek_v4_rope) {
       return Status(RET_NOT_IMPLEMENTED,
-                    fmt::format("DCU AttentionLayer: only rope_scaling type='default' is supported (got '{}').",
+                    fmt::format("DCU AttentionLayer supports default RoPE or text mRoPE (got '{}').",
                                 rope_scaling_factor_config.type));
     }
     if (rotary_dim == 0 || rotary_dim % 2 != 0 || rotary_dim > head_size_ || max_position_embeddings <= 0 ||

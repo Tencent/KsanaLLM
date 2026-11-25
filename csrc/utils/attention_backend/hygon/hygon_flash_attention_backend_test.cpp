@@ -15,18 +15,18 @@ namespace ksana_llm {
 class HygonFlashAttentionBackendTest : public testing::Test {
  protected:
   void SetUp() override {
-    const char* old = std::getenv("KLLM_DCU_ATTN_BACKEND");
+    const char* old = std::getenv("KSANA_DCU_ATTN_BACKEND");
     had_mode_ = old != nullptr;
     if (old) old_mode_ = old;
   }
   void TearDown() override {
     if (had_mode_)
-      setenv("KLLM_DCU_ATTN_BACKEND", old_mode_.c_str(), 1);
+      setenv("KSANA_DCU_ATTN_BACKEND", old_mode_.c_str(), 1);
     else
-      unsetenv("KLLM_DCU_ATTN_BACKEND");
+      unsetenv("KSANA_DCU_ATTN_BACKEND");
   }
   static std::unique_ptr<HygonFlashAttentionBackend> Make(const char* mode) {
-    setenv("KLLM_DCU_ATTN_BACKEND", mode, 1);
+    setenv("KSANA_DCU_ATTN_BACKEND", mode, 1);
     return std::unique_ptr<HygonFlashAttentionBackend>(new HygonFlashAttentionBackend());
   }
   static bool Init(HygonFlashAttentionBackend& backend, const std::function<bool()>& loader) {
@@ -95,7 +95,7 @@ TEST_F(HygonFlashAttentionBackendTest, NaiveSkipsLoadingAndCachesMode) {
     ++loads;
     return false;
   }));
-  setenv("KLLM_DCU_ATTN_BACKEND", "das", 1);
+  setenv("KSANA_DCU_ATTN_BACKEND", "das", 1);
   EXPECT_TRUE(Init(*backend, [&]() {
     ++loads;
     return false;

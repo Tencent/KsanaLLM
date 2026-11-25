@@ -142,6 +142,8 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
   model_input->schedule_output = schedule_output;
   model_input->run_mode = run_mode;
   const bool replay_prefill = decoder_replay_ && run_mode == RunMode::kMain;
+  const bool force_context_flash =
+      replay_prefill || (run_mode == RunMode::kMain && model_instance_->RequiresUnifiedForward());
   model_input->needs_middle_prefill_snapshot = replay_prefill;
 
   // GLM-5.3 only. A context step that already has cached tokens is a prefix hit or a split-fuse tail. If the
@@ -157,7 +159,7 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
     PROFILE_EVENT_SCOPE(reorder_infer_requests, "Exec.BuildModelInput.Reorder");
     auto& running_reqs = model_input->schedule_output->executor_running_reqs;
     if (order_policy == RequestOrderPolicy::kReorder) {
-      ReorderInferRequests(running_reqs, replay_prefill, force_flash_hit_context);
+      ReorderInferRequests(running_reqs, force_context_flash, force_flash_hit_context);
     } else {
       // Eagle3 keeps the main-forward request order for its auxiliary hidden chain, matching
       // the pre-replay behavior; only its per-step compact logits layout must be rebuilt.
@@ -170,7 +172,7 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
     }
   }
   BuildForwardRequests(model_input->schedule_output->executor_running_reqs, model_input->reqs);
-  if (replay_prefill) {
+  if (force_context_flash) {
     for (auto& req : model_input->reqs) {
       req.force_flash_attention = req.infer_stage == InferStage::kContext;
     }

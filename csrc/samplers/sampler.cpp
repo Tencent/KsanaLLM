@@ -21,6 +21,7 @@
 #  include "kernels/index_select_1d.h"
 #  include "kernels/kunlun/basic_kernel_wrapper.h"
 #elif defined(ENABLE_DCU)
+#  include "device/hygon/rccl_utils.h"
 #  include "kernels/hygon/kernel_wrapper.h"
 #endif
 
@@ -938,7 +939,7 @@ void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_pa
     // Speculative decoding needs every TP rank to hold the sampled token: only rank 0 runs topk_sampling, but the
     // others must embed it in the next-token forward. Broadcast rank 0's result to all ranks via the platform
     // collective (NCCL on CUDA, BKCL on Kunlun).
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
     const bool has_multiple_tensor_parallel_ranks = context_->global->GetTensorParallelSize() > 1;
     const bool ranks_need_identical_sampled_tokens =
         context_->global->GetDraftStepNum() > 0 || FastPathController::GetInstance().IsEnabledAtStartup();
@@ -1140,9 +1141,30 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
 #ifdef ENABLE_KUNLUN
   sampling_device_parameter.device_xdnn_ctx = GetDeviceCtxPtr(context_->device.get(), stream);
 #endif
-  STATUS_CHECK_RETURN(
-      PrepareDeviceLogitsAndParameter(sampling_reqs, sampling_device_parameter, device_logits, stream, slot, run_mode));
-
+  const bool use_bf16_greedy_logits =
+      std::any_of(sampling_reqs.begin(), sampling_reqs.end(),
+                  [](const SamplingRequest& req) { return req.logits_dtype == TYPE_BF16; });
+  if (use_bf16_greedy_logits) {
+    const auto rows = GetContiguousGreedyLogitsRows(sampling_reqs);
+    device_logits = sampling_reqs.front().logits_buf;
+    const bool consistent_storage =
+        device_logits != nullptr &&
+        std::all_of(sampling_reqs.begin(), sampling_reqs.end(), [device_logits](const SamplingRequest& req) {
+          return req.logits_dtype == TYPE_BF16 && req.logits_buf == device_logits;
+        });
+    if (!rows || !consistent_storage) {
+      return Status(RET_INFER_FAILED, "Inconsistent BF16 greedy logits metadata; cannot sample BF16 storage as FP32.");
+    }
+    const size_t capacity = batch_schedule_config_.max_batch_size * batch_schedule_config_.max_decode_tokens_per_req;
+    if (*rows > capacity) return Status(RET_INVALID_ARGUMENT, "BF16 greedy sampling exceeds row capacity");
+    sampling_device_parameter.bs = static_cast<int>(*rows);
+    sampling_device_parameter.vocab_size_padded = batch_schedule_config_.max_vocab_size;
+    sampling_device_parameter.do_sampling = true;
+    sampling_device_parameter.logits_dtype = TYPE_BF16;
+  } else {
+    STATUS_CHECK_RETURN(PrepareDeviceLogitsAndParameter(sampling_reqs, sampling_device_parameter, device_logits, stream,
+                                                        slot, run_mode));
+  }
   STATUS_CHECK_RETURN(
       SamplingAndCalcLogprobs(sampling_reqs, device_logits, sampling_device_parameter, stream, slot, run_mode));
 
@@ -1216,7 +1238,8 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
 
   SelectTopkTokens(sampling_device_parameter, device_logits, stream, slot, run_mode);
   probs_output.resize(sampling_reqs.size());
-  const size_t selected_probability_count = CopyProbsOutput(sampling_reqs, stream, probs_output);
+  const size_t selected_probability_count =
+      use_bf16_greedy_logits ? 0 : CopyProbsOutput(sampling_reqs, stream, probs_output);
 
   EventRecord(sampling_tokens_ready_event_, stream);
   Stream& d2h_stream = context_->device->GetD2HStream();

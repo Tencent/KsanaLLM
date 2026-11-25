@@ -5,6 +5,8 @@
 #include "runtime/speculative/mtp/mtp_decoder_adapter.h"
 
 #include <gtest/gtest.h>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -12,6 +14,7 @@
 #include "runtime/executor_infer_request.h"
 #include "runtime/speculative/common/draft_generator_interface.h"
 #include "runtime/speculative/mtp/mtp_decoder.h"
+#include "utils/waiter.h"
 
 namespace ksana_llm {
 
@@ -33,6 +36,27 @@ class MtpDecoderAdapterTest : public testing::Test {
 };
 
 TEST_F(MtpDecoderAdapterTest, GetNameReturnsMTP) { EXPECT_STREQ(adapter_->GetName(), "MTP"); }
+
+TEST_F(MtpDecoderAdapterTest, ShutdownCancelsWaitingMainWithoutArmingAnotherBatch) {
+  auto decoder = std::make_shared<MtpDecoder>(nullptr, 3, true, nullptr, &infer_req_mutex_);
+  MtpDecoderAdapter adapter(decoder, nullptr, nullptr, nullptr);
+  SpecContext first;
+  adapter.PreMainForward(first);
+  ASSERT_TRUE(first.execution_status.OK());
+  ASSERT_EQ(decoder->GetPrevMtpDoneWaiter()->Cnt(), 1);
+  auto next = std::async(std::launch::async, [&]() {
+    SpecContext ctx;
+    adapter.PreMainForward(ctx);
+    return ctx.execution_status;
+  });
+  EXPECT_EQ(next.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  adapter.Shutdown();
+  ASSERT_EQ(next.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  EXPECT_EQ(next.get().GetCode(), RET_SERVICE_TERMINATED);
+  EXPECT_EQ(decoder->GetPrevMtpDoneWaiter()->Cnt(), 1);
+  adapter.AfterForward(first);
+  EXPECT_EQ(decoder->GetPrevMtpDoneWaiter()->Cnt(), 0);
+}
 
 // GetSchedulingInfo delegates to MtpDecoder: extra_kv_tokens=step_num, extra_token_capacity=step_num-1,
 // workload_multiplier=step_num.

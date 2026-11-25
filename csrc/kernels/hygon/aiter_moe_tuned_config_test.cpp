@@ -2,9 +2,11 @@
 ==============================================================================*/
 
 #include "kernels/hygon/aiter_moe_tuned_config.h"
-
 #include <gtest/gtest.h>
 #include <utility>
+
+#include "kernels/hygon/w8a8_kernel_wrapper.h"
+#include "kernels/hygon/w8a8_moe_workspace.h"
 
 namespace ksana_llm {
 
@@ -84,6 +86,26 @@ TEST(AiterMoeTunedConfigTest, AcceptsFixtureAndWindowsLineEndings) {
       aiter_moe_detail::ValidateTuningTable("token,inter_dim,model_dim,expert,topk,stage1_solution,stage2_solution\r\n"
                                             "2,1024,512,8,2,11000,21001\r\n"
                                             "1,1536,768,8,2,10008,20000\r\n"));
+}
+
+TEST(W8A8MoeWorkspaceTest, CapacityCoversTuningBucketTransitions) {
+  for (size_t max_tokens : {4353u, 8192u}) {
+    for (size_t intermediate : {64u, 128u, 256u, 512u}) {
+      for (bool fused : {false, true}) {
+        const size_t capacity = GetQwenW8A8MoeWorkspaceSize(max_tokens, intermediate, fused);
+        for (size_t tokens : {1u, 31u, 32u, 33u, 4096u, 4352u, 4353u, 6144u, 8192u}) {
+          if (tokens > max_tokens) continue;
+          SCOPED_TRACE(::testing::Message() << max_tokens << ',' << tokens << ',' << intermediate << ',' << fused);
+          AiterAsmMoeTuningConfig config{};
+          ASSERT_TRUE(GetTunedAiterW8A8MoeConfig(tokens, 2048, intermediate, fused ? 257 : 256, fused ? 9 : 8, config));
+          EXPECT_LE(W8A8MoeWorkspaceLayout(tokens, intermediate, config.block_size, fused).total_bytes, capacity);
+          for (size_t block : {16u, 32u, 64u, 128u, 256u}) {
+            EXPECT_LE(W8A8MoeWorkspaceLayout(tokens, intermediate, block, fused).total_bytes, capacity);
+          }
+        }
+      }
+    }
+  }
 }
 
 }  // namespace ksana_llm

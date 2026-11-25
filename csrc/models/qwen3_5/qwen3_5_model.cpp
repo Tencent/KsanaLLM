@@ -183,7 +183,7 @@ Status Qwen35Model::CreateLayers(LayerCreationContext& creation_context, ModelCr
     nextn_layers_[mtp_idx] =
         std::make_shared<Qwen35MtpLayer<SimpleDecoderLayer>>(creation_context, model_creation_config, mtp_decoder);
 
-    // mtp.norm -> CommonModel::nextn_shared_head_norm_ (applied in LmHead for kNextN).
+    // Reuse the parent-owned mtp.norm in both full-model and draft-interface forwards.
     if (context_->global->IsSamplingNode()) {
       nextn_shared_head_norm_ =
           std::make_unique<Layernorm>("mtp.norm.weight", model_config.layernorm_eps, creation_context);
@@ -198,7 +198,7 @@ Status Qwen35Model::CreateLayers(LayerCreationContext& creation_context, ModelCr
 
     draft_model_ = std::make_unique<Qwen35MtpDraftModel<Qwen35MtpLayer<SimpleDecoderLayer>>>(
         &nextn_layers_, static_cast<int16_t>(creation_context.pipeline_config.lower_nextn_layer_idx),
-        static_cast<int16_t>(creation_context.pipeline_config.upper_nextn_layer_idx));
+        static_cast<int16_t>(creation_context.pipeline_config.upper_nextn_layer_idx), nextn_shared_head_norm_.get());
 
     // 观测点：MTP 装配成功信号——nextn 层、next-step hidden 注入。
     KLLM_LOG_INFO << fmt::format(

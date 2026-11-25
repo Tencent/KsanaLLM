@@ -54,6 +54,18 @@ Stream& DeviceContextT<T>::GetH2DStreamForSlot(size_t slot) {
 }
 
 template <int T>
+Stream& DeviceContextT<T>::GetSpeculativeMetadataStream() {
+  // Hygon draft graph metadata must follow its consumers on the compute stream.
+  if constexpr (T == DEVICE_TYPE_HYGON) return *primary_compute_stream_;
+  return *h2d_stream_;
+}
+
+template <int T>
+bool DeviceContextT<T>::RequiresInputConsumptionFence() const {
+  return T == DEVICE_TYPE_HYGON;
+}
+
+template <int T>
 void DeviceContextT<T>::ClearStreams() {
   memory_manage_stream_.reset();
   primary_compute_stream_.reset();
@@ -68,6 +80,17 @@ void DeviceContextT<T>::ClearStreams() {
   h2d_stream_slots_[1].reset();
   d2h_stream_.reset();
   d2d_stream_.reset();
+}
+
+template <int T>
+bool DeviceContextT<T>::SupportsSharedExpertFusion() const {
+  // The DCU MoE backend consumes an appended, separately gated shared expert.
+  return T == DEVICE_TYPE_HYGON;
+}
+
+template <int T>
+bool DeviceContextT<T>::PrefersFusedResidualNorm() const {
+  return T == DEVICE_TYPE_HYGON;
 }
 
 template class DeviceContextT<ACTIVE_DEVICE_TYPE>;

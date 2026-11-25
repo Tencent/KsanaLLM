@@ -240,5 +240,25 @@ INSTANTIATE_SIGMOID_GATE(hip_bfloat16)
 
 #undef INSTANTIATE_SIGMOID_GATE
 
+template <typename T>
+__global__ void SigmoidKernel(T* inout, size_t num_elements) {
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_elements; i += stride) {
+    FromFloat(1.0f / (1.0f + expf(-ToFloat(inout[i]))), inout[i]);
+  }
+}
+
+template <typename T>
+void InvokeSigmoid(T* inout, size_t num_elements, hipStream_t stream) {
+  if (num_elements == 0) return;
+  constexpr uint32_t threads = 256;
+  const uint32_t blocks = static_cast<uint32_t>(std::min<size_t>((num_elements + threads - 1) / threads, 65535u));
+  SigmoidKernel<T><<<blocks, threads, 0, stream>>>(inout, num_elements);
+}
+
+template void InvokeSigmoid<float>(float*, size_t, hipStream_t);
+template void InvokeSigmoid<__half>(__half*, size_t, hipStream_t);
+template void InvokeSigmoid<hip_bfloat16>(hip_bfloat16*, size_t, hipStream_t);
+
 }  // namespace hygon
 }  // namespace llm_kernels

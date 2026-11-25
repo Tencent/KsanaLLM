@@ -753,14 +753,13 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
 
       // KDA 快照只在块末发布：把本步截到 64 块边界，尾巴留给下一步，
       // 这样每一步的步末都落在块边界上（都有 state 快照），radix 才能按 64 token 复用。
-      {
+      if (runtime_config_.linear_attn_snapshot_enabled) {
         const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
         const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
         // Leave a tail shorter than one block alone: cutting it would leave a <64-token "middle chunk"
         // that NextN fill rejects (it needs a following prompt token), and that tail cannot fill a block
         // anyway, so it gains no snapshot.
-        if (runtime_config_.linear_attn_snapshot_enabled && snapshot_boundary > shared_token_num &&
-            snapshot_boundary < seq_token_num) {
+        if (snapshot_boundary > shared_token_num && snapshot_boundary < seq_token_num) {
           is_last_prefill_step = false;
           planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
           req_step_token_num = snapshot_boundary - shared_token_num;

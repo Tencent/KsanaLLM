@@ -25,6 +25,9 @@ class NewModelOutput {
   // request belongs to the main forward (RunMode::kMain) or a speculative/MTP forward.
   RunMode run_mode = RunMode::kMain;
 
+  // Frozen with this forward result; the model may already be executing its next step.
+  DataType logits_dtype = TYPE_FP32;
+
   // The schedule output.
   std::shared_ptr<ScheduleOutput> schedule_output;
 

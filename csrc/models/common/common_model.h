@@ -89,6 +89,7 @@ class CommonModel : public BaseModel, public ModelDelegate {
                      std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
   float* GetLogitsPtr() override;
+  DataType GetLogitsDtype() const override { return logits_dtype_; }
   float* GetPromptScoresPtr() override;
   size_t GetPromptScoresCapacity() const override;
 
@@ -120,6 +121,12 @@ class CommonModel : public BaseModel, public ModelDelegate {
   // --- ModelDelegate interface ---
   ForwardingContext* GetForwardingContext() override;
   Status SaveHiddenState(ForwardingContext& forwarding_context, HiddenStateSaveStage stage) override;
+#ifdef ENABLE_DCU
+  bool RequiresSerializedMtpForward() const override;
+  bool RequiresSuccessfulMtpForward() const override;
+  Status ExecuteMtpDraftLayer(ForwardingContext& forwarding_context,
+                              const std::function<Status()>& execute_eager) override;
+#endif
   Status LmHeadPost(ForwardingContext& forwarding_context, std::shared_ptr<BaseWeight>& base_weight,
                     std::vector<ForwardRequest>& forward_reqs, bool assemble_already_done,
                     std::vector<Tensor>& hidden_buffer_tensors_0) override;
@@ -136,12 +143,18 @@ class CommonModel : public BaseModel, public ModelDelegate {
   bool UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output, const std::string& stage);
 
  private:
+  Status ExportLogits(ForwardingContext& forwarding_context, std::vector<ForwardRequest>& forward_reqs,
+                      std::vector<Tensor>& logits, std::vector<Tensor>& workspace, RunMode run_mode,
+                      bool target_head_only, bool& response_handled);
 #ifdef ENABLE_DCU
+  bool SupportsBf16GreedyLogits() const;
   void InitDcuGraph();
 
   // Owns DCU Graph execution and its eager fallback; other backends call LayerForward directly.
   Status ForwardLayersWithDcuGraph(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode,
                                    size_t model_input_slot);
+#else
+  bool SupportsBf16GreedyLogits() const { return false; }
 #endif
   virtual Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) = 0;
 
@@ -261,7 +274,10 @@ class CommonModel : public BaseModel, public ModelDelegate {
   // Executor-level graph owner. The concrete HIP implementation is hidden
   // in device/hygon/graph and is created only for supported DCU configurations.
   std::unique_ptr<GraphExecutor> graph_executor_;
+  std::mutex graph_executor_mutex_;
 #endif
+
+  DataType logits_dtype_{TYPE_FP32};
 
   // Be a replacement of residual_buffer_, for distributed mode only.
   std::vector<Tensor> distributed_device_buffer_;

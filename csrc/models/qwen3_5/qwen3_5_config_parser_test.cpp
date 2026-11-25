@@ -353,6 +353,7 @@ TEST_F(Qwen35WiringTest, GetJsonConfigFlattensTextConfig) {
       {"model_type", "qwen3_5"},
       {"architectures", {"Qwen35ForConditionalGeneration"}},
       {"vision_config", {{"depth", 16}}},
+      {"compression_config", {{"quant_method", "compressed-tensors"}}},
       {"text_config",
        {{"model_type", "qwen3_5"}, {"num_hidden_layers", 4}, {"hidden_size", 5120}, {"tie_word_embeddings", true}}}};
   {
@@ -369,6 +370,7 @@ TEST_F(Qwen35WiringTest, GetJsonConfigFlattensTextConfig) {
   EXPECT_EQ(config_json["hidden_size"].get<int>(), 5120);
   EXPECT_TRUE(config_json.contains("tie_word_embeddings"));
   EXPECT_TRUE(config_json.contains("vision_config"));  // refilled alongside quantization_config
+  EXPECT_TRUE(config_json.contains("compression_config"));
 
   // std::filesystem::remove_all binds to a broken symbol inside libtorch.so
   // under the torch LD_LIBRARY_PATH; clean up via the C library instead.
@@ -454,6 +456,28 @@ TEST_F(Qwen35WiringTest, ModelConfigParserEndToEndQwen35Text) {
   // under the torch LD_LIBRARY_PATH; clean up via the C library instead.
   std::remove((dir + "/config.json").c_str());
   std::remove(dir.c_str());
+}
+
+TEST_F(Qwen35ConfigParserTest, ParseCompressedTensorsW8A8Config) {
+  nlohmann::json cfg_json = CreateBaseConfig();
+  cfg_json["compression_config"] = {
+      {"quant_method", "compressed-tensors"},
+      {"format", "int-quantized"},
+      {"config_groups",
+       {{"group_0",
+         {{"input_activations",
+           {{"dynamic", true}, {"num_bits", 8}, {"strategy", "token"}, {"symmetric", true}, {"type", "int"}}},
+          {"targets", {"Linear"}},
+          {"weights",
+           {{"dynamic", false}, {"num_bits", 8}, {"strategy", "channel"}, {"symmetric", true}, {"type", "int"}}}}}}}};
+
+  auto cfg = ParseConfig(cfg_json);
+  ASSERT_NE(cfg, nullptr);
+  ASSERT_NE(cfg->quant, nullptr);
+  EXPECT_EQ(cfg->quant_config.method, QUANT_W8A8_DCU);
+  EXPECT_EQ(cfg->quant_config.bits, 8u);
+  EXPECT_EQ(cfg->quant_config.group_size, 0u);
+  EXPECT_TRUE(cfg->quant_config.is_compressed_tensors);
 }
 
 }  // namespace ksana_llm

@@ -7,6 +7,7 @@
 
 #include <cstddef>
 
+#include "device/device_types.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -15,5 +16,8 @@ namespace ksana_llm {
 Status CastFp32ToFp16(const float* input, void* output, size_t element_count, hipStream_t stream);
 
 Status CastBf16ToFp16(const void* input, void* output, size_t element_count, hipStream_t stream);
+
+Status CastWeightType(const void* input, DataType input_dtype, void* output, DataType output_dtype,
+                      size_t element_count, hipStream_t stream);
 
 }  // namespace ksana_llm

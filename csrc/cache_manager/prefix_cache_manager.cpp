@@ -176,6 +176,20 @@ size_t PrefixCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t inpu
   // 与 DirectCacheManager 保持一致：input 和 draft_token_num 分别按 block 向上取整。
   const size_t input_blocks = (input_token_lens + block_token_num) / block_token_num;
   const size_t draft_blocks = (draft_token_num + block_token_num - 1) / block_token_num;
+  if (use_linear_attn_ && cache_manager_config_.linear_attn_sparse_snapshot_enabled) {
+    it->second->swa_snapshot_lookahead_blocks = std::max(it->second->swa_snapshot_lookahead_blocks, draft_blocks);
+  }
+  if (cache_manager_config_.linear_attn_prefill_snapshot_enabled && it->second->req_state == RequestState::kWaiting) {
+    auto& checkpoints = it->second->prefill_snapshot_blocks;
+    checkpoints.clear();
+    const size_t reusable_blocks = input_token_lens == 0 ? 0 : (input_token_lens - 1) / block_token_num;
+    const size_t branch_blocks = it->second->prefill_snapshot_boundary / block_token_num;
+    for (size_t blocks : {branch_blocks, reusable_blocks}) {
+      if (blocks > it->second->shared_block_num && blocks <= reusable_blocks) checkpoints.push_back(blocks - 1);
+    }
+    std::sort(checkpoints.begin(), checkpoints.end());
+    checkpoints.erase(std::unique(checkpoints.begin(), checkpoints.end()), checkpoints.end());
+  }
   const size_t total_require_block_num = input_blocks + draft_blocks;
   return total_require_block_num - std::min(total_require_block_num, it->second->cached_blocks.size());
 }
@@ -346,6 +360,12 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
 
   // last_fa_valid_idx: the full FA-matched count before any SWA truncation.
   const size_t last_fa_valid_idx = request->cached_blocks.size();
+  // A branch can match FA pages without having a usable state snapshot yet.
+  // Preserve that boundary before clipping the hit to its materialized state.
+  request->prefill_snapshot_boundary = cache_manager_config_.linear_attn_prefill_snapshot_enabled && use_linear_attn_ &&
+                                               swa_cache_manager_ != nullptr && last_fa_valid_idx > last_swa_valid_idx
+                                           ? last_fa_valid_idx * block_token_num
+                                           : 0;
 
   const bool encoder_replay = cache_manager_config_.enable_swa_encoder_replay && sliding_window_blocks > 0;
 
@@ -939,6 +959,21 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(
                     FormatStr("AllocateRequestBlocksInternal: GetAllocatableSWACache failed for req %d.", req_id));
     }
   }
+  if (swa_cache_manager_ != nullptr && cache_manager_config_.linear_attn_prefill_snapshot_enabled) {
+    const size_t first_new_block = cached_request->cached_blocks.size();
+    for (size_t block : cached_request->prefill_snapshot_blocks) {
+      if (block >= first_new_block && block < first_new_block + fa_block_num) {
+        new_swa_fa_offsets.push_back(static_cast<int>(block));
+      }
+    }
+    std::sort(new_swa_fa_offsets.begin(), new_swa_fa_offsets.end());
+    new_swa_fa_offsets.erase(std::unique(new_swa_fa_offsets.begin(), new_swa_fa_offsets.end()),
+                             new_swa_fa_offsets.end());
+    if (new_swa_fa_offsets.size() >
+        swa_cache_manager_->GetAvailableBlockCount(cached_request->swa_window_fa_block_ids)) {
+      return Status(RET_OUT_OF_DEVICE_MEMORY, "Insufficient SWA capacity for intermediate prefill checkpoints");
+    }
+  }
   if (!defer_encoder_replay_binding && swa_cache_manager_ && swa_cache_manager_->IsRequestPrivateMode() &&
       cache_manager_config_.enable_swa_encoder_replay && !cached_request->replay_tail_swa_bound) {
     const size_t fa_tokens = cached_request->shared_block_num * cache_manager_config_.block_token_num;
@@ -1389,8 +1424,13 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
                                  : cached_request->swa_window_block_idxs.back() + 1;
   const size_t new_fa_total = cached_request->cached_blocks.size() + block_num;
   const size_t swa_gap = (new_fa_total > cur_swa_end) ? (new_fa_total - cur_swa_end) : 0;
+  // The tail window must include the logical checkpoint before speculative FA reservations.
+  const size_t snapshot_window =
+      sliding_window_blocks + (use_linear_attn_ && cache_manager_config_.linear_attn_sparse_snapshot_enabled
+                                   ? cached_request->swa_snapshot_lookahead_blocks
+                                   : 0);
   const size_t minimum_swa_block_num = (swa_cache_manager_ != nullptr && sliding_window_blocks > 0)
-                                           ? std::min({swa_gap, sliding_window_blocks, block_num})
+                                           ? std::min({swa_gap, snapshot_window, block_num})
                                            : 0;
 
   // Allocate new FA blocks; SWA binding is determined by GetAllocatableSWACache inside.
@@ -2020,13 +2060,19 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
 
   // Try to find a brother block that have same data
   auto it = shadow_parent->children.find(cached_block->token_ids);
-  // linear-attn 块 = KV + 边界 state：dst 快照无效不可复用，否则请求读到 state 与位置对不上的上下文。
-  // KDA (IsKdaSnapshotPool()) 的 state 有效性由 PrefixCachedBlock::has_linear_attn_snapshot 判断：
-  // swa_blocks_ 以 fa_block_id（请求内的位置）为 key，多个请求会互相覆盖，且树块 id 与它不是同一个
-  // 空间，这里查不出结果。
+  const bool snapshot_ready = snapshot_ready_block == SIZE_MAX || block_index == snapshot_ready_block;
+  // Sparse state snapshots do not prevent merging identical FA pages. Endpoint lookup
+  // still requires a valid snapshot. A fresh checkpoint may transfer into an unbound
+  // node, but must not be discarded in favor of an existing, unmaterialized binding.
+  const bool sparse_snapshots = cache_manager_config_.linear_attn_sparse_snapshot_enabled;
+  const bool sparse_fa_merge =
+      sparse_snapshots && use_linear_attn_ && swa_cache_manager_ != nullptr && it != shadow_parent->children.end() &&
+      cache_manager_config_.enable_non_contiguous_swa_mode &&
+      (!snapshot_ready || swa_cache_manager_->GetSWAMemoryBlockId(cached_request->req_id, it->second->block_id) < 0);
   if (it != shadow_parent->children.end() &&
-      (!use_linear_attn_ || swa_cache_manager_ == nullptr || IsKdaSnapshotPool() ||
-       swa_cache_manager_->IsSWABlockValid(it->second->block_id))) {
+      (!use_linear_attn_ || swa_cache_manager_ == nullptr ||
+       (IsKdaSnapshotPool() && (!sparse_snapshots || !cache_manager_config_.enable_non_contiguous_swa_mode)) ||
+       sparse_fa_merge || swa_cache_manager_->IsSWABlockValid(it->second->block_id))) {
     PrefixCachedBlock* dst_cached_block = it->second;
     KLLM_LOG_SCHEDULER << "AppendFilledCachedBlock req=" << cached_request->req_id << " block_index=" << block_index
                        << " MERGE path: dst_block_id=" << dst_cached_block->block_id
@@ -2058,18 +2104,17 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
       // swa_window_fa_block_ids so that the window remains consistent.
       // Locate the entry by searching swa_window_block_idxs for virtual_block_index.
       if (dst_mem_id < 0) {
-        // dst 无 SWA 绑定（历史/被驱逐）：转交 src 的 SWA 内存。linear-attn 到不了这里（守卫要求快照有效）。
+        // Transfer a newly published checkpoint into an existing FA node without a snapshot.
         const bool transferred = swa_cache_manager_->Transfer(cached_request->req_id, src_fa_block_id,
                                                                dst_fa_block_id, virtual_block_index);
         KLLM_CHECK_WITH_INFO(transferred, FormatStr("Transfer SWA block from fa_block_id %zu to %zu failed on merge.",
                                                     src_fa_block_id, dst_fa_block_id));
-        const bool persisted = MaybePersistSwaBlock(swa_cache_manager_.get(), cached_request, block_index,
-                                                    dst_fa_block_id, cache_manager_config_.enable_swa_encoder_replay);
-        // The state just moved into dst's slot, so dst becomes a legal KDA endpoint iff this
-        // block is the step boundary that carried the snapshot.
-        if (IsKdaSnapshotPool() && persisted &&
-            (snapshot_ready_block == SIZE_MAX || block_index == snapshot_ready_block)) {
-          dst_cached_block->has_linear_attn_snapshot = true;
+        if (!sparse_snapshots || snapshot_ready) {
+          const bool persisted = MaybePersistSwaBlock(swa_cache_manager_.get(), cached_request, block_index,
+                                                      dst_fa_block_id, cache_manager_config_.enable_swa_encoder_replay);
+          if (IsKdaSnapshotPool() && persisted && snapshot_ready) {
+            dst_cached_block->has_linear_attn_snapshot = true;
+          }
         }
         for (size_t k = 0; k < idxs.size(); ++k) {
           if (idxs[k] == virtual_block_index) {
@@ -2122,7 +2167,6 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
   // GDN 每批只有 snapshot_ready 的块有快照；encoder replay 再按 persist 掩码决定是否盖章。
   // has_linear_attn_snapshot 跟着这次发布一起置位：命中侧只认带快照的块，所以它必须
   // 和「state 真的落盘」严格同步，不能由块序号倒推（尾块对齐后的位置不落在 stride 上）。
-  const bool snapshot_ready = snapshot_ready_block == SIZE_MAX || block_index == snapshot_ready_block;
   if (snapshot_ready) {
     // The flag is the hit side's only "a state was published here" marker, so it follows the persist result:
     // request-private mode and a zero encoder-replay mask skip the SetSWABlockContentFixed call.
@@ -2199,7 +2243,8 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
     }
 
     // Maybe there are more than one blocks should be process.
-    // GDN：这批新满的块里只有最末那块有快照（MTP 跨边界提交亦然，见 snapshot_ready_block）。
+    // Normally only the final filled block has a GDN state. Inline prefill also materializes
+    // the explicitly reserved checkpoints; publish them only after this successful forward.
     const bool linear_attn_snapshot = use_linear_attn_ && swa_cache_manager_ != nullptr;
     for (size_t i = cached_request->shared_block_num; i < filled_block_num; ++i) {
       // Fill token ids: stride by effective_block_token_num so each tree node gets the token IDs
@@ -2208,10 +2253,16 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
              kvcached_token_ids.data() + (i * effective_block_token_num), effective_block_token_num * sizeof(int));
 
       // Append new filled block to tree.
+      const bool prefill_checkpoint = cache_manager_config_.linear_attn_prefill_snapshot_enabled &&
+                                      std::binary_search(cached_request->prefill_snapshot_blocks.begin(),
+                                                         cached_request->prefill_snapshot_blocks.end(), i);
       AppendFilledCachedBlock(cached_request, i, cached_request->cached_blocks[i], req_block_ids, block_merged,
-                              defer_merged_block_recycle, linear_attn_snapshot ? filled_block_num - 1 : SIZE_MAX);
+                              defer_merged_block_recycle,
+                              linear_attn_snapshot ? (prefill_checkpoint ? i : filled_block_num - 1) : SIZE_MAX);
     }
     cached_request->shared_block_num = filled_block_num;
+    auto& checkpoints = cached_request->prefill_snapshot_blocks;
+    checkpoints.erase(checkpoints.begin(), std::lower_bound(checkpoints.begin(), checkpoints.end(), filled_block_num));
   }
 
   // SWA window sliding: release SWA blocks that have slid out of the window.

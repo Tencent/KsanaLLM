@@ -629,7 +629,7 @@ Status Qwen4ExpModel::LayerForward(ForwardingContext& forwarding_context, const 
     hidden_buffer_tensors_1[0].dtype = residual_buffer[0].dtype;
 
     for (int64_t h = 0; h < hc_count_; ++h) {
-      Memcpy2DAsync(residual_buffer[0].GetPtr<void>() + static_cast<size_t>(h * dense_width) * elem_size,
+      Memcpy2DAsync(residual_buffer[0].GetPtr<uint8_t>() + static_cast<size_t>(h * dense_width) * elem_size,
                     static_cast<size_t>(row_size) * elem_size, hidden_buffer_tensors_1[0].GetPtr<void>(),
                     static_cast<size_t>(dense_width) * elem_size, static_cast<size_t>(dense_width) * elem_size,
                     static_cast<size_t>(rows), MEMCPY_DEVICE_TO_DEVICE, stream);
@@ -731,9 +731,9 @@ Status Qwen4ExpModel::BuildPleContext(ForwardingContext& forwarding_context, Qwe
       GetTypeSize(ctx.conv_state.dtype);
   for (const int32_t slot : flash.host_slots) {
     if (slot <= 0) continue;
-    MemsetAsync(ctx.conv_state.GetPtr<void>() + static_cast<size_t>(slot) * conv_slot_bytes, 0, conv_slot_bytes,
+    MemsetAsync(ctx.conv_state.GetPtr<uint8_t>() + static_cast<size_t>(slot) * conv_slot_bytes, 0, conv_slot_bytes,
                 stream);
-    MemcpyAsync(ctx.history_pool.GetPtr<void>() + static_cast<size_t>(slot) * 2ull * sizeof(int64_t),
+    MemcpyAsync(ctx.history_pool.GetPtr<uint8_t>() + static_cast<size_t>(slot) * 2ull * sizeof(int64_t),
                 ctx.eos_pair.GetPtr<void>(), 2ull * sizeof(int64_t), MEMCPY_DEVICE_TO_DEVICE, stream);
   }
 

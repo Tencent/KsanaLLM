@@ -91,6 +91,21 @@ class ModelInput {
              std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
   ~ModelInput();
 
+  bool TracksInputConsumption() const { return track_input_consumption_; }
+
+  // Keep this slot's staging and metadata intact until its own compute consumers finish.
+  class ConsumptionGuard {
+   public:
+    ConsumptionGuard(ModelInput& input, Stream& stream);
+    ~ConsumptionGuard();
+    ConsumptionGuard(const ConsumptionGuard&) = delete;
+    ConsumptionGuard& operator=(const ConsumptionGuard&) = delete;
+
+   private:
+    ModelInput& input_;
+    Stream& stream_;
+  };
+
   // Parse forward request into model input tensors.
   void ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode = RunMode::kMain);
 
@@ -584,6 +599,13 @@ class ModelInput {
   // ParseFromRequests 期间使用的 slot (决定 GetParseH2DStream).
   size_t parse_slot_ = 0;
   Stream& GetParseH2DStream();
+
+  void WaitForInputConsumption();
+  void RecordInputConsumption(Stream& stream);
+  Event input_consumed_event_{};
+  Event input_staging_event_{};
+  bool track_input_consumption_ = false;
+  bool input_consumed_event_valid_ = false;
 
   // 将各公开 device Tensor 绑到 input_pack_device_ 的固定偏移（shared view）。
   void BindInputPackDeviceViews();

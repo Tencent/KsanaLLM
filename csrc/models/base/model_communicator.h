@@ -78,6 +78,14 @@ class ModelCommunicator {
   Status InitializeWorkspace(const std::shared_ptr<LayerWorkspaceManager>& workspace_manager);
 #endif
 
+#ifdef ENABLE_DCU
+  // Resolve the TP2 decode collective before HIP graph capture starts. The
+  // AITER path opens peer IPC handles and performs an all-rank readiness
+  // handshake on its first use; neither operation is legal inside capture.
+  // Returning false rejects capture admission; eager collectives remain available.
+  bool PrepareDecodeGraphCollective();
+#endif
+
  private:
 #ifdef ENABLE_CUDA
   // The default all reduce layer.

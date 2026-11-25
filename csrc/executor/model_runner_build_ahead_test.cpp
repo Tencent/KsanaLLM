@@ -137,9 +137,10 @@ class UnfinishedGeneratorCreator : public GeneratorCreator {
 
 class ForwardContextTestModel : public BaseModel {
  public:
-  Status Forward(std::shared_ptr<BaseWeight>&, std::vector<ForwardRequest>&, HiddenUnitDeviceBuffer*, RunMode, size_t,
-                 const int64_t*, bool) override {
+  Status Forward(std::shared_ptr<BaseWeight>&, std::vector<ForwardRequest>& requests, HiddenUnitDeviceBuffer*, RunMode,
+                 size_t, const int64_t*, bool) override {
     saw_profile = profile != nullptr && current != nullptr;
+    forwarded_batch_sizes.push_back(requests.size());
     saw_tensor_save = tensor_save.enabled;
     if (throw_forward) throw std::runtime_error("injected model exception");
     return fail_forward ? Status(RET_INFER_FAILED, "injected model failure") : Status();
@@ -158,7 +159,34 @@ class ForwardContextTestModel : public BaseModel {
   ProfileMetrics* profile = nullptr;
   ForwardPerfMetrics* current = nullptr;
   ModelPerfTensorSaveContext tensor_save;
+  std::vector<size_t> forwarded_batch_sizes;
 };
+
+TEST(ModelExecutorContextTest, RuntimeLayoutKeepsMixedRequestsInOneForward) {
+  FastPathController::GetInstance().ResetForTesting();
+  auto env = Singleton<Environment>::GetInstance();
+  auto context = std::make_shared<Context>();
+  context->global = std::make_shared<GlobalContext>(1, 1, 1, env);
+  auto config = std::make_shared<BaseModelConfig>();
+  config->hidden_units = 8;
+  RuntimeConfig runtime;
+  runtime.requires_unified_forward = true;
+  auto instance = std::make_shared<ModelInstance>(runtime, context, config);
+  auto model = std::make_shared<ForwardContextTestModel>();
+  instance->model_instance_ = model;
+  ModelExecutor executor;
+  executor.SetModelInstance(instance);
+  auto input = std::make_shared<NewModelInput>();
+  input->schedule_output = std::make_shared<ScheduleOutput>();
+  input->reqs.resize(2);
+  input->reqs[0].infer_stage = InferStage::kContext;
+  input->reqs[1].infer_stage = InferStage::kDecode;
+  auto output = std::make_shared<NewModelOutput>();
+  ASSERT_TRUE(executor.Forward(input, nullptr, output).OK());
+  EXPECT_EQ(model->forwarded_batch_sizes, (std::vector<size_t>{2}));
+  EXPECT_FALSE(input->reqs[0].allow_bf16_greedy_logits);
+  EXPECT_FALSE(input->reqs[1].allow_bf16_greedy_logits);
+}
 
 TEST(ModelExecutorContextTest, ClearsTemporaryContextOnExceptionStatusAndHealthySuccess) {
   FastPathController::GetInstance().ResetForTesting();

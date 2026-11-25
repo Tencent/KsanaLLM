@@ -126,6 +126,14 @@ class BaseMoeLayer : public BaseLayer {
 
   // Only backends that consume LayerExecContext::vl_correction_bias may opt in.
   virtual bool SupportsVlRouting() const { return false; }
+  // Optional backend hook for treating one shared expert as an extra expert in
+  // the routed MoE GEMMs. The router logits still cover routed experts only;
+  // shared_expert_gate is the already-activated per-token weight [tokens, 1].
+  virtual Status ForwardFusedSharedExpert(const Tensor* hidden_states, const Tensor* gating_output,
+                                          const Tensor* shared_expert_gate, const Tensor* w1, const Tensor* w2,
+                                          Tensor* output, Tensor* workspace, const LayerExecContext& exec_ctx = {}) {
+    return Status(RET_UNDEFINED_REFERENCE, "This MoE backend does not support shared-expert fusion.");
+  }
 
   // Default no-op. Subclasses with expert parallel support override this.
   virtual void SetExpertParallelManager(std::shared_ptr<ExpertParallelManager> expert_parallel_manager) {}

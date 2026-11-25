@@ -3,10 +3,13 @@
 ==============================================================================*/
 #include "layers/moe_layer_factory.h"
 
+#include <string>
+#include <vector>
+
 #include "configure/environment.h"
 #ifdef ENABLE_DCU
 #  include "distributed/expert_parallel/expert_parallel_manager.h"
-#  include "layers/moe_layer.h"
+#  include "layers/hygon_int8_moe_layer.h"
 #else
 #  include "layers/batched_matmul_layer.h"
 #  include "layers/blockwise_matmul_layer.h"
@@ -23,8 +26,8 @@
 #  include "layers/marlin_matmul_layer.h"
 #  include "layers/marlin_moe_layer.h"
 #  include "layers/matmul_layer.h"
-#  include "layers/moe_layer.h"
 #endif
+#include "layers/moe_layer.h"
 
 #ifdef ENABLE_KUNLUN
 #  include "layers/kunlun_moe_layer.h"
@@ -133,6 +136,10 @@ MoeLayerFactory::MoeLayerFactory(const RuntimeConfig& runtime_config, const int 
 #ifdef ENABLE_DCU
   builder_map_[{TYPE_FP16, TYPE_FP16, TYPE_FP16, MOE_QUANT_NONE, DEFAULT_MOE_BACKEND}] =
       &MoeLayerFactory::BuildLayer<MoeLayer>;
+  builder_map_[{TYPE_BF16, TYPE_BF16, TYPE_BF16, MOE_QUANT_NONE, DEFAULT_MOE_BACKEND}] =
+      &MoeLayerFactory::BuildLayer<MoeLayer>;
+  builder_map_[{TYPE_INT8, TYPE_BF16, TYPE_BF16, QUANT_W8A8_DCU, DEFAULT_MOE_BACKEND}] =
+      &MoeLayerFactory::BuildLayer<DcuInt8MoeLayer>;
 #endif
 
 #ifdef ENABLE_KUNLUN
@@ -183,6 +190,14 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
                                          runtime_config_.parallel_basic_config.expert_world_size;
   const size_t layer_expert_num = base_cfg_->NumRoutedExpertsForLayer(layer_idx);
   size_t expert_num_per_node = DivRoundUp(layer_expert_num, global_expert_para_size);
+#ifdef ENABLE_DCU
+  // Qwen shared-expert fusion appends exactly one TP-sharded shared expert to
+  // the routed expert tensors. Keep expert_topk at the routed value; the DCU
+  // fused-forward hook appends the shared route at runtime.
+  if (base_cfg_->gdn != nullptr && up_gate_experts_num == expert_num_per_node + 1) {
+    expert_num_per_node = up_gate_experts_num;
+  }
+#endif
   if (up_gate_experts_num != expert_num_per_node) {
     KLLM_LOG_ERROR << fmt::format(
         "moe layer {}: weight holds {} experts per rank but the config implies {} (layer routes over {} "
@@ -324,6 +339,14 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
   moe_params.activation_function = base_cfg_->activation_function;
 
   std::vector<std::any> moe_matmul_param = {moe_params};
+#ifdef ENABLE_DCU
+  if (base_cfg_->quant != nullptr && base_cfg_->quant->method == QUANT_W8A8_DCU && weight_type == TYPE_INT8) {
+    KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_tensor_parallel_size ==
+                             runtime_config_.parallel_basic_config.tensor_parallel_size,
+                         "Qwen W8A8 currently requires attention DP1");
+    return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, QUANT_W8A8_DCU, DEFAULT_MOE_BACKEND);
+  }
+#endif
 
   // FP4 MoE layer creation
   if (enable_moe_fp4) {

@@ -32,6 +32,7 @@
 #include "profiler/timer.h"
 #include "runtime/infer_stage.h"
 #ifdef ENABLE_DCU
+#  include "device/hygon/graph/dcu_graph_eligibility.h"
 #  include "device/hygon/graph/graph_executor.h"
 #  include "kernels/hygon/kernel_wrapper.h"
 #endif
@@ -277,6 +278,7 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   model_run_config_ = model_run_config;
 
 #ifdef ENABLE_DCU
+  STATUS_CHECK_FAILURE(ValidateDcuModelConfig(*base_model_config_, runtime_config_, context_->global->IsStandalone()));
   InitDcuGraph();
 #endif
 
@@ -505,15 +507,68 @@ Status CommonModel::SaveHiddenState(ForwardingContext& forwarding_context, Hidde
   return Status();
 }
 
+Status CommonModel::ExportLogits(ForwardingContext& forwarding_context, std::vector<ForwardRequest>& forward_reqs,
+                                 std::vector<Tensor>& logits, std::vector<Tensor>& workspace, RunMode run_mode,
+                                 bool target_head_only, bool& response_handled) {
+  auto& output = *forwarding_context.GetModelOutput();
+  const auto& input = *forwarding_context.GetModelInput();
+  const size_t rows = logits[0].shape.empty() ? 0 : logits[0].shape[0];
+  const size_t local_vocab = logits[0].shape.size() < 2 ? 0 : logits[0].shape[1];
+  const size_t gathered_vocab = local_vocab * runtime_config_.parallel_basic_config.tensor_parallel_size;
+  bool use_bf16 = false;
+  if (SupportsBf16GreedyLogits() && logits[0].dtype == TYPE_BF16 &&
+      (run_mode == RunMode::kMain || run_mode == RunMode::kNextN) &&
+      input.single_token_request_num + input.multi_token_request_num > 0 &&
+      gathered_vocab == base_model_config_->vocab_size && rows <= output.logits_capacity_rows &&
+      gathered_vocab <= output.logits_capacity_vocab) {
+    const auto greedy_rows = GetContiguousGreedyLogitsRows(forward_reqs);
+    use_bf16 = greedy_rows && *greedy_rows == rows &&
+               std::all_of(forward_reqs.begin(), forward_reqs.end(),
+                           [](const ForwardRequest& req) { return req.allow_bf16_greedy_logits; });
+  }
+  if (use_bf16) {
+    Tensor bf16_logits(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {rows, gathered_vocab},
+                       output.logits_tensor.GetPtr<void>());
+    if (forwarding_context.GetModelCommunicator()) {
+      std::vector<Tensor> gathered{bf16_logits};
+      STATUS_CHECK_RETURN(forwarding_context.GetModelCommunicator()->AllGather({logits[0], workspace[0]}, gathered));
+    } else {
+      MemcpyAsync(bf16_logits.GetPtr<void>(), logits[0].GetPtr<void>(), rows * gathered_vocab * sizeof(uint16_t),
+                  MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
+    }
+    logits_dtype_ = TYPE_BF16;
+  } else if (forwarding_context.GetModelCommunicator()) {
+    STATUS_CHECK_RETURN(forwarding_context.GetModelCommunicator()->AllGather({logits[0], workspace[0]}, logits));
+  }
+
+  response_handled = input.multi_token_request_num > 0 && (target_head_only || run_mode == RunMode::kMain) &&
+                     UpdateResponse(forward_reqs, logits[0], "logits");
+  if (response_handled) {
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    return Status();
+  }
+  forwarding_context.UpdateAfterForward(forward_reqs, target_head_only ? RunMode::kMain : run_mode);
+  if (logits_dtype_ == TYPE_FP32 && (target_head_only || run_mode != RunMode::kDSpark)) {
+    const auto& shape = forwarding_context.GetAttentionForwardContext().forward_shape.shape;
+    PROFILE_EVENT_SCOPE(CommonModel_Cast_, "CommonModel_Cast", forwarding_context.GetCurrentRank());
+    // Cast updates output metadata; preserve the persistent buffer shape for DSpark step views.
+    Tensor logits_buffer = output.logits_tensor;
+    auto* cast = static_cast<CastLayer*>(cast_layer_.get());
+    STATUS_CHECK_RETURN(cast->Forward(&logits[0], shape[0], shape[1], shape[2], &logits_buffer));
+  }
+  return Status();
+}
+
 Status CommonModel::LmHeadPost(ForwardingContext& forwarding_context,
                                std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                std::vector<ForwardRequest>& forward_reqs, bool assemble_already_done,
                                std::vector<Tensor>& hidden_buffer_tensors_0) {
+  logits_dtype_ = TYPE_FP32;
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
 
   if (!assemble_already_done) {
-#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN) || defined(ENABLE_DCU)
     const Tensor& logits_idx = forwarding_context.GetModelInput()->logits_idx_uint64_tensor;
     if (logits_idx.GetElementNumber() == 0) {
       // PCP: a CP rank that does not own this step's sampled position legitimately has zero accepted
@@ -558,28 +613,15 @@ Status CommonModel::LmHeadPost(ForwardingContext& forwarding_context,
     StreamWaitEvent(context_->device->GetCommStream(), forwarding_context.GetModelOutput()->compute_ready_event);
   }
 
-  if (forwarding_context.GetModelCommunicator()) {
-    forwarding_context.GetModelCommunicator()->AllGather({hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]},
-                                                         hidden_buffer_tensors_0);
-  }
-
-  if (is_multi_token_forward) {
-    if (UpdateResponse(forward_reqs, hidden_buffer_tensors_0[0], "logits")) {
-      StreamSynchronize(context_->device->GetPrimaryComputeStream());
-      return Status();
-    }
-  }
-
-  PROFILE_EVENT_SCOPE(CommonModel_Cast_, fmt::format("CommonModel_Cast"), forwarding_context.GetCurrentRank());
-  forwarding_context.UpdateAfterForward(forward_reqs);
-  std::vector<Tensor> logits_buffer{forwarding_context.GetModelOutput()->logits_tensor};
-  const auto& fs = forwarding_context.GetAttentionForwardContext().forward_shape;
-  auto* typed_cast_layer = static_cast<CastLayer*>(cast_layer_.get());
-  STATUS_CHECK_RETURN(
-      typed_cast_layer->Forward(&hidden_buffer_tensors_0[0], fs.shape[0], fs.shape[1], fs.shape[2], &logits_buffer[0]));
+  bool response_handled = false;
+  STATUS_CHECK_RETURN(ExportLogits(forwarding_context, forward_reqs, hidden_buffer_tensors_0, hidden_buffer_tensors_1,
+                                   RunMode::kNextN, true, response_handled));
+  if (response_handled) return Status();
 
 #ifndef ENABLE_CUDA
-  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  if (!forwarding_context.GetModelInput()->TracksInputConsumption()) {
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  }
 #endif
   return Status();
 }
@@ -796,6 +838,7 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
   // host vectors are issued synchronously w.r.t. the host (pageable memory is staged inside
   // cudaMemcpyAsync before return), so the lock does not need to span StreamSynchronize.
   std::lock_guard<std::mutex> forward_lock(forward_mutex_);
+  logits_dtype_ = TYPE_FP32;
 #ifdef ENABLE_DCU
   if (graph_executor_) STATUS_CHECK_RETURN(graph_executor_->CheckUsable());
 #endif
@@ -808,6 +851,7 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                       fmt::format("CommonModel_Forward_rank{}", forwarding_context_->GetCurrentRank()),
                       forwarding_context_->GetCurrentRank());
 
+  auto input_consumption = forwarding_context_->TrackInputConsumption(model_input_slot);
   forwarding_context_->UpdateBeforeForward(forward_reqs, run_mode, model_input_slot, gpu_input_already_prepared);
 
 #ifdef ENABLE_CUDA
@@ -994,6 +1038,7 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
 
 Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                            std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
+  logits_dtype_ = TYPE_FP32;
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
 
@@ -1223,26 +1268,10 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     StreamWaitEvent(context_->device->GetCommStream(), forwarding_context.GetModelOutput()->compute_ready_event);
   }
 
-  if (forwarding_context.GetModelCommunicator()) {
-    forwarding_context.GetModelCommunicator()->AllGather({hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]},
-                                                         hidden_buffer_tensors_0);
-  }
-  if (is_multi_token_forward && run_mode == RunMode::kMain) {
-    if (UpdateResponse(forward_reqs, hidden_buffer_tensors_0[0], "logits")) {
-      StreamSynchronize(context_->device->GetPrimaryComputeStream());
-      return Status();
-    }
-  }
-
-  forwarding_context.UpdateAfterForward(forward_reqs, run_mode);
-  if (run_mode != RunMode::kDSpark) {
-    PROFILE_EVENT_SCOPE(CommonModel_Cast_, fmt::format("CommonModel_Cast"), forwarding_context.GetCurrentRank());
-    std::vector<Tensor> logits_buffer{forwarding_context.GetModelOutput()->logits_tensor};
-    const auto& fs = forwarding_context.GetAttentionForwardContext().forward_shape;
-    auto* typed_cast_layer = static_cast<CastLayer*>(cast_layer_.get());
-    STATUS_CHECK_RETURN(typed_cast_layer->Forward(&hidden_buffer_tensors_0[0], fs.shape[0], fs.shape[1], fs.shape[2],
-                                                  &logits_buffer[0]));
-  }
+  bool response_handled = false;
+  STATUS_CHECK_RETURN(ExportLogits(forwarding_context, forward_reqs, hidden_buffer_tensors_0, hidden_buffer_tensors_1,
+                                   run_mode, false, response_handled));
+  if (response_handled) return Status();
 
 #if defined(ENABLE_KUNLUN)
   // Keep the host wait for split sub-forwards; mixed forward is ordered with sampling on the stream.
@@ -1255,7 +1284,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
   }
 #elif !defined(ENABLE_CUDA)
-  if (!forwarding_context.IsGraphCapturing()) {
+  if (!forwarding_context.GetModelInput()->TracksInputConsumption() && !forwarding_context.IsGraphCapturing()) {
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
   }
 #endif

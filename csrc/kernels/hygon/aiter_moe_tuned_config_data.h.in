@@ -7,6 +7,10 @@ namespace ksana_llm {
 namespace {
 
 inline constexpr char kEmbeddedAiterMoeTunedConfig[] = R"AITCFG(@AITER_MOE_TUNED_CONFIG_CONTENT@)AITCFG";
+inline constexpr char kEmbeddedAiterBf16MoeTunedConfig[] =
+    R"ksana_bf16(@AITER_BF16_MOE_TUNED_CONFIG_CONTENT@)ksana_bf16";
+inline constexpr char kEmbeddedAiterW8A8MoeTunedConfig[] =
+    R"AITW8A8CFG(@AITER_W8A8_MOE_TUNED_CONFIG_CONTENT@)AITW8A8CFG";
 
 }  // namespace
 }  // namespace ksana_llm

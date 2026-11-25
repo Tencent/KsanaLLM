@@ -79,6 +79,7 @@ class MatMulLayer : public MatMulBaseLayer {
 #ifdef ENABLE_DCU
   size_t hipblaslt_workspace_size_{0};
   bool use_rocblas_{false};
+  bool use_hipblaslt_large_n_{false};
 #endif
 };
 

@@ -29,6 +29,7 @@ Run as:
 #include "layers/all_reduce_residual_add_norm_layer.h"
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/cast_layer.h"
+#include "layers/concat_layer.h"
 #include "layers/emb_lookup_layer.h"
 #include "layers/flash_attention_layer.h"
 #include "layers/gather_first_dim_layer.h"
@@ -38,6 +39,7 @@ Run as:
 #include "layers/matmul_layer.h"
 #include "layers/moe_layer.h"
 #include "layers/moe_layer_factory.h"
+#include "layers/mul_layer.h"
 #include "layers/paged_attention_layer.h"
 #include "layers/rccl_all_reduce_sum_layer.h"
 #include "layers/silu_mul_layer.h"
@@ -853,7 +855,7 @@ TEST_F(HygonLayerTest, AttentionInitializationRejectsUnsupportedSemantics) {
   PagedAttentionLayer paged;
   EXPECT_TRUE(flash.Init(valid, rc, context_, 0).OK());
   EXPECT_TRUE(paged.Init(valid, rc, context_, 0).OK());  // valid prefill-only construction
-  PagedAttentionInputs inputs;
+  PagedAttentionInputs inputs{};
   std::vector<Tensor> outputs;
   EXPECT_FALSE(paged.Forward(inputs, outputs).OK());  // decode itself is unsupported in this configuration
   for (const auto dtype : {TYPE_FP8_E4M3, TYPE_FP8_E5M2}) {
@@ -861,13 +863,15 @@ TEST_F(HygonLayerTest, AttentionInitializationRejectsUnsupportedSemantics) {
     params[11] = dtype;
     EXPECT_FALSE(flash.Init(params, rc, context_, 0).OK());
   }
-  for (const size_t index : {size_t{26}, size_t{27}, size_t{28}, size_t{31}}) {
+  for (const size_t index : {size_t{26}, size_t{27}, size_t{28}}) {
     auto params = valid;
     if (index == 26 || index == 28) params[index] = size_t{1};
     if (index == 27) params[index] = 0.75f;
-    if (index == 31) params[index] = true;
     EXPECT_FALSE(flash.Init(params, rc, context_, 0).OK());
   }
+  auto qk_norm = valid;
+  qk_norm[31] = true;
+  EXPECT_TRUE(flash.Init(qk_norm, rc, context_, 0).OK());
   auto rope = valid;
   rope[22] = PositionEncoding::ROPE;
   RoPEScalingFactor scaling;
@@ -880,7 +884,7 @@ TEST_F(HygonLayerTest, AttentionInitializationRejectsUnsupportedSemantics) {
   rc.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
   ASSERT_TRUE(paged.Init(valid, rc, context_, 0).OK());
   inputs.bucket_batch_size = 1;
-  EXPECT_FALSE(paged.Forward(inputs, outputs).OK());  // before any bucket metadata dereference
+  EXPECT_EQ(paged.Forward(inputs, outputs).GetCode(), RET_INVALID_ARGUMENT);  // missing metadata, before dereference
 }
 
 TEST_F(HygonLayerTest, CacheFreeAttentionMatchesCausalReferenceForUnequalSequenceLengths) {
@@ -940,6 +944,75 @@ TEST_F(HygonLayerTest, CacheFreeAttentionMatchesCausalReferenceForUnequalSequenc
     }
   }
   for (size_t i = 0; i < actual.size(); ++i) EXPECT_NEAR(actual[i], reference[i], 2e-5f) << i;
+}
+
+TEST_F(HygonLayerTest, MtpParallelRmsNormAndConcatBf16) {
+  constexpr size_t rows = 3, width = 2048;
+  runtime_config_.inter_data_type = TYPE_BF16;
+  std::vector<hip_bfloat16> x(rows * width), hidden(rows * width), w1(width), w2(width);
+  std::vector<hip_bfloat16> expected_x(x.size()), expected_hidden(hidden.size());
+  FillRandom(x.data(), x.size(), -1.0f, 1.0f, 17);
+  FillRandom(hidden.data(), hidden.size(), -1.0f, 1.0f, 19);
+  FillRandom(w1.data(), w1.size(), 0.5f, 1.5f, 23);
+  FillRandom(w2.data(), w2.size(), 0.5f, 1.5f, 29);
+  RmsNormHost(x.data(), w1.data(), expected_x.data(), rows, width, 1e-6f);
+  RmsNormHost(hidden.data(), w2.data(), expected_hidden.data(), rows, width, 1e-6f);
+  Tensor dx = MakeTensor<hip_bfloat16>({rows, width}, TYPE_BF16);
+  Tensor dh = MakeTensor<hip_bfloat16>({rows, width}, TYPE_BF16);
+  Tensor dw1 = MakeTensor<hip_bfloat16>({width}, TYPE_BF16);
+  Tensor dw2 = MakeTensor<hip_bfloat16>({width}, TYPE_BF16);
+  Tensor norm_hidden = MakeTensor<hip_bfloat16>({rows, width}, TYPE_BF16);
+  Tensor joined = MakeTensor<hip_bfloat16>({rows, width * 2}, TYPE_BF16);
+  H2D(dx, x);
+  H2D(dh, hidden);
+  H2D(dw1, w1);
+  H2D(dw2, w2);
+  LayernormLayer norm;
+  ASSERT_TRUE(norm.Init({1e-6f}, runtime_config_, context_, 0).OK());
+  ASSERT_TRUE(norm.Forward(&dx, &dw1, &dh, &dw2, &dx, &norm_hidden).OK());
+  ConcatLayer concat;
+  ASSERT_TRUE(concat.Init({size_t{1}}, runtime_config_, context_, 0).OK());
+  ASSERT_TRUE(concat.Forward(&dx, &norm_hidden, &joined).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  std::vector<hip_bfloat16> actual(rows * width * 2), expected(actual.size());
+  for (size_t row = 0; row < rows; ++row) {
+    std::copy_n(expected_x.data() + row * width, width, expected.data() + row * width * 2);
+    std::copy_n(expected_hidden.data() + row * width, width, expected.data() + row * width * 2 + width);
+  }
+  D2H(joined, actual);
+  EXPECT_EQ(joined.shape, (std::vector<size_t>{rows, width * 2}));
+  EXPECT_EQ(joined.dtype, TYPE_BF16);
+  const auto stats = Compare(actual.data(), expected.data(), expected.size());
+  EXPECT_LE(stats.max_abs, 0.03125f);
+  EXPECT_LE(stats.max_rel, RelTol<hip_bfloat16>());
+}
+
+TEST_F(HygonLayerTest, SharedExpertGateBroadcastBf16) {
+  constexpr size_t rows = 3, width = 2048;
+  runtime_config_.inter_data_type = TYPE_BF16;
+  std::vector<hip_bfloat16> gate(rows), values(rows * width), expected(values.size()), actual(values.size());
+  FillRandom(gate.data(), gate.size(), 0.0f, 1.0f, 31);
+  FillRandom(values.data(), values.size(), -2.0f, 2.0f, 37);
+  for (size_t i = 0; i < values.size(); ++i)
+    expected[i] = FromFloat<hip_bfloat16>(ToFloat(values[i]) * ToFloat(gate[i / width]));
+  Tensor dg = MakeTensor<hip_bfloat16>({rows, 1}, TYPE_BF16);
+  Tensor dx = MakeTensor<hip_bfloat16>({rows, width}, TYPE_BF16);
+  Tensor output = MakeTensor<hip_bfloat16>({rows, width}, TYPE_BF16);
+  H2D(dg, gate);
+  H2D(dx, values);
+  MulLayer mul;
+  ASSERT_TRUE(mul.Init({}, runtime_config_, context_, 0).OK());
+  for (bool inplace : {false, true}) {
+    Tensor* result = inplace ? &dx : &output;
+    ASSERT_TRUE(mul.Forward(&dg, &dx, result).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    D2H(*result, actual);
+    EXPECT_EQ(result->shape, (std::vector<size_t>{rows, width}));
+    EXPECT_EQ(result->dtype, TYPE_BF16);
+    EXPECT_EQ(Compare(actual.data(), expected.data(), expected.size()).max_abs, 0.0f);
+  }
+  dg.shape = {2, 1};
+  EXPECT_EQ(mul.Forward(&dg, &dx, &output).GetCode(), RET_INVALID_ARGUMENT);
 }
 
 }  // namespace ksana_llm

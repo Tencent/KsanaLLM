@@ -32,6 +32,10 @@ struct PagedAttentionInputs {
   int bucket_offset_tokens = 0;  // tokens of preceding buckets, relative to the decode region
   // AUTO paged FA3 opt-in. Only the split Draft cache is validated today.
   bool allow_paged_fa3 = false;
+#  ifdef ENABLE_DCU
+  bool use_qwen_paged_fa = false;
+  bool require_graph_safe_attention = false;
+#  endif
 #elif defined(ENABLE_ACL)
   const Tensor* qkv_tensor;
   const Tensor* rotary_embedding_pos;
@@ -84,6 +88,9 @@ class PagedAttentionLayer : public AttentionLayer {
   std::shared_ptr<llm_kernels::ascend::ATBAttention> atb_paged_attn_;
 #endif
   bool enable_blocked_multi_token_forwarding_kv_;
+#ifdef ENABLE_DCU
+  bool paged_attention_warmed_ = false;
+#endif
 #ifdef ENABLE_CUDA
   bool use_flashinfer_for_decode_;
   bool use_hpc_attention_ = false;

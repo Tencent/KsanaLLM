@@ -263,7 +263,7 @@ TEST(EmbeddingStoreTest, InvalidSizesCannotConsumeOrLoseCapacity) {
   EXPECT_THROW(store.WaitAllocate({0}), std::invalid_argument);
   EXPECT_THROW(Allocate(store, std::numeric_limits<uint64_t>::max()), std::invalid_argument);
   EXPECT_THROW(store.WaitAllocate({uint64_t{1} << 63, uint64_t{1} << 63}), std::invalid_argument);
-  EXPECT_THROW(EmbeddingStore(std::numeric_limits<uint64_t>::max()), std::invalid_argument);
+  EXPECT_THROW((EmbeddingStore(std::numeric_limits<uint64_t>::max())), std::invalid_argument);
   EXPECT_EQ(store.UsedBytes(), 0);
   auto allocation = Allocate(store, 4096);
   ASSERT_NE(allocation, nullptr);

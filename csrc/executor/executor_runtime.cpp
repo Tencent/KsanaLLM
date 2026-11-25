@@ -230,6 +230,7 @@ Status ExecutorRuntime::Forward(std::shared_ptr<NewModelInput> model_input, Hidd
       }
     }
     composite_decoder_->PreMainForward(ctx);
+    STATUS_CHECK_RETURN(ctx.execution_status);
   }
 
   return model_executor_->Forward(model_input, hidden_unit, model_output);

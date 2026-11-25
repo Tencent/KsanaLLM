@@ -3,13 +3,17 @@
 ==============================================================================*/
 #include "runtime/speculative/mtp/mtp_decoder.h"
 
+#include <algorithm>
 #include <atomic>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "configure/environment.h"
 #include "executor/model_builder.h"
 #include "executor/model_executor.h"
 #include "executor/model_sampler.h"
+#include "fmt/format.h"
 #include "models/base/draft_model_interface.h"
 #include "models/base/forwarding_context.h"
 #include "models/base/model_delegate.h"
@@ -85,8 +89,17 @@ MtpDecoder::~MtpDecoder() {
   }
 }
 
+bool MtpDecoder::RequiresSuccessfulForward() const {
+  return model_delegate_ != nullptr && model_delegate_->RequiresSuccessfulMtpForward();
+}
+
 void MtpDecoder::FenceH2DUploads() {
   auto* fwd_ctx = model_delegate_->GetForwardingContext();
+  // Both draft entry points acquire the slot's consumption guard before preparing inputs. That guard
+  // already waits for prior consumers and covers uploads on scope exit; an extra stream fence is redundant.
+  if (fwd_ctx->GetModelInput(ForwardingContext::kDraftModelInputSlot)->TracksInputConsumption()) {
+    return;
+  }
   if (!h2d_fence_created_) {
     EventCreateWithFlags(&h2d_fence_, EVENT_DISABLE_TIMING);
     h2d_fence_created_ = true;
@@ -304,6 +317,7 @@ Status MtpDecoder::ReplayNextnBoundaries(std::vector<std::shared_ptr<ExecutorInf
         model_delegate_->SetHiddenUnitBufferTensors(hidden_unit);
         auto* gather = fwd_ctx->GetModelInput(ForwardingContext::kMainModelInputSlot)->GetExternalGatherIdxBuilder();
         fwd_ctx->GetModelInput(ForwardingContext::kDraftModelInputSlot)->SetExternalGatherIdxBuilder(nullptr);
+        auto input_consumption = fwd_ctx->TrackInputConsumption(ForwardingContext::kDraftModelInputSlot);
         fwd_ctx->UpdateBeforeForward(model_input->reqs, model_input->run_mode, ForwardingContext::kDraftModelInputSlot,
                                      false);
         auto& draft_input = fwd_ctx->GetModelInput(ForwardingContext::kDraftModelInputSlot);
@@ -346,7 +360,6 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
                                   ModelExecutor* model_executor, ModelSampler* model_sampler,
                                   ModelBuilder* model_builder) {
   if (mtp_step_num_ == 0 || reqs.empty()) {
-    if (serialize_main_mtp_) prev_mtp_done_->Notify();
     return Status();
   }
 
@@ -366,6 +379,8 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
   // and forwarding_tokens_draft_num on scope exit, even if an exception is thrown.
   MtpStateGuard state_guard(reqs);
   CaptureNextnBoundaryHiddens(reqs);
+  const bool require_success = RequiresSuccessfulForward();
+  auto check_computation = [require_success](const Status& status) { return require_success ? status : Status(); };
 
   // Prepare forwarding_tokens for the MTP loop. MTP sampling mode is now derived per-call from
   // model_output->run_mode (see ModelSampler::BuildSamplingRequest) instead of being persisted
@@ -414,6 +429,12 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
         break;
       }
 
+      const bool allow_bf16_greedy_logits =
+          !model_input->reqs.empty() &&
+          std::all_of(model_input->reqs.begin(), model_input->reqs.end(),
+                      [](const ForwardRequest& req) { return req.infer_stage == InferStage::kDecode; });
+      for (auto& req : model_input->reqs) req.allow_bf16_greedy_logits = allow_bf16_greedy_logits;
+
       // Prepare buffers, build attention meta, and parse model input.
       //
       // 草稿 forward 使用独立的 ModelInput 槽位（kDraftModelInputSlot），与主 forward 各持一份
@@ -429,6 +450,7 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       auto* gather_idx_builder =
           fwd_ctx->GetModelInput(ForwardingContext::kMainModelInputSlot)->GetExternalGatherIdxBuilder();
       fwd_ctx->GetModelInput(ForwardingContext::kDraftModelInputSlot)->SetExternalGatherIdxBuilder(nullptr);
+      auto input_consumption = fwd_ctx->TrackInputConsumption(ForwardingContext::kDraftModelInputSlot);
       fwd_ctx->UpdateBeforeForward(model_input->reqs, model_input->run_mode,
                                    /*model_input_slot=*/ForwardingContext::kDraftModelInputSlot,
                                    /*gpu_input_already_prepared=*/false);
@@ -468,13 +490,16 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       auto& residual_buffer = model_delegate_->GetHiddenUnitBufferTensors(*fwd_ctx);
       Tensor embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
       if (embedding_weight.location == MemoryLocation::LOCATION_DEVICE) {
-        model_delegate_->EmbedTokensUseGpu(embedding_weight, *fwd_ctx, residual_buffer[0]);
+        STATUS_CHECK_RETURN(
+            check_computation(model_delegate_->EmbedTokensUseGpu(embedding_weight, *fwd_ctx, residual_buffer[0])));
       }
 
       // Step 2: MTP decoder layer via DraftModelInterface.
       fwd_ctx->SetIsForwardingLayers(true);
-      draft_model_->ForwardLayer(residual_buffer, *fwd_ctx);
+      const Status layer_status = model_delegate_->ExecuteMtpDraftLayer(
+          *fwd_ctx, [&]() { return draft_model_->ForwardLayer(residual_buffer, *fwd_ctx); });
       fwd_ctx->SetIsForwardingLayers(false);
+      STATUS_CHECK_RETURN(check_computation(layer_status));
       for (size_t i = 0; i < reqs.size(); ++i) {
         NoteNextnCacheWrite(*reqs[i], nextn_writes[i].first, nextn_writes[i].second);
       }
@@ -485,7 +510,8 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       STATUS_CHECK_RETURN(model_delegate_->SaveHiddenState(*fwd_ctx, HiddenStateSaveStage::kBeforeHeadFold));
 
       // Step 4: MTP-specific MHC squeeze + final norm via DraftModelInterface.
-      draft_model_->ForwardMhcNormLmHead(residual_buffer, base_weight, *fwd_ctx);
+      STATUS_CHECK_RETURN(
+          check_computation(draft_model_->ForwardMhcNormLmHead(residual_buffer, base_weight, *fwd_ctx)));
 
       // Step 4b: Save normed hidden after MHC squeeze+norm for models that
       // save after normalization (return_hidden_states_before_norm=false).
@@ -493,8 +519,9 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
 
       // Step 5: Assemble → LmHead → Cast → logits via CommonModel.
       CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, fwd_ctx->GetForwardingBuffers()->hidden_buffer_0);
-      model_delegate_->LmHeadPost(*fwd_ctx, base_weight, model_input->reqs,
-                                  /*assemble_already_done=*/false, hidden_buffer_tensors_0);
+      STATUS_CHECK_RETURN(
+          check_computation(model_delegate_->LmHeadPost(*fwd_ctx, base_weight, model_input->reqs,
+                                                        /*assemble_already_done=*/false, hidden_buffer_tensors_0)));
 
       // Build model_output for sampling (same fields that ModelExecutor::Forward sets).
       std::shared_ptr<NewModelOutput> model_output = std::make_shared<NewModelOutput>();
@@ -502,6 +529,7 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
       // Mirror ModelExecutor::Forward's run_mode propagation, since this model_output is built
       // manually here rather than going through ModelExecutor::Forward.
       model_output->run_mode = model_input->run_mode;
+      model_output->logits_dtype = model_delegate_->GetLogitsDtype();
       model_output->frozen_logits_offsets.reserve(model_input->reqs.size());
       for (const auto& fr : model_input->reqs) {
         model_output->frozen_logits_offsets.push_back(fr.logits_offset);
@@ -510,10 +538,13 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
 
       // Sample the next token.
       std::shared_ptr<SamplingOutput> sampling_output = std::make_shared<SamplingOutput>();
-      model_sampler->Sampling(model_output, sampling_output);
+      STATUS_CHECK_RETURN(check_computation(model_sampler->Sampling(model_output, sampling_output)));
 
       // Collect the generated draft token and update state for the next step.
       for (auto& infer_req : reqs) {
+        if (require_success && infer_req->sampling_result_tokens.empty()) {
+          return Status(RET_INFER_FAILED, "MTP sampling returned no draft token");
+        }
         infer_req->spec_state.draft_tokens.mtp.emplace_back(infer_req->sampling_result_tokens.back());
         if (mtp_step != mtp_step_num_ - 1) {
           infer_req->kv_cached_token_num = infer_req->forwarding_tokens.size();
@@ -525,8 +556,8 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
     }
   }
 
-  // MtpStateGuard destructor restores forwarding_tokens, kv_cached_token_num,
-  // prefix_cache_len, and forwarding_tokens_draft_num here.
+  // MtpStateGuard restores request state on function exit.
+  // Composite postprocess releases main-forward serialization after that restoration.
 
   // Log MTP results.
   for (const auto& infer_req : reqs) {
@@ -535,12 +566,6 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
                    << ", accepted_tokens=" << infer_req->spec_state.accepted_tokens.size();
   }
 
-  // Release the next main Forward() waiting on prev_mtp_done_, then drop the external buffer override. Both must run
-  // even when the step loop above broke out on a forward failure: a missed Notify hangs the serialized main forward
-  // forever (PP > 1).
-  if (serialize_main_mtp_) {
-    prev_mtp_done_->Notify();
-  }
   CleanupAfterMtpForward(*model_delegate_->GetForwardingContext());
 
   return result_status;
@@ -621,6 +646,7 @@ Status MtpDecoder::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferReq
     return Status(RET_INVALID_ARGUMENT, "NextN prefill cache fill has no hidden-row builder");
   }
   fwd_ctx->GetModelInput(ForwardingContext::kDraftModelInputSlot)->SetExternalGatherIdxBuilder(nullptr);
+  auto input_consumption = fwd_ctx->TrackInputConsumption(ForwardingContext::kDraftModelInputSlot);
   fwd_ctx->UpdateBeforeForward(model_input->reqs, model_input->run_mode,
                                /*model_input_slot=*/ForwardingContext::kDraftModelInputSlot,
                                /*gpu_input_already_prepared=*/false);
@@ -632,7 +658,11 @@ Status MtpDecoder::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferReq
   auto& residual_buffer = model_delegate_->GetHiddenUnitBufferTensors(*fwd_ctx);
   Tensor embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
   if (embedding_weight.location == MemoryLocation::LOCATION_DEVICE) {
-    model_delegate_->EmbedTokensUseGpu(embedding_weight, *fwd_ctx, residual_buffer[0]);
+    const Status embed_status = model_delegate_->EmbedTokensUseGpu(embedding_weight, *fwd_ctx, residual_buffer[0]);
+    if (RequiresSuccessfulForward() && !embed_status.OK()) {
+      draft_input->SetExternalGatherIdxBuilder(nullptr);
+      return embed_status;
+    }
   }
   fwd_ctx->SetIsForwardingLayers(true);
   const Status layer_status = draft_model_->ForwardLayer(residual_buffer, *fwd_ctx);

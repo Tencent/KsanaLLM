@@ -98,6 +98,9 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
       if (!text_cfg.contains("quantization_config") && config_json.contains("quantization_config")) {
         text_cfg["quantization_config"] = config_json["quantization_config"];
       }
+      if (!text_cfg.contains("compression_config") && config_json.contains("compression_config")) {
+        text_cfg["compression_config"] = config_json["compression_config"];
+      }
       if (!text_cfg.contains("vision_config") && config_json.contains("vision_config")) {
         text_cfg["vision_config"] = config_json["vision_config"];
       }

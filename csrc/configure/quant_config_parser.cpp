@@ -4,6 +4,8 @@
 
 #include "configure/quant_config_parser.h"
 
+#include <vector>
+
 #include "fmt/core.h"
 #include "utils/logger.h"
 
@@ -150,6 +152,39 @@ void ParseCompressedTensorsQuantConfig(const nlohmann::json &quantization_config
     quant_config.method = QUANT_NONE;
     quant_config.enable_moe_int4 = true;
   }
+}
+
+void ParseW8A8DcuQuantConfig(const nlohmann::json &quantization_config, QuantConfig &quant_config) {
+  KLLM_CHECK_WITH_INFO(quantization_config.value("format", "") == "int-quantized",
+                       "DCU W8A8 requires the compressed-tensors int-quantized format");
+  KLLM_CHECK_WITH_INFO(quantization_config.contains("config_groups"),
+                       "compressed-tensors config: missing config_groups");
+  for (const auto &[group_name, group_config] : quantization_config["config_groups"].items()) {
+    if (!group_config.contains("weights") || group_config["weights"].is_null()) continue;
+    const auto &weights = group_config["weights"];
+    KLLM_CHECK_WITH_INFO(weights.value("num_bits", 0) == 8 && weights.value("type", "") == "int",
+                         "W8A8 weights must use INT8");
+    KLLM_CHECK_WITH_INFO(weights.value("strategy", "") == "channel", "W8A8 weights must use per-channel scales");
+    KLLM_CHECK_WITH_INFO(!weights.value("dynamic", false), "W8A8 checkpoint weights must be static");
+    KLLM_CHECK_WITH_INFO(weights.value("symmetric", true), "W8A8 weights must be symmetric");
+    KLLM_CHECK_WITH_INFO(group_config.contains("input_activations") && !group_config["input_activations"].is_null(),
+                         "W8A8 compressed-tensors config requires input_activations");
+    const auto &activations = group_config["input_activations"];
+    KLLM_CHECK_WITH_INFO(activations.value("type", "") == "int" && activations.value("num_bits", 0) == 8,
+                         "W8A8 activations must use INT8");
+    KLLM_CHECK_WITH_INFO(activations.value("strategy", "") == "token" && activations.value("dynamic", false),
+                         "W8A8 activations must use dynamic per-token scales");
+    KLLM_CHECK_WITH_INFO(activations.value("symmetric", true), "W8A8 activations must be symmetric");
+    quant_config.method = QUANT_W8A8_DCU;
+    quant_config.bits = 8;
+    quant_config.group_size = 0;
+    quant_config.is_compressed_tensors = true;
+    if (quantization_config.contains("ignore") && quantization_config["ignore"].is_array()) {
+      quant_config.ignored_layers = quantization_config["ignore"].get<std::vector<std::string>>();
+    }
+    return;
+  }
+  KLLM_THROW("compressed-tensors config: no valid weight quantization config_group found");
 }
 
 nlohmann::json ParseAndConvertQuantConfig(const nlohmann::json &hf_quant_config) {

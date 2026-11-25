@@ -22,7 +22,7 @@ namespace hygon {
 template <typename T>
 bool TryInvokeSkinnyGemm(int m, int n, int k, const T* A, const T* B, T* C, hipStream_t stream);
 
-// One-time env probe: KSANA_HYGON_NO_SKINNY_GEMM=1 disables the skinny path so
+// One-time env probe: KSANA_DCU_DISABLE_SKINNY_GEMM=1 disables the skinny path so
 // callers can A/B against hipBLASLt without a rebuild.
 bool SkinnyGemmEnabled();
 

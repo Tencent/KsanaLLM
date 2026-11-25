@@ -143,7 +143,7 @@ if(WITH_STANDALONE_TEST)
   # cpp_test(simple_decoder_layer_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/common/simple_decoder_layer_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   # loader 单测分两段：设备段在 ENABLE_CUDA 内，CPU 段（配置/权重名过滤/FP8 scale 绑定）
   # 在昆仑上也能跑（见测试文件里的 "CPU-only tests" 注释）⇒ 昆仑构建也编这个目标。
-  if(WITH_CUDA OR WITH_KUNLUN)
+  if(WITH_CUDA OR WITH_KUNLUN OR WITH_DCU)
     cpp_test(qwen3_5_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/qwen3_5_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
   # qwen-dense 的载入期 INT8 量化（enable_mlp_int8 / enable_lm_head_int8）只有昆仑后端实现

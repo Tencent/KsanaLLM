@@ -90,6 +90,11 @@ void HygonDeviceContextExtension<T>::Initialize() {
   KLLM_LOG_INFO << fmt::format("DCU architecture: {}, gfx_version: {}", arch_name, gfx_version_);
 
   KLLM_LOG_DEBUG << "Init DCU related handler on worker " << base_ptr_->device_id_;
+  const size_t node_device_num = base_ptr_->node_device_num_;
+  reduce_signals_.resize(node_device_num, nullptr);
+  reduce_inputs_.resize(node_device_num, nullptr);
+  reduce_signal_ipc_handles_.resize(node_device_num);
+  reduce_input_ipc_handles_.resize(node_device_num);
   InitHipblasHandle();
   is_p2p_supported_ = CheckGpuP2PAccess();
   KLLM_LOG_INFO << fmt::format("is_p2p_supported: {}", is_p2p_supported_);

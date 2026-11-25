@@ -69,10 +69,10 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
                                                         std::vector<std::shared_ptr<InferRequest>> &passed_reqs);
 
   // 统计 waiting_queue 里的 split-fuse「续块」请求。
-  // 含义：split_fuse_token_num>0 时，长 prefill 按该上限切成多块；已经跑过至少一块
+  // 含义：显式 split-fuse 或线性 attention 快照对齐将 prefill 切成多块；已经跑过至少一块
   // （kv_cache_blocks 非空，executor 侧 per-req 资源例如 compressor slot 仍占着），但还没
   // prefill 完，因此人留在 waiting_queue（it++），没有进 decoding_queue。
-  // 不是新 waiting（KV 仍空），也不是 decode。split_fuse_token_num==0 时恒为 0。
+  // 不是新 waiting（KV 仍空），也不是 decode。两种截断均未开启时返回 0。
   size_t GetSplitFuseHoldingReqNum() const;
 
   // Schedule the running/waiting queue.

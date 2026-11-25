@@ -1504,3 +1504,22 @@ TEST_F(Qwen35MoeEpFp8LoaderTest, Rank0DirectStoresWeightsAndScales) {
 }
 
 #endif  // ENABLE_CUDA
+
+namespace ksana_llm {
+TEST(Qwen35LoaderFormatTest, Int8ChannelScalesFollowMatrixAndExpertOutputChannels) {
+  Tensor weight, scales;
+  weight.dtype = TYPE_INT8;
+  scales.dtype = TYPE_FP32;
+  for (const auto& shape : std::vector<std::vector<size_t>>{{8, 16}, {4, 8, 16}}) {
+    weight.shape = shape;
+    scales.shape = shape;
+    scales.shape.back() = 1;
+    EXPECT_TRUE(HasValidQwenInt8ChannelScales(weight, scales));
+    scales.shape.back() = 2;
+    EXPECT_FALSE(HasValidQwenInt8ChannelScales(weight, scales));
+    scales.shape.back() = 1;
+    weight.shape.back() = 0;
+    EXPECT_FALSE(HasValidQwenInt8ChannelScales(weight, scales));
+  }
+}
+}  // namespace ksana_llm

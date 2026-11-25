@@ -3,9 +3,11 @@
 ==============================================================================*/
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <vector>
 
+#include "device/device_types.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -30,6 +32,15 @@ class ModelDelegate {
  public:
   virtual ~ModelDelegate() = default;
 
+  virtual DataType GetLogitsDtype() const { return TYPE_FP32; }
+
+  // Additional backend serialization requirement; pipeline serialization is handled by the caller.
+  virtual bool RequiresSerializedMtpForward() const { return false; }
+
+  // Stop on failed MTP computation when its output is required by the backend.
+  // Other models retain the upstream behavior for an unsuccessful draft step.
+  virtual bool RequiresSuccessfulMtpForward() const { return false; }
+
   // Expose the forwarding context for MTP buffer and metadata access.
   virtual ForwardingContext* GetForwardingContext() { return nullptr; }
 
@@ -45,6 +56,10 @@ class ModelDelegate {
   // GPU embedding lookup for draft tokens. emb_output is the embedding output tensor, owned by
   // the caller (residual_buffer or a staging scratch buffer).
   virtual Status EmbedTokensUseGpu(Tensor&, ForwardingContext&, Tensor& emb_output) { return Status(); }
+
+  virtual Status ExecuteMtpDraftLayer(ForwardingContext&, const std::function<Status()>& execute_eager) {
+    return execute_eager();
+  }
 
   // Save hidden only when the model's configured save stage matches this point in the pipeline.
   virtual Status SaveHiddenState(ForwardingContext& forwarding_context, HiddenStateSaveStage stage) { return Status(); }

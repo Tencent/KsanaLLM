@@ -29,5 +29,8 @@ void InvokeSiluMulSeparate(T* output, const T* gate, const T* up, int32_t num_to
 template <typename T>
 void InvokeSigmoidGate(T* output, const T* input, const T* gate, size_t num_elements, hipStream_t stream);
 
+template <typename T>
+void InvokeSigmoid(T* inout, size_t num_elements, hipStream_t stream);
+
 }  // namespace hygon
 }  // namespace llm_kernels

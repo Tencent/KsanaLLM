@@ -163,6 +163,7 @@ class ForwardingContext {
   // model_input_slot: 见 NewModelInput::slot_index 注释。slow path 默认 0。
   void UpdateBeforeForward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode, size_t model_input_slot = 0,
                            bool gpu_input_already_prepared = false);
+  ModelInput::ConsumptionGuard TrackInputConsumption(size_t model_input_slot);
 
   // Preprocess 线程: 在 slot 对应 H2D stream 上完成 ParseFromRequests (与 Execute forward 重叠)。
   void PrepareModelInputGpu(const std::vector<ForwardRequest>& forward_reqs, RunMode run_mode, size_t model_input_slot);

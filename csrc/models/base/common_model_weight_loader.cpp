@@ -402,19 +402,10 @@ Status CommonModelWeightLoader::CastDeviceTensorType(Tensor& input_tensor, DataT
     return Status();
   }
 #ifdef ENABLE_DCU
-  if ((input_tensor.dtype != DataType::TYPE_FP32 && input_tensor.dtype != DataType::TYPE_BF16) ||
-      new_dtype != DataType::TYPE_FP16) {
-    return Status(RET_INVALID_ARGUMENT, "DCU weight conversion only supports FP32 or BF16 to FP16.");
-  }
   Tensor new_tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
   auto& stream = context_->device->GetMemoryManageStream();
-  if (input_tensor.dtype == DataType::TYPE_FP32) {
-    STATUS_CHECK_RETURN(CastFp32ToFp16(input_tensor.GetPtr<float>(), new_tensor.GetPtr<void>(),
-                                       input_tensor.GetElementNumber(), stream.Get()));
-  } else {
-    STATUS_CHECK_RETURN(CastBf16ToFp16(input_tensor.GetPtr<void>(), new_tensor.GetPtr<void>(),
-                                       input_tensor.GetElementNumber(), stream.Get()));
-  }
+  STATUS_CHECK_RETURN(CastWeightType(input_tensor.GetPtr<void>(), input_tensor.dtype, new_tensor.GetPtr<void>(),
+                                     new_dtype, input_tensor.GetElementNumber(), stream.Get()));
   // The conversion must finish before replacing and releasing the source storage.
   StreamSynchronize(stream);
   input_tensor = new_tensor;

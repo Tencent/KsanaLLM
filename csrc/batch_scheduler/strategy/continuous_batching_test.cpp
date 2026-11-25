@@ -374,7 +374,7 @@ TEST_F(ContinuousBatchingTest, BatchSharedTest) {
   EXPECT_EQ(req2->shared_req_ids[1], 1);
 }
 
-// 只锁预留量的判据本身（续块请求 = waiting 队列里已分配过 block 的请求）与「关掉 split fuse 后恒为 0」。
+// 检查预留量判据（waiting 队列里已分配过 block 的请求）及未启用任何截断时的快速返回。
 // 注意：本用例锁不住「预留量参与准入后调度仍能推进」——那条要靠 BatchSchedulerTest.SplitFuse* 端到端用例，
 // 它们才是死锁的闸门（曾实测捕获过一次预留量把续块请求自己挡在门外的死锁）。
 TEST_F(ContinuousBatchingTest, GetSplitFuseHoldingReqNumTest) {
@@ -399,7 +399,7 @@ TEST_F(ContinuousBatchingTest, GetSplitFuseHoldingReqNumTest) {
   waiting_queue.push_back(MakeWaitingReq(3, true));
   EXPECT_EQ(continuous_batching_strategy_->GetSplitFuseHoldingReqNum(), 2);
 
-  // 关掉 split fuse 后不可能出现续块请求，预留量恒为 0，行为与改动前一致。
+  // 本用例未启用线性 attention 快照，关闭显式 split-fuse 后保留原来的快速返回。
   continuous_batching_strategy_->SetSplitFuseTokenNum(0);
   EXPECT_EQ(continuous_batching_strategy_->GetSplitFuseHoldingReqNum(), 0);
 
@@ -989,6 +989,156 @@ class ControllableCacheManager : public CacheManagerInterface {
   bool allocate_ok = false;
   size_t allocate_calls = 0;
 };
+
+TEST(ContinuousBatchingSnapshotAdmissionTest, HoldsSlotsWhenExplicitSplitFuseIsDisabled) {
+  InitLoguru();
+  BatchSchedulerConfig config;
+  config.split_fuse_token_num = 0;
+  config.max_batch_size = 6;
+  config.max_step_token_num = 4096;
+  config.max_decode_tokens_per_req = 4;
+  config.launch_block_threshold = 0;
+  RuntimeConfig runtime;
+  runtime.linear_attn_snapshot_enabled = true;
+  runtime.attn_backend_config.block_token_num = 64;
+  auto strategy = std::make_shared<ContinuousBatchingStrategyTest>(config, runtime);
+  strategy->SetConnectorRole(GroupRole::NONE);
+  auto pool = std::make_shared<ScheduleOutputPool>();
+  auto state = std::make_shared<BatchState>(0, config, pool);
+  auto schedule_output_owner = std::unique_ptr<ScheduleOutput>(state->schedule_output);
+  strategy->SetBatchState(state);
+  auto cache = std::make_shared<ControllableCacheManager>();
+  cache->usable_blocks = 1024;
+  cache->allocate_ok = true;
+  strategy->SetCacheManager(cache);
+  strategy->SetSharedCounter(std::make_shared<SchedulerSharedCounter>(1));
+  auto ticks = std::make_shared<SchedulerTickTok>(1);
+  SchedulerTickTok::SetThreadIndex(0);
+  strategy->SetSchedulerTickTok(ticks);
+  strategy->SetDataParaGroupId(0);
+
+  std::vector<std::shared_ptr<KsanaPythonInput>> inputs;
+  std::vector<std::shared_ptr<Request>> requests;
+  std::vector<std::shared_ptr<InferRequest>> incoming;
+  for (int64_t id = 0; id < 8; ++id) {
+    auto input = std::make_shared<KsanaPythonInput>();
+    input->input_tokens.assign(129, 1);
+    inputs.push_back(input);
+    auto context = std::make_shared<std::unordered_map<std::string, std::string>>();
+    auto request = std::make_shared<Request>(input, context);
+    requests.push_back(request);
+    auto req = std::make_shared<InferRequest>(request, 0);
+    req->req_id = id;
+    req->block_token_num = 64;
+    req->output_tokens = req->input_tokens;
+    req->ResetPrefillingTokens();
+    ScheduleTaskWorkload workload;
+    workload.sampling_token_num = 1;
+    if (id < 2) {
+      // Two requests have finished prefill and still own their state slots.
+      req->infer_stage = InferStage::kDecode;
+      req->forwarding_tokens = req->input_tokens;
+      req->SetKvCachedTokenNum(req->input_tokens.size());
+      req->kv_cache_blocks = {1};
+      workload.prefill_start_offset = req->input_tokens.size();
+      workload.generated_token_num = 1;
+      state->decoding_queue.push_back(req);
+    } else if (id < 6) {
+      // Four snapshot-split requests retain slots while waiting for their last token.
+      req->kv_cache_blocks = {1};
+      req->SetKvCachedTokenNum(128);
+      req->is_last_prefill_step = false;
+      workload.prefill_start_offset = 128;
+      workload.prefill_token_num = 1;
+      state->waiting_queue.push_back(req);
+    } else {
+      workload.prefill_token_num = req->input_tokens.size();
+      incoming.push_back(req);
+    }
+    req->SetRemainingWorkload(workload);
+    req->SetPlanningWorkload(workload);
+  }
+
+  state->ResetInfoBeforeSchedule();
+  strategy->Schedule(incoming);
+
+  // Existing holders must advance without taking a second slot; newcomers must wait.
+  ASSERT_EQ(state->schedule_output->running_reqs.size(), 6u);
+  for (const auto& req : state->schedule_output->running_reqs) {
+    EXPECT_LT(req->req_id, 6);
+    EXPECT_TRUE(req->is_last_prefill_step);
+  }
+  ASSERT_EQ(state->waiting_queue.size(), 2u);
+  EXPECT_EQ(state->waiting_queue[0]->req_id, 6);
+  EXPECT_EQ(state->waiting_queue[1]->req_id, 7);
+  EXPECT_TRUE(state->waiting_queue[0]->kv_cache_blocks.empty());
+  EXPECT_TRUE(state->waiting_queue[1]->kv_cache_blocks.empty());
+  EXPECT_EQ(cache->allocate_calls, 6u);
+}
+
+TEST(ContinuousBatchingSnapshotAdmissionTest, CompletePrefillCapabilityPreservesTheUnsplitWorkload) {
+  InitLoguru();
+  for (bool complete_prefill : {false, true}) {
+    SCOPED_TRACE(complete_prefill);
+    auto input = std::make_shared<KsanaPythonInput>();
+    input->input_tokens.assign(137, 1);
+    auto context = std::make_shared<std::unordered_map<std::string, std::string>>();
+    auto request = std::make_shared<Request>(input, context);
+    auto req = std::make_shared<InferRequest>(request, 0);
+    req->req_id = 7001;
+    req->block_token_num = 64;
+    req->output_tokens = req->input_tokens;
+    req->ResetPrefillingTokens();
+    ScheduleTaskWorkload workload;
+    workload.prefill_token_num = req->input_tokens.size();
+    workload.sampling_token_num = 1;
+    req->SetRemainingWorkload(workload);
+    req->SetPlanningWorkload(workload);
+
+    BatchSchedulerConfig config;
+    config.split_fuse_token_num = 0;
+    config.max_batch_size = 6;
+    config.max_step_token_num = 4096;
+    config.max_decode_tokens_per_req = 4;
+    config.launch_block_threshold = 0;
+    RuntimeConfig runtime;
+    runtime.linear_attn_snapshot_enabled = true;
+    runtime.linear_attn_prefill_snapshot_enabled = complete_prefill;
+    runtime.attn_backend_config.block_token_num = 64;
+    auto strategy = std::make_shared<ContinuousBatchingStrategyTest>(config, runtime);
+    strategy->SetConnectorRole(GroupRole::NONE);
+    auto pool = std::make_shared<ScheduleOutputPool>();
+    auto state = std::make_shared<BatchState>(0, config, pool);
+    auto output_owner = std::unique_ptr<ScheduleOutput>(state->schedule_output);
+    strategy->SetBatchState(state);
+    auto cache = std::make_shared<ControllableCacheManager>();
+    cache->usable_blocks = 1024;
+    cache->allocate_ok = true;
+    strategy->SetCacheManager(cache);
+    strategy->SetSharedCounter(std::make_shared<SchedulerSharedCounter>(1));
+    auto ticks = std::make_shared<SchedulerTickTok>(1);
+    SchedulerTickTok::SetThreadIndex(0);
+    strategy->SetSchedulerTickTok(ticks);
+    strategy->SetDataParaGroupId(0);
+    req->cache_manager = cache;
+
+    std::vector<std::shared_ptr<InferRequest>> incoming{req};
+    state->ResetInfoBeforeSchedule();
+    strategy->Schedule(incoming);
+
+    ASSERT_EQ(state->schedule_output->running_reqs.size(), 1u);
+    EXPECT_EQ(state->schedule_output->running_reqs.front(), req);
+    EXPECT_EQ(req->GetPlanningTask().workload.prefill_token_num, complete_prefill ? 137u : 128u);
+    EXPECT_EQ(req->GetRemainingWorkload().prefill_token_num, complete_prefill ? 0u : 9u);
+    EXPECT_EQ(req->is_last_prefill_step, complete_prefill);
+    EXPECT_EQ(state->waiting_queue.size(), complete_prefill ? 0u : 1u);
+    EXPECT_EQ(state->decoding_queue.size(), complete_prefill ? 1u : 0u);
+    if (complete_prefill) {
+      EXPECT_EQ(state->decoding_queue.front(), req);
+    }
+    EXPECT_EQ(cache->allocate_calls, 1u);
+  }
+}
 
 class ContinuousBatchingPromptScoreTest : public testing::Test {
  protected:
@@ -1637,5 +1787,52 @@ TEST_F(ContinuousBatchingTest, GdnPrefillSkipsTruncationWhenItWouldLeaveNothing)
   continuous_batching_strategy_->ProcessWaitingQueue();
 
   EXPECT_EQ(req->GetPlanningSequenceLen(), 500u);
+  EXPECT_TRUE(req->is_last_prefill_step);
+}
+
+TEST_F(ContinuousBatchingBackendKvPressureTest, GdnPrefillKeepsAlignedPromptWhole) {
+  cache_manager_->allocate_ok = true;
+
+  auto prefill_req = MakeRequest(/*req_id=*/3005, /*token_len=*/512);
+  prefill_req->block_token_num = 64;  // GDN 下 = 快照边界
+  ArmPartialPrefill(prefill_req, /*kv_blocks=*/0, /*prefill_start_offset=*/0, /*remaining_prefill_tokens=*/512);
+
+  auto& dp_state = schedule_state_.schedule_states[0][0];
+  dp_state.prefilling_reqs.push_back(prefill_req);
+
+  std::vector<ScheduleBackendEvent> events;
+  backend_->Schedule(schedule_context_, planning_batches_, events);
+
+  // AddRunningReq 走 SetPlanningTask（工作量移交 task 并 Reset planning_workload_），故断言看 task 侧。
+  EXPECT_EQ(prefill_req->GetPlanningTask().workload.prefill_token_num, 512u);
+  EXPECT_EQ(prefill_req->GetRemainingWorkload().prefill_start_offset, 512u);
+  EXPECT_EQ(prefill_req->GetRemainingWorkload().prefill_token_num, 0u);
+  EXPECT_TRUE(prefill_req->is_last_prefill_step);
+}
+
+TEST_F(ContinuousBatchingTest, GdnPrefillKeepsAlignedPromptWhole) {
+  continuous_batching_strategy_->SetSplitFuseTokenNum(0);  // 隔离 split-fuse，只看 GDN 截断
+
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  ksana_python_input->input_tokens.assign(512, 1);
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->cache_manager = continuous_batching_strategy_->GetCacheManager();
+  req->block_token_num = 16;
+  req->output_tokens.assign(512, 1);
+  req->ResetPrefillingTokens();
+  ScheduleTaskWorkload wl;
+  wl.prefill_start_offset = 0;
+  wl.prefill_token_num = 512;
+  wl.sampling_token_num = 1;
+  req->SetRemainingWorkload(wl);
+  req->SetPlanningWorkload(wl);
+
+  continuous_batching_strategy_->batch_state_->ResetInfoBeforeSchedule();
+  continuous_batching_strategy_->batch_state_->waiting_queue.push_back(req);
+  continuous_batching_strategy_->ProcessWaitingQueue();
+
+  EXPECT_EQ(req->GetPlanningSequenceLen(), 512u);
   EXPECT_TRUE(req->is_last_prefill_step);
 }

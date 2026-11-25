@@ -31,5 +31,8 @@ class PagedAttention {
   int rank_;
   size_t output_hidden_units_ = 0;
   bool use_draft_kv_pool_ = false;
+#ifdef ENABLE_DCU
+  bool use_qwen_paged_fa_ = false;
+#endif
 };
 }  // namespace ksana_llm

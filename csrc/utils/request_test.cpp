@@ -15,12 +15,51 @@
 
 #include "connector/task_key.h"
 #include "endpoints/streaming/streaming_iterator.h"
+#include "runtime/forward_request.h"
 #include "runtime/infer_request.h"
+#include "runtime/sampling_request.h"
 #include "utils/id_generator.h"
 #include "utils/request.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
+
+TEST(GreedyLogitsRowsTest, ProducerAndSamplerRequireTheSameContiguousRows) {
+  SamplingConfig config;
+  std::vector<ForwardRequest> forward(2);
+  std::vector<SamplingRequest> sampling(2);
+  const auto initialize = [&config](auto& requests) {
+    for (auto& req : requests) req.sampling_config = &config;
+    requests[0].sampling_token_num = 2;
+    requests[0].logits_offset = 0;
+    requests[1].sampling_token_num = 3;
+    requests[1].logits_offset = 2;
+  };
+  initialize(forward);
+  initialize(sampling);
+  EXPECT_EQ(GetContiguousGreedyLogitsRows(forward), 5u);
+  EXPECT_EQ(GetContiguousGreedyLogitsRows(sampling), 5u);
+  forward[1].logits_offset = sampling[1].logits_offset = 3;
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(forward));
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(sampling));
+  forward[1].logits_offset = sampling[1].logits_offset = 2;
+  config.repetition_penalty = 1.1f;
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(forward));
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(sampling));
+}
+
+TEST(GreedyLogitsRowsTest, RejectsEmptyZeroAndOverflowingRows) {
+  SamplingConfig config;
+  std::vector<SamplingRequest> requests;
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(requests));
+  requests.resize(2);
+  for (auto& req : requests) req.sampling_config = &config;
+  requests[0].sampling_token_num = 0;
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(requests));
+  requests[0].sampling_token_num = std::numeric_limits<size_t>::max();
+  requests[1].logits_offset = requests[0].sampling_token_num;
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(requests));
+}
 
 class RequestTest : public testing::Test {
  protected:

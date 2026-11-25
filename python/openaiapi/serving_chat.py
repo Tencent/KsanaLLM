@@ -857,7 +857,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 if function_name_returned[i]:
                     finish_reason = "tool_calls"
                 # check if tool parser is used
-                if tool_parsers and tool_parsers[i] is not None:
+                if finish_reason == "stop" and tool_parsers and tool_parsers[i] is not None:
                     if hasattr(tool_parser_instance, 'prev_tool_call_arr') \
                             and len(tool_parser_instance.prev_tool_call_arr) > 0:
                         finish_reason = "tool_calls"
@@ -1376,7 +1376,8 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                 tool_calls=tool_call_info.tool_calls
                             )
                             history_tool_call_cnt += len(tool_call_info.tool_calls)
-                            finish_reason = "tool_calls"
+                            if finish_reason == "stop":
+                                finish_reason = "tool_calls"
                         else:
                             message = ChatMessage(
                                 role=role,

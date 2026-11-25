@@ -71,8 +71,7 @@ class MtpDecoder : public DraftGeneratorInterface {
                         std::shared_ptr<ScheduleOutput> schedule_output, ModelExecutor* model_executor,
                         ModelSampler* model_sampler, ModelBuilder* model_builder);
 
-  // One NextN forward over a split-fuse middle chunk. Writes layer-45 KV and indexer state
-  // for chunk[1:] + the next prompt token, and does not sample.
+  // One NextN forward fills a middle prefill chunk without sampling.
   Status FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
                           HiddenUnitDeviceBuffer* hidden_unit, std::shared_ptr<ScheduleOutput> schedule_output,
                           ModelExecutor* model_executor, ModelBuilder* model_builder);
@@ -83,8 +82,10 @@ class MtpDecoder : public DraftGeneratorInterface {
   // Get the Waiter shared with ExecutorRuntime::Forward() for main/MTP serialization.
   std::shared_ptr<Waiter> GetPrevMtpDoneWaiter() const { return prev_mtp_done_; }
 
-  // Whether main-MTP serialization is required (TP > 1). Used by MtpDecoderAdapter::PreMainForward.
+  // Whether this model/runtime configuration requires main-MTP serialization.
   bool IsSerializationRequired() const { return serialize_main_mtp_; }
+
+  bool RequiresSuccessfulForward() const;
 
  public:
   // Setup gather index builder override on the forwarding context before

@@ -11,6 +11,9 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "cache_manager/cache_layout/cache_layout_factory.h"
 #include "connector/config.h"
@@ -113,8 +116,7 @@ void InferenceExecutor::LoadWeights() {
   auto dev_weight = std::make_shared<ModelWeight>();
   Status status = weight_loader.LoadWeight(model_config, dev_weight);
   if (!status.OK()) {
-    KLLM_LOG_ERROR << "LoadWeight failed: " << status.GetMessage();
-    return;
+    KLLM_THROW("LoadWeight failed: " + status.GetMessage());
   }
   weight_ = dev_weight;
   model_runner_->SetModelWeight(weight_);

@@ -196,6 +196,7 @@ Status ModelSampler::LaunchSampling(std::shared_ptr<NewModelOutput> model_output
 
   // 使用 ModelExecutor::Forward 时固化的 logits_offset (见 model_output->frozen_logits_offsets).
   const auto& frozen_offsets = model_output->frozen_logits_offsets;
+  for (auto& req : sampling_output->sampling_reqs) req.logits_dtype = model_output->logits_dtype;
   for (size_t i = 0; i < sampling_output->sampling_reqs.size(); ++i) {
     if (i >= frozen_offsets.size()) {
       break;

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "kernels/hygon/basic_kernel_wrapper.h"
@@ -56,6 +57,34 @@ class HygonFp32ToFp16DeviceTest : public ::testing::Test {
   float* input_ = nullptr;
   uint16_t* output_ = nullptr;
 };
+
+TEST_F(HygonFp32ToFp16DeviceTest, WeightConversionsMatchTorchAcrossFloatingDtypes) {
+  const std::array<std::pair<DataType, torch::ScalarType>, 3> types = {std::make_pair(TYPE_FP32, torch::kFloat32),
+                                                                       std::make_pair(TYPE_FP16, torch::kFloat16),
+                                                                       std::make_pair(TYPE_BF16, torch::kBFloat16)};
+  for (const auto& source : types) {
+    for (const auto& target : types) {
+      for (const size_t count : {1u, 16u, 255u}) {
+        SCOPED_TRACE(::testing::Message() << source.first << ',' << target.first << ',' << count);
+        auto input = (torch::arange(static_cast<int64_t>(count), torch::kFloat32) / 37 - 2).to(source.second);
+        auto actual = torch::empty({static_cast<int64_t>(count)}, target.second);
+        ASSERT_EQ(hipMemcpyAsync(input_, input.data_ptr(), input.nbytes(), hipMemcpyHostToDevice, stream_), hipSuccess);
+        ASSERT_EQ(hipMemsetAsync(output_, 0x5a, count * sizeof(float) + 16, stream_), hipSuccess);
+        ASSERT_TRUE(CastWeightType(input_, source.first, output_, target.first, count, stream_).OK());
+        ASSERT_EQ(hipMemcpyAsync(actual.data_ptr(), output_, actual.nbytes(), hipMemcpyDeviceToHost, stream_),
+                  hipSuccess);
+        std::array<uint8_t, 16> guard{};
+        ASSERT_EQ(hipMemcpyAsync(guard.data(), reinterpret_cast<uint8_t*>(output_) + actual.nbytes(), guard.size(),
+                                 hipMemcpyDeviceToHost, stream_),
+                  hipSuccess);
+        ASSERT_EQ(hipStreamSynchronize(stream_), hipSuccess);
+        EXPECT_TRUE(torch::equal(actual, input.to(target.second)));
+        for (uint8_t byte : guard) EXPECT_EQ(byte, 0x5a);
+      }
+    }
+  }
+  EXPECT_EQ(CastWeightType(input_, TYPE_INT8, output_, TYPE_FP32, 1, stream_).GetCode(), RET_INVALID_ARGUMENT);
+}
 
 TEST_F(HygonFp32ToFp16DeviceTest, MatchesTorchCpuAtBlockBoundaries) {
   const std::array<float, 24> values = {-1.25f,

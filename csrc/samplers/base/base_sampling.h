@@ -34,6 +34,7 @@ struct SamplingDeviceParameter {
   int vocab_size_padded = 0;
   int max_topK = 0;
   int bs = 0;
+  DataType logits_dtype = TYPE_FP32;
   // The max number of input tokens logprobs of reqs.
   int max_input_top_logprobs_num = 0;
   // Platform-specific kernel context (xpytorch::xpu::api::Context* on Kunlun, nullptr otherwise).

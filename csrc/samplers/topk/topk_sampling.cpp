@@ -42,6 +42,9 @@ TopkSampling::TopkSampling(size_t max_batch_size, size_t max_vocab_size, RandSta
 
   CUDA_CHECK_LAST_ERROR(tensorrt_llm::kernels::InvokeCurandBatchInitialize(
       device_curandstates, nullptr, max_batch_size, static_cast<uint64_t*>(workspace_ + workspace_size_), 0));
+#elif defined(ENABLE_DCU)
+  workspace_size_ = GetArgMaxWorkspaceSize(static_cast<int32_t>(max_batch_size));
+  if (workspace_size_ > 0) Malloc(&workspace_, workspace_size_);
 #elif defined(ENABLE_ACL)
   // TODO(karlluo): support topk > 1 and toppp
   int32_t rank;
@@ -67,10 +70,14 @@ TopkSampling::~TopkSampling() {
 Status TopkSampling::RunSampling(float* logits, uint32_t* output_token, const SamplingConfig* sampling_config,
                                  SamplingDeviceParameter sampling_device_parameter, Stream& stream) {
 #ifdef ENABLE_DCU
+  if (sampling_device_parameter.logits_dtype == TYPE_BF16) {
+    return ArgMax(reinterpret_cast<const hip_bfloat16*>(logits), sampling_device_parameter.bs,
+                  sampling_device_parameter.vocab_size_padded, output_token, stream, nullptr, workspace_);
+  }
   return InvokeGreedySampling(logits, output_token, sampling_device_parameter.bs,
                               sampling_device_parameter.vocab_size_padded, sampling_device_parameter.device_topKs,
                               sampling_device_parameter.device_topPs, sampling_device_parameter.device_temperatures,
-                              stream);
+                              stream, workspace_);
 #else
   if (sampling_device_parameter.device_topKs == nullptr) {
 #  ifdef ENABLE_CUDA

@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "configure/environment.h"
 #include "configure/json_config_utils.h"
@@ -160,18 +161,23 @@ Status Qwen35ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   // Set when any GDN linear layer exists (not set when all layers are full attention).
   qwen3_5_config->use_linear_attn = full_attention_layers.size() < qwen3_5_config->num_layer;
 
-  // 只接 fp8（block-wise e4m3）量化。
+  const nlohmann::json *quantization = nullptr;
   if (config_json.contains("quantization_config")) {
-    qwen3_5_config->quant = &qwen3_5_config->quant_config;
+    quantization = &config_json["quantization_config"];
   }
-  if (qwen3_5_config->quant != nullptr) {
-    if (!config_json["quantization_config"].contains("quant_method")) {
-      return Status(RET_INVALID_ARGUMENT, "Qwen3.5 quantization_config missing required field 'quant_method'");
+  if (quantization == nullptr && config_json.contains("compression_config")) {
+    quantization = &config_json["compression_config"];
+  }
+  if (quantization != nullptr) {
+    qwen3_5_config->quant = &qwen3_5_config->quant_config;
+    if (!quantization->contains("quant_method")) {
+      return Status(RET_INVALID_ARGUMENT, "Qwen3.5 quantization config missing required field 'quant_method'");
     }
-    const std::string quant_method = config_json["quantization_config"].at("quant_method");
+    const std::string quant_method = quantization->at("quant_method");
     if (quant_method == "fp8") {
-      ParseFP8QuantConfig(config_json["quantization_config"], qwen3_5_config->moe != nullptr,
-                          qwen3_5_config->quant_config);
+      ParseFP8QuantConfig(*quantization, qwen3_5_config->moe != nullptr, qwen3_5_config->quant_config);
+    } else if (quant_method == "compressed-tensors") {
+      ParseW8A8DcuQuantConfig(*quantization, qwen3_5_config->quant_config);
     } else {
       KLLM_LOG_ERROR << fmt::format("Qwen3.5 unsupported quant method: {}", quant_method);
       return Status(RET_MODEL_LOAD_FAILED, fmt::format("Qwen3.5 unsupported quant method: {}", quant_method));
@@ -180,7 +186,12 @@ Status Qwen35ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
 
   KLLM_LOG_INFO << fmt::format(
       "Qwen35 config parsed: layers={}, hidden={}, deltanet_qk_h={} v_h={} hd={}, "
-      "rope_theta={}, partial_rotary={:.3f}, attn_output_gate={}, rec_state_dtype=bf16",
+      "rope_theta={}, partial_rotary={:.3f}, attn_output_gate={}"
+#ifdef ENABLE_DCU
+      ", rec_state_dtype=fp32",
+#else
+      ", rec_state_dtype=bf16",
+#endif
       qwen3_5_config->num_layer, qwen3_5_config->hidden_units, qwen3_5_config->linear_num_key_heads,
       qwen3_5_config->linear_num_value_heads, qwen3_5_config->linear_key_head_dim, qwen3_5_config->rope_theta,
       qwen3_5_config->partial_rotary_factor, qwen3_5_config->attn_output_gate);

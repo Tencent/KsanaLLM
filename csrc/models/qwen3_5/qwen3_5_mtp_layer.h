@@ -24,9 +24,9 @@ class Qwen35MoeDecoderLayer;  // forward decl; complete at instantiation (qwen3_
 // (dense or MoE decoder). Mirrors DeepSeekV3MtpLayer structure, adapted to
 // Qwen3.5 weight naming:
 //   pre_fc_norm_embedding / pre_fc_norm_hidden / mtp.fc / mtp.layers.0 (FA) / mtp.norm.
-// mtp.norm is wired via CommonModel::nextn_shared_head_norm_ (handled in LmHead,
-// kNextN), so this layer returns after the FA decoder layer; the final norm +
-// lm_head projection run in CommonModel::LmHead like the main model.
+// This layer returns after the FA decoder layer. The parent-owned mtp.norm runs
+// in the draft model's ForwardMhcNormLmHead, followed by CommonModel::LmHeadPost
+// for row gathering and logits projection.
 //
 // DecoderLayerT = SimpleDecoderLayer (dense) or Qwen35MoeDecoderLayer (MoE);
 // only the trailing decoder-layer call differs, dispatched via if constexpr.
@@ -74,12 +74,12 @@ class Qwen35MtpLayer {
                                                         mtp_hidden_buffer[0]));
 
       // Concat [emb_norm || hidden_norm] -> [2H].
-      static_cast<ConcatLayer*>(concat_layer_.get())
-          ->Forward(&residual_buffer[0], &mtp_hidden_buffer[0], &shared_buffer[0]);
+      STATUS_CHECK_RETURN(static_cast<ConcatLayer*>(concat_layer_.get())
+                              ->Forward(&residual_buffer[0], &mtp_hidden_buffer[0], &shared_buffer[0]));
 
       // mtp.fc: [2H] -> [H/TP] (ColPara + transpose). AllGather -> [T, H] for decoder.
       STATUS_CHECK_RETURN(fc_->Forward(shared_buffer[0], residual_buffer[0]));
-      tp_comm_->AllGather(residual_buffer[0], mtp_hidden_buffer[0], forwarding_context);
+      STATUS_CHECK_RETURN(tp_comm_->AllGather(residual_buffer[0], mtp_hidden_buffer[0], forwarding_context));
     }
 
     const bool is_multi_token_forward = model_input->multi_token_request_num > 0;

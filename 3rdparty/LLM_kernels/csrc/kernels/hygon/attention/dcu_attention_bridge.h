@@ -24,6 +24,27 @@ enum class HygonAttnDtype {
   kBf16 = 1,
 };
 
+enum class HygonKvCacheDtype { kActivation, kFp8E5M2 };
+
+bool PrewarmDasPagedAttention(int32_t num_heads, int32_t num_kv_heads, int32_t head_size, HygonKvCacheDtype cache_dtype,
+                              int32_t device_rank, hipStream_t stream);
+
+bool InvokeDasPagedKvContiguousVarlenFwd(void* q_ptr, int32_t q_stride_per_token, void* k_cache_ptr, void* v_cache_ptr,
+                                         void* out_ptr, void* cu_seqlens_q, void* seqused_k, void* block_table,
+                                         int32_t batch_size, int32_t total_tokens, size_t total_k_tokens,
+                                         int32_t num_heads, int32_t num_kv_heads, int32_t head_size,
+                                         int32_t max_seqlen_q, int32_t max_seqlen_k, int32_t num_kv_blocks,
+                                         int32_t block_size, int32_t max_blocks_per_seq, float softmax_scale,
+                                         bool is_causal, bool graph_capture, HygonAttnDtype dtype,
+                                         HygonKvCacheDtype cache_dtype, int32_t device_rank, hipStream_t stream);
+
+bool InvokeDasPagedAttention(void* q_ptr, int32_t q_stride_per_token, void* k_cache_ptr, void* v_cache_ptr,
+                             void* out_ptr, void* cache_seqlens, void* block_table, int32_t batch_size,
+                             int32_t max_context_len, int32_t num_heads, int32_t num_kv_heads, int32_t head_size,
+                             int32_t num_kv_blocks, int32_t block_size, int32_t max_blocks_per_seq, float softmax_scale,
+                             bool is_causal, HygonAttnDtype dtype, HygonKvCacheDtype cache_dtype, int32_t device_rank,
+                             hipStream_t stream, int32_t query_len = 1);
+
 // ---- Cache-free prefill (dense Q/K/V) -------------------------------------
 // Calls the extension module's public mha_varlen_fwd entry point with dense,
 // strided THD Q/K/V views and no block table or KV cache. cu_seqlens is int32

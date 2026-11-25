@@ -4840,3 +4840,325 @@ TEST_F(PrefixCacheManagerEncoderReplayMatrixTest, BindRejectsUnknownRequest) {
   const Status status = cache_manager_->BindSwaForEncoderReplay(9999, 256, swa_ids, offsets);
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 }
+
+class PrefixCacheManagerGdnMtpTest : public PrefixCacheManagerGdnWindow1Test {
+ protected:
+  void SetUp() override {
+    cache_manager_config_.linear_attn_sparse_snapshot_enabled = true;
+    cache_manager_config_.enable_non_contiguous_swa_mode = true;
+    PrefixCacheManagerGdnWindow1Test::SetUp();
+  }
+};
+
+TEST_F(PrefixCacheManagerGdnMtpTest, SparseSnapshotPolicyKeepsLegacyWindowWhenDisabled) {
+  int64_t req_id = 690;
+  for (const bool enabled : {false, true}) {
+    cache_manager_->cache_manager_config_.linear_attn_sparse_snapshot_enabled = enabled;
+    for (const size_t draft : {size_t{0}, size_t{3}, block_token_num + 1}) {
+      SCOPED_TRACE(std::to_string(enabled) + "/draft=" + std::to_string(draft));
+      ++req_id;
+      const size_t boundary = 2 * block_token_num;
+      const std::vector<int> tokens(boundary + 1, static_cast<int>(req_id));
+      size_t shared = 0, unique = 0, hit = 0;
+      ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(req_id, tokens, tokens.size(), shared, unique, hit).OK());
+      const size_t needed = cache_manager_->GetRequestStepBlockNumber(req_id, boundary, draft);
+      std::vector<int> fa, swa;
+      std::vector<size_t> offsets;
+      int mamba = -1;
+      ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, needed, fa, swa, offsets, mamba).OK());
+      // The baseline window keeps two slots; the new policy also keeps the logical endpoint before draft slots.
+      const std::vector<size_t> expected =
+          draft == 0 ? std::vector<size_t>{1, 2}
+                     : (draft == 3 ? (enabled ? std::vector<size_t>{1, 2, 3} : std::vector<size_t>{2, 3})
+                                   : (enabled ? std::vector<size_t>{1, 2, 3, 4} : std::vector<size_t>{3, 4}));
+      EXPECT_EQ(offsets, expected);
+      EXPECT_EQ(swa.size(), expected.size());
+      cache_manager_->DestroyFinishedRequest(req_id);
+    }
+  }
+}
+
+TEST_F(PrefixCacheManagerGdnMtpTest, MtpReservationKeepsAlignedSnapshotEndpoint) {
+  const size_t boundary = 2 * block_token_num;
+  const std::vector<int> tokens(boundary + 1, 7);
+  size_t shared = 0, unique = 0, shared_tokens = 0;
+  ASSERT_TRUE(
+      cache_manager_->GetRequestPrefixBlockNumber(701, tokens, tokens.size(), shared, unique, shared_tokens).OK());
+  const size_t needed = cache_manager_->GetRequestStepBlockNumber(701, boundary, 3);
+  std::vector<int> fa, swa;
+  std::vector<size_t> offsets;
+  int mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(701, needed, fa, swa, offsets, mamba).OK());
+  ASSERT_NE(std::find(offsets.begin(), offsets.end(), 1u), offsets.end());
+  bool merged = false;
+  ASSERT_TRUE(cache_manager_->UpdateRequestTokens(701, tokens, boundary, fa, merged, swa, offsets).OK());
+  cache_manager_->DestroyFinishedRequest(701);
+  ASSERT_TRUE(
+      cache_manager_->GetRequestPrefixBlockNumber(702, tokens, tokens.size(), shared, unique, shared_tokens).OK());
+  EXPECT_EQ(shared_tokens, boundary);
+  cache_manager_->DestroyFinishedRequest(702);
+}
+
+TEST_F(PrefixCacheManagerGdnMtpTest, BranchCheckpointPreservesOriginalAndDivergingPrefixes) {
+  const size_t common = 4 * block_token_num;
+  const size_t full = 10 * block_token_num + 1;
+  auto make_tokens = [&](int tail) {
+    std::vector<int> tokens(full, tail);
+    std::fill_n(tokens.begin(), common, 7);
+    return tokens;
+  };
+  auto run = [&](int64_t id, const std::vector<int>& tokens, const std::vector<size_t>& chunk_ends) {
+    size_t shared = 0, unique = 0, hit = 0;
+    EXPECT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(id, tokens, tokens.size(), shared, unique, hit).OK());
+    size_t computed = hit;
+    std::vector<int> fa, swa;
+    std::vector<size_t> offsets;
+    int mamba = -1;
+    // Materialize explicit chunks to test cache merging independently of the scheduler's split policy.
+    for (const size_t end : chunk_ends) {
+      if (end <= computed) continue;
+      const size_t needed = cache_manager_->GetRequestStepBlockNumber(id, end, 3);
+      EXPECT_TRUE(cache_manager_->AllocateRequestBlocks(id, needed, fa, swa, offsets, mamba).OK());
+      bool merged = false;
+      EXPECT_TRUE(cache_manager_->UpdateRequestTokens(id, tokens, end, fa, merged, swa, offsets).OK());
+      computed = end;
+    }
+    EXPECT_EQ(computed, tokens.size());
+    cache_manager_->DestroyFinishedRequest(id);
+    return hit;
+  };
+  const auto original = make_tokens(11);
+  EXPECT_EQ(run(801, original, {full - 1, full}), 0u);
+  EXPECT_EQ(run(802, make_tokens(12), {common, full - 1, full}), 0u);
+  EXPECT_EQ(run(803, make_tokens(13), {full - 1, full}), common);
+  // A new branch must not replace the old branch's FA path or its valid state endpoint.
+  EXPECT_EQ(run(804, original, {full - 1, full}), full - 1);
+}
+
+TEST_F(PrefixCacheManagerGdnMtpTest, MergedLookaheadBindingDoesNotBecomeAStateCheckpoint) {
+  const std::vector<int> tokens(10 * block_token_num + 1, 11);
+  auto admit = [&](int64_t id, size_t end, std::vector<int>& fa, std::vector<int>& swa, std::vector<size_t>& offsets) {
+    size_t shared = 0, unique = 0, hit = 0;
+    ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(id, tokens, tokens.size(), shared, unique, hit).OK());
+    ASSERT_EQ(hit, 0u);
+    const size_t needed = cache_manager_->GetRequestStepBlockNumber(id, end, 3);
+    int mamba = -1;
+    ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(id, needed, fa, swa, offsets, mamba).OK());
+  };
+  auto update = [&](int64_t id, size_t end, std::vector<int>& fa, std::vector<int>& swa, std::vector<size_t>& offsets) {
+    bool merged = false;
+    ASSERT_TRUE(cache_manager_->UpdateRequestTokens(id, tokens, end, fa, merged, swa, offsets).OK());
+  };
+  std::vector<int> first_fa, first_swa, second_fa, second_swa;
+  std::vector<size_t> first_offsets, second_offsets;
+  admit(901, 8 * block_token_num, first_fa, first_swa, first_offsets);
+  admit(902, 10 * block_token_num, second_fa, second_swa, second_offsets);
+  update(902, 10 * block_token_num, second_fa, second_swa, second_offsets);
+  update(901, 8 * block_token_num, first_fa, first_swa, first_offsets);
+  const size_t needed = cache_manager_->GetRequestStepBlockNumber(901, 10 * block_token_num, 3);
+  int mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(901, needed, first_fa, first_swa, first_offsets, mamba).OK());
+  update(901, 10 * block_token_num, first_fa, first_swa, first_offsets);
+  const auto& blocks = cache_manager_->cached_requests_.at(901)->cached_blocks;
+  EXPECT_TRUE(cache_manager_->swa_cache_manager_->IsSWABlockValid(blocks[7]->block_id));
+  EXPECT_FALSE(cache_manager_->swa_cache_manager_->IsSWABlockValid(blocks[8]->block_id));
+  EXPECT_TRUE(cache_manager_->swa_cache_manager_->IsSWABlockValid(blocks[9]->block_id));
+  cache_manager_->DestroyFinishedRequest(901);
+  cache_manager_->DestroyFinishedRequest(902);
+}
+
+TEST_F(PrefixCacheManagerGdnMtpTest, DisabledSparsePolicyKeepsLegacyTransferPersistence) {
+  cache_manager_->cache_manager_config_.linear_attn_sparse_snapshot_enabled = false;
+  const std::vector<int> tokens(10 * block_token_num + 1, 11);
+  auto admit = [&](int64_t id, size_t end, std::vector<int>& fa, std::vector<int>& swa, std::vector<size_t>& offsets) {
+    size_t shared = 0, unique = 0, hit = 0;
+    ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(id, tokens, tokens.size(), shared, unique, hit).OK());
+    ASSERT_EQ(hit, 0u);
+    const size_t needed = cache_manager_->GetRequestStepBlockNumber(id, end, 3);
+    int mamba = -1;
+    ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(id, needed, fa, swa, offsets, mamba).OK());
+  };
+  auto update = [&](int64_t id, size_t end, std::vector<int>& fa, std::vector<int>& swa, std::vector<size_t>& offsets) {
+    bool merged = false;
+    ASSERT_TRUE(cache_manager_->UpdateRequestTokens(id, tokens, end, fa, merged, swa, offsets).OK());
+  };
+  std::vector<int> first_fa, first_swa, second_fa, second_swa;
+  std::vector<size_t> first_offsets, second_offsets;
+  admit(901, 8 * block_token_num, first_fa, first_swa, first_offsets);
+  admit(902, 10 * block_token_num, second_fa, second_swa, second_offsets);
+  update(902, 10 * block_token_num, second_fa, second_swa, second_offsets);
+  update(901, 8 * block_token_num, first_fa, first_swa, first_offsets);
+  const size_t needed = cache_manager_->GetRequestStepBlockNumber(901, 10 * block_token_num, 3);
+  int mamba = -1;
+  ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(901, needed, first_fa, first_swa, first_offsets, mamba).OK());
+  update(901, 10 * block_token_num, first_fa, first_swa, first_offsets);
+  const auto& blocks = cache_manager_->cached_requests_.at(901)->cached_blocks;
+  // Legacy KDA merging persists the transferred binding, but only the ready endpoint gets the state marker.
+  EXPECT_TRUE(cache_manager_->swa_cache_manager_->IsSWABlockValid(blocks[8]->block_id));
+  EXPECT_FALSE(blocks[8]->has_linear_attn_snapshot);
+  EXPECT_TRUE(cache_manager_->swa_cache_manager_->IsSWABlockValid(blocks[9]->block_id));
+  cache_manager_->DestroyFinishedRequest(901);
+  cache_manager_->DestroyFinishedRequest(902);
+}
+
+TEST_F(PrefixCacheManagerGdnMtpTest, FreshCheckpointDoesNotReuseAnUnmaterializedDestination) {
+  const std::vector<int> short_tokens(9 * block_token_num + 1, 11);
+  const std::vector<int> long_tokens(10 * block_token_num + 1, 11);
+  auto admit = [&](int64_t id, const std::vector<int>& tokens) {
+    size_t shared = 0, unique = 0, hit = 0;
+    ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(id, tokens, tokens.size(), shared, unique, hit).OK());
+    ASSERT_EQ(hit, 0u);
+  };
+  auto step = [&](int64_t id, const std::vector<int>& tokens, size_t end) {
+    std::vector<int> fa, swa;
+    std::vector<size_t> offsets;
+    const size_t needed = cache_manager_->GetRequestStepBlockNumber(id, end, 3);
+    int mamba = -1;
+    ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(id, needed, fa, swa, offsets, mamba).OK());
+    bool merged = false;
+    ASSERT_TRUE(cache_manager_->UpdateRequestTokens(id, tokens, end, fa, merged, swa, offsets).OK());
+  };
+  admit(911, short_tokens);
+  admit(912, long_tokens);
+  step(912, long_tokens, 8 * block_token_num);
+  step(912, long_tokens, 10 * block_token_num);
+  step(911, short_tokens, 8 * block_token_num);
+  step(911, short_tokens, 9 * block_token_num);
+  size_t shared = 0, unique = 0, hit = 0;
+  ASSERT_TRUE(
+      cache_manager_->GetRequestPrefixBlockNumber(913, short_tokens, short_tokens.size(), shared, unique, hit).OK());
+  EXPECT_EQ(hit, 9 * block_token_num);
+  cache_manager_->DestroyFinishedRequest(911);
+  cache_manager_->DestroyFinishedRequest(912);
+  cache_manager_->DestroyFinishedRequest(913);
+}
+
+class PrefixCacheManagerGdnCompletePrefillTest : public PrefixCacheManagerGdnMtpTest {
+ protected:
+  void SetUp() override {
+    cache_manager_config_.linear_attn_prefill_snapshot_enabled = true;
+    PrefixCacheManagerGdnMtpTest::SetUp();
+  }
+
+  void PublishWholePrefill(int64_t id, const std::vector<int>& tokens, const std::vector<size_t>& checkpoints,
+                           size_t missing_snapshot_boundary = 0) {
+    size_t shared = 0, unique = 0, hit = 0;
+    ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(id, tokens, tokens.size(), shared, unique, hit).OK());
+    ASSERT_EQ(hit, 0u);
+    auto* request = cache_manager_->cached_requests_.at(id).get();
+    EXPECT_EQ(request->prefill_snapshot_boundary, missing_snapshot_boundary);
+    const size_t needed = cache_manager_->GetRequestStepBlockNumber(id, tokens.size(), 3);
+    ASSERT_EQ(request->prefill_snapshot_blocks, checkpoints);
+    std::vector<int> fa, swa;
+    std::vector<size_t> offsets;
+    int mamba = -1;
+    ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(id, needed, fa, swa, offsets, mamba).OK());
+    ASSERT_EQ(request->req_state, RequestState::kRunning);
+    for (size_t block : checkpoints) {
+      EXPECT_NE(std::find(offsets.begin(), offsets.end(), block), offsets.end());
+      EXPECT_FALSE(cache_manager_->swa_cache_manager_->IsSWABlockValid(request->cached_blocks.at(block)->block_id));
+    }
+    // Planning the next step must not erase checkpoints of the still-uncommitted prefill.
+    cache_manager_->GetRequestStepBlockNumber(id, tokens.size() + 1, 3);
+    ASSERT_EQ(request->prefill_snapshot_blocks, checkpoints);
+
+    bool merged = false;
+    ASSERT_TRUE(cache_manager_->UpdateRequestTokens(id, tokens, tokens.size(), fa, merged, swa, offsets).OK());
+    EXPECT_TRUE(request->prefill_snapshot_blocks.empty());
+    for (size_t block : checkpoints) {
+      EXPECT_TRUE(cache_manager_->swa_cache_manager_->IsSWABlockValid(request->cached_blocks.at(block)->block_id));
+    }
+    const size_t last_filled = tokens.size() / block_token_num - 1;
+    EXPECT_TRUE(cache_manager_->swa_cache_manager_->IsSWABlockValid(request->cached_blocks.at(last_filled)->block_id));
+    cache_manager_->DestroyFinishedRequest(id);
+  }
+
+  void ExpectPrefixHit(int64_t id, const std::vector<int>& tokens, size_t expected_hit) {
+    size_t shared = 0, unique = 0, hit = 0;
+    ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(id, tokens, tokens.size(), shared, unique, hit).OK());
+    EXPECT_EQ(hit, expected_hit);
+    EXPECT_EQ(shared, expected_hit / block_token_num);
+    cache_manager_->DestroyFinishedRequest(id);
+  }
+};
+
+TEST_F(PrefixCacheManagerGdnCompletePrefillTest, AlignedPromptPublishesBothReusableEndpoints) {
+  const size_t length = 4 * block_token_num;
+  const std::vector<int> tokens(length, 17);
+  ASSERT_NO_FATAL_FAILURE(PublishWholePrefill(1001, tokens, {2}));
+
+  // The same prompt still leaves its last block for logits; a longer prompt can reuse all N tokens.
+  ASSERT_NO_FATAL_FAILURE(ExpectPrefixHit(1002, tokens, length - block_token_num));
+  auto longer = tokens;
+  longer.push_back(19);
+  ASSERT_NO_FATAL_FAILURE(ExpectPrefixHit(1003, longer, length));
+}
+
+TEST_F(PrefixCacheManagerGdnCompletePrefillTest, OneCommitMaterializesTheMissingBranchAndTailCheckpoints) {
+  const size_t common = 4 * block_token_num;
+  const size_t length = 10 * block_token_num + 1;
+  auto make_tokens = [&](int tail) {
+    std::vector<int> tokens(length, tail);
+    std::fill_n(tokens.begin(), common, 7);
+    return tokens;
+  };
+  const auto original = make_tokens(11);
+  const auto branch = make_tokens(12);
+  ASSERT_NO_FATAL_FAILURE(PublishWholePrefill(1011, original, {9}));
+  // FA pages match at the branch, but its intermediate state has never been published.
+  ASSERT_NO_FATAL_FAILURE(PublishWholePrefill(1012, branch, {3, 9}, common));
+  ASSERT_NO_FATAL_FAILURE(ExpectPrefixHit(1013, make_tokens(13), common));
+  ASSERT_NO_FATAL_FAILURE(ExpectPrefixHit(1014, branch, length - 1));
+  ASSERT_NO_FATAL_FAILURE(ExpectPrefixHit(1015, original, length - 1));
+}
+
+TEST_F(PrefixCacheManagerGdnCompletePrefillTest, CheckpointCapacityFailureDoesNotAllocateOrPublish) {
+  auto* swa_cache = cache_manager_->swa_cache_manager_.get();
+  const size_t initial_swa_available = swa_cache->GetAvailableBlockCount();
+  ASSERT_GT(initial_swa_available, 3u);
+  const int64_t synthetic_holder = 2001;
+  std::vector<size_t> held_fa_ids;
+  for (size_t i = 0; i < initial_swa_available - 3; ++i) {
+    const size_t id = 100000 + i;
+    ASSERT_GE(swa_cache->AllocateSWABlock(synthetic_holder, id, id), 0);
+    held_fa_ids.push_back(id);
+  }
+  ASSERT_EQ(swa_cache->GetAvailableBlockCount(), 3u);
+
+  const int64_t id = 2002;
+  const std::vector<int> tokens(10 * block_token_num, 23);
+  const size_t initial_fa_available = cache_manager_->GetUsableBlockNumber();
+  size_t shared = 0, unique = 0, hit = 0;
+  ASSERT_TRUE(cache_manager_->GetRequestPrefixBlockNumber(id, tokens, tokens.size(), shared, unique, hit).OK());
+  ASSERT_EQ(hit, 0u);
+  const size_t needed = cache_manager_->GetRequestStepBlockNumber(id, tokens.size(), 3);
+  auto* request = cache_manager_->cached_requests_.at(id).get();
+  ASSERT_EQ(request->prefill_snapshot_blocks, (std::vector<size_t>{8}));
+  // Three slots cover the ordinary MTP tail; the additional aligned checkpoint needs a fourth.
+  std::vector<int> tail_offsets;
+  ASSERT_EQ(swa_cache->GetAllocatableSWACache(id, 0, needed, 3, false, tail_offsets), 0);
+  ASSERT_EQ(tail_offsets.size(), 3u);
+  EXPECT_EQ(std::find(tail_offsets.begin(), tail_offsets.end(), 8), tail_offsets.end());
+  std::vector<int> fa, swa;
+  std::vector<size_t> offsets;
+  int mamba = -1;
+  const Status status = cache_manager_->AllocateRequestBlocks(id, needed, fa, swa, offsets, mamba);
+  ASSERT_EQ(status.GetCode(), RET_OUT_OF_DEVICE_MEMORY);
+  EXPECT_NE(status.GetMessage().find("intermediate prefill checkpoints"), std::string::npos);
+  EXPECT_TRUE(fa.empty());
+  EXPECT_TRUE(swa.empty());
+  EXPECT_TRUE(offsets.empty());
+  EXPECT_TRUE(request->cached_blocks.empty());
+  EXPECT_EQ(request->req_state, RequestState::kWaiting);
+  EXPECT_EQ(cache_manager_->GetUsableBlockNumber(), initial_fa_available);
+  EXPECT_EQ(swa_cache->GetAvailableBlockCount(), 3u);
+  EXPECT_TRUE(cache_manager_->root_cached_block_->children.empty());
+  ASSERT_NO_FATAL_FAILURE(ExpectPrefixHit(2003, tokens, 0));
+  cache_manager_->DestroyFinishedRequest(id);
+  for (size_t held : held_fa_ids) {
+    swa_cache->SetReclaimable(synthetic_holder, held);
+    swa_cache->FreeSWABlock(held);
+  }
+  EXPECT_EQ(swa_cache->GetAvailableBlockCount(), initial_swa_available);
+  EXPECT_EQ(cache_manager_->GetUsableBlockNumber(), initial_fa_available);
+}

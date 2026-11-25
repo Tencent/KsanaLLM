@@ -125,6 +125,11 @@ setting:
       max_waiting_time_in_ms: 1000
     # 是否开启async模块，开启后将使用异步调度减少GPU空泡
     enable_async: false
+    # Prompt-score异步流水线，默认 false，目前仅Hygon DCU 有实现，面向 GATHER_TOKEN_ID 评分请求。
+    # 需单机 TP1/DP1/CP1、scheduler_type=0、enable_async=true，且关闭 executor build-ahead
+    # enable_prompt_score_pipeline: false
+    # 上述Prompt-score流水线启用后，额外等待合批的时间（微秒，非负整数）,默认 0 表示不额外等待
+    prompt_score_late_freeze_wait_us: 0
     # 是否额外增加一个 Executor build-ahead step（默认关闭）。
     # 流水线环深度由实际 PP stage 数派生：关闭时为 P，开启时为 P+1。
     # 显式开启后若与 scheduler/async/MTP/xgrammar/分桶等配置冲突，启动日志会打印 WARNING 并禁用 FastPath。
@@ -209,6 +214,8 @@ setting:
 
   # 选择attention计算中的backend
   attn_backend:
+    # Hygon DCU 专用 prefill 布局：prefix_varlen（默认）/ dense_varlen(单次 prefill 的评分场景)，与图模式分别配置。
+    # prefill_attention_mode: prefix_varlen
     enable_blocked_multi_token_forwarding_kv: false
     # Flash Attention 实现选择配置
     # 可选值说明：
@@ -331,6 +338,25 @@ setting:
       XMLIR_DIST_SINGLETON_STREAM: "true"
       DIST_MULTI_STREAM: "true"
       XPU_USE_DEFAULT_CTX: "1"
+    # Hygon DCU 图执行配置；仍需 setting.global.enable_cuda_graph=true 才会启用。
+    # 优先级同上：shell export > 本节配置 > 默认值。其他设备不读取本节。
+    # hygon:
+    #   # decode: disabled / piecewise / full；Qwen MTP verify 使用 full，draft 使用 piecewise。
+    #   KSANA_DCU_GRAPH_DECODE_MODE: "disabled"
+    #   # prefill: disabled / piecewise；Qwen 当前使用 disabled，GPT-MoE 可使用 piecewise。
+    #   KSANA_DCU_GRAPH_PREFILL_MODE: "disabled"
+    #   # 捕获时机：startup / lazy；Qwen decode 使用 lazy。
+    #   KSANA_DCU_GRAPH_CAPTURE_POLICY: "startup"
+    #   # 捕获模式：global / thread_local（别名 stream）/ relaxed。
+    #   KSANA_DCU_GRAPH_CAPTURE_MODE: "global"
+    #   # 不配置时跟随 batch_scheduler.max_batch_size；启用 decode 图时必须大于 0。
+    #   # KSANA_DCU_GRAPH_MAX_DECODE_BATCH_SIZE: "8"
+    #   # 启动时预捕获的 prefill token 数，逗号分隔的正整数；空串沿用自动选择。
+    #   KSANA_DCU_GRAPH_STARTUP_PREFILL_TOKEN_SIZES: ""
+    #   KSANA_DCU_GRAPH_MAX_PREFILL_TOKENS: "2048"
+    #   # 预热次数允许为 0；缓存图数量必须大于 0。
+    #   KSANA_DCU_GRAPH_WARMUP_STEPS: "1"
+    #   KSANA_DCU_GRAPH_MAX_CACHED_PROGRAMS: "256"
 
   # 性能统计相关配置
   profiler:

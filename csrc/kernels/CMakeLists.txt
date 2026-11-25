@@ -196,6 +196,16 @@ if(WITH_DCU)
     set(AITER_MOE_TUNED_CONFIG_CONTENT "")
     message(WARNING "No vendored AITER MoE tuning table for ${HIP_ARCHITECTURES}; using generic solutions")
   endif()
+  foreach(kind BF16 W8A8)
+    string(TOLOWER "${kind}" kind_lower)
+    set(table "${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/aiter_moe_gfx936_${kind_lower}_no_shuffle_tuned.config")
+    if(HIP_ARCHITECTURES STREQUAL "gfx936")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${table}")
+      file(READ "${table}" AITER_${kind}_MOE_TUNED_CONFIG_CONTENT)
+    else()
+      set(AITER_${kind}_MOE_TUNED_CONFIG_CONTENT "")
+    endif()
+  endforeach()
   file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
   configure_file(
     "${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/aiter_moe_tuned_config_data.h.in"
@@ -205,6 +215,9 @@ if(WITH_DCU)
   list(FILTER hygon_kernels_SRCS EXCLUDE REGEX ".*test.cpp")
   set(hygon_hip_SRCS
     ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/gather_first_dim.hip
+    ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/qwen_gdn_spec_conv.hip
+    ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/gdn_snapshot.hip
+    ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/qwen_moe_fused_reduce.hip
     ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/fp32_to_fp16.hip)
   # Keep these self-contained wrappers on the C++ link-driver path for standalone tests.
   # Native HIP targets inherit CMAKE_HIP_ARCHITECTURES; this path passes the same validated value.
@@ -212,6 +225,20 @@ if(WITH_DCU)
     LANGUAGE CXX
     COMPILE_FLAGS "-x hip --offload-arch=${HIP_ARCHITECTURES}")
   list(APPEND hygon_kernels_SRCS ${hygon_hip_SRCS})
+  # Match causal-conv's SiLU arithmetic in the MTP convolution path.
+  set_property(SOURCE ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/qwen_gdn_spec_conv.hip
+    APPEND_STRING PROPERTY COMPILE_FLAGS " -ffast-math")
+
+  set(hygon_aiter_custom_ar_SRC ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/aiter_custom_all_reduce_wrapper.hip)
+  set_source_files_properties(${hygon_aiter_custom_ar_SRC} PROPERTIES
+    LANGUAGE CXX
+    # Keep the project WMMA macro out of OPUS, which uses WMMA as a template parameter.
+    # Match the platform selection used by AITER's own
+    # module_custom_all_reduce build. Without DTK_ENV the header selects the
+    # generic ROCm hipExtLaunchKernel path and references
+    # hipExtAddAcquireSystemScope, which DTK does not provide.
+    COMPILE_FLAGS "-x hip --offload-arch=${HIP_ARCHITECTURES} -std=c++20 -UWMMA -DDTK_ENV -DUSE_ROCM=1 -D__HIP_PLATFORM_AMD__=1 -D__HIP_PLATFORM_HCC__=1 -D__${HIP_ARCHITECTURES}__=1 -U__HIP_NO_HALF_CONVERSIONS__ -U__HIP_NO_HALF_OPERATORS__ -fno-offload-uniform-block -fno-unique-section-names -ffunction-sections -fdata-sections -mllvm --amdgpu-kernarg-preload-count=16 -mllvm --lsr-drop-solution=1 -mllvm -amdgpu-early-inline-all=true -mllvm -amdgpu-function-calls=false -mllvm -enable-post-misched=0")
+  list(APPEND hygon_kernels_SRCS ${hygon_aiter_custom_ar_SRC})
 
   list(APPEND hygon_kernels_LIBS
     llm_kernels_hygon_kernel_embedding
@@ -228,7 +255,7 @@ if(WITH_DCU)
     llm_kernels_hygon_kernel_prompt_logprobs
     llm_kernels_hygon_utils
     -lhipblaslt -lhipblas DCU::hip_runtime)
-  list(APPEND hygon_kernels_LIBS AITER::cpp_api AITER::asm_moe AITER::moe_sum AITER::gelu
+  list(APPEND hygon_kernels_LIBS AITER::cpp_api AITER::asm_moe AITER::moe_sum AITER::gelu CAUSAL_CONV1D::cpp_api
                                   ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
 endif()
 message(STATUS "hygon_kernels_SRCS: ${hygon_kernels_SRCS}")
@@ -242,9 +269,16 @@ add_library(kernels STATIC
   ${kunlun_kernels_SRCS}
   ${hygon_kernels_SRCS})
 if(WITH_DCU)
-  target_include_directories(kernels PRIVATE ${AITER_INCLUDE_DIR})
+  target_include_directories(kernels PRIVATE ${AITER_INCLUDE_DIR} ${CAUSAL_CONV1D_INCLUDE_DIR})
+  # custom_all_reduce.cuh includes CK-Tile headers directly. These are
+  # transitive build dependencies of the installed AITER package, but are not
+  # below aiter_meta/csrc/include and therefore must be exposed explicitly for
+  # the HIP wrapper translation unit.
+  target_include_directories(kernels PRIVATE
+    "${AITER_META_PACKAGE_DIR}/3rdparty/composable_kernel/include"
+    "${AITER_META_PACKAGE_DIR}/3rdparty/composable_kernel/library/include")
   target_include_directories(kernels PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-  target_compile_definitions(kernels PRIVATE KSANA_AITER_DIR="${AITER_DIR}"
+  target_compile_definitions(kernels PRIVATE KSANA_AITER_ASM_DIR="${AITER_ASM_HSA_DIR}"
                                              KSANA_AITER_GPU_ARCH="${HIP_ARCHITECTURES}")
 endif()
 target_link_libraries(kernels PUBLIC utils cache_manager ${Python3_LIBRARIES}
@@ -338,4 +372,11 @@ if(WITH_DCU AND WITH_TESTING)
   if(hygon_kernels_test_SRCS)
     cpp_test(hygon_kernels_test SRCS ${hygon_kernels_test_SRCS} DEPS kernels)
   endif()
+  foreach(_gdn_stage decode prefill verify)
+    set(_gdn_test_dir "${PROJECT_SOURCE_DIR}/3rdparty/LLM_kernels/csrc/kernels/hygon/gdn_${_gdn_stage}")
+    add_test(NAME hygon_gdn_${_gdn_stage}_test
+      COMMAND ${PYTHON_EXECUTABLE} -m pytest -q "${_gdn_test_dir}/test_qwen_gdn_${_gdn_stage}.py")
+    set_tests_properties(hygon_gdn_${_gdn_stage}_test PROPERTIES LABELS "DCU;GDN" RUN_SERIAL TRUE TIMEOUT 600)
+  endforeach()
+
 endif()

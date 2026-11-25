@@ -11,7 +11,7 @@ setting:
     # 是否使用cpu保存embed_tokens
     embed_tokens_use_cpu: false
     # Graph 默认关闭。启用时须同时关闭下方 enable_intra_batch_prefix_cache；
-    # graph_execution 配置仅捕获 prefill，decode 保持关闭。
+    # 下方 KSANA_DCU_GRAPH_* 环境变量仅配置 prefill 捕获，decode 保持关闭。
     enable_cuda_graph: false
   # 调度相关配置
   batch_scheduler:
@@ -51,23 +51,28 @@ setting:
     # 此值为最小的命中长度，推荐设置为64，值为0或超过模型最长长度表示不启用。
     min_flexible_cache_num: 0
     enable_async: true
-    # Prompt-score pipeline requires enable_async to be enabled as well.
+    # Prompt-score 流水线目前仅 DCU 支持，须同时启用 enable_async。
     enable_prompt_score_pipeline: true
-    # Eligible prompt-score pipeline batching wait, in microseconds; 0 adds no wait.
-    prompt_score_late_freeze_wait_us: 500
+    # 仅在上述流水线启用时生效：额外合批等待时间（微秒），默认 0，不额外等待。
+    prompt_score_late_freeze_wait_us: 0
     enable_executor_build_ahead: false
     max_pp_batch_num: 1
-  graph_execution:
-    capture_mode: global
-    capture_policy: startup
-    decode_mode: disabled
-    prefill_mode: piecewise
-    max_prefill_tokens: 8192 # 4096
-    warmup_steps: 1
+  environment_variable_config:
+    # DCU 专用图参数，仅在 global.enable_cuda_graph=true 时启用图执行。
+    hygon:
+      # 全局捕获模式，启动时预捕获。
+      KSANA_DCU_GRAPH_CAPTURE_MODE: "global"
+      KSANA_DCU_GRAPH_CAPTURE_POLICY: "startup"
+      # 仅启用分段 prefill 图，关闭 decode 图。
+      KSANA_DCU_GRAPH_DECODE_MODE: "disabled"
+      KSANA_DCU_GRAPH_PREFILL_MODE: "piecewise"
+      # 单张 prefill 图的最大 token 数与捕获前预热次数。
+      KSANA_DCU_GRAPH_MAX_PREFILL_TOKENS: "8192"
+      KSANA_DCU_GRAPH_WARMUP_STEPS: "1"
   attn_backend:
+    # DCU 专用；默认 prefix_varlen，此处使用完整单次 prefill 的 dense_varlen 路径。
     prefill_attention_mode: dense_varlen
     enable_blocked_multi_token_forwarding_kv: false
-    flash_attn_impl: auto
     use_flashinfer_for_decode: false
   # 显存块相关配置
   block_manager:

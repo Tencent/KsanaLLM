@@ -317,16 +317,18 @@ Status IpcFuncWrapper::SetCustomCommunicationContext(std::shared_ptr<Context> co
 }
 
 Status IpcFuncWrapper::InitCustomCommunication() {
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   auto callback =
       ipc_func_proxy_->GetSharedIpcFuncCallback<InitCustomCommunicationCallback>(IPC_FUNC_INIT_CUSTOM_COMMUNICATION);
-  std::array<std::vector<cudaIpcMemHandle_t>, kCustomIpcHandleCount> ipc_handles;
+  std::array<std::vector<CustomIpcMemHandle>, kCustomIpcHandleCount> ipc_handles;
   for (auto& ipc_handle : ipc_handles) {
     ipc_handle.resize(executor_num_);
   }
   callback->SetCustomCommunicationIpcHandles(ipc_handles.data());
+#  ifdef ENABLE_CUDA
   std::vector<size_t> signal_sizes(executor_num_, 0);
   callback->SetCustomCommunicationSignalSizes(&signal_sizes);
+#  endif
 
   std::shared_ptr<IpcContext> ipc_context =
       CreateBroadcastContext(IPC_FUNC_INIT_CUSTOM_COMMUNICATION, true, false, true, true);
@@ -338,10 +340,14 @@ Status IpcFuncWrapper::InitCustomCommunication() {
   callback->Wait();
 
   // Second call: the engine sends all IPC handles to each executor
+#  ifdef ENABLE_CUDA
   callback->SetCustomCommunicationSignalSizes(nullptr);
+#  endif
   callback->Reset(executor_num_);
   request->ipc_handles = std::move(ipc_handles);
+#  ifdef ENABLE_CUDA
   request->signal_buffer_bytes = std::move(signal_sizes);
+#  endif
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
   callback->Wait();
 #endif

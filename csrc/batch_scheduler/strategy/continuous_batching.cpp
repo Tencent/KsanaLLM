@@ -428,7 +428,8 @@ bool ContinuousBatchingStrategy::ResetRequest(std::shared_ptr<InferRequest> req,
 }
 
 size_t ContinuousBatchingStrategy::GetSplitFuseHoldingReqNum() const {
-  if (batch_scheduler_config_.split_fuse_token_num == 0) {
+  // Linear-attention snapshots also split prefill and retain per-request slots while waiting.
+  if (batch_scheduler_config_.split_fuse_token_num == 0 && !runtime_config_.linear_attn_snapshot_enabled) {
     return 0;
   }
 
@@ -965,12 +966,11 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
     // KDA 快照只在步末发布：把本步截到 64 块边界，尾巴留给下一步，
     // 这样每一步的步末都落在块边界上（都有 state 快照），radix 才能按 64 token 复用。
-    {
+    if (runtime_config_.linear_attn_snapshot_enabled && !runtime_config_.linear_attn_prefill_snapshot_enabled) {
       const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
       const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
       // Same as the EDS path: a tail shorter than one block stays in this step.
-      if (runtime_config_.linear_attn_snapshot_enabled && snapshot_boundary > shared_token_num &&
-          snapshot_boundary < seq_token_num) {
+      if (snapshot_boundary > shared_token_num && snapshot_boundary < seq_token_num) {
         is_last_prefill_step = false;
         planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
         req_step_token_num = snapshot_boundary - shared_token_num;

@@ -21,7 +21,15 @@ Qwen35MoeWeightLoader::Qwen35MoeWeightLoader(std::shared_ptr<BaseModelConfig> mo
                                                std::shared_ptr<Context> context)
     : Qwen35WeightLoader(model_config, env, context) {
   // 工厂按 model_type=qwen3_5_moe 分发，model_config_ 必为 Qwen35Config。
-  has_shared_experts_ = std::static_pointer_cast<Qwen35Config>(model_config_)->has_shared_experts;
+  auto cfg = std::static_pointer_cast<Qwen35Config>(model_config_);
+  has_shared_experts_ = cfg->has_shared_experts;
+  const bool supported_quant = cfg->quant_config.method == QUANT_NONE || cfg->quant_config.method == QUANT_W8A8_DCU;
+  enable_shared_expert_fusion_ =
+      context_->device->SupportsSharedExpertFusion() && has_shared_experts_ && cfg->weight_data_type == TYPE_BF16 &&
+      supported_quant && cfg->moe_config.shared_expert_inter_size == cfg->moe_config.moe_inter_size &&
+      cfg->moe_config.routed_scaling_factor == 1.0f && !runtime_config_.enable_full_shared_expert &&
+      runtime_config_.parallel_basic_config.expert_parallel_size == 1 &&
+      runtime_config_.parallel_basic_config.expert_world_size == 1;
 }
 
 Status Qwen35MoeWeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
@@ -122,6 +130,16 @@ Status Qwen35MoeWeightLoader::ProcessModelWeights(
     // 专家权重两种格式：(a) fused 3D gate_up_proj [E, 2*moe_inter, hidden]；
     // (b) 逐专家 2D .mlp.experts.{idx}.gate_proj [moe_inter, hidden]。
     if (CheckWeightNameMatched(canonical_name, {".mlp.experts."}, MatchMode::PartialMatch)) {
+      // Fused INT8 channel scales follow output rows, not the down projection's K split.
+      if (IsW8A8() && CheckWeightNameEndMatched(canonical_name, {".down_proj_scale"}) &&
+          host_weight_tensor.dtype == TYPE_FP32) {
+        if (host_weight_tensor.shape.size() != 3 || host_weight_tensor.shape[2] != 1) {
+          return Status(RetCode::RET_INVALID_ARGUMENT, "Invalid fused MoE down channel scale: " + canonical_name);
+        }
+        const std::string key = canonical_name.substr(0, canonical_name.size() - 6) + ".weight_scale";
+        device_model_weights[key] = common_weight_loader_->MoveToDevice(host_weight_tensor, dev_rank);
+        continue;
+      }
       if (host_weight_tensor.shape.size() == 3) {
         // Fused 3D：按需重排后 reshape→TensorParallelSplit→reshape 还原。
         if (CheckWeightNameMatched(canonical_name, {".gate_up_proj"}, MatchMode::PartialMatch)) {
@@ -130,6 +148,9 @@ Status Qwen35MoeWeightLoader::ProcessModelWeights(
           // EP：expert 维只取本 rank 区间；inter 行按 moe_tp 切（ep=1 时与原 tp 切分等价）。
           const size_t d1 = host_weight_tensor.shape[1];  // 2*moe_inter
           const size_t H  = host_weight_tensor.shape[2];  // hidden
+          if (IsW8A8() && (moe_tp_size == 0 || d1 == 0 || d1 % (2 * moe_tp_size) != 0 || H == 0)) {
+            return Status(RetCode::RET_INVALID_ARGUMENT, "Invalid fused INT8 MoE gate/up shape: " + canonical_name);
+          }
           const size_t mi = d1 / 2;                       // moe_inter
           const size_t local_mi = mi / moe_tp_size;
           const size_t elem_bytes = GetTypeSize(host_weight_tensor.dtype);
@@ -149,8 +170,8 @@ Status Qwen35MoeWeightLoader::ProcessModelWeights(
             const uint8_t* gate_src = src_e + (moe_tp_rank * local_mi) * row_bytes;
             const uint8_t* up_src   = src_e + (mi + moe_tp_rank * local_mi) * row_bytes;
 
-            if (host_weight_tensor.dtype == TYPE_BF16 || host_weight_tensor.dtype == TYPE_FP16 ||
-                host_weight_tensor.dtype == TYPE_FP32) {
+            if ((IsW8A8() && host_weight_tensor.dtype == TYPE_INT8) || host_weight_tensor.dtype == TYPE_BF16 ||
+                host_weight_tensor.dtype == TYPE_FP16 || host_weight_tensor.dtype == TYPE_FP32) {
               // DEFAULT_MOE_BACKEND 保持 HF [gate|up]。
               std::memcpy(dst_e, gate_src, local_mi * row_bytes);
               std::memcpy(dst_e + local_mi * row_bytes, up_src, local_mi * row_bytes);
@@ -167,8 +188,16 @@ Status Qwen35MoeWeightLoader::ProcessModelWeights(
           std::string store_key = (pos != std::string::npos)
               ? ks_key.substr(0, pos) + ".up_gate_proj" + ks_key.substr(pos + 13)
               : ks_key;
-          device_model_weights[store_key + ".weight"] =
-              common_weight_loader_->MoveToDevice(host_out, dev_rank);
+          std::string output_key = store_key + ".weight";
+          if (IsW8A8() && CheckWeightNameEndMatched(canonical_name, {".gate_up_proj_scale"}) &&
+              host_weight_tensor.dtype == TYPE_FP32) {
+            if (H != 1) {
+              return Status(RetCode::RET_INVALID_ARGUMENT,
+                            "Invalid fused MoE gate/up channel scale: " + canonical_name);
+            }
+            output_key = store_key.substr(0, store_key.size() - 6) + ".weight_scale";
+          }
+          device_model_weights[output_key] = common_weight_loader_->MoveToDevice(host_out, dev_rank);
           continue;
         }
         if (CheckWeightNameMatched(canonical_name, {".down_proj"}, MatchMode::PartialMatch)) {
@@ -282,6 +311,10 @@ Status Qwen35MoeWeightLoader::ProcessModelWeights(
       continue;
     }
     if (CheckWeightNameMatched(canonical_name, {".mlp.shared_expert.down_proj"}, MatchMode::PartialMatch)) {
+      if (IsW8A8() && CheckWeightNameEndMatched(canonical_name, {".weight_scale"})) {
+        device_model_weights[canonical_name] = common_weight_loader_->MoveToDevice(host_weight_tensor, dev_rank);
+        continue;
+      }
       device_model_weights[canonical_name] = common_weight_loader_->TensorParallelSplit(
           host_weight_tensor, dev_rank, shared_mlp_tp, TensorParallelMode::ColPara);
       continue;
@@ -309,6 +342,25 @@ Status Qwen35MoeWeightLoader::ProcessExpertsProj(
   // 已 fused 3D（ProcessModelWeights 存为 up_gate_proj.weight）则跳过合并。
   if (device_model_weights.find(fmt::format("{}up_gate_proj.weight", weight_prefix_name)) !=
       device_model_weights.end()) {
+    if (IsW8A8() && device_model_weights.at(weight_prefix_name + "up_gate_proj.weight").dtype == TYPE_INT8) {
+      std::vector<std::pair<Tensor*, Tensor*>> bindings;
+      for (const std::string op : {"up_gate_proj", "down_proj"}) {
+        auto w = device_model_weights.find(weight_prefix_name + op + ".weight");
+        auto s = device_model_weights.find(weight_prefix_name + op + ".weight_scale");
+        if (w == device_model_weights.end() || s == device_model_weights.end() || w->second.shape.size() != 3 ||
+            !HasValidQwenInt8ChannelScales(w->second, s->second)) {
+          return Status(RetCode::RET_INVALID_ARGUMENT,
+                        "Invalid fused INT8 MoE weight/scale: " + weight_prefix_name + op);
+        }
+        bindings.emplace_back(&w->second, &s->second);
+      }
+      const auto& up = bindings[0].first->shape;
+      const auto& down = bindings[1].first->shape;
+      if (up[0] != down[0] || up[1] != 2 * down[2] || up[2] != down[1]) {
+        return Status(RetCode::RET_INVALID_ARGUMENT, "Inconsistent fused INT8 MoE projections: " + weight_prefix_name);
+      }
+      for (const auto& [weight, scale] : bindings) weight->weight_scales = scale;
+    }
     return Status();
   }
 
@@ -387,6 +439,112 @@ Status Qwen35MoeWeightLoader::ProcessExpertsProj(
   return Status();
 }
 
+Status Qwen35MoeWeightLoader::FuseSharedExpertWeights(std::unordered_map<std::string, Tensor>& device_model_weights,
+                                                      int layer_idx, int dev_rank) {
+  if (!enable_shared_expert_fusion_) return Status();
+
+  const std::string routed_up_key = fmt::format("model.layers.{}.mlp.experts.up_gate_proj.weight", layer_idx);
+  const std::string routed_down_key = fmt::format("model.layers.{}.mlp.experts.down_proj.weight", layer_idx);
+  const std::string shared_up_key = fmt::format("model.layers.{}.mlp.shared_expert.gate_up_proj.weight", layer_idx);
+  const std::string shared_down_key = fmt::format("model.layers.{}.mlp.shared_expert.down_proj.weight", layer_idx);
+  for (const auto& key : {routed_up_key, routed_down_key, shared_up_key, shared_down_key}) {
+    if (device_model_weights.find(key) == device_model_weights.end()) {
+      return Status(RET_MODEL_LOAD_FAILED, "Missing weight required for shared-expert fusion: " + key);
+    }
+  }
+
+  const Tensor& routed_up = device_model_weights.at(routed_up_key);
+  const Tensor& routed_down = device_model_weights.at(routed_down_key);
+  const Tensor& shared_up = device_model_weights.at(shared_up_key);
+  const Tensor& shared_down = device_model_weights.at(shared_down_key);
+  const bool is_bf16 = routed_up.dtype == TYPE_BF16 && routed_down.dtype == TYPE_BF16 && shared_up.dtype == TYPE_BF16 &&
+                       shared_down.dtype == TYPE_BF16;
+  const bool is_w8a8 = IsW8A8() && routed_up.dtype == TYPE_INT8 && routed_down.dtype == TYPE_INT8 &&
+                       shared_up.dtype == TYPE_INT8 && shared_down.dtype == TYPE_INT8;
+  if ((!is_bf16 && !is_w8a8) || routed_up.shape.size() != 3 || routed_down.shape.size() != 3 ||
+      shared_up.shape.size() != 2 || shared_down.shape.size() != 2 ||
+      shared_up.shape != std::vector<size_t>{routed_up.shape[1], routed_up.shape[2]} ||
+      shared_down.shape != std::vector<size_t>{routed_down.shape[1], routed_down.shape[2]} ||
+      routed_up.shape[0] != routed_down.shape[0]) {
+    return Status(RET_MODEL_LOAD_FAILED,
+                  fmt::format("Incompatible shared/routed expert weights at layer {}", layer_idx));
+  }
+
+  const size_t routed_experts = routed_up.shape[0];
+  Tensor fused_up(MemoryLocation::LOCATION_DEVICE, routed_up.dtype,
+                  {routed_experts + 1, routed_up.shape[1], routed_up.shape[2]}, nullptr,
+                  &(context_->device->GetMemoryManageStream()));
+  Tensor fused_down(MemoryLocation::LOCATION_DEVICE, routed_down.dtype,
+                    {routed_experts + 1, routed_down.shape[1], routed_down.shape[2]}, nullptr,
+                    &(context_->device->GetMemoryManageStream()));
+  MemcpyAsync(fused_up.GetPtr<void>(), routed_up.GetPtr<void>(), routed_up.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  MemcpyAsync(fused_up.GetPtr<uint8_t>() + routed_up.GetTotalBytes(), shared_up.GetPtr<void>(),
+              shared_up.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
+  MemcpyAsync(fused_down.GetPtr<void>(), routed_down.GetPtr<void>(), routed_down.GetTotalBytes(),
+              MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
+  MemcpyAsync(fused_down.GetPtr<uint8_t>() + routed_down.GetTotalBytes(), shared_down.GetPtr<void>(),
+              shared_down.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
+
+  Tensor fused_up_scale;
+  Tensor fused_down_scale;
+  const std::string routed_up_scale_key = routed_up_key + "_scale";
+  const std::string routed_down_scale_key = routed_down_key + "_scale";
+  const std::string shared_up_scale_key = shared_up_key + "_scale";
+  const std::string shared_down_scale_key = shared_down_key + "_scale";
+  if (is_w8a8) {
+    for (const auto& key : {routed_up_scale_key, routed_down_scale_key, shared_up_scale_key, shared_down_scale_key}) {
+      if (device_model_weights.find(key) == device_model_weights.end()) {
+        return Status(RET_MODEL_LOAD_FAILED, "Missing scale required for shared-expert fusion: " + key);
+      }
+    }
+    const Tensor& routed_up_scale = device_model_weights.at(routed_up_scale_key);
+    const Tensor& routed_down_scale = device_model_weights.at(routed_down_scale_key);
+    const Tensor& shared_up_scale = device_model_weights.at(shared_up_scale_key);
+    const Tensor& shared_down_scale = device_model_weights.at(shared_down_scale_key);
+    if (routed_up_scale.dtype != TYPE_FP32 || routed_down_scale.dtype != TYPE_FP32 ||
+        shared_up_scale.dtype != TYPE_FP32 || shared_down_scale.dtype != TYPE_FP32 ||
+        routed_up_scale.shape != std::vector<size_t>{routed_experts, routed_up.shape[1], 1} ||
+        routed_down_scale.shape != std::vector<size_t>{routed_experts, routed_down.shape[1], 1} ||
+        shared_up_scale.shape != std::vector<size_t>{shared_up.shape[0], 1} ||
+        shared_down_scale.shape != std::vector<size_t>{shared_down.shape[0], 1}) {
+      return Status(RET_MODEL_LOAD_FAILED,
+                    fmt::format("Incompatible shared/routed expert scales at layer {}", layer_idx));
+    }
+    fused_up_scale = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {routed_experts + 1, routed_up.shape[1], 1},
+                            nullptr, &(context_->device->GetMemoryManageStream()));
+    fused_down_scale = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {routed_experts + 1, routed_down.shape[1], 1},
+                              nullptr, &(context_->device->GetMemoryManageStream()));
+    MemcpyAsync(fused_up_scale.GetPtr<void>(), routed_up_scale.GetPtr<void>(), routed_up_scale.GetTotalBytes(),
+                MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
+    MemcpyAsync(fused_up_scale.GetPtr<uint8_t>() + routed_up_scale.GetTotalBytes(), shared_up_scale.GetPtr<void>(),
+                shared_up_scale.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
+    MemcpyAsync(fused_down_scale.GetPtr<void>(), routed_down_scale.GetPtr<void>(), routed_down_scale.GetTotalBytes(),
+                MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
+    MemcpyAsync(fused_down_scale.GetPtr<uint8_t>() + routed_down_scale.GetTotalBytes(),
+                shared_down_scale.GetPtr<void>(), shared_down_scale.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  device_model_weights.insert_or_assign(routed_up_key, std::move(fused_up));
+  device_model_weights.insert_or_assign(routed_down_key, std::move(fused_down));
+  if (is_w8a8) {
+    device_model_weights.insert_or_assign(routed_up_scale_key, std::move(fused_up_scale));
+    device_model_weights.insert_or_assign(routed_down_scale_key, std::move(fused_down_scale));
+    device_model_weights.at(routed_up_key).weight_scales = &device_model_weights.at(routed_up_scale_key);
+    device_model_weights.at(routed_down_key).weight_scales = &device_model_weights.at(routed_down_scale_key);
+    device_model_weights.erase(shared_up_scale_key);
+    device_model_weights.erase(shared_down_scale_key);
+  }
+  device_model_weights.erase(shared_up_key);
+  device_model_weights.erase(shared_down_key);
+  KLLM_LOG_INFO << fmt::format(
+      "Layer {} fused {} shared expert weights into DCU AITER MoE (routed_experts={}, total_experts={})", layer_idx,
+      is_w8a8 ? "W8A8" : "BF16", routed_experts, routed_experts + 1);
+  return Status();
+}
+
 Status Qwen35MoeWeightLoader::PostProcessModelWeights(
     std::unordered_map<std::string, Tensor>& dev_weights_map, int dev_rank) {
   KLLM_LOG_DEBUG << "PostProcessModelWeights START, dev_rank=" << dev_rank
@@ -408,6 +566,11 @@ Status Qwen35MoeWeightLoader::PostProcessModelWeights(
     STATUS_CHECK_RETURN(PostProcessFaLayer(dev_weights_map, layer_idx, dev_rank));
     KLLM_LOG_DEBUG << "PostProcess layer " << layer_idx << " FA done";
 
+#ifdef ENABLE_DCU
+    // DCU consumes the Q/K/V/Z projection through one dense GEMM.
+    bool merged_qkvz = false;
+    STATUS_CHECK_RETURN(PostProcessInProjQkvz(dev_weights_map, layer_idx, dev_rank, &merged_qkvz));
+#endif
     // GDN in_proj b+a merge → in_proj_ba（消 1 GEMM/步；FP8 scale 一并合并）。
     STATUS_CHECK_RETURN(PostProcessInProjBA(dev_weights_map, layer_idx, dev_rank));
 
@@ -419,6 +582,7 @@ Status Qwen35MoeWeightLoader::PostProcessModelWeights(
     // Shared expert：gate/up 合并为 gate_up_proj。
     if (has_shared_experts_) {
       STATUS_CHECK_RETURN(PostProcessSharedExpert(dev_weights_map, layer_idx, dev_rank));
+      STATUS_CHECK_RETURN(FuseSharedExpertWeights(dev_weights_map, layer_idx, dev_rank));
       KLLM_LOG_DEBUG << "PostProcess layer " << layer_idx << " shared_expert done";
     }
     KLLM_LOG_DEBUG << "PostProcess layer " << layer_idx << " DONE";
@@ -434,6 +598,7 @@ Status Qwen35MoeWeightLoader::PostProcessModelWeights(
     STATUS_CHECK_RETURN(ProcessExpertsProj(dev_weights_map, experts_prefix, dev_rank));
     if (has_shared_experts_) {
       STATUS_CHECK_RETURN(PostProcessSharedExpert(dev_weights_map, layer_idx, dev_rank));
+      STATUS_CHECK_RETURN(FuseSharedExpertWeights(dev_weights_map, layer_idx, dev_rank));
     }
     KLLM_LOG_DEBUG << "PostProcess MTP layer " << layer_idx << " DONE";
   }
@@ -462,6 +627,7 @@ Status Qwen35MoeWeightLoader::PostProcessModelWeights(
       if (!need_permute) continue;
       // FP8 走 BlockwiseMatMulLayer 需 [out,in]（不转置）。
       if (dev_weights_map[key].dtype == DataType::TYPE_FP8_E4M3) continue;
+      if (IsW8A8() && dev_weights_map[key].dtype == TYPE_INT8) continue;
       common_weight_loader_->Permute2D(dev_weights_map[key], dev_rank);
       ++permuted;
     }
@@ -474,6 +640,7 @@ Status Qwen35MoeWeightLoader::PostProcessModelWeights(
     common_weight_loader_->Permute2D(lm_it->second, dev_rank);
   }
 
+  STATUS_CHECK_RETURN(BindGdnInt8WeightScales(dev_weights_map));
   STATUS_CHECK_RETURN(BindFp8WeightScales(dev_weights_map));
 
   KLLM_LOG_INFO << "PostProcessModelWeights DONE, dev_rank=" << dev_rank;

@@ -78,6 +78,7 @@ class BaseModel {
 
   // The output logits pointer on device, used by sampler to avoid memory copy.
   virtual float* GetLogitsPtr() = 0;
+  virtual DataType GetLogitsDtype() const { return TYPE_FP32; }
   virtual float* GetPromptScoresPtr() { return nullptr; }
   virtual size_t GetPromptScoresCapacity() const { return 0; }
 

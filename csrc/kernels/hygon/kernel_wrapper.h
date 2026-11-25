@@ -36,6 +36,10 @@ void LookupEmbedding(const void* input_ids, const void* ids_offsets, const void*
                      void* workspace_ptr = nullptr);
 
 template <typename T>
+void InvokeFusedAddRMSNorm(const void* input, void* residual, const void* weight, float layernorm_eps, int m, int n,
+                           void* output, hipStream_t stream);
+
+template <typename T>
 Status InvokeLayerNorm(const void* input, const void* weight, const void* bias, float layernorm_eps, int m, int n,
                        void* output, hipStream_t stream);
 
@@ -72,6 +76,8 @@ template <typename T>
 void InvokeMulThenAdd(const void* input1, const void* input2, float scale1, float scale2, int m, int n, void* output,
                       hipStream_t stream);
 
+size_t GetArgMaxWorkspaceSize(int32_t max_batch_size);
+
 // Greedy argmax over the last dim.
 // input: [batch, vocab] of type T, output: [batch] uint32.
 template <typename T>
@@ -105,7 +111,7 @@ Status ApplyTokenBitmask(float* logits, const int32_t* bitmask, int vocab_size,
                          const std::vector<size_t>& logits_offsets, hipStream_t stream);
 
 Status InvokeGreedySampling(float* logits, uint32_t* output_tokens, int batch_size, int vocab_size, const int* top_ks,
-                            const float* top_ps, const float* temperatures, Stream& stream);
+                            const float* top_ps, const float* temperatures, Stream& stream, void* workspace = nullptr);
 
 Status InvokeSamplingSoftmax(float* logits, int batch_size, int vocab_size, const float* top_ps,
                              const float* temperatures, hipStream_t stream);

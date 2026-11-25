@@ -95,6 +95,15 @@ struct PrefixCachedRequest {
   PrefixCachedBlock* nextn_boundary_block = nullptr;
   int nextn_boundary_src_block = -1;
 
+  // Speculative lookahead lies beyond the logical state boundary in the FA allocation.
+  size_t swa_snapshot_lookahead_blocks = 0;
+
+  // A matched FA prefix may still need its linear-attention state materialized.
+  size_t prefill_snapshot_boundary = 0;
+
+  // Checkpoints reserved for the pending complete prefill; publish only after its successful commit.
+  std::vector<size_t> prefill_snapshot_blocks;
+
   // 与 FA cached_blocks 按下标对齐；长度由调度取 max(FA,SWA)。空向量：现网全入库，encoder replay 不入库。
   std::vector<uint8_t> swa_block_persist;
 

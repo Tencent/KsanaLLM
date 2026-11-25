@@ -11,6 +11,14 @@
 
 namespace ksana_llm {
 
+inline size_t GraphSequenceLengthBucket(size_t length) {
+  if (length <= 128) return 128;
+  if (length <= 256) return 256;
+  if (length <= 512) return 512;
+  const size_t limit = std::numeric_limits<size_t>::max();
+  return length > limit - 511 ? limit : ((length + 511) / 512) * 512;
+}
+
 inline size_t GraphPrefillTokenBucket(size_t token_num) {
   if (token_num <= 1) return token_num;
   if (token_num <= 2) return 2;

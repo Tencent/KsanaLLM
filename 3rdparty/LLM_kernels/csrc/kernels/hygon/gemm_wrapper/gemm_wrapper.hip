@@ -9,14 +9,15 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "csrc/utils/hygon/env_utils.h"
 #include "skinny_gemm.h"
 
 namespace llm_kernels {
@@ -95,37 +96,29 @@ std::mutex& CacheMutex() {
 }
 
 bool CacheEnabled() {
-  static const bool enabled = []() {
-    const char* v = std::getenv("KSANA_HYGON_GEMM_NO_CACHE");
-    return !(v && v[0] == '1' && v[1] == '\0');
-  }();
+  static const bool enabled = !ReadBoolFromEnv("KSANA_DCU_DISABLE_BLASLT_CACHE");
   return enabled;
 }
 
-bool EnvFlag(const char* name, bool default_value = false) {
-  const char* value = std::getenv(name);
-  if (value == nullptr || value[0] == '\0') return default_value;
-  return value[0] == '1' && value[1] == '\0';
+bool AutotuneEnabled() {
+  static const bool enabled = ReadBoolFromEnv("KSANA_DCU_ENABLE_BLASLT_AUTOTUNE");
+  return enabled;
 }
 
-int EnvInt(const char* name, int default_value, int min_value, int max_value) {
-  const char* value = std::getenv(name);
-  if (value == nullptr || value[0] == '\0') return default_value;
-  char* end = nullptr;
-  const auto parsed = std::strtol(value, &end, 10);
-  if (end == value || *end != '\0' || parsed < min_value || parsed > max_value) return default_value;
-  return static_cast<int>(parsed);
+int AutotuneCandidateCount() {
+  static const int count = ReadIntFromEnv("KSANA_DCU_GEMM_TUNE_CANDIDATES", 16, 1, 64);
+  return count;
 }
 
-bool AutotuneEnabled() { return EnvFlag("KSANA_HYGON_GEMM_AUTOTUNE"); }
+int AutotuneWarmupIters() {
+  static const int count = ReadIntFromEnv("KSANA_DCU_GEMM_TUNE_WARMUP", 1, 0, 20);
+  return count;
+}
 
-bool AutotuneLogEnabled() { return EnvFlag("KSANA_HYGON_GEMM_AUTOTUNE_LOG"); }
-
-int AutotuneCandidateCount() { return EnvInt("KSANA_HYGON_GEMM_TUNE_CANDIDATES", 16, 1, 64); }
-
-int AutotuneWarmupIters() { return EnvInt("KSANA_HYGON_GEMM_TUNE_WARMUP", 1, 0, 20); }
-
-int AutotuneMeasureIters() { return EnvInt("KSANA_HYGON_GEMM_TUNE_ITERS", 3, 1, 100); }
+int AutotuneMeasureIters() {
+  static const int count = ReadIntFromEnv("KSANA_DCU_GEMM_TUNE_ITERS", 3, 1, 100);
+  return count;
+}
 
 bool StreamIsCapturing(hipStream_t stream) {
   hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
@@ -251,12 +244,10 @@ bool TuneEntry(hipblasLtHandle_t handle, int m, int n, int k, GemmCacheEntry& en
   if (successful_candidates == 0) return true;
 
   entry.algo = candidates[static_cast<size_t>(best_index)].algo;
-  if (AutotuneLogEnabled()) {
-    std::fprintf(stderr,
-                 "[KSANA][GEMM] autotune m=%d n=%d k=%d candidates=%zu successful=%d selected=%d "
-                 "latency_us=%.3f workspace=%zu\n",
-                 m, n, k, candidates.size(), successful_candidates, best_index, best_ms * 1000.0f, workspace_size);
-  }
+  std::fprintf(stderr,
+               "[KSANA][GEMM] autotune m=%d n=%d k=%d candidates=%zu successful=%d selected=%d "
+               "latency_us=%.3f workspace=%zu\n",
+               m, n, k, candidates.size(), successful_candidates, best_index, best_ms * 1000.0f, workspace_size);
   return true;
 }
 
@@ -289,21 +280,12 @@ MaybeRouteSkinny(int, int, int, const void*, const void*, void*, hipStream_t) {
 
 DenseGemmBackend GetDenseGemmBackend() {
   static const DenseGemmBackend backend = []() {
-    const char* value = std::getenv("KSANA_HYGON_GEMM_BACKEND");
-    if (value == nullptr || value[0] == '\0' || std::strcmp(value, "hipblaslt") == 0) {
-      return DenseGemmBackend::kHipBlasLt;
-    }
-    if (std::strcmp(value, "rocblas") == 0) {
-      const char* tensile_path = std::getenv("ROCBLAS_TENSILE_LIBPATH");
-      std::fprintf(stderr, "[KSANA][GEMM] backend=rocblas tensile_library=%s\n",
-                   tensile_path == nullptr || tensile_path[0] == '\0' ? "<rocBLAS default>" : tensile_path);
-      return DenseGemmBackend::kRocBlas;
-    }
-    std::fprintf(stderr,
-                 "[KSANA][GEMM] invalid KSANA_HYGON_GEMM_BACKEND=%s; expected hipblaslt or rocblas; "
-                 "falling back to hipblaslt\n",
-                 value);
-    return DenseGemmBackend::kHipBlasLt;
+    const std::string value = ReadEnumFromEnv("KSANA_DCU_GEMM_BACKEND", "rocblas", {"rocblas", "hipblaslt"});
+    if (value == "hipblaslt") return DenseGemmBackend::kHipBlasLt;
+    const char* tensile_path = std::getenv("ROCBLAS_TENSILE_LIBPATH");
+    std::fprintf(stderr, "[KSANA][GEMM] backend=rocblas tensile_library=%s\n",
+                 tensile_path == nullptr || tensile_path[0] == '\0' ? "<rocBLAS default>" : tensile_path);
+    return DenseGemmBackend::kRocBlas;
   }();
   return backend;
 }
@@ -320,7 +302,8 @@ const char* DenseGemmBackendName(DenseGemmBackend backend) {
 
 size_t GetHipBlasLtGemmWorkspaceSize() {
   constexpr size_t kMiB = 1024u * 1024u;
-  return static_cast<size_t>(EnvInt("KSANA_HYGON_GEMM_WORKSPACE_MB", 256, 0, 1024)) * kMiB;
+  static const size_t size = static_cast<size_t>(ReadIntFromEnv("KSANA_DCU_GEMM_WORKSPACE_MB", 256, 0, 1024)) * kMiB;
+  return size;
 }
 
 template <typename T>

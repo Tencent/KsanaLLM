@@ -35,7 +35,9 @@ void StandardPagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAt
 
 void StandardPagedAttentionMetaBuilder::OnPrepareKVCacheBlockTable(StandardAttentionMeta& meta,
                                                                    StandardSharedAttentionMeta& shared_meta) {
-  PrepareKVCacheBlockTable(meta, shared_meta, config_, config_.layer_num_on_node, 2);
+  const auto occupied_layers = config_.runtime_config.attn_backend_config.full_attention_layer_num;
+  PrepareKVCacheBlockTable(meta, shared_meta, config_,
+                           occupied_layers > 0 ? occupied_layers : config_.layer_num_on_node, 2);
 }
 
 void StandardPagedAttentionMetaBuilder::PrepareInputLength(PagedAttentionMeta& meta, SharedAttentionMeta& shared_meta) {

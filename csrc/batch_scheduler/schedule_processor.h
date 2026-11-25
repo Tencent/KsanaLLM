@@ -77,7 +77,7 @@ class ScheduleProcessor : public ScheduleProcessorInterface {
 
   const bool enable_async_;
   bool prompt_score_pipeline_available_ = false;
-  std::chrono::microseconds prompt_score_late_freeze_wait_{500};
+  std::chrono::microseconds prompt_score_late_freeze_wait_{0};
   const size_t max_pp_batch_num_;
   std::vector<std::thread> sched_threads_;
   BlockingQueue<std::shared_ptr<ScheduleResult>> sched_result_queue_;

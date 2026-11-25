@@ -48,6 +48,10 @@ class DeviceContextT {
   Stream& GetD2DStream() { return *d2d_stream_; }
 
   Stream& GetCommStream() { return *comm_stream_; }
+  Stream& GetSpeculativeMetadataStream();
+  bool RequiresInputConsumptionFence() const;
+  bool SupportsSharedExpertFusion() const;
+  bool PrefersFusedResidualNorm() const;
   Stream& GetDistributedSendCommStream() { return *dist_send_comm_stream_; }
   Stream& GetDistributedRecvCommStream() { return *dist_recv_comm_stream_; }
 

@@ -20,8 +20,9 @@ Status Qwen35MoeConfigParser::ParseModelConfig(const nlohmann::json& config_json
   moe_cfg->moe = &moe_cfg->moe_config;
 
   // 基类解析量化时 moe 尚未绑定，MoE 动态 FP8 校验被跳过；此处补上。
-  if (moe_cfg->quant != nullptr && moe_cfg->quant_config.is_fp8_blockwise == false &&
-      !moe_cfg->quant_config.is_activation_scheme_static) {
+  if (moe_cfg->quant != nullptr &&
+      (moe_cfg->quant_config.method == QUANT_FP8_E4M3 || moe_cfg->quant_config.method == QUANT_BLOCK_FP8_E4M3) &&
+      moe_cfg->quant_config.is_fp8_blockwise == false && !moe_cfg->quant_config.is_activation_scheme_static) {
     KLLM_THROW(fmt::format("Not support dyanmic fp8 quant_method for moe model."));
   }
 

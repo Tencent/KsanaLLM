@@ -47,6 +47,9 @@ bool IsW4A8KlxWeightScaleKey(const std::string &weight_name);
 void ParseCompressedTensorsQuantConfig(const nlohmann::json &quantization_config, bool is_moe,
                                        QuantConfig &quant_config, std::vector<QuantConfig> &sub_quant_configs);
 
+// Parse the DCU W8A8 format explicitly; the generic compressed-tensors parser keeps its GPTQ contract.
+void ParseW8A8DcuQuantConfig(const nlohmann::json &quantization_config, QuantConfig &quant_config);
+
 // Parse and convert mixed precision quantization configuration from hf_quant_config.json
 nlohmann::json ParseAndConvertQuantConfig(const nlohmann::json &hf_quant_config);
 

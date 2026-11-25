@@ -35,33 +35,50 @@ struct GdnAttentionLayerParameters : public BaseLayerParameters {
   int layer_stride = 0;            // 层基址步长（字节）
   int conv_slot_bytes = 0;         // 单 slot conv 字节
   int conv_slot_stride_elems = 0;  // ConvSlotStride / sizeof(uint16_t)
-  int rec_row_stride_elems = 0;    // RecRowStride / sizeof(uint16_t)（池恒 bf16）
+  int rec_row_stride_elems = 0;    // RecRowStride / GetTypeSize(RecPoolDtype())
   std::string output_gate_type = "swish";  // linear_attn norm gating 激活（GdnConfig）
   Tensor conv1d_weight;
   Tensor A_log;
   Tensor dt_bias;
   Tensor norm_weight;
+  float norm_eps = 1e-6f;
 };
 
 // 投影输出与 state 池寻址：每 forward 由 module 组装、经 ForwardPrefill /
 // ForwardDecode 传入，layer 不持有跨调用状态。
 struct GdnAttentionInputs {
-  const Tensor* mixed_qkv = nullptr;  // [num_tokens, conv_dim] bf16
-  const Tensor* z = nullptr;          // [num_tokens, value_dim] bf16
-  const Tensor* ba = nullptr;         // [num_tokens, 2*HV] bf16（a/b interleaved）
+  const Tensor* packed_qkvz = nullptr;  // Fused projection, [num_tokens, conv_dim + value_dim].
+  const Tensor* mixed_qkv = nullptr;    // [num_tokens, conv_dim] bf16
+  const Tensor* z = nullptr;            // [num_tokens, value_dim] bf16
+  const Tensor* ba = nullptr;           // [num_tokens, 2*HV] bf16（a/b interleaved）
   // state 池寻址：state_base = state_buffer 基址，conv_state/recurrent_state
   // 的层内 offset 由 Init 缓存的几何（layer 内现算）给出。
   void* state_base = nullptr;
 };
 
+// One layer's state after token_count tokens of a packed prefill sequence.
+// Targets belong to the existing prefix snapshot pool, not a separate state allocation.
+struct GdnPrefillSnapshot {
+  int32_t sequence_index = 0;
+  int32_t token_count = 0;
+  int32_t conv_state_width = 0;  // Physical channel stride, including speculative history columns.
+  void* conv_state = nullptr;
+  void* recurrent_state = nullptr;
+};
+
 // Prefill 段输入：common + varlen 元数据。
 struct GdnPrefillInputs {
   GdnAttentionInputs common;
+  const GdnPrefillSnapshot* snapshots = nullptr;  // Host descriptors; optional device capability.
+  size_t snapshot_count = 0;
   int num_tokens = 0;
   int num_seqs = 0;
-  int num_chunks = 0;                           // NT
+  int num_chunks = 0;                          // NT
+  const Tensor* slot_indices = nullptr;        // Contiguous working slots [num_seqs].
+  const int64_t* chunk_indices_i64 = nullptr;  // AITER varlen chunk metadata.
+  const int64_t* chunk_offsets_i64 = nullptr;
   const int32_t* cu_seqlens = nullptr;          // DEV
-  const int32_t* cu_seqlens_host = nullptr;     // host（入口校验用）
+  const int32_t* cu_seqlens_host = nullptr;     // Host sequence offsets, also used for inline checkpoints.
   const int32_t* chunk_offsets = nullptr;       // DEV
   const int32_t* chunk_indices = nullptr;       // DEV
   const int64_t* h0_offsets = nullptr;          // DEV
@@ -146,6 +163,7 @@ class GatedDeltaNetLayer : public BaseLayer {
   int hidden_size_ = 1024;      // Overridden by Init()
   int max_step_token_num_ = 0;  // From RuntimeConfig::max_step_token_num at Init.
   int max_batch_size_ = 0;      // workspace margin (batch-scheduler metadata), not state layout.
+  float norm_eps_ = 1e-6f;
 
   // Derived dimensions (computed in Init)。
   int key_dim_ = 2048;    // num_key_heads_ * head_k_

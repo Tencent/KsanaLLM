@@ -34,14 +34,15 @@ void InvokeQKRmsNorm(void* qkv_ptr, const void* q_gamma, const void* k_gamma, co
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 Status AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embedding_mask, void* out, void* seqlen,
                    std::optional<llm_kernels::hygon::RotaryEmbeddingHip>& rotary_embedding, int total_tokens,
-                   int max_tokens, int batch, int num_heads, int num_kv_heads, int head_size, int stride_size,
-                   float k_scale, float v_scale, size_t tensor_para_size, bool is_causal, int rank, int block_size,
-                   void** k_list, void** v_list, void* prefix_offsets, void* block_offsets, int layer_index,
-                   float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, bool use_cache,
-                   hipStream_t stream, void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr,
+                   int max_tokens, size_t total_k_tokens, int batch, int num_heads, int num_kv_heads, int head_size,
+                   int stride_size, float k_scale, float v_scale, size_t tensor_para_size, bool is_causal, int rank,
+                   int block_size, void** k_list, void** v_list, void* prefix_offsets, void* block_offsets,
+                   int layer_index, float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight,
+                   bool use_cache, hipStream_t stream, void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr,
                    int64_t kv_cache_block_num, int max_blocks_per_seq, size_t* without_prefix_offsets,
                    int32_t* precomputed_dense_cu_seqlens, int max_forwarding_tokens, bool no_rope,
-                   bool enable_blocked_multi_token_forwarding_kv, bool has_cached_prefix);
+                   bool enable_blocked_multi_token_forwarding_kv, bool require_graph_safe_attention,
+                   bool use_qwen_paged_fa, bool has_cached_prefix);
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 Status InvokePagedAttention(void* out, void* query, void** key_cache_ptrs, void** value_cache_ptrs,
@@ -53,6 +54,7 @@ Status InvokePagedAttention(void* out, void* query, void** key_cache_ptrs, void*
                             float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight,
                             size_t work_size, int rank, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,
                             int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq, bool no_rope,
-                            bool enable_blocked_multi_token_forwarding_kv);
+                            bool enable_blocked_multi_token_forwarding_kv, bool require_graph_safe_attention,
+                            bool use_qwen_paged_fa);
 
 }  // namespace ksana_llm

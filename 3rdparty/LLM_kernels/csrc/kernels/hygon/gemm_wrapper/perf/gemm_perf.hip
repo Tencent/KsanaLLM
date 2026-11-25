@@ -6,11 +6,11 @@ Run as:
 
 For each Qwen2-7B GEMM shape and M in {1, 2, 4, 8, 2048}, the bench times both
 the in-house skinny-GEMM kernel (when eligible) and the cached hipBLASLt path,
-and compares their outputs. The bench sets KSANA_HYGON_NO_SKINNY_GEMM=1 at
+and compares their outputs. The bench sets KSANA_DCU_DISABLE_SKINNY_GEMM=1 at
 startup so the wrapper's hipBLASLt path is used for the baseline; the skinny
 kernel is called directly via TryInvokeSkinnyGemm for the comparison column.
 
-KSANA_HYGON_GEMM_NO_CACHE=1 still toggles the hipBLASLt algo cache for an
+KSANA_DCU_DISABLE_BLASLT_CACHE=1 still toggles the hipBLASLt algo cache for an
 orthogonal A/B on the baseline column.
 ==============================================================================*/
 #include <hip/hip_bfloat16.h>
@@ -31,6 +31,7 @@ orthogonal A/B on the baseline column.
 
 #include "csrc/kernels/hygon/gemm_wrapper/gemm_wrapper.h"
 #include "csrc/kernels/hygon/gemm_wrapper/skinny_gemm.h"
+#include "csrc/utils/hygon/env_utils.h"
 
 namespace {
 
@@ -256,7 +257,7 @@ int main(int argc, char** argv) {
   }
   // Force the wrapper's hipBLASLt-only baseline. The skinny path is exercised
   // directly via TryInvokeSkinnyGemm for the side-by-side comparison.
-  setenv("KSANA_HYGON_NO_SKINNY_GEMM", "1", /*overwrite=*/1);
+  setenv("KSANA_DCU_DISABLE_SKINNY_GEMM", "1", /*overwrite=*/1);
 
   hipDeviceProp_t prop{};
   int device = 0;
@@ -271,11 +272,10 @@ int main(int argc, char** argv) {
   void* workspace = nullptr;
   HIP_CHECK(hipMalloc(&workspace, kWorkspace));
 
-  const char* no_cache = std::getenv("KSANA_HYGON_GEMM_NO_CACHE");
-  const bool cache_on = !(no_cache && no_cache[0] == '1' && no_cache[1] == '\0');
+  const bool cache_on = !llm_kernels::hygon::ReadBoolFromEnv("KSANA_DCU_DISABLE_BLASLT_CACHE");
 
   std::printf("Device: %s (gcnArchName=%s)\n", prop.name, prop.gcnArchName);
-  std::printf("hipBLASLt algo cache: %s\n", cache_on ? "ON" : "OFF (KSANA_HYGON_GEMM_NO_CACHE=1)");
+  std::printf("hipBLASLt algo cache: %s\n", cache_on ? "ON" : "OFF (KSANA_DCU_DISABLE_BLASLT_CACHE=1)");
   std::printf("Skinny path: queried directly (M in {1,2,4,8} + fp16/bf16 + N%%8==0)\n");
   std::printf("Bench: 5 warmup + 100 measured iters per path, hipEvent timing.\n");
   std::printf("\n");

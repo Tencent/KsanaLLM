@@ -4,6 +4,7 @@
 
 #include "executor/model_executor.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "models/base/base_model.h"
@@ -155,8 +156,16 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
                                         model_output.get());
   }
 #else
-  // ACL (Ascend) keeps the kContext -> kDecode split sub-forwards.
-  result_status = ForwardSplitByStage(model_input, hidden_unit, slot, prev_ring_dev, gpu_input_already_prepared);
+  if (model_instance_->RequiresUnifiedForward()) {
+    const bool decode_only =
+        std::all_of(model_input->reqs.begin(), model_input->reqs.end(),
+                    [](const ForwardRequest& req) { return req.infer_stage == InferStage::kDecode; });
+    for (auto& req : model_input->reqs) req.allow_bf16_greedy_logits = decode_only;
+    result_status = model_instance_->Forward(model_weight_, InferStage::kDecode, model_input->reqs, hidden_unit,
+                                             model_input->run_mode, slot, prev_ring_dev, gpu_input_already_prepared);
+  } else {
+    result_status = ForwardSplitByStage(model_input, hidden_unit, slot, prev_ring_dev, gpu_input_already_prepared);
+  }
 #endif
   if (need_profile && current_sub != nullptr) {
     // Spec §5.1: forward_time_ns is always device-synced, independent of sync_ops.
@@ -168,6 +177,7 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   // 透传本步 (req_id, last_offset) 设备指针, 供 HandlePostprocess 内 WriteRing 写入 ring slot.
   // build-ahead 关闭或尚未 fill 时 GetCurBatchPairs 返回 nullptr/0, WriteRing 不会被调用.
   model_instance_->GetCurBatchPairs(slot, &model_output->cur_pairs_dev, &model_output->B_cur);
+  model_output->logits_dtype = model_instance_->GetLogitsDtype();
   if (FastPathController::GetInstance().IsEnabledAtStartup()) {
     model_output->frozen_forward_reqs = std::move(model_input->reqs);
   }

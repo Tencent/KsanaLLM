@@ -24,8 +24,8 @@ class Qwen35FlashAttentionMetaBuilder : public StandardFlashAttentionMetaBuilder
   void PrepareGdnPrefillMeta(Qwen35FlashAttentionMeta& meta, Qwen35SharedAttentionMeta& shared);
 
   // prefill chunk/conv varlen 元数据（指纹缓存，命中跳过 H2D）。
-  // 仅 CUDA 路径（GdnPrefillMetaDevBuf 是 cudaMalloc 惰性缓冲）；昆仑走非 CUDA 分支。
-#ifdef ENABLE_CUDA
+  // CUDA 使用 GdnPrefillMetaDevBuf 惰性缓冲，DCU 使用 INT64 AITER 元数据；昆仑不走此路径。
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   void PreparePrefillKernelMeta(Qwen35FlashAttentionMeta& meta, Qwen35SharedAttentionMeta& shared);
 #endif
 };

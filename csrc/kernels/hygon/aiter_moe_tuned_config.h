@@ -40,6 +40,14 @@ AiterAsmMoeTuningConfig GetAiterMoeConfig(size_t token_num, size_t hidden_size, 
 // Log the token buckets available for the current model shape once per rank.
 // A missing shape is reported through the same once-only warning path used by
 // GetAiterMoeConfig.
-void LogTunedAiterMoeTokenBucketsOnce(size_t hidden_size, size_t inter_size, size_t expert_num, size_t topk, int rank);
+void LogTunedAiterMoeTokenBucketsOnce(size_t hidden_size, size_t inter_size, size_t expert_num, size_t topk, int rank,
+                                      bool canonical = false);
+
+AiterAsmMoeTuningConfig GetAiterBf16MoeConfig(size_t token_num, size_t hidden_size, size_t inter_size,
+                                              size_t expert_num, size_t topk);
+bool GetTunedAiterW8A8MoeConfig(size_t token_num, size_t hidden_size, size_t inter_size, size_t expert_num, size_t topk,
+                                AiterAsmMoeTuningConfig& config);
+void LogTunedAiterW8A8MoeTokenBucketsOnce(size_t hidden_size, size_t inter_size, size_t expert_num, size_t topk,
+                                          int rank);
 
 }  // namespace ksana_llm

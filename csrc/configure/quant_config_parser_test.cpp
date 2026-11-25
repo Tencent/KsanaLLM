@@ -4,6 +4,7 @@
 
 #include "configure/quant_config_parser.h"
 #include <gtest/gtest.h>
+#include <vector>
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/deepseek_v3/deepseek_v3_config_parser.h"
 
@@ -210,6 +211,78 @@ TEST(QuantConfigParser, W4A8KlxParseSetsMethodWithoutFp8Blockwise) {
   EXPECT_EQ(quant_config.method, QUANT_W4A8_KLX);
   EXPECT_FALSE(quant_config.is_fp8_blockwise);
   EXPECT_TRUE(quant_config.weight_block_size.empty());
+}
+
+TEST(QuantConfigParser, W8A8FormatPreservesIgnoreAndValidatesScaleContract) {
+  nlohmann::json config = {
+      {"format", "int-quantized"},
+      {"ignore", {"lm_head"}},
+      {"config_groups",
+       {{"group_0",
+         {{"weights",
+           {{"num_bits", 8}, {"type", "int"}, {"strategy", "channel"}, {"dynamic", false}, {"symmetric", true}}},
+          {"input_activations",
+           {{"num_bits", 8}, {"type", "int"}, {"strategy", "token"}, {"dynamic", true}, {"symmetric", true}}}}}}}};
+  QuantConfig quant;
+  ParseW8A8DcuQuantConfig(config, quant);
+  EXPECT_EQ(quant.method, QUANT_W8A8_DCU);
+  EXPECT_EQ(quant.bits, 8u);
+  EXPECT_EQ(quant.group_size, 0u);
+  EXPECT_EQ(quant.ignored_layers, std::vector<std::string>{"lm_head"});
+
+  // Preserve the generic entry's existing interpretation, not support for this W8A8 checkpoint.
+  QuantConfig generic_quant;
+  std::vector<QuantConfig> generic_sub_configs;
+  ParseCompressedTensorsQuantConfig(config, true, generic_quant, generic_sub_configs);
+  EXPECT_EQ(generic_quant.method, QUANT_NONE);
+  EXPECT_TRUE(generic_quant.enable_moe_int4);
+  ASSERT_EQ(generic_sub_configs.size(), 1u);
+  EXPECT_EQ(generic_sub_configs[0].method, QUANT_GPTQ);
+  EXPECT_EQ(generic_sub_configs[0].bits, 8u);
+  EXPECT_EQ(generic_sub_configs[0].group_size, 32u);
+
+  auto unsupported_format = config;
+  unsupported_format["format"] = "pack-quantized";
+  EXPECT_THROW(ParseW8A8DcuQuantConfig(unsupported_format, quant), std::runtime_error);
+  auto unsupported_bits = config;
+  unsupported_bits["config_groups"]["group_0"]["weights"]["num_bits"] = 4;
+  EXPECT_THROW(ParseW8A8DcuQuantConfig(unsupported_bits, quant), std::runtime_error);
+
+  // Omitted fields use the compressed-tensors defaults: static and symmetric.
+  auto implicit_defaults = config;
+  auto& group = implicit_defaults["config_groups"]["group_0"];
+  group["weights"].erase("dynamic");
+  group["weights"].erase("symmetric");
+  group["input_activations"].erase("symmetric");
+  QuantConfig implicit_quant;
+  ParseW8A8DcuQuantConfig(implicit_defaults, implicit_quant);
+  EXPECT_EQ(implicit_quant.method, quant.method);
+  EXPECT_EQ(implicit_quant.bits, quant.bits);
+  EXPECT_EQ(implicit_quant.group_size, quant.group_size);
+  EXPECT_EQ(implicit_quant.ignored_layers, quant.ignored_layers);
+
+  for (const char* field : {"weights", "input_activations"}) {
+    auto invalid = config;
+    invalid["config_groups"]["group_0"][field]["symmetric"] = false;
+    EXPECT_THROW(ParseW8A8DcuQuantConfig(invalid, quant), std::runtime_error);
+    invalid = config;
+    invalid["config_groups"]["group_0"][field]["dynamic"] = std::string(field) == "weights";
+    EXPECT_THROW(ParseW8A8DcuQuantConfig(invalid, quant), std::runtime_error);
+  }
+  // Per-token activation quantization still requires dynamic=true explicitly.
+  group["input_activations"].erase("dynamic");
+  EXPECT_THROW(ParseW8A8DcuQuantConfig(implicit_defaults, quant), std::runtime_error);
+}
+
+TEST(QuantConfigParser, CompressedTensorsRetainsInt4Defaults) {
+  const nlohmann::json config = {{"config_groups", {{"group_0", {{"weights", nlohmann::json::object()}}}}}};
+  QuantConfig quant;
+  std::vector<QuantConfig> sub_configs;
+  ParseCompressedTensorsQuantConfig(config, false, quant, sub_configs);
+  EXPECT_EQ(quant.method, QUANT_GPTQ);
+  EXPECT_EQ(quant.bits, 4u);
+  EXPECT_EQ(quant.group_size, 32u);
+  EXPECT_TRUE(sub_configs.empty());
 }
 
 }  // namespace ksana_llm

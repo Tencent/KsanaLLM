@@ -4,16 +4,22 @@
 
 #include <gtest/gtest.h>
 #include <memory>
+#include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "runtime/executor_infer_request.h"
 #include "runtime/generation_controller.h"
+#include "runtime/hidden_unit_buffer.h"
+#include "runtime/speculative/mtp/mtp_decoder.h"
+#include "runtime/speculative/mtp/mtp_decoder_adapter.h"
 #include "runtime/speculative/orchestration/composite_speculative_decoder.h"
 #include "runtime/speculative/common/spec_scheduling_info.h"
 #include "runtime/structured_generation/structured_generator_factory.h"
+#include "utils/waiter.h"
 
 namespace ksana_llm {
 
@@ -105,6 +111,71 @@ class CompositeSpeculativeDecoderTest : public testing::Test {
 
   std::unique_ptr<CompositeSpeculativeDecoder> composite_;
 };
+
+TEST_F(CompositeSpeculativeDecoderTest, MtpCompletionRunsOnceForNormalEmptyAndExceptionalBatches) {
+  class ThrowingDecoder : public MockSpeculativeDecoder {
+   public:
+    explicit ThrowingDecoder(int phase) : MockSpeculativeDecoder("fault"), phase_(phase) {}
+    Status FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs, HiddenUnitDeviceBuffer* hidden,
+                            std::shared_ptr<ScheduleOutput> schedule) override {
+      if (phase_ == 2) throw std::runtime_error("cache fill failure");
+      return MockSpeculativeDecoder::FillPrefillCache(reqs, hidden, schedule);
+    }
+    void Verify(SpecContext& ctx) override {
+      if (phase_ == 3) throw std::runtime_error("verify failure");
+      MockSpeculativeDecoder::Verify(ctx);
+    }
+    void ExecuteForward(SpecContext& ctx) override {
+      if (phase_ == 4) throw std::runtime_error("draft failure");
+      MockSpeculativeDecoder::ExecuteForward(ctx);
+    }
+    void AfterForward(SpecContext& ctx) override {
+      ++completion_count;
+      MockSpeculativeDecoder::AfterForward(ctx);
+    }
+    int completion_count = 0;
+
+   private:
+    int phase_;
+  };
+
+  for (int phase = 0; phase != 5; ++phase) {
+    SCOPED_TRACE(phase);
+    std::mutex request_mutex;
+    auto mtp = std::make_shared<MtpDecoder>(nullptr, 3, true, nullptr, &request_mutex);
+    CompositeSpeculativeDecoder composite;
+    composite.Register(std::make_unique<MtpDecoderAdapter>(mtp, nullptr, nullptr, nullptr));
+    auto fault = std::make_unique<ThrowingDecoder>(phase);
+    auto* observed = fault.get();
+    composite.Register(std::move(fault));
+    SpecContext main;
+    composite.PreMainForward(main);
+    ASSERT_TRUE(main.execution_status.OK());
+    ASSERT_EQ(mtp->GetPrevMtpDoneWaiter()->Cnt(), 1);
+
+    std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
+    if (phase != 1) {
+      auto req = std::make_shared<ExecutorInferRequest>();
+      req->req_id = 1;
+      req->sampling_result_tokens = {7};
+      reqs.push_back(req);
+    }
+    auto schedule = std::make_shared<ScheduleOutput>();
+    HiddenUnitDeviceBuffer hidden;
+    const std::vector<int64_t> middle{1};
+    auto run = [&]() {
+      composite.HandlePostprocess(reqs, phase == 2 ? &hidden : nullptr, schedule, nullptr,
+                                  phase == 2 ? &middle : nullptr);
+    };
+    if (phase < 2) {
+      EXPECT_NO_THROW(run());
+    } else {
+      EXPECT_THROW(run(), std::runtime_error);
+    }
+    EXPECT_EQ(observed->completion_count, 1);
+    EXPECT_EQ(mtp->GetPrevMtpDoneWaiter()->Cnt(), 0);
+  }
+}
 
 // Test: Register a single decoder and verify count.
 TEST_F(CompositeSpeculativeDecoderTest, Register_SingleDecoderIncreasesCount) {

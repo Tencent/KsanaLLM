@@ -4,6 +4,9 @@
 
 #include "modules/basic/flash_attention.h"
 #include <algorithm>
+#ifdef ENABLE_DCU
+#  include "device/hygon/graph/graph_executor.h"
+#endif
 #include "layers/flash_attention_layer.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "utils/singleton.h"
@@ -18,6 +21,10 @@ FlashAttention::FlashAttention(bool is_neox, const LayerCreationContext& creatio
       enable_blocked_multi_token_forwarding_kv_(
           creation_context.runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
   use_draft_kv_pool_ = attn_config.use_draft_kv_pool;
+#ifdef ENABLE_DCU
+  use_qwen_paged_fa_ =
+      attn_config.layer_info.base_cfg->gdn != nullptr && attn_config.layer_info.base_cfg->moe != nullptr;
+#endif
   uint32_t zero = 0;
   flash_attention_layer_ = std::make_shared<FlashAttentionLayer>();
 
@@ -120,9 +127,13 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
 #if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   auto* typed_flash_layer = static_cast<FlashAttentionLayer*>(flash_attention_layer_.get());
   const auto& fs = forward_context.forward_shape;
+#  ifdef ENABLE_DCU
+  const Tensor& rotary_pos = model_input->flash_meta->rotary_embedding_pos;
+#  else
   const Tensor& rotary_pos = use_mrotary_ ? model_input->dp_mrotary_embedding_pos
                                           : (use_xdrotary_ ? model_input->dp_xdrotary_embedding_pos
                                                            : model_input->flash_meta->rotary_embedding_pos);
+#  endif
   const auto* std_meta = model_input->shared_attention_meta->GetStandard();
   FlashAttentionLayer::CudaForwardParams params;
   params.qkv = &hidden_buffer_tensors_0[0];
@@ -161,6 +172,10 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   params.precomputed_dense_cu_seqlens = model_input->use_precomputed_dense_cu_seqlens && !params.use_cache
                                             ? &model_input->graph_dp_prefill_cu_seqlens_int32_tensor
                                             : nullptr;
+  params.use_qwen_paged_fa = use_qwen_paged_fa_;
+  params.total_k_tokens =
+      model_input->dp_input_offset_uint64_host.GetPtr<size_t>()[model_input->dp_multi_token_request_num];
+  params.require_graph_safe_attention = GraphCaptureContext::IsCapturing();
   params.has_cached_prefix =
       std::any_of(model_input->flash_meta->dp_reqs.begin(), model_input->flash_meta->dp_reqs.end(),
                   [](const auto* req) { return req->prefix_cache_len > 0 || req->kv_cached_token_num > 0; });

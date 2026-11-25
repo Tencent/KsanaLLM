@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <vector>
+
 #include <memory>
 
 #include "layers/base_moe_layer.h"
@@ -33,6 +35,9 @@ class MoE {
   Status Forward(Tensor hidden_states, Tensor gating_output, Tensor workspace_tensor,
                  std::vector<Tensor>& output_tensors, const Tensor* input_ids = nullptr,
                  const Tensor* shared_output = nullptr, LayerExecContext exec_ctx = {});
+
+  Status ForwardFusedSharedExpert(Tensor hidden_states, Tensor gating_output, Tensor shared_expert_gate,
+                                  Tensor workspace_tensor, std::vector<Tensor>& output_tensors);
 
   // Accessors for MoE precision dump helpers; returns the per-rank loaded weight tensors.
   const Tensor& GetUpGateProjWeight() const { return up_gate_proj_weight_; }

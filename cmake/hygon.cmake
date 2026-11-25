@@ -122,19 +122,19 @@ endif()
 # build must fail during configure rather than producing a binary whose gpt_moe
 # path fails only at runtime. AITER is consumed as an installed Python wheel;
 # the AITER source checkout is never a KsanaLLM build dependency.
-set(AITER_SITE_PACKAGES "" CACHE PATH
-    "Python site-packages containing the installed aiter and aiter_meta packages")
+set(DCU_PYTHON_SITE_PACKAGES "" CACHE PATH
+    "Python site-packages containing installed DCU dependencies (aiter, aiter_meta and causal_conv1d)")
 
-if(NOT AITER_SITE_PACKAGES)
+if(NOT DCU_PYTHON_SITE_PACKAGES)
   if(Python3_EXECUTABLE)
-    set(_AITER_PYTHON_EXECUTABLE "${Python3_EXECUTABLE}")
+    set(_DCU_PYTHON_EXECUTABLE "${Python3_EXECUTABLE}")
   elseif(PYTHON_EXECUTABLE)
-    set(_AITER_PYTHON_EXECUTABLE "${PYTHON_EXECUTABLE}")
+    set(_DCU_PYTHON_EXECUTABLE "${PYTHON_EXECUTABLE}")
   else()
-    find_program(_AITER_PYTHON_EXECUTABLE NAMES python3 python)
+    find_program(_DCU_PYTHON_EXECUTABLE NAMES python3 python)
   endif()
 
-  if(NOT _AITER_PYTHON_EXECUTABLE)
+  if(NOT _DCU_PYTHON_EXECUTABLE)
     message(FATAL_ERROR
       "AITER requires a Python interpreter so its installed site-packages can be located")
   endif()
@@ -142,25 +142,23 @@ if(NOT AITER_SITE_PACKAGES)
   # Query sysconfig instead of importing aiter: importing aiter can trigger its
   # Python JIT and is not part of the C++ build contract.
   execute_process(
-    COMMAND "${_AITER_PYTHON_EXECUTABLE}" -c
+    COMMAND "${_DCU_PYTHON_EXECUTABLE}" -c
             "import sysconfig; print(sysconfig.get_path('purelib'))"
-    RESULT_VARIABLE _AITER_SITE_PACKAGES_RESULT
-    OUTPUT_VARIABLE AITER_SITE_PACKAGES
+    RESULT_VARIABLE _DCU_PYTHON_SITE_PACKAGES_RESULT
+    OUTPUT_VARIABLE DCU_PYTHON_SITE_PACKAGES
     OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_VARIABLE _AITER_SITE_PACKAGES_ERROR)
-  if(NOT _AITER_SITE_PACKAGES_RESULT EQUAL 0 OR NOT AITER_SITE_PACKAGES)
+    ERROR_VARIABLE _DCU_PYTHON_SITE_PACKAGES_ERROR)
+  if(NOT _DCU_PYTHON_SITE_PACKAGES_RESULT EQUAL 0 OR NOT DCU_PYTHON_SITE_PACKAGES)
     message(FATAL_ERROR
-      "Failed to locate AITER site-packages with ${_AITER_PYTHON_EXECUTABLE}: "
-      "${_AITER_SITE_PACKAGES_ERROR}")
+      "Failed to locate AITER site-packages with ${_DCU_PYTHON_EXECUTABLE}: "
+      "${_DCU_PYTHON_SITE_PACKAGES_ERROR}")
   endif()
-  set(AITER_SITE_PACKAGES "${AITER_SITE_PACKAGES}" CACHE PATH
-      "Python site-packages containing the installed aiter and aiter_meta packages" FORCE)
+  set(DCU_PYTHON_SITE_PACKAGES "${DCU_PYTHON_SITE_PACKAGES}" CACHE PATH
+      "Python site-packages containing installed DCU dependencies (aiter, aiter_meta and causal_conv1d)" FORCE)
 endif()
 
-# Remove the retired source/runtime-root option from reused CMake caches.
-unset(AITER_ROOT CACHE)
-set(AITER_PACKAGE_DIR "${AITER_SITE_PACKAGES}/aiter")
-set(AITER_META_PACKAGE_DIR "${AITER_SITE_PACKAGES}/aiter_meta")
+set(AITER_PACKAGE_DIR "${DCU_PYTHON_SITE_PACKAGES}/aiter")
+set(AITER_META_PACKAGE_DIR "${DCU_PYTHON_SITE_PACKAGES}/aiter_meta")
 
 # Do not retain paths found by an older configuration that consumed a source
 # checkout or a local runtime mirror.
@@ -189,6 +187,24 @@ find_file(AITER_GELU_LIBRARY NAMES module_moe_c_activation.so
   PATHS "${AITER_PACKAGE_DIR}/jit"
   NO_DEFAULT_PATH
   REQUIRED)
+unset(CAUSAL_CONV1D_INCLUDE_DIR CACHE)
+find_path(CAUSAL_CONV1D_INCLUDE_DIR causal_conv1d_cpp_api.h
+  HINTS "${DCU_PYTHON_SITE_PACKAGES}"
+  PATH_SUFFIXES causal_conv1d/include
+  NO_DEFAULT_PATH
+  REQUIRED)
+file(GLOB CAUSAL_CONV1D_LIBRARIES "${DCU_PYTHON_SITE_PACKAGES}/causal_conv1d_cuda*.so")
+list(LENGTH CAUSAL_CONV1D_LIBRARIES _CAUSAL_CONV1D_LIBRARY_COUNT)
+if(NOT _CAUSAL_CONV1D_LIBRARY_COUNT EQUAL 1)
+  message(FATAL_ERROR
+    "Expected one installed causal_conv1d_cuda extension in ${DCU_PYTHON_SITE_PACKAGES}; "
+    "found ${_CAUSAL_CONV1D_LIBRARY_COUNT}")
+endif()
+list(GET CAUSAL_CONV1D_LIBRARIES 0 CAUSAL_CONV1D_LIBRARY)
+add_library(CAUSAL_CONV1D::cpp_api SHARED IMPORTED GLOBAL)
+set_target_properties(CAUSAL_CONV1D::cpp_api PROPERTIES
+  IMPORTED_LOCATION "${CAUSAL_CONV1D_LIBRARY}"
+  INTERFACE_INCLUDE_DIRECTORIES "${CAUSAL_CONV1D_INCLUDE_DIR}")
 add_library(AITER::cpp_api SHARED IMPORTED GLOBAL)
 set_target_properties(AITER::cpp_api PROPERTIES IMPORTED_LOCATION "${AITER_CPP_API_LIBRARY}")
 add_library(AITER::asm_moe SHARED IMPORTED GLOBAL)
@@ -197,7 +213,7 @@ add_library(AITER::moe_sum SHARED IMPORTED GLOBAL)
 set_target_properties(AITER::moe_sum PROPERTIES IMPORTED_LOCATION "${AITER_MOE_SUM_LIBRARY}")
 add_library(AITER::gelu SHARED IMPORTED GLOBAL)
 set_target_properties(AITER::gelu PROPERTIES IMPORTED_LOCATION "${AITER_GELU_LIBRARY}")
-message(STATUS "AITER site-packages: ${AITER_SITE_PACKAGES}")
+message(STATUS "DCU Python site-packages: ${DCU_PYTHON_SITE_PACKAGES}")
 message(STATUS "AITER include: ${AITER_INCLUDE_DIR}")
 message(STATUS "AITER C++ API: ${AITER_CPP_API_LIBRARY}")
 message(STATUS "AITER ASM MoE API: ${AITER_ASM_MOE_LIBRARY}")
@@ -205,8 +221,7 @@ message(STATUS "AITER MoE sum API: ${AITER_MOE_SUM_LIBRARY}")
 message(STATUS "AITER GELU API: ${AITER_GELU_LIBRARY}")
 get_filename_component(AITER_LIBRARY_DIR "${AITER_CPP_API_LIBRARY}" DIRECTORY)
 link_directories("${AITER_LIBRARY_DIR}")
-set(AITER_DIR "${AITER_SITE_PACKAGES}")
-set(AITER_ASM_HSA_DIR "${AITER_DIR}/aiter_meta/hsa/${HIP_ARCHITECTURES}/")
+set(AITER_ASM_HSA_DIR "${AITER_META_PACKAGE_DIR}/hsa/${HIP_ARCHITECTURES}/")
 if(NOT IS_DIRECTORY "${AITER_ASM_HSA_DIR}")
   message(FATAL_ERROR "Installed AITER ASM code objects were not found at ${AITER_ASM_HSA_DIR}")
 endif()

@@ -8,6 +8,7 @@
 
 #include <limits>
 #include "3rdparty/LLM_kernels/csrc/kernels/hygon/gemm_wrapper/gemm_wrapper.h"
+#include "3rdparty/LLM_kernels/csrc/utils/hygon/env_utils.h"
 
 #include "kernels/hygon/kernel_wrapper.h"
 
@@ -26,6 +27,12 @@ using DcuGemmElementT = typename std::conditional<std::is_same<T, float16>::valu
 static_assert(std::is_same<DcuGemmElementT<float16>, __half>::value,
               "DCU float16 storage must map to the __half GEMM element type");
 
+bool UseHipBlasLtForLargeN() {
+  static const bool enabled = llm_kernels::hygon::ReadEnumFromEnv("KSANA_DCU_GEMM_LARGE_N_BACKEND", "none",
+                                                                  {"none", "hipblaslt"}) == "hipblaslt";
+  return enabled;
+}
+
 }  // namespace
 
 Status MatMulLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -34,11 +41,12 @@ Status MatMulLayer::Init(const std::vector<std::any>& parameters, const RuntimeC
   rank_ = rank;
   inter_data_type_ = runtime_config.inter_data_type;
   use_rocblas_ = llm_kernels::hygon::GetDenseGemmBackend() == llm_kernels::hygon::DenseGemmBackend::kRocBlas;
+  use_hipblaslt_large_n_ = use_rocblas_ && UseHipBlasLtForLargeN();
   return Status();
 }
 
 size_t MatMulLayer::GetWorkspaceSize() {
-  if (use_rocblas_) return 0;
+  if (use_rocblas_ && !use_hipblaslt_large_n_) return 0;
   hipblaslt_workspace_size_ = llm_kernels::hygon::GetHipBlasLtGemmWorkspaceSize();
   return hipblaslt_workspace_size_;
 }
@@ -65,7 +73,8 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
     workspace_size = hipblaslt_workspace_size_;
   }
   const hipStream_t stream = GetComputeStream(exec_ctx);
-  if (use_rocblas_) {
+  constexpr int kLargeNThreshold = 65536;
+  if (use_rocblas_ && !(use_hipblaslt_large_n_ && n >= kLargeNThreshold)) {
     const hipblasStatus_t status = llm_kernels::hygon::InvokeRocBlasGemm<DcuGemmElementT<T>>(
         context_->device->ext->GetHipblasHandle(), m, n, k, reinterpret_cast<const void*>(input.GetPtr<void>()),
         reinterpret_cast<const void*>(weight.GetPtr<void>()), output.GetPtr<void>(), stream);

@@ -13,15 +13,52 @@
 #include "layers/flash_sparse_mla_attention_layer.h"
 #include "layers/flash_sparse_mla_indexer_layer.h"
 #include "layers/gated_deltanet_layer.h"
+#include "layers/hyper_connection_layer.h"
 #include "layers/kda_attention_layer.h"
 #include "layers/mhc_layer.h"
 #include "layers/paged_dsv4_attention_layer.h"
 #include "layers/paged_mla_attention_layer.h"
 #include "layers/paged_sparse_mla_attention_layer.h"
 #include "layers/paged_sparse_mla_indexer_layer.h"
+#include "layers/ple_layer.h"
 #include "layers/topk_layer.h"
 
 namespace ksana_llm {
+
+// Qwen4Exp is linked by the common model factory, but these layers have no DCU kernels.
+Status HyperConnectionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
+                                  std::shared_ptr<Context> context, int rank) {
+  return BaseLayer::Init(parameters, runtime_config, context, rank);
+}
+
+size_t HyperConnectionLayer::GetWorkspaceSize() { return 0; }
+
+Status HyperConnectionLayer::ForwardMix(const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*, Tensor*,
+                                        const LayerExecContext&) {
+  KLLM_THROW("HyperConnectionLayer::ForwardMix is not implemented on DCU.");
+}
+
+Status HyperConnectionLayer::ForwardCombine(const Tensor*, const Tensor*, const Tensor*, const Tensor*, Tensor*,
+                                            const LayerExecContext&) {
+  KLLM_THROW("HyperConnectionLayer::ForwardCombine is not implemented on DCU.");
+}
+
+Status PleLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
+                      std::shared_ptr<Context> context, int rank) {
+  return BaseLayer::Init(parameters, runtime_config, context, rank);
+}
+
+size_t PleLayer::GetWorkspaceSize() { return 0; }
+
+Status PleLayer::ForwardEmbedding(const Tensor*, const PleWeights&, const PleBatch&, const Tensor*, int64_t, int64_t,
+                                  PleScratch*, const LayerExecContext&) {
+  KLLM_THROW("PleLayer::ForwardEmbedding is not implemented on DCU.");
+}
+
+Status PleLayer::ForwardProjection(const Tensor*, const PleWeights&, const PleBatch&, const Tensor*, const Tensor*,
+                                   PleScratch*, Tensor*, const LayerExecContext&) {
+  KLLM_THROW("PleLayer::ForwardProjection is not implemented on DCU.");
+}
 
 Status CopyLayer::Forward(const Tensor* src, Tensor* dst, size_t dst_col_offset, size_t dst_row_width,
                           const LayerExecContext& exec_ctx) {
@@ -195,23 +232,6 @@ Status FlashSparseMlaIndexerLayer::Forward(const FlashSparseMlaIndexerParams& pa
 
 size_t FlashSparseMlaIndexerLayer::GetWorkspaceSize() { return 0; }
 
-Status GatedDeltaNetLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
-                                std::shared_ptr<Context> context, int rank) {
-  return BaseLayer::Init(parameters, runtime_config, context, rank);
-}
-
-size_t GatedDeltaNetLayer::GetWorkspaceSize() { return 0; }
-
-Status GatedDeltaNetLayer::ForwardPrefill(const GdnPrefillInputs& inputs, Tensor* output,
-                                          const LayerExecContext& exec_ctx) {
-  KLLM_THROW("GatedDeltaNetLayer::ForwardPrefill is not implemented on DCU.");
-}
-
-Status GatedDeltaNetLayer::ForwardDecode(const GdnDecodeInputs& inputs, Tensor* output,
-                                         const LayerExecContext& exec_ctx) {
-  KLLM_THROW("GatedDeltaNetLayer::ForwardDecode is not implemented on DCU.");
-}
-
 Status EngramLayer::Dequant(const void* fp8_data, const void* e8m0_scale, void* bf16_out, int64_t element_num,
                             int block_size, Stream& stream) {
   KLLM_THROW("EngramLayer::Dequant is not implemented on DCU.");
@@ -225,6 +245,14 @@ Status EngramLayer::Gate(const void* residual, const void* kv, const void* q_wei
                          int token_num, int hc_mult, int hidden_dim, float eps, Stream& stream,
                          const int32_t* input_ids, int32_t image_token_id) {
   KLLM_THROW("EngramLayer::Gate is not implemented on DCU.");
+}
+
+bool EngramLayer::SupportsKvLayout(EngramKvLayout layout, int hc_mult, int hidden_dim) const { return false; }
+
+Status EngramLayer::GateWithLayout(const void* residual, const void* kv, const void* q_weight, const void* k_weight,
+                                   void* out, int token_num, int hc_mult, int hidden_dim, float eps, Stream& stream,
+                                   const int32_t* input_ids, int32_t image_token_id, EngramKvLayout layout) {
+  KLLM_THROW("EngramLayer::GateWithLayout is not implemented on DCU.");
 }
 
 Status DSparkLayer::ForwardCaptureMeanReduce(void* dst, const void* src, int num_tokens, int hc_mult, int hidden_dim,
@@ -246,6 +274,11 @@ Status DSparkLayer::ForwardMarkovEmbedLookup(void* output, const uint32_t* token
 
 Status DSparkLayer::ForwardLogitsAdd(const void* logits, const void* bias, float* out, int batch_size, int vocab_size) {
   KLLM_THROW("DSparkLayer::ForwardLogitsAdd is not implemented on DCU.");
+}
+
+Status DSparkLayer::ForwardConfidence(float* out, const void* hidden, const void* markov_embed, const void* weight,
+                                      int batch_size, int hidden_dim, int markov_rank, int out_stride) {
+  KLLM_THROW("DSparkLayer::ForwardConfidence is not implemented on DCU.");
 }
 
 Status MhcLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,

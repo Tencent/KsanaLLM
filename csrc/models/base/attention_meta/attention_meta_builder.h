@@ -61,6 +61,8 @@ struct AttentionBuilderConfig {
   // end (with defaults) so positional aggregate initializers that stop before these fields stay valid.
   size_t kv_block_group_id = 0;
   int kv_block_rank_id = 0;
+  // An optional backend policy for fixed decode table width and valid page padding.
+  size_t (*decode_block_table_bucket)(size_t) = nullptr;
 };
 
 // Empty base class for all shared attention meta objects.

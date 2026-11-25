@@ -545,6 +545,12 @@ void ForwardingContext::PrepareModelInputGpu(const std::vector<ForwardRequest>& 
   model_inputs_[model_input_slot]->ParseFromRequests(forward_reqs, run_mode);
 }
 
+ModelInput::ConsumptionGuard ForwardingContext::TrackInputConsumption(size_t model_input_slot) {
+  auto& input = model_inputs_.at(model_input_slot);
+  KLLM_CHECK_WITH_INFO(input != nullptr, "Cannot track consumption of an unallocated model input slot");
+  return ModelInput::ConsumptionGuard(*input, context_->device->GetPrimaryComputeStream());
+}
+
 void ForwardingContext::UpdateBeforeForward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode,
                                             size_t model_input_slot, bool gpu_input_already_prepared) {
   PROFILE_EVENT_SCOPE(UpdateBeforeForward, "UpdateBeforeForward", rank_);

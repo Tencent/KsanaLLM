@@ -25,6 +25,8 @@ class ScheduleOutput;
 struct SpecContext {
   // Common fields — used by ALL decoders.
   std::vector<std::shared_ptr<ExecutorInferRequest>>* reqs = nullptr;
+  // PreMainForward may be cancelled while waiting during shutdown.
+  Status execution_status;
 
   // --- Factory methods ---
 

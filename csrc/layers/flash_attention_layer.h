@@ -51,6 +51,9 @@ class FlashAttentionLayer : public AttentionLayer {
     // Optional DCU varlen metadata prepared once for this whole forward.
 #  ifdef ENABLE_DCU
     const Tensor* precomputed_dense_cu_seqlens = nullptr;
+    size_t total_k_tokens = 0;
+    bool use_qwen_paged_fa = false;
+    bool require_graph_safe_attention = false;
 
     bool has_cached_prefix = false;
 #  endif

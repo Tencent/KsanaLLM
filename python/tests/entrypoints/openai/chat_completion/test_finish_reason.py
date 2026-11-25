@@ -316,3 +316,39 @@ async def test_tool_prefix_flushes_once_after_the_iterator_ends():
     assert Parser.flushes == 1
     assert text == 'Atail'
     assert events[-2:] == ['content', 'stop']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["stop", "length"])
+@pytest.mark.parametrize("complete", [False, True])
+async def test_qwen35_tool_finish_uses_backend_reason(reason, complete):
+    """只在自然停止时映射 tool_calls；完整与截断输出都应保留 length。"""
+    import json
+    from openaiapi.tool_parsers.qwen35_tool_parser import Qwen35ToolParser
+    from .utils import WEATHER_TOOL, Status, Timing, make_request, make_serving
+
+    text = "<tool_call><function=get_weather><parameter=city>Tokyo</parameter>"
+    if complete:
+        text += "</function></tool_call>"
+    serving = make_serving(tool_parser=Qwen35ToolParser)
+    request = make_request(tools=[WEATHER_TOOL], tool_choice=None)
+    tokens = list(map(ord, text))
+    output = SimpleNamespace(input_tokens=[1, 2], output_tokens=[tokens],
+                             finish_reasons=[reason], finish_status=Status(), logprobs=None)
+    response = await serving._chat_completion_full_generator(
+        [(Status(), output, Timing())], "test", "model", request,
+        conversation=request.messages, tokenizer=serving.tokenizer, prompt_tokens_per_request=[2])
+    expected = "tool_calls" if reason == "stop" else reason
+    assert response.choices[0].finish_reason == expected
+    assert len(response.choices[0].message.tool_calls) == 1
+
+    async def outputs():
+        yield output
+    chunks = [chunk async for chunk in serving._chat_completion_stream_generator(
+        outputs(), "test", "model", serving.tokenizer, request=request,
+        conversation=[SimpleNamespace(role="user")])]
+    events = [json.loads(chunk[6:]) for chunk in chunks if "[DONE]" not in chunk]
+    assert all("error" not in event for event in events), events
+    reasons = [choice["finish_reason"] for event in events for choice in event.get("choices", [])
+               if choice.get("finish_reason")]
+    assert reasons == [expected]

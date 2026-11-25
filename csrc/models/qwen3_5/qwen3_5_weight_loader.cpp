@@ -4,6 +4,8 @@
 
 #include "models/qwen3_5/qwen3_5_weight_loader.h"
 
+#include <memory>
+
 #ifdef ENABLE_CUDA
 #include <cuda_runtime.h>
 #endif
@@ -19,6 +21,16 @@
 #include "models/qwen3_5/qwen3_5_config.h"
 
 namespace ksana_llm {
+
+bool HasValidQwenInt8ChannelScales(const Tensor& weight, const Tensor& scales) {
+  if (weight.dtype != TYPE_INT8 || scales.dtype != TYPE_FP32 || (weight.shape.size() != 2 && weight.shape.size() != 3))
+    return false;
+  for (size_t dimension : weight.shape)
+    if (dimension == 0) return false;
+  auto expected = weight.shape;
+  expected.back() = 1;
+  return scales.shape == expected;
+}
 
 Qwen35WeightLoader::Qwen35WeightLoader(std::shared_ptr<BaseModelConfig> model_config,
                                          std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
@@ -119,6 +131,12 @@ std::string Qwen35WeightLoader::RemapMtpLayers(const std::string& key) {
 Status Qwen35WeightLoader::ProcessCommonWeights(
     const std::string& canonical_name, const Tensor& host_weight_tensor, int dev_rank,
     std::unordered_map<std::string, Tensor>& device_model_weights) {
+  if (IsW8A8() && CheckWeightNameEndMatched(canonical_name,
+                                            {".self_attn.o_proj.weight_scale", ".linear_attn.out_proj.weight_scale"})) {
+    device_model_weights[canonical_name] = common_weight_loader_->MoveToDevice(host_weight_tensor, dev_rank);
+    return Status();
+  }
+
   // FP8 scale 随权重同 TP 方式分裂；GDN scale 走 LoadLinearAttnWeight，其余按 key 分裂。
   if (CheckWeightNameMatched(canonical_name, {".weight_scale_inv"}, MatchMode::PartialMatch)) {
     // EP>1 时 expert 的 scale 交回 MoE loader 的 expert 分支按 moe_tp 直存，不按全局 tp 切。
@@ -324,6 +342,58 @@ Status Qwen35WeightLoader::CastGdnFp32ParamsAndTargetDtype(
   return Status();
 }
 
+bool Qwen35WeightLoader::IsW8A8() const {
+  const auto config = std::dynamic_pointer_cast<Qwen35Config>(model_config_);
+  return config && config->quant_config.method == QUANT_W8A8_DCU;
+}
+
+Status Qwen35WeightLoader::BindGdnInt8WeightScales(std::unordered_map<std::string, Tensor>& weights) {
+  if (!IsW8A8()) return Status();
+  std::vector<std::pair<Tensor*, Tensor*>> bindings;
+  for (auto& [name, tensor] : weights) {
+    if (tensor.dtype != TYPE_INT8 || name.find(".linear_attn.") == std::string::npos ||
+        !CheckWeightNameEndMatched(name, {".weight"}))
+      continue;
+    auto scale = weights.find(name + "_scale");
+    if (tensor.shape.size() != 2 || scale == weights.end() || !HasValidQwenInt8ChannelScales(tensor, scale->second)) {
+      return Status(RET_MODEL_LOAD_FAILED, "Qwen INT8 GDN requires FP32 [N,1] channel scale: " + name);
+    }
+    bindings.emplace_back(&tensor, &scale->second);
+  }
+  // Validate the whole set before changing bindings.
+  for (const auto& [weight, scale] : bindings) weight->weight_scales = scale;
+  return Status();
+}
+
+Status Qwen35WeightLoader::MergeInt8Projections(std::unordered_map<std::string, Tensor>& weights,
+                                                const std::string& first, const std::string& second,
+                                                const std::string& merged, int dev_rank) {
+  for (const auto& key : {first, second}) {
+    const auto w = weights.find(key), s = weights.find(key + "_scale");
+    if (w == weights.end() || s == weights.end() || w->second.shape.size() != 2 ||
+        !HasValidQwenInt8ChannelScales(w->second, s->second)) {
+      return Status(RET_MODEL_LOAD_FAILED, "Invalid INT8 projection/FP32 channel scale: " + key);
+    }
+  }
+  if (weights.at(first).shape[1] != weights.at(second).shape[1]) {
+    return Status(RET_MODEL_LOAD_FAILED, "INT8 projection fusion requires equal input dimensions: " + merged);
+  }
+  // Retain source storage until AutoMergeWeight's asynchronous copies finish.
+  const std::vector<Tensor> sources = {weights.at(first), weights.at(second), weights.at(first + "_scale"),
+                                       weights.at(second + "_scale")};
+  const Status weight_status = common_weight_loader_->AutoMergeWeight({first, second}, merged, weights, dev_rank);
+  if (!weight_status.OK()) {
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+    return weight_status;
+  }
+  const Status scale_status = common_weight_loader_->AutoMergeWeight({first + "_scale", second + "_scale"},
+                                                                     merged + "_scale", weights, dev_rank);
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+  STATUS_CHECK_RETURN(scale_status);
+  weights.at(merged).weight_scales = &weights.at(merged + "_scale");
+  return Status();
+}
+
 Status Qwen35WeightLoader::BindFp8WeightScales(std::unordered_map<std::string, Tensor>& weights) {
   for (auto& [name, tensor] : weights) {
     if (tensor.dtype != DataType::TYPE_FP8_E4M3) continue;
@@ -416,6 +486,71 @@ static Status PostProcessFaLayerFp8(std::unordered_map<std::string, Tensor>& wei
 #endif
 }
 
+#ifdef ENABLE_DCU
+static Status PostProcessFaLayerInt8(std::unordered_map<std::string, Tensor>& weights, int layer_idx, size_t head_dim,
+                                     const std::shared_ptr<Context>& context) {
+  const std::string p = fmt::format("model.layers.{}.self_attn.", layer_idx);
+  for (const char* op : {"q_proj", "k_proj", "v_proj", "o_proj"}) {
+    const std::string name = p + op;
+    auto w = weights.find(name + ".weight"), s = weights.find(name + ".weight_scale");
+    if (w == weights.end() || s == weights.end() || w->second.shape.size() != 2 ||
+        !HasValidQwenInt8ChannelScales(w->second, s->second)) {
+      return Status(RET_MODEL_LOAD_FAILED, "Qwen INT8 FA requires matrix weights and FP32 [N,1] scales: " + name);
+    }
+  }
+  auto& q = weights.at(p + "q_proj.weight");
+  auto& k = weights.at(p + "k_proj.weight");
+  auto& v = weights.at(p + "v_proj.weight");
+  const size_t hidden = q.shape[1];
+  if (!head_dim || !q.shape[0] || q.shape[0] % (2 * head_dim) || !hidden || k.shape[1] != hidden ||
+      v.shape != k.shape || !k.shape[0] || k.shape[0] % head_dim ||
+      weights.at(p + "o_proj.weight").shape != std::vector<size_t>{hidden, q.shape[0] / 2}) {
+    return Status(RET_MODEL_LOAD_FAILED, "Qwen INT8 FA has inconsistent local projection dimensions");
+  }
+  const size_t q_rows = q.shape[0] / 2;
+  auto& stream = context->device->GetMemoryManageStream();
+  Tensor qw(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {q_rows, hidden});
+  Tensor gw(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {q_rows, hidden});
+  Tensor qs(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {q_rows, 1});
+  Tensor gs(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {q_rows, 1});
+  auto split = [&](const Tensor& src, Tensor& query, Tensor& gate) {
+    const size_t width = head_dim * src.shape[1] * GetTypeSize(src.dtype);
+    const auto* data = src.GetPtr<uint8_t>();
+    Memcpy2DAsync(query.GetPtr<void>(), width, data, 2 * width, width, q_rows / head_dim, MEMCPY_DEVICE_TO_DEVICE,
+                  stream);
+    Memcpy2DAsync(gate.GetPtr<void>(), width, data + width, 2 * width, width, q_rows / head_dim,
+                  MEMCPY_DEVICE_TO_DEVICE, stream);
+  };
+  split(q, qw, gw);
+  split(weights.at(p + "q_proj.weight_scale"), qs, gs);
+  auto concatenate = [&](const Tensor& a, const Tensor& b, const Tensor& c) {
+    Tensor out(MemoryLocation::LOCATION_DEVICE, a.dtype, {a.shape[0] + b.shape[0] + c.shape[0], a.shape[1]});
+    auto* dst = out.GetPtr<uint8_t>();
+    for (const Tensor* src : {&a, &b, &c}) {
+      MemcpyAsync(dst, src->GetPtr<void>(), src->GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, stream);
+      dst += src->GetTotalBytes();
+    }
+    return out;
+  };
+  Tensor qkv = concatenate(qw, k, v);
+  Tensor scales = concatenate(qs, weights.at(p + "k_proj.weight_scale"), weights.at(p + "v_proj.weight_scale"));
+  // Loading is not on the inference hot path; finish copies before releasing source storage.
+  StreamSynchronize(stream);
+  weights.insert_or_assign(p + "query_key_value.weight", std::move(qkv));
+  weights.insert_or_assign(p + "query_key_value.weight_scale", std::move(scales));
+  weights.insert_or_assign(p + "attn_gate.weight", std::move(gw));
+  weights.insert_or_assign(p + "attn_gate.weight_scale", std::move(gs));
+  for (const char* op : {"query_key_value", "attn_gate", "o_proj"}) {
+    weights.at(p + op + ".weight").weight_scales = &weights.at(p + op + ".weight_scale");
+  }
+  for (const char* op : {"q_proj", "k_proj", "v_proj"}) {
+    weights.erase(p + op + ".weight");
+    weights.erase(p + op + ".weight_scale");
+  }
+  return Status();
+}
+#endif
+
 Status Qwen35WeightLoader::PostProcessFaLayer(std::unordered_map<std::string, Tensor>& dev_weights_map,
                                                int layer_idx, int dev_rank) {
   auto qwen3_5_config = std::dynamic_pointer_cast<Qwen35Config>(model_config_);
@@ -434,6 +569,11 @@ Status Qwen35WeightLoader::PostProcessFaLayer(std::unordered_map<std::string, Te
   Tensor& q = q_it->second;
   Tensor& k = k_it->second;
   Tensor& v = v_it->second;
+#ifdef ENABLE_DCU
+  if (IsW8A8() && q.dtype == TYPE_INT8) {
+    return PostProcessFaLayerInt8(dev_weights_map, layer_idx, size_per_head, context_);
+  }
+#endif
   if (q.dtype == DataType::TYPE_FP8_E4M3) {
     return PostProcessFaLayerFp8(dev_weights_map, layer_idx, size_per_head, context_);
   }
@@ -465,8 +605,9 @@ Status Qwen35WeightLoader::PostProcessFaLayer(std::unordered_map<std::string, Te
     Memcpy2DAsync(gate_part.GetPtr<void>(), dst_pitch, src_ptr + dst_pitch, src_pitch, dst_pitch, num_heads,
                   MEMCPY_DEVICE_TO_DEVICE, fuse_stream);
   };
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   deinterleave_query_gate();
+#  ifdef ENABLE_CUDA
   // 抽象层无 GetLastError 等价物，此诊断块仅 NVIDIA 构建保留。
   {
     cudaError_t err = cudaGetLastError();
@@ -475,6 +616,7 @@ Status Qwen35WeightLoader::PostProcessFaLayer(std::unordered_map<std::string, Te
       cudaGetLastError();
     }
   }
+#  endif
 #elif defined(ENABLE_KUNLUN)
   // 昆仑：同样走 Memcpy2DAsync（设备抽象层已实现），无 CUDA 诊断。
   deinterleave_query_gate();
@@ -523,6 +665,31 @@ Status Qwen35WeightLoader::PostProcessSharedExpert(std::unordered_map<std::strin
   const std::string u_key = fmt::format("model.layers.{}.mlp.shared_expert.up_proj.weight", layer_idx);
   auto g_it = dev_weights_map.find(g_key);
   auto u_it = dev_weights_map.find(u_key);
+#ifdef ENABLE_DCU
+  const std::string d_key = fmt::format("model.layers.{}.mlp.shared_expert.down_proj.weight", layer_idx);
+  auto d_it = dev_weights_map.find(d_key);
+  const bool int8_shared = (g_it != dev_weights_map.end() && g_it->second.dtype == TYPE_INT8) ||
+                           (u_it != dev_weights_map.end() && u_it->second.dtype == TYPE_INT8) ||
+                           (d_it != dev_weights_map.end() && d_it->second.dtype == TYPE_INT8);
+  if (IsW8A8() && int8_shared) {
+    for (const auto& name : {g_key, u_key, d_key}) {
+      auto w = dev_weights_map.find(name);
+      auto s = dev_weights_map.find(name + "_scale");
+      if (w == dev_weights_map.end() || s == dev_weights_map.end() || w->second.shape.size() != 2 ||
+          !HasValidQwenInt8ChannelScales(w->second, s->second)) {
+        return Status(RetCode::RET_INVALID_ARGUMENT, "Invalid shared INT8 weight/scale: " + name);
+      }
+    }
+    if (g_it->second.shape != u_it->second.shape ||
+        d_it->second.shape != std::vector<size_t>{g_it->second.shape[1], g_it->second.shape[0]}) {
+      return Status(RetCode::RET_INVALID_ARGUMENT, "Inconsistent shared INT8 projection shapes");
+    }
+    const std::string merged = fmt::format("model.layers.{}.mlp.shared_expert.gate_up_proj.weight", layer_idx);
+    STATUS_CHECK_RETURN(MergeInt8Projections(dev_weights_map, g_key, u_key, merged, dev_rank));
+    dev_weights_map.at(d_key).weight_scales = &dev_weights_map.at(d_key + "_scale");
+    return Status();
+  }
+#endif
   if (g_it == dev_weights_map.end() || u_it == dev_weights_map.end()) return Status();
 
   // gate 在前：SiluMul kernel 计算 silu(前半) * 后半，同 process_mlp_gate_up_proj 约定。
@@ -547,6 +714,12 @@ Status Qwen35WeightLoader::PostProcessInProjBA(std::unordered_map<std::string, T
   if (dev_weights_map.find(b_key) == dev_weights_map.end() ||
       dev_weights_map.find(a_key) == dev_weights_map.end()) return Status();
 
+#ifdef ENABLE_DCU
+  if (IsW8A8() && (dev_weights_map.at(b_key).dtype == TYPE_INT8 || dev_weights_map.at(a_key).dtype == TYPE_INT8)) {
+    return MergeInt8Projections(dev_weights_map, b_key, a_key,
+                                fmt::format("model.layers.{}.linear_attn.in_proj_ba.weight", layer_idx), dev_rank);
+  }
+#endif
   // b 在前：GEMM 输出 ba[t, 0:HV]=b、ba[t, HV:2HV]=a，对齐层内交织布局。
   STATUS_CHECK_RETURN(common_weight_loader_->AutoMergeWeight(
       {b_key, a_key},
@@ -595,6 +768,14 @@ Status Qwen35WeightLoader::PostProcessInProjQkvz(std::unordered_map<std::string,
     return Status();
   }
   // qkv 在前、z 在后 —— 与 module 侧 split_list = {conv_dim, value_dim} 严格对齐。
+#ifdef ENABLE_DCU
+  if (IsW8A8() && (dev_weights_map.at(qkv_key).dtype == TYPE_INT8 || dev_weights_map.at(z_key).dtype == TYPE_INT8)) {
+    STATUS_CHECK_RETURN(
+        MergeInt8Projections(dev_weights_map, qkv_key, z_key, prefix + "in_proj_qkvz.weight", dev_rank));
+    *merged = true;
+    return Status();
+  }
+#endif
   STATUS_CHECK_RETURN(common_weight_loader_->AutoMergeWeight({qkv_key, z_key}, prefix + "in_proj_qkvz.weight",
                                                              dev_weights_map, dev_rank));
   *merged = true;
@@ -687,7 +868,7 @@ Status Qwen35WeightLoader::PostProcessModelWeights(std::unordered_map<std::strin
   // 权重缺失时 PostProcessInProjQkvz 报 "跳过"（*merged = false），module 侧按
   // in_proj_qkvz.weight 是否存在自动回退到三次独立 GEMM；而合并**失败**直接上抛 ——
   // 两者不能混为一谈，否则一个可预期的 checkpoint 差异和一个真实的加载错误在日志里长得一样。
-#ifdef ENABLE_KUNLUN
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_DCU)
   if (model_config_->gdn != nullptr) {
     const int num_layers = static_cast<int>(qwen3_5_config->num_layer);
     // 期望值 = 本模型的 LA（GDN）层数；full-attention / nextn 层本来就没有 in_proj_*。
@@ -747,6 +928,9 @@ Status Qwen35WeightLoader::PostProcessModelWeights(std::unordered_map<std::strin
       // Kunlun MatMulLayer keeps the loaded [n, k] layout (w_trans=true), so skip Permute2D —
       // same guard as CommonMethod::process_mlp_down_proj and the GDN proj methods.
 #ifndef ENABLE_KUNLUN
+#  ifdef ENABLE_DCU
+      if (dev_weights_map[key].dtype == TYPE_INT8) continue;
+#  endif
       common_weight_loader_->Permute2D(dev_weights_map[key], dev_rank);
       ++transposed_count;
 #endif
@@ -892,6 +1076,9 @@ Status Qwen35WeightLoader::PostProcessModelWeights(std::unordered_map<std::strin
     KLLM_LOG_INFO << fmt::format("Qwen3.5 PostProcess attn pack done: {} FullAttention layers", packed_count);
   }
 
+#ifdef ENABLE_DCU
+  if (IsW8A8()) STATUS_CHECK_RETURN(BindGdnInt8WeightScales(dev_weights_map));
+#endif
   STATUS_CHECK_RETURN(BindFp8WeightScales(dev_weights_map));
 
   // load_lm_head 得 [vocab/tp, hidden]，转置为 [hidden, vocab/tp]。

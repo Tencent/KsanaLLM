@@ -28,17 +28,15 @@ Status AddNormLayer::ForwardT(const Tensor* input, const Tensor* residual, const
   const int n = static_cast<int>(input->shape[1]);
   hipStream_t stream = context_->device->GetPrimaryComputeStream().Get();
 
-  // Step 1: residual = residual + input (in-place on residual).
-  InvokeAddBiasResidual<T>(input->GetPtr<void>(), residual->GetPtr<void>(), nullptr, m, n, residual->GetPtr<void>(),
-                           stream);
-
-  // GPT2 uses mean-subtracting LayerNorm; dense Qwen retains RMSNorm.
   if (norm_type_ == NormType::LAYERNORM) {
+    // GPT2 requires mean-subtracting LayerNorm after residual addition.
+    InvokeAddBiasResidual<T>(input->GetPtr<void>(), residual->GetPtr<void>(), nullptr, m, n, residual->GetPtr<void>(),
+                             stream);
     STATUS_CHECK_RETURN(InvokeLayerNorm<T>(residual->GetPtr<void>(), weight->GetPtr<void>(), nullptr, rms_norm_eps_, m,
                                            n, output->GetPtr<void>(), stream));
   } else {
-    InvokeRMSNorm<T>(residual->GetPtr<void>(), weight->GetPtr<void>(), rms_norm_eps_, m, n, output->GetPtr<void>(),
-                     stream);
+    InvokeFusedAddRMSNorm<T>(input->GetPtr<void>(), residual->GetPtr<void>(), weight->GetPtr<void>(), rms_norm_eps_, m,
+                             n, output->GetPtr<void>(), stream);
   }
 
   output->shape = input->shape;

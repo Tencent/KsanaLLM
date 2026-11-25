@@ -4,6 +4,8 @@
 
 #include "models/qwen3_5/attention_meta/qwen3_5_attention_meta_builder.h"
 
+#include <utility>
+
 #include <algorithm>
 
 #include "device/device_utils.h"
@@ -28,12 +30,12 @@ void Qwen35FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAtte
   auto& qwen3_5_meta = static_cast<Qwen35FlashAttentionMeta&>(meta);
   auto& qwen3_5_shared = static_cast<Qwen35SharedAttentionMeta&>(shared_meta);
   // kNextN 草稿步只跑 nextn 层、不读 GDN 元数据：整体跳过（否则草稿请求 kv_cached=0
-  // 会被判成 fresh prefill，清掉主请求刚写好的 conv 行）。paged 侧不 gate。
+  // 会被判成 fresh prefill，清掉主请求刚写好的 conv 行）。paged 侧同样跳过 GDN。
   if (qwen3_5_shared.run_mode == RunMode::kNextN) {
     return;
   }
   PrepareGdnPrefillMeta(qwen3_5_meta, qwen3_5_shared);
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   if (qwen3_5_meta.HasPrefill()) {
     PreparePrefillKernelMeta(qwen3_5_meta, qwen3_5_shared);
   }
@@ -78,6 +80,10 @@ static void ResetFreshGdnSlot(const GdnBlockLayout& layout, const Tensor& state_
   for (int l = 0; l < layout.NumLayers(); ++l) {
     uint8_t* conv_base = state_base + layout.ConvLayerOffset(l);
     ZeroRegion(context, stream, conv_base + static_cast<size_t>(slot) * layout.ConvSlotStride(), conv_bytes);
+#ifdef ENABLE_DCU
+    uint8_t* rec_base = state_base + layout.RecLayerOffset(l);
+    ZeroRegion(context, stream, rec_base + static_cast<size_t>(slot) * layout.RecRowStride(), layout.RecSlotBytes());
+#endif
   }
 }
 
@@ -169,6 +175,18 @@ void Qwen35FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen35FlashAttention
     FillGdnSnapshotTasks(shared, *req, slot, config_.runtime_config.attn_backend_config.block_token_num,
                          /*end_state_pos=*/skip + req->GetInputIdsLength(), /*mtp_decode_rows=*/0,
                          /*publish_enabled=*/config_.runtime_config.linear_attn_snapshot_enabled);
+    if (config_.runtime_config.linear_attn_prefill_snapshot_enabled && shared.snapshot_layout != nullptr) {
+      const size_t block = config_.runtime_config.attn_backend_config.block_token_num;
+      const size_t end = skip + req->GetInputIdsLength();
+      const size_t count = std::min(req->swa_kv_cache_block_idx_offsets.size(), req->swa_kv_cache_blocks.size());
+      for (size_t i = 0; i < count; ++i) {
+        const size_t boundary = (req->swa_kv_cache_block_idx_offsets[i] + 1) * block;
+        if (boundary > skip && boundary < end) {
+          meta.prefill_snapshots.push_back({meta.prefill_request_count, static_cast<int32_t>(boundary - skip),
+                                            static_cast<int32_t>(req->swa_kv_cache_blocks[i])});
+        }
+      }
+    }
     meta.host_cu_seqlens.push_back(meta.host_cu_seqlens.back() + static_cast<int32_t>(req->GetInputIdsLength()));
     ++meta.prefill_request_count;
   }
@@ -374,12 +392,61 @@ void Qwen35FlashAttentionMetaBuilder::PreparePrefillKernelMeta(Qwen35FlashAttent
   meta.conv_cache_indices_dev = static_cast<int32_t*>(cache.conv_cache_indices_dev.p);
   meta.cu_seqlens_host = cu_seqlens_host.data();
 }
-#endif  // ENABLE_CUDA
+#elif defined(ENABLE_DCU)
+void Qwen35FlashAttentionMetaBuilder::PreparePrefillKernelMeta(Qwen35FlashAttentionMeta& meta,
+                                                               Qwen35SharedAttentionMeta& shared) {
+  constexpr int kChunkSize = 64;
+  auto& cache = shared.prefill_meta_cache;
+  std::vector<uint8_t> initial = meta.prefill_is_continuation;
+  if (initial.empty()) initial.assign(static_cast<size_t>(meta.prefill_request_count), 0);
+  const bool hit = cache.valid && cache.cu_seqlens == meta.host_cu_seqlens && cache.slots == meta.prefill_host_slots &&
+                   cache.has_initial == initial;
+  if (!hit) {
+    cache.host_chunk_indices_i64.clear();
+    cache.host_chunk_offsets_i64.assign(1, 0);
+    for (int seq = 0; seq < meta.prefill_request_count; ++seq) {
+      const int length = meta.host_cu_seqlens[seq + 1] - meta.host_cu_seqlens[seq];
+      const int chunks = (length + kChunkSize - 1) / kChunkSize;
+      for (int chunk = 0; chunk < chunks; ++chunk) {
+        cache.host_chunk_indices_i64.push_back(seq);
+        cache.host_chunk_indices_i64.push_back(chunk);
+      }
+      cache.host_chunk_offsets_i64.push_back(cache.host_chunk_offsets_i64.back() + chunks);
+    }
+    const size_t chunks = cache.host_chunk_indices_i64.size() / 2;
+    if (cache.chunk_indices_i64_buf.GetElementNumber() < chunks * 2) {
+      cache.chunk_indices_i64_buf = Tensor(LOCATION_DEVICE, TYPE_INT64, {chunks, 2});
+    }
+    const size_t sequences = static_cast<size_t>(meta.prefill_request_count);
+    if (cache.chunk_offsets_i64_buf.GetElementNumber() < sequences + 1) {
+      cache.chunk_offsets_i64_buf = Tensor(LOCATION_DEVICE, TYPE_INT64, {sequences + 1});
+      cache.conv_initial_u8_buf = Tensor(LOCATION_DEVICE, TYPE_UINT8, {sequences});
+    }
+    cache.cu_seqlens = meta.host_cu_seqlens;
+    cache.slots = meta.prefill_host_slots;
+    cache.has_initial = std::move(initial);
+    auto stream = config_.context->device->GetPrimaryComputeStream();
+    MemcpyAsync(cache.chunk_indices_i64_buf.GetPtr<void>(), cache.host_chunk_indices_i64.data(),
+                chunks * 2 * sizeof(int64_t), MEMCPY_HOST_TO_DEVICE, stream);
+    MemcpyAsync(cache.chunk_offsets_i64_buf.GetPtr<void>(), cache.host_chunk_offsets_i64.data(),
+                (sequences + 1) * sizeof(int64_t), MEMCPY_HOST_TO_DEVICE, stream);
+    MemcpyAsync(cache.conv_initial_u8_buf.GetPtr<void>(), cache.has_initial.data(), sequences, MEMCPY_HOST_TO_DEVICE,
+                stream);
+    cache.num_chunks = static_cast<int>(chunks);
+    cache.valid = true;
+  }
+  meta.num_chunks = cache.num_chunks;
+}
+#endif  // ENABLE_CUDA / ENABLE_DCU
 
 // ── Paged builder（decode 侧）─────────────────────────────────────────────
 
 void Qwen35PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAttentionMeta& shared_meta) {
   StandardPagedAttentionMetaBuilder::Build(meta, shared_meta);
+  // The MTP draft layer uses full attention and never consumes GDN state.
+  if (static_cast<Qwen35SharedAttentionMeta&>(shared_meta).run_mode == RunMode::kNextN) {
+    return;
+  }
   PrepareGdnDecodeMeta(meta, static_cast<Qwen35SharedAttentionMeta&>(shared_meta));
 }
 

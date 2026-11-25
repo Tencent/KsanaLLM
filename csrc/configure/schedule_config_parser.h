@@ -38,6 +38,7 @@ enum class SchedulerType { DEFAULT = 0, EVENT_DRIVEN = 1 };
 enum class GraphExecutionMode {
   DISABLED = 0,
   PIECEWISE = 1,
+  FULL = 2,
 };
 
 #endif
@@ -63,7 +64,7 @@ enum class PrefillAttentionMode {
   DENSE_VARLEN = 1,
 };
 
-// Platform-neutral capture policy. STREAM is accepted as a YAML alias for
+// Platform-neutral capture policy. STREAM is accepted as an environment alias for
 // THREAD_LOCAL because capture is always initiated on the request stream.
 enum class GraphCaptureMode {
   GLOBAL = 0,
@@ -71,9 +72,17 @@ enum class GraphCaptureMode {
   RELAXED = 2,
 };
 
-// DCU startup PIECEWISE prefill policy. The master switch remains
+enum class GraphCapturePolicy { STARTUP = 0, LAZY = 1 };
+
+// DCU graph policy. The master switch remains
 // RuntimeConfig::enable_cuda_graph; no scheduler copy or derived enable flag.
 struct GraphExecutionConfig {
+  // Read after platform environment injection; an unset decode limit follows the scheduler.
+  static GraphExecutionConfig FromEnv(size_t default_max_decode_batch_size);
+
+  GraphExecutionMode decode_mode = GraphExecutionMode::DISABLED;
+  size_t max_decode_batch_size = 256;
+  GraphCapturePolicy capture_policy = GraphCapturePolicy::STARTUP;
   GraphExecutionMode prefill_mode = GraphExecutionMode::DISABLED;
   GraphCaptureMode capture_mode = GraphCaptureMode::GLOBAL;
   std::vector<size_t> startup_prefill_token_sizes;
@@ -196,8 +205,8 @@ struct BatchSchedulerConfig {
   // Adds one scheduler plan that the executor may prepare before the current plan finishes.
   bool enable_executor_build_ahead = false;
 
-  // Maximum extra batching wait for an eligible prompt-score pipeline step, in microseconds.
-  int64_t prompt_score_late_freeze_wait_us = 500;
+  // Maximum extra batching wait for an enabled prompt-score pipeline step, in microseconds; 0 adds no wait.
+  int64_t prompt_score_late_freeze_wait_us = 0;
   bool enable_prompt_score_pipeline = false;
 
   // 是否启用 xgrammar 约束解码后端（默认开启）。
@@ -291,6 +300,13 @@ struct CacheManagerConfig {
   // minimum_swa_block_num FA blocks in each allocation batch are bound to SWA cache
   // blocks.  When false (default), every new FA block gets an SWA cache block.
   bool enable_non_contiguous_swa_mode = false;
+
+  // Keep sparse state checkpoints across speculative reservations and FA-page merges.
+  // Selected by the backend; applies to both split and complete prefill.
+  bool linear_attn_sparse_snapshot_enabled = false;
+
+  // Reserve and publish intermediate states produced inside a complete prefill.
+  bool linear_attn_prefill_snapshot_enabled = false;
 
   // SWA encoder replay：prefix 不对齐仍复用 FA，末窗本地重建 SWA。默认关；启动校验失败会强制 false。
   bool enable_swa_encoder_replay = false;
@@ -581,6 +597,8 @@ struct RuntimeConfig {
   // For MoE backend.
   MoeBackendConfig moe_backend_config;
   bool enable_full_shared_expert = false;
+  // Derived execution requirement; keeps target hidden rows in one batch layout.
+  bool requires_unified_forward = false;
   bool enable_cuda_graph = false;
   std::vector<int> cuda_graph_bs;
   // Kunlun yaml setting.global.use_fast_bfp16_fc (default on). False unsets XSGL_INTERTYPE_BFP16.
@@ -644,6 +662,8 @@ struct RuntimeConfig {
   bool enable_batch_shared = false;
   // D2D 快照开关（linear-attn + prefix cache 开，UpdateModelConfig 派生）：截断与发布以此为准。
   bool linear_attn_snapshot_enabled = false;
+  // The device can save intermediate prefill states without an extra model forward.
+  bool linear_attn_prefill_snapshot_enabled = false;
 
   // EPLB related configurations
   bool enable_dump_eplb_data = false;  // Whether to dump EPLB topk_ids data

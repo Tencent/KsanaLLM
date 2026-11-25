@@ -6,11 +6,15 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "configure/schedule_config_parser.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
+
+enum class GraphExecutionStage { DECODE, PREFILL };
+enum class GraphWorkload { MAIN, MTP_TARGET_VERIFY, MTP_DRAFT };
 
 struct GraphRuntimeContext {
   size_t actual_tokens = 0;
@@ -66,10 +70,17 @@ struct GraphExecuteRequest {
   size_t input_slot = 0;
   bool startup_capture = false;
   void* native_stream = nullptr;
+  GraphExecutionStage stage = GraphExecutionStage::PREFILL;
+  GraphExecutionMode mode = GraphExecutionMode::PIECEWISE;
+  GraphWorkload workload = GraphWorkload::MAIN;
+  size_t sequence_bucket = 0;
+  size_t batch_size = 0;
+  // Full attention captures a query partition and each partition's KV-table stride.
+  std::vector<size_t> query_shape;
 };
 
-// DCU cache-free PIECEWISE prefill owner. Token-wise segments use a token-bucket
-// key; attention remains eager. CommonModel serializes access with forward_mutex_.
+// Existing DCU graph owner: token-wise piecewise regions and shape-specific full decode.
+// CommonModel serializes the main and draft entry points around this shared cache.
 class GraphExecutor {
  public:
   GraphExecutor(GraphExecutionConfig config, std::unique_ptr<DeviceGraphBackend> backend);
@@ -80,6 +91,7 @@ class GraphExecutor {
   bool Available() const;
   Status CheckUsable() const;
   bool EnabledFor(size_t actual_tokens) const;
+  bool EnabledFor(GraphExecutionStage stage, size_t actual_tokens, size_t batch_size) const;
   bool HasProgram(const GraphExecuteRequest& request) const;
   Status Execute(const GraphExecuteRequest& request, const std::function<Status()>& workload,
                  const std::function<Status()>& fallback);
@@ -90,11 +102,13 @@ class GraphExecutor {
   std::unique_ptr<Impl> impl_;
 };
 
-// Active only during a startup warmup/capture. Runners retain stable tensor views
+// Active during a shape warmup/capture. Runners retain stable tensor views
 // and execute with the current batch metadata each time a program is replayed.
 class GraphCaptureContext {
  public:
   static bool IsPiecewiseActive();
+  static bool IsCapturing();
+  static bool IsFullActive();
   static size_t BucketTokens();
   static Status RunEager(std::unique_ptr<GraphEagerRunner> runner);
 };

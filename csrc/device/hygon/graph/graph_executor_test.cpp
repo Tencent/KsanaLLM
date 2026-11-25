@@ -118,6 +118,39 @@ GraphExecuteRequest Request(size_t actual = 63) {
   return request;
 }
 
+TEST(GraphExecutorTest, PiecewiseDecodeSeparatesRequestCountsForStatefulRegions) {
+  CaptureState state;
+  auto config = Config();
+  config.decode_mode = GraphExecutionMode::PIECEWISE;
+  config.capture_policy = GraphCapturePolicy::LAZY;
+  config.max_decode_batch_size = 8;
+  GraphExecutor executor(config, std::make_unique<TestBackend>(state));
+  auto request = Request(4);
+  request.stage = GraphExecutionStage::DECODE;
+  request.workload = GraphWorkload::MTP_TARGET_VERIFY;
+  request.batch_size = 1;
+  request.query_shape = {4, 1, 8};
+  int workload_calls = 0;
+  auto workload = [&]() {
+    ++workload_calls;
+    return Status();
+  };
+  ASSERT_TRUE(executor.Execute(request, workload, workload).OK());
+  // Four token rows may represent one q=4 request or two q=2 requests.
+  // Captured GDN kernels retain the request count in their launch grids.
+  request.batch_size = 2;
+  request.query_shape = {2, 2, 8};
+  ASSERT_TRUE(executor.Execute(request, workload, workload).OK());
+  EXPECT_EQ(state.begins, 2);
+  EXPECT_EQ(workload_calls, 2);
+  request.batch_size = 1;
+  request.query_shape = {4, 1, 8};
+  ASSERT_TRUE(executor.Execute(request, workload, workload).OK());
+  EXPECT_EQ(state.begins, 2);
+  EXPECT_EQ(workload_calls, 2);
+  EXPECT_EQ(state.replays, 3);
+}
+
 TEST(GraphExecutorTest, CanonicalBucketsAndStartupInputsCoverPaddingBoundaries) {
   EXPECT_EQ(GraphPrefillTokenBucket(0), 0);
   EXPECT_EQ(GraphPrefillTokenBucket(1), 1);
@@ -390,6 +423,107 @@ TEST(HygonGraphBackendTest, SegmentReplaysAfterCaptureThreadAndBackendAreRelease
   EXPECT_EQ(values, std::vector<uint8_t>(16, 7));
   segment.reset();
   EXPECT_EQ(hipStreamDestroy(stream), hipSuccess);
+}
+
+TEST(DcuGraphExecutorTest, LazyFullSeparatesQueryPartitionsAndInputSlots) {
+  CaptureState state;
+  auto config = Config();
+  config.prefill_mode = GraphExecutionMode::DISABLED;
+  config.decode_mode = GraphExecutionMode::FULL;
+  config.capture_policy = GraphCapturePolicy::LAZY;
+  GraphExecutor executor(config, std::make_unique<TestBackend>(state));
+  GraphExecuteRequest request = Request(4);
+  request.bucket_tokens = 4;
+  request.startup_capture = false;
+  request.stage = GraphExecutionStage::DECODE;
+  request.mode = GraphExecutionMode::FULL;
+  request.workload = GraphWorkload::MTP_TARGET_VERIFY;
+  request.batch_size = 2;
+  request.sequence_bucket = 512;
+  request.query_shape = {3, 1, 8, 1, 1, 4};
+  size_t calls = 0;
+  auto work = [&]() {
+    EXPECT_TRUE(GraphCaptureContext::IsFullActive());
+    EXPECT_FALSE(GraphCaptureContext::IsPiecewiseActive());
+    ++calls;
+    return Status();
+  };
+  auto unexpected_fallback = []() {
+    ADD_FAILURE() << "unexpected eager fallback";
+    return Status();
+  };
+  ASSERT_TRUE(executor.Execute(request, work, unexpected_fallback).OK());
+  ASSERT_TRUE(executor.Execute(request, work, unexpected_fallback).OK());
+  EXPECT_EQ(calls, 1u);
+  EXPECT_EQ(state.replays, 2);
+  request.query_shape = {2, 2, 8};
+  ASSERT_FALSE(executor.HasProgram(request));
+  ASSERT_TRUE(executor.Execute(request, work, unexpected_fallback).OK());
+  request.input_slot += 1;
+  ASSERT_FALSE(executor.HasProgram(request));
+  ASSERT_TRUE(executor.Execute(request, work, unexpected_fallback).OK());
+  EXPECT_EQ(calls, 3u);
+  EXPECT_EQ(state.begins, 3);
+  EXPECT_FALSE(GraphCaptureContext::IsFullActive());
+}
+
+TEST(DcuGraphExecutorTest, LazyWarmupThenSingleCaptureDoesNotReenterBodyOnCacheHit) {
+  CaptureState state;
+  auto config = Config();
+  config.decode_mode = GraphExecutionMode::FULL;
+  config.capture_policy = GraphCapturePolicy::LAZY;
+  config.warmup_steps = 1;
+  GraphExecutor executor(config, std::make_unique<TestBackend>(state));
+  GraphExecuteRequest request = Request(4);
+  request.bucket_tokens = 4;
+  request.startup_capture = false;
+  request.stage = GraphExecutionStage::DECODE;
+  request.mode = GraphExecutionMode::FULL;
+  request.batch_size = 4;
+  size_t calls = 0;
+  auto work = [&]() {
+    ++calls;
+    return Status();
+  };
+  ASSERT_TRUE(executor.Execute(request, work, work).OK());
+  EXPECT_EQ(state.begins, 0);
+  EXPECT_FALSE(executor.HasProgram(request));
+  ASSERT_TRUE(executor.Execute(request, work, work).OK());
+  EXPECT_EQ(state.begins, 1);
+  EXPECT_TRUE(executor.HasProgram(request));
+  ASSERT_TRUE(executor.Execute(request, work, work).OK());
+  EXPECT_EQ(calls, 2u);
+  EXPECT_EQ(state.replays, 2);
+}
+
+TEST(DcuGraphExecutorTest, DraftPiecewiseUsesCurrentAttentionAndNeverReusesTargetGraph) {
+  CaptureState state;
+  auto config = Config();
+  config.decode_mode = GraphExecutionMode::FULL;
+  config.capture_policy = GraphCapturePolicy::LAZY;
+  GraphExecutor executor(config, std::make_unique<TestBackend>(state));
+  GraphExecuteRequest request = Request(4);
+  request.bucket_tokens = 4;
+  request.startup_capture = false;
+  request.stage = GraphExecutionStage::DECODE;
+  request.mode = GraphExecutionMode::PIECEWISE;
+  request.workload = GraphWorkload::MTP_DRAFT;
+  request.batch_size = 2;
+  request.query_shape = {2, 2, 8};
+  size_t calls = 0;
+  std::vector<size_t> eager_tokens;
+  auto work = [&]() {
+    ++calls;
+    return GraphCaptureContext::RunEager(std::make_unique<TestAttention>(state, eager_tokens));
+  };
+  ASSERT_TRUE(executor.Execute(request, work, work).OK());
+  request.query_shape = {2, 2, 16};
+  ASSERT_TRUE(executor.Execute(request, work, work).OK());
+  EXPECT_EQ(calls, 1u);
+  EXPECT_EQ(eager_tokens, (std::vector<size_t>{4, 4}));
+  request.workload = GraphWorkload::MTP_TARGET_VERIFY;
+  request.mode = GraphExecutionMode::FULL;
+  EXPECT_FALSE(executor.HasProgram(request));
 }
 
 }  // namespace

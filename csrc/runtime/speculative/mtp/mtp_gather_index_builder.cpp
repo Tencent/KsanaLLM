@@ -75,11 +75,11 @@ void MtpGatherIndexBuilder::BuildGatherIndices(const std::vector<ForwardRequest>
   nextn_hidden_idx_uint64_tensor_.shape = {mtp_hidden_gather_idx.size()};
   MemcpyAsync(nextn_hidden_idx_uint64_tensor_.GetPtr<void>(), mtp_hidden_gather_idx.data(),
               mtp_hidden_gather_idx.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
-              context_->device->GetH2DStream());
+              context_->device->GetSpeculativeMetadataStream());
 #ifdef ENABLE_KUNLUN
   // Order the consumer instead of blocking the host: the staging vector is now a member, and the NextN gather
   // kernel runs on the primary stream, which waits on this upload.
-  EventRecord(upload_event_, context_->device->GetH2DStream());
+  EventRecord(upload_event_, context_->device->GetSpeculativeMetadataStream());
   StreamWaitEvent(context_->device->GetPrimaryComputeStream(), upload_event_);
 #endif
   KLLM_LOG_DEBUG << "mtp_hidden_gather_idx: " << mtp_hidden_gather_idx;
@@ -91,10 +91,10 @@ void MtpGatherIndexBuilder::SetSingleGatherIndex(size_t index) {
   host_gather_idx_.assign(1, index);
   nextn_hidden_idx_uint64_tensor_.shape = {1};
   MemcpyAsync(nextn_hidden_idx_uint64_tensor_.GetPtr<void>(), host_gather_idx_.data(), sizeof(size_t),
-              MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+              MEMCPY_HOST_TO_DEVICE, context_->device->GetSpeculativeMetadataStream());
 #ifdef ENABLE_KUNLUN
   if (upload_event_created_) {
-    EventRecord(upload_event_, context_->device->GetH2DStream());
+    EventRecord(upload_event_, context_->device->GetSpeculativeMetadataStream());
     StreamWaitEvent(context_->device->GetPrimaryComputeStream(), upload_event_);
   }
 #endif

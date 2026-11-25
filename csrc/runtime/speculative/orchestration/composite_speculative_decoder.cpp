@@ -63,6 +63,7 @@ void CompositeSpeculativeDecoder::Verify(SpecContext& ctx) {
 void CompositeSpeculativeDecoder::PreMainForward(SpecContext& ctx) {
   for (auto& decoder : decoders_) {
     decoder->PreMainForward(ctx);
+    if (!ctx.execution_status.OK()) return;
   }
 }
 
@@ -104,10 +105,18 @@ void CompositeSpeculativeDecoder::HandlePostprocess(std::vector<std::shared_ptr<
                                                     std::shared_ptr<ScheduleOutput> schedule_output,
                                                     GenerationController* generation_controller,
                                                     const std::vector<int64_t>* frozen_middle_prefill_req_ids) {
+  std::vector<std::shared_ptr<ExecutorInferRequest>> filtered_reqs;
+  auto completion_context = SpecContext::ForMtp(&all_reqs, hidden_unit, schedule_output, nullptr);
+  // Complete after request/context restoration, including an empty batch or an exception.
+  struct Completion {
+    CompositeSpeculativeDecoder& decoder;
+    SpecContext& context;
+    ~Completion() { decoder.AfterForward(context); }
+  } completion{*this, completion_context};
+
   if (frozen_middle_prefill_req_ids != nullptr && !frozen_middle_prefill_req_ids->empty()) {
     FillMiddlePrefillCache(all_reqs, *frozen_middle_prefill_req_ids, hidden_unit, schedule_output);
   }
-  std::vector<std::shared_ptr<ExecutorInferRequest>> filtered_reqs;
   auto* running_reqs = &all_reqs;
   if (frozen_middle_prefill_req_ids != nullptr && !frozen_middle_prefill_req_ids->empty()) {
     std::unordered_set<int64_t> middle_ids(frozen_middle_prefill_req_ids->begin(),
@@ -177,9 +186,9 @@ void CompositeSpeculativeDecoder::HandlePostprocess(std::vector<std::shared_ptr<
   // Step 5: Execute speculative forward pass (MTP/DSpark decode).
   // hidden_unit shape and dtype are set by the caller (ModelRunner::HandlePostprocess).
   {
-    auto ctx = SpecContext::ForMtp(running_reqs, hidden_unit, schedule_output, nullptr);
-    ExecuteForward(ctx);
-    AfterForward(ctx);
+    completion_context.reqs = running_reqs;
+    completion_context.schedule_output = schedule_output;
+    ExecuteForward(completion_context);
   }
 }
 

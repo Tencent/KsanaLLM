@@ -6,6 +6,7 @@
 
 #include <fmt/core.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <string>
@@ -20,6 +21,9 @@
 #ifdef ENABLE_CUDA
 #include "kernels/nvidia/gdn_kernel_wrapper.h"
 #include "layers/nvidia/gdn_snapshot.h"
+#endif
+#ifdef ENABLE_DCU
+#  include "kernels/hygon/gdn_snapshot.h"
 #endif
 #ifdef ENABLE_KUNLUN
 #include "device/kunlun/kunlun_device_context_impl.h"
@@ -61,7 +65,7 @@ Status GatedDeltaNetAttention::GatherBatchSharedDedup(const Tensor& src_full, Te
   return gather_first_dim_layer_->Forward(&src_full, &idx_dedup, &dst_dedup);
 }
 
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
 namespace {
 // GDN 快照搬运：几何取自 working/快照 layout，任务表 H2D 到常驻 buffer 后下发 kernel。
 void InvokeGdnSnapshotCopyFor(Qwen35SharedAttentionMeta& shared, bool restore, Stream& stream) {
@@ -77,13 +81,10 @@ void InvokeGdnSnapshotCopyFor(Qwen35SharedAttentionMeta& shared, bool restore, S
   KLLM_CHECK_WITH_INFO(
       num_tasks <= shared.snapshot_tasks_buf.shape[0],
       fmt::format("Gdn snapshot tasks {} exceed capacity {}.", num_tasks, shared.snapshot_tasks_buf.shape[0]));
-  std::vector<int32_t> host_tasks(num_tasks * 3);
-  for (size_t i = 0; i < num_tasks; ++i) {
-    host_tasks[i * 3 + 0] = tasks[i].working_slot;
-    host_tasks[i * 3 + 1] = tasks[i].swa_mem_id;
-    host_tasks[i * 3 + 2] = tasks[i].src_row;
-  }
-  MemcpyAsync(shared.snapshot_tasks_buf.GetPtr<void>(), host_tasks.data(), host_tasks.size() * sizeof(int32_t),
+  static_assert(sizeof(Qwen35SharedAttentionMeta::GdnSnapshotTask) == 3 * sizeof(int32_t),
+                "GDN snapshot task must match the three-int32 kernel ABI");
+  // Borrow the persistent task list; a temporary packing vector would be freed before DMA completes.
+  MemcpyAsync(shared.snapshot_tasks_buf.GetPtr<void>(), tasks.data(), num_tasks * sizeof(tasks[0]),
               MEMCPY_HOST_TO_DEVICE, stream);
 
   const size_t conv_pitch_elems = static_cast<size_t>(work->ConvStateLen());
@@ -111,7 +112,12 @@ void InvokeGdnSnapshotCopyFor(Qwen35SharedAttentionMeta& shared, bool restore, S
   InvokeGdnSnapshotCopy(params, restore, stream.Get());
 }
 }  // namespace
+void ExecuteGdnSnapshotTasks(Qwen35SharedAttentionMeta& shared, bool restore, Stream& stream) {
+  InvokeGdnSnapshotCopyFor(shared, restore, stream);
+}
+#endif
 
+#ifdef ENABLE_CUDA
 GatedDeltaNetAttention::GatedDeltaNetAttention(int layer_idx, LayerCreationContext& creation_context,
                                                ModelCreationConfig& model_creation_config)
     : layer_idx_(layer_idx) {
@@ -365,6 +371,165 @@ Status GatedDeltaNetAttention::Forward(std::vector<Tensor>& hidden_buffer_tensor
     InvokeGdnSnapshotCopyFor(shared, /*restore=*/false, snapshot_stream);
   }
   return Status();
+}
+
+#elif defined(ENABLE_DCU)
+
+GatedDeltaNetAttention::GatedDeltaNetAttention(int layer_idx, LayerCreationContext& creation_context,
+                                               ModelCreationConfig& model_creation_config)
+    : layer_idx_(layer_idx) {
+  const BaseModelConfig& model_config = *creation_context.base_cfg;
+  const int hidden_size = static_cast<int>(model_config.hidden_units);
+  const auto linear_backend = model_creation_config.attn_config.layer_info.quant_backend;
+
+  // per-rank 几何从 BaseModelConfig::gdn + attn_tp 现算（公式与 GdnBlockLayout 一致）。
+  KLLM_CHECK_WITH_INFO(model_config.gdn != nullptr,
+                       "GatedDeltaNetAttention: BaseModelConfig::gdn is not bound (qwen3_5 parser must run first).");
+  const GdnConfig& gdn = *model_config.gdn;
+  const int attn_tp = static_cast<int>(creation_context.runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+  KLLM_CHECK_WITH_INFO(attn_tp > 0 && gdn.num_key_heads % attn_tp == 0 && gdn.num_value_heads % attn_tp == 0,
+                       fmt::format("GDN heads ({}/{}) must be divisible by attn_tp ({})", gdn.num_key_heads,
+                                   gdn.num_value_heads, attn_tp));
+  // per-rank 几何走共享公式（ForwardingContext 申报 hidden_buffer_1 用的是同一个函数）。
+  const GdnHiddenBufferDims gdn_dims = GdnHiddenBufferDimsFor(gdn, static_cast<size_t>(attn_tp));
+  const int local_num_key_heads = gdn.num_key_heads / attn_tp;
+  conv_dim_ = static_cast<int>(gdn_dims.conv_dim);
+  value_dim_ = static_cast<int>(gdn_dims.value_dim);
+  num_value_heads_ = static_cast<int>(gdn_dims.num_value_heads);
+  max_step_token_num_ = static_cast<int>(creation_context.runtime_config.max_step_token_num);
+  elem_size_ = GetTypeSize(model_config.weight_data_type);
+
+  // Weight keys match the loader's remap (model.layers.{idx}.linear_attn.*)。
+  const std::string prefix = fmt::format("model.layers.{}.linear_attn.", layer_idx);
+  in_proj_qkv_ = std::make_unique<Linear>(prefix + "in_proj_qkvz.weight", creation_context, linear_backend);
+  in_proj_ba_ = std::make_unique<Linear>(prefix + "in_proj_ba.weight", creation_context, linear_backend);
+  out_proj_ = std::make_unique<Linear>(prefix + "out_proj.weight", creation_context, linear_backend);
+  conv1d_weight_ = creation_context.base_weight->GetModelWeights(prefix + "conv1d.weight");
+  A_log_ = creation_context.base_weight->GetModelWeights(prefix + "A_log");
+  dt_bias_ = creation_context.base_weight->GetModelWeights(prefix + "dt_bias");
+  norm_weight_ = creation_context.base_weight->GetModelWeights(prefix + "norm.weight");
+
+  // Kernel layer：几何 + 布局派生量收进 GdnAttentionLayerParameters。
+  layer_ = std::make_unique<GatedDeltaNetLayer>();
+  GdnAttentionLayerParameters params;
+  params.layer_idx = layer_idx;
+  params.hidden_size = hidden_size;
+  params.num_key_heads = local_num_key_heads;
+  params.num_value_heads = num_value_heads_;
+  params.head_k = gdn.head_k_dim;
+  params.head_v = gdn.head_v_dim;
+  params.conv_kernel_size = gdn.conv_kernel_dim;
+  params.chunk_size = 64;
+  params.norm_eps = model_config.layernorm_eps;
+  params.conv1d_weight = conv1d_weight_;
+  params.A_log = A_log_;
+  params.dt_bias = dt_bias_;
+  params.norm_weight = norm_weight_;
+  // 几何取自 GdnBlockLayout（与 state 池分配、meta builder 同源），不在此重算。
+  const GdnBlockLayout layout(*creation_context.base_cfg, creation_context.pipeline_config,
+                              creation_context.runtime_config, /*is_snapshot=*/false, /*quiet=*/true);
+  params.gdn_layer_idx = layout.GdnLayerIndexOf(layer_idx);
+  params.conv_state_len = layout.ConvStateLen();
+  params.state_versions = layout.StateVersionNum();
+  params.num_cache_lines = static_cast<int>(layout.GetNumSlots());
+  params.num_slots = static_cast<int>(layout.GetNumSlots());
+  params.layer_stride = static_cast<int>(layout.PerLayerStride());
+  params.conv_slot_bytes = static_cast<int>(layout.ConvSlotBytes());
+  params.conv_slot_stride_elems = static_cast<int>(layout.ConvSlotStrideElems());
+  params.rec_row_stride_elems = static_cast<int>(layout.RecRowStrideElems());
+  // 构造函数不能 return；Init 失败直接诊断终止。
+  std::vector<std::any> init_any;
+  init_any.push_back(params);
+  const Status init_status =
+      layer_->Init(init_any, creation_context.runtime_config, creation_context.context, creation_context.rank);
+  KLLM_CHECK_WITH_INFO(init_status.OK(), fmt::format("GatedDeltaNetLayer Init failed: {}", init_status.GetMessage()));
+  layer_->SetWorkspaceBuffer(creation_context.workspace_mgr->GetWorkspace(layer_->GetWorkspaceSize()));
+}
+
+Status GatedDeltaNetAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                       std::vector<Tensor>& reduce_buffer_tensors,
+                                       ForwardingContext& forwarding_context, Qwen35SharedAttentionMeta& shared,
+                                       Qwen35FlashAttentionMeta& flash) {
+  const Tensor& hidden = hidden_buffer_tensors_0[0];
+  const size_t tokens = hidden.shape[0];
+  if (tokens > static_cast<size_t>(max_step_token_num_) || shared.block_layout == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "Invalid DCU GDN token count or state layout");
+  }
+  if (forwarding_context.GetModelInput()->IsBatchSharedActive()) {
+    return Status(RET_INVALID_ARGUMENT, "DCU GDN does not support intra-batch prefix deduplication");
+  }
+  auto& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+  const int gdn_index = shared.block_layout->GdnLayerIndexOf(layer_idx_);
+  if (gdn_index == 0 && !shared.snapshot_tasks_outside_graph) InvokeGdnSnapshotCopyFor(shared, true, stream);
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
+  Tensor& workspace = hidden_buffer_tensors_1[0];
+  const size_t packed_width = static_cast<size_t>(conv_dim_ + value_dim_);
+  const size_t ba_width = static_cast<size_t>(2 * num_value_heads_);
+  Tensor qkvz = workspace.GetView({tokens, packed_width});
+  Tensor ba = workspace.GetView({tokens, ba_width}, tokens * packed_width);
+  Tensor core = workspace.GetView({tokens, static_cast<size_t>(value_dim_)}, tokens * (packed_width + ba_width));
+  STATUS_CHECK_RETURN(in_proj_qkv_->Forward(hidden, qkvz));
+  STATUS_CHECK_RETURN(in_proj_ba_->Forward(hidden, ba));
+
+  const size_t pre_tokens = static_cast<size_t>(flash.prefill_token_count);
+  if (pre_tokens > tokens) return Status(RET_INVALID_ARGUMENT, "GDN prefill token count exceeds input");
+  if (pre_tokens > 0) {
+    Tensor pre_qkvz = qkvz.GetView({pre_tokens, packed_width});
+    Tensor pre_ba = ba.GetView({pre_tokens, ba_width});
+    Tensor pre_out = core.GetView({pre_tokens, static_cast<size_t>(value_dim_)});
+    Tensor slots = shared.slot_indices_buf.GetView({static_cast<size_t>(flash.prefill_request_count)});
+    GdnPrefillInputs inputs;
+    inputs.common.packed_qkvz = &pre_qkvz;
+    inputs.common.ba = &pre_ba;
+    inputs.common.state_base = shared.state_buffer.GetPtr<void>();
+    inputs.slot_indices = &slots;
+    inputs.num_tokens = static_cast<int>(pre_tokens);
+    inputs.num_seqs = flash.prefill_request_count;
+    inputs.num_chunks = flash.num_chunks;
+    inputs.cu_seqlens = shared.cu_seqlens_buf.GetPtr<int32_t>();
+    inputs.cu_seqlens_host = flash.host_cu_seqlens.data();
+    inputs.chunk_indices_i64 = shared.prefill_meta_cache.chunk_indices_i64_buf.GetPtr<int64_t>();
+    inputs.chunk_offsets_i64 = shared.prefill_meta_cache.chunk_offsets_i64_buf.GetPtr<int64_t>();
+    inputs.conv_has_initial = shared.prefill_meta_cache.conv_initial_u8_buf.GetPtr<uint8_t>();
+    std::vector<GdnPrefillSnapshot> snapshots;
+    if (!flash.prefill_snapshots.empty()) {
+      KLLM_CHECK_WITH_INFO(shared.snapshot_layout != nullptr && shared.swa_snapshot_base != nullptr,
+                           "Intermediate GDN snapshots require the existing SWA snapshot pool");
+      auto* layout = shared.snapshot_layout;
+      for (const auto& task : flash.prefill_snapshots) {
+        auto* base = static_cast<uint8_t*>(shared.swa_snapshot_base) +
+                     static_cast<size_t>(task.swa_mem_id) * layout->GetBlockCacheSize();
+        snapshots.push_back({task.sequence_index, task.token_count, layout->ConvStateLen(),
+                             base + layout->ConvLayerOffset(gdn_index), base + layout->RecLayerOffset(gdn_index)});
+      }
+      inputs.snapshots = snapshots.data();
+      inputs.snapshot_count = snapshots.size();
+    }
+    STATUS_CHECK_RETURN(layer_->ForwardPrefill(inputs, &pre_out));
+  }
+  const size_t decode_tokens = tokens - pre_tokens;
+  if (decode_tokens > 0) {
+    Tensor dec_qkvz = qkvz.GetView({decode_tokens, packed_width}, pre_tokens * packed_width);
+    Tensor dec_ba = ba.GetView({decode_tokens, ba_width}, pre_tokens * ba_width);
+    Tensor dec_out = core.GetView({decode_tokens, static_cast<size_t>(value_dim_)}, pre_tokens * value_dim_);
+    Tensor slots = shared.slot_indices_buf.GetView({static_cast<size_t>(shared.decode_request_count)},
+                                                   static_cast<size_t>(flash.prefill_request_count));
+    GdnDecodeInputs inputs;
+    inputs.common.packed_qkvz = &dec_qkvz;
+    inputs.common.ba = &dec_ba;
+    inputs.common.state_base = shared.state_buffer.GetPtr<void>();
+    inputs.num_tokens = static_cast<int>(decode_tokens);
+    inputs.num_decode_reqs = shared.decode_request_count;
+    inputs.slot_indices = &slots;
+    inputs.num_accepted = &shared.num_accepted_buf;
+    inputs.rec_state_indices = &shared.rec_state_indices_buf;
+    inputs.decode_query_start_loc = &shared.decode_query_start_loc_buf;
+    STATUS_CHECK_RETURN(layer_->ForwardDecode(inputs, &dec_out));
+  }
+  if (gdn_index == shared.block_layout->NumLayers() - 1 && !shared.snapshot_tasks_outside_graph)
+    InvokeGdnSnapshotCopyFor(shared, false, stream);
+  Tensor& output = forwarding_context.GetModelCommunicator() ? reduce_buffer_tensors[0] : hidden_buffer_tensors_0[0];
+  return out_proj_->Forward(core, output);
 }
 
 #elif defined(ENABLE_KUNLUN)

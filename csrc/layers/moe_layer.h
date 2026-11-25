@@ -239,6 +239,10 @@ class MoeLayer : public BaseMoeLayer {
                  const Tensor* eplb_map, Tensor* output, Tensor* workspace, const Tensor* e_score_bias = nullptr,
                  const Tensor* input_ids = nullptr, const LayerExecContext& exec_ctx = {}) override;
 
+  Status ForwardFusedSharedExpert(const Tensor* hidden_states, const Tensor* gating_output,
+                                  const Tensor* shared_expert_gate, const Tensor* w1, const Tensor* w2, Tensor* output,
+                                  Tensor* workspace, const LayerExecContext& exec_ctx = {}) override;
+
  private:
   std::shared_ptr<ExpertParallelManager> expert_parallel_manager_;
   bool weights_shuffled_{false};

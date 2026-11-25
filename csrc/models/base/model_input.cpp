@@ -308,6 +308,11 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   EventCreateWithFlags(&rotary_embedding_event, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&input_ids_event, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&h2d_atb_event, EVENT_DISABLE_TIMING);
+  track_input_consumption_ = base_cfg_->gdn != nullptr && context_->device->RequiresInputConsumptionFence();
+  if (track_input_consumption_) {
+    EventCreateWithFlags(&input_consumed_event_, EVENT_DISABLE_TIMING);
+    EventCreateWithFlags(&input_staging_event_, EVENT_DISABLE_TIMING);
+  }
 #ifdef ENABLE_KUNLUN
   EventCreateWithFlags(&graph_meta_h2d_event, EVENT_DISABLE_TIMING);
   wait_kvcache_offset_event_ = false;
@@ -338,6 +343,7 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   builder_config_->draft_kv_cache_layer_offsets = draft_kv_cache_layer_offsets_;
   builder_config_->cp_size = cp_size_;
   builder_config_->cp_rank = cp_rank_;
+  attention_meta_creator_->ConfigureBuilder(*builder_config_);
   flash_builder_ = attention_meta_creator_->CreateFlashBuilder(*builder_config_);
   paged_builder_ = attention_meta_creator_->CreatePagedBuilder(*builder_config_);
 
@@ -465,11 +471,17 @@ void ModelInput::ReplaceAttentionMetaCreator(std::unique_ptr<AttentionMetaCreato
   builder_config_->draft_kv_cache_layer_offsets = draft_kv_cache_layer_offsets_;
   builder_config_->cp_size = cp_size_;
   builder_config_->cp_rank = cp_rank_;
+  attention_meta_creator_->ConfigureBuilder(*builder_config_);
   flash_builder_ = attention_meta_creator_->CreateFlashBuilder(*builder_config_);
   paged_builder_ = attention_meta_creator_->CreatePagedBuilder(*builder_config_);
 }
 
 ModelInput::~ModelInput() {
+  if (track_input_consumption_) {
+    WaitForInputConsumption();
+    EventDestroy(input_consumed_event_);
+    EventDestroy(input_staging_event_);
+  }
   EventDestroy(kvcache_offset_event);
   EventDestroy(rotary_embedding_event);
   EventDestroy(input_ids_event);
@@ -477,6 +489,29 @@ ModelInput::~ModelInput() {
 #ifdef ENABLE_KUNLUN
   EventDestroy(graph_meta_h2d_event);
 #endif
+}
+
+ModelInput::ConsumptionGuard::ConsumptionGuard(ModelInput& input, Stream& stream) : input_(input), stream_(stream) {
+  input_.WaitForInputConsumption();
+}
+
+ModelInput::ConsumptionGuard::~ConsumptionGuard() { input_.RecordInputConsumption(stream_); }
+
+void ModelInput::WaitForInputConsumption() {
+  if (input_consumed_event_valid_) {
+    EventSynchronize(input_consumed_event_);
+    input_consumed_event_valid_ = false;
+  }
+}
+
+void ModelInput::RecordInputConsumption(Stream& stream) {
+  if (track_input_consumption_) {
+    // Also cover a parse failure before a layer could wait for the H2D metadata.
+    EventRecord(input_staging_event_, GetParseH2DStream());
+    StreamWaitEvent(stream, input_staging_event_);
+    EventRecord(input_consumed_event_, stream);
+    input_consumed_event_valid_ = true;
+  }
 }
 
 void ModelInput::CreateVLTensors() {

@@ -5,6 +5,7 @@
 # https://github.com/vllm-project/vllm/blob/v0.9.1/vllm/entrypoints/chat_utils.py 
 from collections import  deque
 from collections.abc import Awaitable, Iterable
+from copy import deepcopy
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, TypeVar, Union, cast
@@ -650,7 +651,7 @@ def _parse_chat_message_content(
             # follow the OpenAI spec.
             if ("tool_calls" in parsed_msg
                     and parsed_msg["tool_calls"] is not None):
-                result_msg["tool_calls"] = list(parsed_msg["tool_calls"])
+                result_msg["tool_calls"] = deepcopy(list(parsed_msg["tool_calls"]))
             reasoning_content = message.get("reasoning_content")
             if reasoning_content:
                 result_msg["reasoning_content"] = reasoning_content

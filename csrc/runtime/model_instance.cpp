@@ -172,6 +172,8 @@ void ModelInstance::SetBlockCacheLayout(std::shared_ptr<BaseModelCacheLayout> bl
 
 float* ModelInstance::GetLogitsPtr() { return model_instance_->GetLogitsPtr(); }
 
+DataType ModelInstance::GetLogitsDtype() const { return model_instance_->GetLogitsDtype(); }
+
 float* ModelInstance::GetPromptScoresPtr() { return model_instance_->GetPromptScoresPtr(); }
 
 size_t ModelInstance::GetPromptScoresCapacity() const { return model_instance_->GetPromptScoresCapacity(); }

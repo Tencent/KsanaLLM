@@ -4,6 +4,8 @@
 
 #include "modules/basic/moe.h"
 
+#include <vector>
+
 #include "layers/base_moe_layer.h"
 
 namespace ksana_llm {
@@ -77,6 +79,16 @@ Status MoE::Forward(Tensor hidden_states, Tensor gating_output, Tensor workspace
 #endif
   STATUS_CHECK_RETURN(moe_layer_->Forward(&hidden_states, &gating_output, &up_gate_proj_weight_, &down_proj_weight_,
                                           eplb_map, &output, &workspace_tensor, e_score_bias_ptr, input_ids, exec_ctx));
+  output_tensors[0].shape = output.shape;
+  return Status();
+}
+
+Status MoE::ForwardFusedSharedExpert(Tensor hidden_states, Tensor gating_output, Tensor shared_expert_gate,
+                                     Tensor workspace_tensor, std::vector<Tensor>& output_tensors) {
+  Tensor output = output_tensors[0];
+  STATUS_CHECK_RETURN(moe_layer_->ForwardFusedSharedExpert(&hidden_states, &gating_output, &shared_expert_gate,
+                                                           &up_gate_proj_weight_, &down_proj_weight_, &output,
+                                                           &workspace_tensor));
   output_tensors[0].shape = output.shape;
   return Status();
 }

@@ -14,6 +14,7 @@
 #endif
 #include "configure/environment.h"
 #include "profiler/profile_event.h"
+#include "utils/memory_utils.h"
 
 namespace ksana_llm {
 namespace attention_meta_builder_detail {
@@ -62,10 +63,12 @@ void EnsureBlockTableCapacity(Tensor& backing, size_t& capacity, std::vector<Ten
   }
   const size_t required = offset + elements;
   if (required > capacity) {
-    // CUDA / XPU Graph capture and replay bind fixed device buffer addresses into graph nodes.
+    // Graph capture and replay bind fixed device buffer addresses into graph nodes.
     // Reallocating backing mid-step would invalidate captured pointers, so any overflow in
     // graph-pinned mode is a fatal static capacity sizing bug that must fail fast before mutating state.
-    const bool graph_pinned = config.graph_capturing || config.xpu_graph_mode;
+    // A fixed decode bucket layout also pins addresses between captures, while metadata is rebuilt.
+    const bool graph_pinned =
+        config.graph_capturing || config.xpu_graph_mode || config.decode_block_table_bucket != nullptr;
     KLLM_CHECK_WITH_INFO(
         !graph_pinned,
         fmt::format("{} overflow while graph-pinned: offset {} + elements {} = {} > capacity {}. "
@@ -261,24 +264,43 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
     max_num_blocks_per_query = std::max(max_num_blocks_per_query, req->atb_kv_cache_base_blk_ids.size());
   }
 
-  std::vector<int32_t> block_table_host(reqs.size() * max_num_blocks_per_query, -1);
+  const bool padded_decode = config.decode_block_table_bucket != nullptr && !reqs.empty() &&
+                             reqs.front()->GetType() == ForwardRequestType::kPage;
+  const size_t block_tokens = config.runtime_config.attn_backend_config.block_token_num;
+  if (padded_decode) {
+    KLLM_CHECK_WITH_INFO(block_tokens > 0, "Graph block size must be positive");
+    for (const auto* req : reqs) {
+      const size_t bucket = config.decode_block_table_bucket(req->forwarding_tokens->size());
+      max_num_blocks_per_query = std::max(max_num_blocks_per_query, DivRoundUp(bucket, block_tokens));
+    }
+  }
+  // The metadata object owns staging until the H2D stream consumes it.
+  auto& block_table_host = meta.block_table_host;
+  block_table_host.assign(reqs.size() * max_num_blocks_per_query, -1);
   for (size_t i = 0; i < reqs.size(); ++i) {
     const auto& block_ids = reqs[i]->atb_kv_cache_base_blk_ids;
+    if (padded_decode) {
+      KLLM_CHECK_WITH_INFO(block_ids.size() >= DivRoundUp(reqs[i]->forwarding_tokens->size(), block_tokens),
+                           "Graph KV table does not cover the complete query");
+    }
     for (size_t base_block_idx = 0; base_block_idx < block_ids.size(); ++base_block_idx) {
       block_table_host[i * max_num_blocks_per_query + base_block_idx] = block_ids[base_block_idx];
     }
+    // Speculative page reads must stay valid even before the true length mask.
+    if (padded_decode && !block_ids.empty()) {
+      std::fill(block_table_host.begin() + i * max_num_blocks_per_query + block_ids.size(),
+                block_table_host.begin() + (i + 1) * max_num_blocks_per_query, block_ids.back());
+    }
   }
   KLLM_LOG_DEBUG << "block_table_host " << block_table_host;
-  meta.block_table_host = block_table_host;
   const size_t block_table_offset = shared_meta.block_table.shape.empty() ? 0 : shared_meta.block_table.shape[0];
   const size_t block_table_elements = reqs.size() * max_num_blocks_per_query;
   EnsureBlockTableCapacity(shared_meta.block_table, shared_meta.block_table_capacity, shared_meta.retired_block_tables,
                            block_table_offset, block_table_elements, config, "block_table");
   meta.block_table = shared_meta.block_table.GetView({reqs.size(), max_num_blocks_per_query}, block_table_offset);
   shared_meta.block_table.shape[0] += meta.block_table.GetElementNumber();
-  MemcpyAsync(meta.block_table.GetPtr<void>(), block_table_host.data(),
-              block_table_host.size() * sizeof(decltype(block_table_host)::value_type), MEMCPY_HOST_TO_DEVICE,
-              config.context->device->GetH2DStream());
+  MemcpyAsync(meta.block_table.GetPtr<void>(), block_table_host.data(), block_table_host.size() * sizeof(int32_t),
+              MEMCPY_HOST_TO_DEVICE, config.context->device->GetH2DStream());
 
   if (config.runtime_config.eagle3_step_num > 0) {
     size_t max_draft_blocks_per_query = 0;

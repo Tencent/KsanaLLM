@@ -9,8 +9,17 @@
 
 #include "models/base/attention_meta/flash_attention_meta_builder.h"
 #include "models/base/attention_meta/paged_attention_meta_builder.h"
+#ifdef ENABLE_DCU
+#  include "device/hygon/graph/dcu_graph_eligibility.h"
+#endif
 
 namespace ksana_llm {
+
+void AttentionMetaCreator::ConfigureBuilder(AttentionBuilderConfig& config) {
+#ifdef ENABLE_DCU
+  ConfigureDcuAttentionBuilder(config);
+#endif
+}
 
 void AttentionMetaCreator::InitStandardSharedAttentionMeta(StandardSharedAttentionMeta& shared_meta) {
   const RuntimeConfig& runtime_config = config_.runtime_config;
@@ -50,8 +59,14 @@ void AttentionMetaCreator::InitStandardSharedAttentionMeta(StandardSharedAttenti
     shared_meta.decode_group_token_capacity = max_token_num;
   }
   shared_meta.decode_rotary_mask_ones_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
-  const size_t block_table_capacity =
+  size_t block_table_capacity =
       attention_meta_builder_detail::GetStandardBlockTableCapacity(config_.model_config, runtime_config);
+#ifdef ENABLE_DCU
+  if (config_.context && config_.context->global) {
+    block_table_capacity =
+        GetDcuBlockTableCapacity(config_.model_config, runtime_config, config_.context->global->IsStandalone());
+  }
+#endif
   shared_meta.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {block_table_capacity});
   shared_meta.block_table_capacity = shared_meta.block_table.GetElementNumber();
   if (config_.runtime_config.eagle3_step_num > 0) {

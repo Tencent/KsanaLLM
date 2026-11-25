@@ -33,6 +33,11 @@ class Qwen35MoeWeightLoader : public Qwen35WeightLoader {
   Status ProcessExpertsProj(std::unordered_map<std::string, Tensor>& device_model_weights,
                             const std::string& weight_prefix_name, int dev_rank);
 
+  // Append the TP-sharded shared expert as the final expert in the routed
+  // AITER weight tensors: [E,...] + [1,...] -> [E+1,...].
+  Status FuseSharedExpertWeights(std::unordered_map<std::string, Tensor>& device_model_weights, int layer_idx,
+                                 int dev_rank);
+
   // EPLB expert_map 生成（与 DeepSeekV3/K3 同式）：有 EPLB 配置时存 [num_layers, E] 全局映射，
   // 无 EPLB 时存空占位 tensor（MoeLayer 侧按 enable_load_eplb_config 门控消费）。
   Status InitExpertMap(const size_t num_experts, const size_t expert_start_id, const size_t expert_end_id,
@@ -40,6 +45,7 @@ class Qwen35MoeWeightLoader : public Qwen35WeightLoader {
                        std::unordered_map<std::string, Tensor>& device_model_weights);
 
   bool has_shared_experts_ = false;
+  bool enable_shared_expert_fusion_ = false;
 };
 
 }  // namespace ksana_llm

@@ -10,29 +10,43 @@ Run as:
   LD_PRELOAD=/path/to/libpython3.10.so.1.0 ./bin/hygon_kernels_test
 ==============================================================================*/
 
+#include <ATen/hip/impl/HIPCachingAllocatorMasqueradingAsCUDA.h>
+#include <ATen/hip/impl/HIPStreamMasqueradingAsCUDA.h>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <torch/torch.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <random>
+#include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
+#include "csrc/kernels/hygon/argmax/argmax.h"
 #include "csrc/kernels/hygon/attention/paged_attention.h"
 
+#include "cache_manager/cache_layout/gdn_block_layout.h"
+#include "csrc/kernels/hygon/attention/dcu_attention_bridge.h"
 #include "csrc/kernels/hygon/gemm_wrapper/skinny_gemm.h"
 #include "device/hygon/hygon_device.h"
 #include "kernels/cast.h"
 #include "kernels/hygon/aiter_moe_wrapper.h"
 #include "kernels/hygon/attention_kernel_wrapper.h"
+#include "kernels/hygon/gdn_snapshot.h"
 #include "kernels/hygon/kernel_wrapper.h"
+#include "kernels/hygon/qwen_gdn_wrapper.h"
 #include "kernels/prompt_score.h"
+#include "layers/gated_deltanet_layer.h"
 #include "layers/hygon/test_dtype_helpers.h"
-#include "test.h"
+#include "models/qwen3_5/qwen3_5_config.h"
+#include "tests/test.h"
+#include "utils/attention_backend/hygon/hygon_flash_attention_backend.h"
 
 namespace ksana_llm {
 
@@ -404,7 +418,7 @@ TEST(HygonKernelsTest, Embedding_bf16) {
 }
 
 // ---------------------------------------------------------------------------
-// ArgMax over last dim (fp32 path is what the sampler actually uses).
+// ArgMax over last dim for FP32 and BF16 greedy logits.
 // ---------------------------------------------------------------------------
 
 TEST(HygonKernelsTest, CastInplaceUsesPublicSignature) {
@@ -471,6 +485,47 @@ TEST(HygonKernelsTest, ArgMaxTiesAndNonFiniteRows) {
   HIP_OK(hipStreamDestroy(stream));
   HIP_OK(hipFree(device_input));
   HIP_OK(hipFree(device_output));
+}
+
+TEST(HygonKernelsTest, ArgMaxMultiblockBf16MatchesFp32IncludingSpecialValues) {
+  SKIP_IF_NO_DCU();
+  constexpr int batch = 5;
+  constexpr int vocab = 248320;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  std::vector<hip_bfloat16> input(static_cast<size_t>(batch) * vocab, FromFloat<hip_bfloat16>(-inf));
+  input[17] = input[200003] = FromFloat<hip_bfloat16>(2.0f);
+  input[vocab + 512] = FromFloat<hip_bfloat16>(-3.0f);
+  std::fill(input.begin() + 2 * vocab, input.begin() + 3 * vocab, FromFloat<hip_bfloat16>(nan));
+  input[4 * vocab + 23] = input[4 * vocab + 200007] = FromFloat<hip_bfloat16>(inf);
+  std::vector<float> fp32(input.size());
+  std::transform(input.begin(), input.end(), fp32.begin(), [](hip_bfloat16 x) { return ToFloat(x); });
+  hip_bfloat16* device_input = nullptr;
+  float* device_fp32 = nullptr;
+  uint32_t* device_output = nullptr;
+  void* workspace = nullptr;
+  HIP_OK(hipMalloc(&device_input, input.size() * sizeof(hip_bfloat16)));
+  HIP_OK(hipMalloc(&device_fp32, fp32.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&device_output, batch * sizeof(uint32_t)));
+  HIP_OK(hipMalloc(&workspace, GetArgMaxWorkspaceSize(batch)));
+  HIP_OK(hipMemcpy(device_input, input.data(), input.size() * sizeof(hip_bfloat16), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(device_fp32, fp32.data(), fp32.size() * sizeof(float), hipMemcpyHostToDevice));
+  hipStream_t stream;
+  HIP_OK(hipStreamCreate(&stream));
+  std::vector<uint32_t> bf16_result(batch), fp32_result(batch);
+  llm_kernels::hygon::InvokeArgMax(device_input, batch, vocab, device_output, stream, workspace);
+  HIP_OK(hipStreamSynchronize(stream));
+  HIP_OK(hipMemcpy(bf16_result.data(), device_output, batch * sizeof(uint32_t), hipMemcpyDeviceToHost));
+  llm_kernels::hygon::InvokeArgMax(device_fp32, batch, vocab, device_output, stream, workspace);
+  HIP_OK(hipStreamSynchronize(stream));
+  HIP_OK(hipMemcpy(fp32_result.data(), device_output, batch * sizeof(uint32_t), hipMemcpyDeviceToHost));
+  EXPECT_EQ(bf16_result, (std::vector<uint32_t>{17, 512, 0, 0, 23}));
+  EXPECT_EQ(bf16_result, fp32_result);
+  HIP_OK(hipStreamDestroy(stream));
+  HIP_OK(hipFree(workspace));
+  HIP_OK(hipFree(device_output));
+  HIP_OK(hipFree(device_fp32));
+  HIP_OK(hipFree(device_input));
 }
 
 TEST(HygonKernelsTest, ArgMax_fp32) {
@@ -555,6 +610,41 @@ TEST(HygonKernelsTest, AiterAsmMoeFp16WeightShuffle) {
   HIP_OK(hipStreamDestroy(stream));
   HIP_OK(hipFree(d_w1));
   HIP_OK(hipFree(d_w2));
+}
+
+TEST(HygonKernelsTest, QwenBf16FusedSharedMoeSupportsInPlaceOutput) {
+  SKIP_IF_NO_DCU();
+  constexpr int64_t hidden = 2048, inter = 512, experts = 256, topk = 8;
+  const auto options = torch::TensorOptions().device(torch::kCUDA, 0).dtype(torch::kBFloat16);
+  const auto w1 = torch::full({experts + 1, 2 * inter, hidden}, 1.0 / 128, options);
+  const auto w2 = torch::full({experts + 1, hidden, inter}, 1.0 / 128, options);
+  const auto stream = c10::hip::getCurrentHIPStreamMasqueradingAsCUDA().stream();
+  for (int64_t tokens : {1, 32}) {
+    SCOPED_TRACE(tokens);
+    const auto input = torch::arange(tokens * hidden, options.dtype(torch::kFloat))
+                           .remainder(17)
+                           .mul(1.0 / 16)
+                           .add(0.25)
+                           .to(torch::kBFloat16)
+                           .reshape({tokens, hidden});
+    const auto logits = torch::zeros({tokens, experts}, options);
+    const auto shared_gate = torch::full({tokens, 1}, 0.5, options);
+    auto expected = torch::full_like(input, std::numeric_limits<float>::quiet_NaN());
+    auto in_place = input.clone();
+    std::string error;
+    ASSERT_TRUE(InvokeAiterAsmQwenMoeBf16FusedShared(input.data_ptr(), logits.data_ptr(), shared_gate.data_ptr(),
+                                                     w1.data_ptr(), w2.data_ptr(), expected.data_ptr(), tokens, hidden,
+                                                     inter, experts, topk, true, 0, stream, &error))
+        << error;
+    ASSERT_TRUE(InvokeAiterAsmQwenMoeBf16FusedShared(in_place.data_ptr(), logits.data_ptr(), shared_gate.data_ptr(),
+                                                     w1.data_ptr(), w2.data_ptr(), in_place.data_ptr(), tokens, hidden,
+                                                     inter, experts, topk, true, 0, stream, &error))
+        << error;
+    HIP_OK(hipStreamSynchronize(stream));
+    ASSERT_TRUE(torch::isfinite(expected).all().item<bool>());
+    ASSERT_GT(expected.abs().max().item<float>(), 0.0f);
+    EXPECT_TRUE(torch::equal(in_place, expected));
+  }
 }
 
 TEST(HygonKernelsTest, PromptProbabilitiesAndSoftmaxMatchMultiWaveReference) {
@@ -654,19 +744,505 @@ TEST(HygonKernelsTest, UnsupportedKernelArgumentsThrowInsteadOfAborting) {
 
 TEST(HygonKernelsTest, AttentionInvalidBlockGeometryReportsLaunchErrorWithoutPoisoningStream) {
   SKIP_IF_NO_DCU();
+  const auto options = torch::TensorOptions().device(torch::kCUDA, 0).dtype(torch::kFloat32);
+  auto qkv = torch::zeros({12}, options);
+  auto output = torch::zeros({4}, options);
+  auto k_cache = torch::zeros({64, 4}, options);
+  auto v_cache = torch::zeros({64, 4}, options);
+  auto context_lens = torch::ones({1}, options.dtype(torch::kInt32));
+  auto block_table = torch::zeros({1}, options.dtype(torch::kInt32));
+  HIP_OK(hipDeviceSynchronize());
+  const float values[] = {1.f, 2.f, 3.f, 4.f};
+  HIP_OK(hipMemcpy(qkv.data_ptr<float>() + 8, values, sizeof(values), hipMemcpyHostToDevice));
   hipStream_t stream;
   HIP_OK(hipStreamCreate(&stream));
-  // head_size=0 creates a zero-thread block: HIP rejects the launch before any pointer can be read.
-  try {
-    InvokeQKRmsNorm<float>(nullptr, reinterpret_cast<void*>(uintptr_t{16}), nullptr, 1e-6f, 1, 1, 1, 0, nullptr,
-                           stream);
-    FAIL() << "zero-thread launch should fail";
-  } catch (const std::runtime_error& error) {
-    EXPECT_NE(std::string(error.what()).find("launch"), std::string::npos);
-  }
+  std::optional<llm_kernels::hygon::RotaryEmbeddingHip> rotary_embedding;
+  auto run = [&](int head_size) {
+    return ksana_llm::InvokePagedAttention<float, float, llm_kernels::utils::KVCacheType::kAuto>(
+        output.data_ptr(), qkv.data_ptr(), nullptr, nullptr, context_lens.data_ptr(), 1, stream, nullptr, 1, 1,
+        head_size, 1, 12, 64, 1.f, 1.f, 1, nullptr, nullptr, 1, rotary_embedding, nullptr, 1e-6f, false, nullptr,
+        nullptr, 0, 0, nullptr, k_cache.data_ptr(), v_cache.data_ptr(), block_table.data_ptr<int32_t>(), 1, 1, true,
+        true, false, false);
+  };
+  // A zero-thread KV-write launch must fail through the production Status wrapper.
+  const Status invalid = run(0);
+  EXPECT_EQ(invalid.GetCode(), RET_RUNTIME_FAILED);
+  EXPECT_NE(invalid.GetMessage().find("WriteDecodeKVCacheKernel launch"), std::string::npos);
   HIP_OK(hipGetLastError());
   HIP_OK(hipStreamSynchronize(stream));
+  ASSERT_TRUE(run(4).OK());
+  HIP_OK(hipStreamSynchronize(stream));
+  float actual[4];
+  HIP_OK(hipMemcpy(actual, output.data_ptr(), sizeof(actual), hipMemcpyDeviceToHost));
+  for (int i = 0; i < 4; ++i) EXPECT_FLOAT_EQ(actual[i], values[i]);
   HIP_OK(hipStreamDestroy(stream));
+}
+
+TEST(HygonKernelsTest, GdnPrefillAndDecodePreserveLargeConvStateStride) {
+  SKIP_IF_NO_DCU();
+  constexpr int kSlots = 135, kHeads = 16, kValueHeads = 32, kDim = 128;
+  constexpr int kValueSize = kValueHeads * kDim, kConvDim = 2 * kHeads * kDim + kValueSize;
+  constexpr int kHistory = 3;
+  // Cross the 32-bit element-offset boundary with the model's 30-layer slot stride.
+  constexpr int kWideStride = 30 * (kConvDim * kHistory + kValueHeads * kDim * kDim * 2);
+  constexpr int64_t kConvElements = (kSlots - 1LL) * kWideStride + kConvDim * kHistory;
+  const size_t required_bytes =
+      kConvElements * sizeof(uint16_t) + 2ULL * kSlots * kValueHeads * kDim * kDim * sizeof(float) + (256ULL << 20);
+  size_t free_bytes = 0, total_bytes = 0;
+  HIP_OK(hipMemGetInfo(&free_bytes, &total_bytes));
+  if (free_bytes < required_bytes) {
+    GTEST_SKIP() << "Large-stride regression needs " << required_bytes << " free bytes; available " << free_bytes;
+  }
+  torch::manual_seed(42);
+  const auto bf16 = torch::TensorOptions().device(torch::kCUDA, 0).dtype(torch::kBFloat16);
+  const auto fp32 = bf16.dtype(torch::kFloat32);
+  const auto i32 = bf16.dtype(torch::kInt32);
+  const auto i64 = bf16.dtype(torch::kInt64);
+  auto storage = torch::zeros({kConvElements}, bf16);
+  auto wide_conv = storage.as_strided({kSlots, kConvDim, kHistory}, {kWideStride, kHistory, 1});
+  auto dense_conv = torch::zeros({kSlots, kConvDim, kHistory}, bf16);
+  auto dense_rec = torch::zeros({kSlots, kValueHeads, kDim, kDim}, fp32);
+  auto wide_rec = torch::zeros_like(dense_rec);
+  auto slots = torch::tensor({1, 134}, i32);
+  auto selected = slots.to(torch::kLong);
+  auto cu = torch::tensor({0, 4, 8}, i32);
+  auto chunks = torch::tensor({0, 0, 1, 0}, i64).reshape({2, 2});
+  auto offsets = torch::tensor({0, 1, 2}, i64);
+  auto initial = torch::zeros({2}, bf16.dtype(torch::kUInt8));
+  auto weight = torch::randn({kConvDim, 4}, bf16) * 0.1;
+  auto a_log = torch::zeros({kValueHeads}, fp32);
+  auto dt_bias = torch::zeros_like(a_log);
+  auto norm = torch::ones({kDim}, bf16);
+  auto wrap = [](const at::Tensor& tensor, DataType dtype) {
+    return Tensor(LOCATION_DEVICE, dtype, std::vector<size_t>(tensor.sizes().begin(), tensor.sizes().end()),
+                  tensor.data_ptr());
+  };
+  Tensor weights = wrap(weight, TYPE_BF16), a = wrap(a_log, TYPE_FP32), dt = wrap(dt_bias, TYPE_FP32);
+  Tensor gamma = wrap(norm, TYPE_BF16), slot_meta = wrap(slots, TYPE_INT32), cu_meta = wrap(cu, TYPE_INT32);
+  Tensor chunk_meta = wrap(chunks, TYPE_INT64), offset_meta = wrap(offsets, TYPE_INT64);
+  Tensor has_initial = wrap(initial, TYPE_UINT8);
+  std::string error;
+  for (int step = 0; step < 4; ++step) {
+    SCOPED_TRACE(step);
+    const bool decode = step != 0;
+    const int tokens = decode ? 2 : 8;
+    auto input = torch::randn({tokens, kConvDim + kValueSize}, bf16) * 0.1;
+    auto gates = torch::randn({tokens, 2 * kValueHeads}, bf16) * 0.1;
+    auto actual = torch::empty({tokens, kValueSize}, bf16);
+    auto expected = torch::empty_like(actual);
+    auto run = [&](at::Tensor& conv, at::Tensor& rec, int stride, at::Tensor& output) {
+      Tensor x = wrap(input, TYPE_BF16), b = wrap(gates, TYPE_BF16), y = wrap(output, TYPE_BF16);
+      return InvokeQwenGdnBf16(x, b, weights, a, dt, gamma, y, conv.data_ptr(), rec.data_ptr(), kSlots, stride,
+                               kHistory, kValueHeads * kDim * kDim, slot_meta, decode ? nullptr : &cu_meta,
+                               decode ? nullptr : &chunk_meta, decode ? nullptr : &offset_meta,
+                               decode ? nullptr : &has_initial, decode ? 1 : 4, kHeads, kValueHeads, kDim, kDim, 4,
+                               1e-6f, 0, nullptr, &error);
+    };
+    ASSERT_TRUE(run(wide_conv, wide_rec, kWideStride, actual)) << error;
+    ASSERT_TRUE(run(dense_conv, dense_rec, kConvDim * kHistory, expected)) << error;
+    EXPECT_TRUE(torch::allclose(actual, expected, 2e-2, 2e-2));
+    EXPECT_TRUE(torch::equal(wide_conv.index_select(0, selected), dense_conv.index_select(0, selected)));
+    EXPECT_TRUE(torch::allclose(wide_rec.index_select(0, selected), dense_rec.index_select(0, selected), 1e-5, 1e-6));
+    EXPECT_TRUE(wide_conv[0].eq(0).all().item<bool>());
+  }
+}
+
+TEST(HygonKernelsTest, GdnPrefillSnapshotsRestoreTwoMidpointsWithMtpStrides) {
+  SKIP_IF_NO_DCU();
+  torch::manual_seed(42);
+  constexpr int kSlots = 4, kStateVersions = 4, kStateWidth = 6, kTaps = 3;
+  constexpr int kFirstLength = 137, kSecondLength = 73, kTokens = kFirstLength + kSecondLength;
+  constexpr float kGuard = -0.375f;
+  const auto bf16 = torch::TensorOptions().device(torch::kCUDA, 0).dtype(torch::kBFloat16);
+  const auto fp32 = bf16.dtype(torch::kFloat32);
+  const auto cpu_i32 = torch::TensorOptions().dtype(torch::kInt32);
+  const auto cpu_i64 = torch::TensorOptions().dtype(torch::kInt64);
+  for (int key_heads : {8, 16}) {
+    SCOPED_TRACE(key_heads);
+    const int value_heads = 2 * key_heads;
+    const int value_size = value_heads * 128;
+    const int conv_dim = 2 * key_heads * 128 + value_size;
+    const int conv_stride = conv_dim * kStateWidth + 64;
+    const int rec_elements = value_heads * 128 * 128;
+    const int rec_stride = rec_elements + 64;
+    const size_t conv_bytes = kSlots * conv_stride * sizeof(uint16_t);
+    const size_t pool_bytes = conv_bytes + kStateVersions * kSlots * rec_stride * sizeof(float);
+    const size_t snapshot_conv_bytes = conv_dim * kStateWidth * sizeof(uint16_t);
+    const size_t snapshot_bytes = snapshot_conv_bytes + rec_stride * sizeof(float);
+    auto qkvz = torch::randn({kTokens, conv_dim + value_size}, bf16) * 0.1;
+    auto ba = torch::randn({kTokens, 2 * value_heads}, bf16) * 0.1;
+    auto weight = torch::randn({conv_dim, 4}, bf16) * 0.1;
+    auto a_log = torch::zeros({value_heads}, fp32);
+    auto dt_bias = torch::zeros_like(a_log);
+    auto norm = torch::ones({128}, bf16);
+    auto wrap = [](const at::Tensor& tensor, DataType dtype) {
+      return Tensor(LOCATION_DEVICE, dtype, std::vector<size_t>(tensor.sizes().begin(), tensor.sizes().end()),
+                    tensor.data_ptr());
+    };
+    Tensor weights = wrap(weight, TYPE_BF16), a = wrap(a_log, TYPE_FP32), dt = wrap(dt_bias, TYPE_FP32);
+    Tensor gamma = wrap(norm, TYPE_BF16);
+    struct StatePool {
+      at::Tensor storage;
+      at::Tensor conv;
+      at::Tensor recurrent;
+    };
+    auto conv_history = [&](StatePool& pool, int slot) {
+      return pool.conv[slot].narrow(0, 0, conv_dim * kStateWidth).view({conv_dim, kStateWidth}).narrow(1, 0, kTaps);
+    };
+    auto rec_state = [&](StatePool& pool, int slot) { return pool.recurrent[slot].narrow(0, 0, rec_elements); };
+    auto make_pool = [&]() {
+      StatePool pool;
+      pool.storage = torch::empty({static_cast<int64_t>(pool_bytes)}, bf16.dtype(torch::kUInt8));
+      auto* base = pool.storage.data_ptr<uint8_t>();
+      pool.conv = torch::from_blob(base, {kSlots, conv_stride}, bf16);
+      pool.recurrent = torch::from_blob(base + conv_bytes, {kStateVersions * kSlots, rec_stride}, fp32);
+      pool.conv.fill_(kGuard);
+      pool.recurrent.fill_(kGuard);
+      for (int slot : {1, 3}) {
+        conv_history(pool, slot).zero_();
+        rec_state(pool, slot).zero_();
+      }
+      return pool;
+    };
+    auto run = [&](const at::Tensor& input, const at::Tensor& gates, const std::vector<int32_t>& lengths,
+                   const std::vector<int32_t>& slot_ids, bool continuation, StatePool& pool, at::Tensor& output,
+                   const GdnPrefillSnapshot* snapshots, size_t snapshot_count) -> ::testing::AssertionResult {
+      std::vector<int32_t> host_cu{0};
+      std::vector<int64_t> host_chunks;
+      std::vector<int64_t> host_offsets{0};
+      for (size_t seq = 0; seq < lengths.size(); ++seq) {
+        host_cu.push_back(host_cu.back() + lengths[seq]);
+        const int chunks = (lengths[seq] + 63) / 64;
+        for (int chunk = 0; chunk < chunks; ++chunk)
+          host_chunks.insert(host_chunks.end(), {static_cast<int64_t>(seq), chunk});
+        host_offsets.push_back(host_offsets.back() + chunks);
+      }
+      auto cu = torch::tensor(host_cu, cpu_i32).to(torch::Device(torch::kCUDA, 0));
+      auto chunks = torch::tensor(host_chunks, cpu_i64)
+                        .reshape({static_cast<int64_t>(host_chunks.size() / 2), 2})
+                        .to(torch::Device(torch::kCUDA, 0));
+      auto offsets = torch::tensor(host_offsets, cpu_i64).to(torch::Device(torch::kCUDA, 0));
+      auto slots = torch::tensor(slot_ids, cpu_i32).to(torch::Device(torch::kCUDA, 0));
+      auto initial =
+          torch::full({static_cast<int64_t>(lengths.size())}, continuation ? 1 : 0, bf16.dtype(torch::kUInt8));
+      Tensor x = wrap(input, TYPE_BF16), b = wrap(gates, TYPE_BF16), y = wrap(output, TYPE_BF16);
+      Tensor cu_meta = wrap(cu, TYPE_INT32), chunk_meta = wrap(chunks, TYPE_INT64);
+      Tensor offset_meta = wrap(offsets, TYPE_INT64), slot_meta = wrap(slots, TYPE_INT32);
+      Tensor has_initial = wrap(initial, TYPE_UINT8);
+      std::string error;
+      if (!InvokeQwenGdnBf16(x, b, weights, a, dt, gamma, y, pool.conv.data_ptr(), pool.recurrent.data_ptr(), kSlots,
+                             conv_stride, kStateWidth, rec_stride, slot_meta, &cu_meta, &chunk_meta, &offset_meta,
+                             &has_initial, *std::max_element(lengths.begin(), lengths.end()), key_heads, value_heads,
+                             128, 128, 4, 1e-6f, 0, nullptr, &error, nullptr, snapshots, snapshot_count,
+                             host_cu.data())) {
+        return ::testing::AssertionFailure() << error;
+      }
+      const auto status = hipDeviceSynchronize();
+      if (status != hipSuccess) return ::testing::AssertionFailure() << hipGetErrorString(status);
+      return ::testing::AssertionSuccess();
+    };
+    auto snapshot_storage = torch::empty({static_cast<int64_t>(3 * snapshot_bytes)}, bf16.dtype(torch::kUInt8));
+    auto* snapshot_base = snapshot_storage.data_ptr<uint8_t>();
+    auto snapshot_conv =
+        torch::from_blob(snapshot_base, {3, conv_dim, kStateWidth},
+                         {static_cast<int64_t>(snapshot_bytes / sizeof(uint16_t)), kStateWidth, 1}, bf16);
+    auto snapshot_rec = torch::from_blob(snapshot_base + snapshot_conv_bytes, {3, rec_stride},
+                                         {static_cast<int64_t>(snapshot_bytes / sizeof(float)), 1}, fp32);
+    snapshot_conv.fill_(kGuard);
+    snapshot_rec.fill_(kGuard);
+    const GdnPrefillSnapshot snapshots[] = {
+        {0, 64, kStateWidth, snapshot_conv[0].data_ptr(), snapshot_rec[0].data_ptr()},
+        {0, 128, kStateWidth, snapshot_conv[1].data_ptr(), snapshot_rec[1].data_ptr()},
+    };
+    auto pool = make_pool();
+    auto output = torch::empty({kTokens, value_size}, bf16);
+    ASSERT_TRUE(run(qkvz, ba, {kFirstLength, kSecondLength}, {1, 3}, false, pool, output, snapshots, 2));
+    auto reference = make_pool();
+    auto reference_output = torch::empty_like(output);
+    ASSERT_TRUE(run(qkvz, ba, {kFirstLength, kSecondLength}, {1, 3}, false, reference, reference_output, nullptr, 0));
+    EXPECT_TRUE(torch::equal(pool.conv, reference.conv));
+    EXPECT_TRUE(torch::allclose(pool.recurrent, reference.recurrent, 1e-3, 2e-4));
+    EXPECT_TRUE(torch::allclose(output, reference_output, 2e-2, 2e-2));
+    // Sequence 1 has no checkpoint and uses a nonadjacent slot. It must retain the ordinary prefill result.
+    EXPECT_TRUE(torch::equal(output.narrow(0, kFirstLength, kSecondLength),
+                             reference_output.narrow(0, kFirstLength, kSecondLength)));
+    EXPECT_TRUE(torch::allclose(rec_state(pool, 3), rec_state(reference, 3), 1e-5, 1e-6));
+    EXPECT_TRUE(snapshot_conv[2].eq(kGuard).all().item<bool>());
+    EXPECT_TRUE(snapshot_rec[2].eq(kGuard).all().item<bool>());
+    for (int checkpoint = 0; checkpoint < 2; ++checkpoint) {
+      const int boundary = snapshots[checkpoint].token_count;
+      SCOPED_TRACE(boundary);
+      auto prefix = make_pool();
+      auto prefix_output = torch::empty({boundary, value_size}, bf16);
+      ASSERT_TRUE(run(qkvz.narrow(0, 0, boundary), ba.narrow(0, 0, boundary), {boundary}, {1}, false, prefix,
+                      prefix_output, nullptr, 0));
+      auto saved_conv = snapshot_conv[checkpoint].narrow(1, 0, kTaps).clone();
+      auto saved_rec = snapshot_rec[checkpoint].narrow(0, 0, rec_elements).clone();
+      EXPECT_TRUE(torch::equal(saved_conv, conv_history(prefix, 1)));
+      EXPECT_TRUE(
+          torch::equal(saved_conv, qkvz.narrow(0, boundary - kTaps, kTaps).narrow(1, 0, conv_dim).transpose(0, 1)));
+      EXPECT_TRUE(torch::allclose(saved_rec, rec_state(prefix, 1), 1e-5, 1e-6));
+      // An FP32 tensor obtained by upcasting a BF16 chunk state is not a valid persistent checkpoint.
+      EXPECT_FALSE(torch::equal(saved_rec, saved_rec.to(torch::kBFloat16).to(torch::kFloat32)));
+      EXPECT_TRUE(snapshot_conv[checkpoint].narrow(1, kTaps, kStateWidth - kTaps).eq(kGuard).all().item<bool>());
+      EXPECT_TRUE(
+          snapshot_rec[checkpoint].narrow(0, rec_elements, rec_stride - rec_elements).eq(kGuard).all().item<bool>());
+      EXPECT_FALSE(torch::equal(saved_conv, conv_history(pool, 1)));
+      EXPECT_FALSE(torch::equal(saved_rec, rec_state(pool, 1)));
+      auto restored = make_pool();
+      auto tasks = torch::tensor({1, checkpoint, 0}, cpu_i32).to(torch::Device(torch::kCUDA, 0));
+      GdnSnapshotCopyParams copy;
+      copy.work_base = restored.storage.data_ptr<uint8_t>();
+      copy.snap_base = snapshot_base;
+      copy.tasks = tasks.data_ptr<int32_t>();
+      copy.num_tasks = 1;
+      copy.num_layers = 1;
+      copy.state_versions = kStateVersions;
+      copy.num_slots = kSlots;
+      copy.conv_dim = conv_dim;
+      copy.taps = kTaps;
+      copy.work_layer_stride = pool_bytes;
+      copy.work_conv_slot_stride = conv_stride * sizeof(uint16_t);
+      copy.work_conv_region = conv_bytes;
+      copy.work_rec_row = rec_stride * sizeof(float);
+      copy.work_conv_pitch = kStateWidth * sizeof(uint16_t);
+      copy.snap_block = snapshot_bytes;
+      copy.snap_layer_stride = snapshot_bytes;
+      copy.snap_conv_pitch = kStateWidth * sizeof(uint16_t);
+      copy.snap_rec_offset_in_layer = snapshot_conv_bytes;
+      InvokeGdnSnapshotCopy(copy, true, nullptr);
+      HIP_OK(hipDeviceSynchronize());
+      EXPECT_TRUE(torch::equal(conv_history(restored, 1), saved_conv));
+      EXPECT_TRUE(torch::equal(rec_state(restored, 1), saved_rec));
+      auto suffix = torch::empty({kFirstLength - boundary, value_size}, bf16);
+      ASSERT_TRUE(run(qkvz.narrow(0, boundary, kFirstLength - boundary),
+                      ba.narrow(0, boundary, kFirstLength - boundary), {kFirstLength - boundary}, {1}, true, restored,
+                      suffix, nullptr, 0));
+      EXPECT_TRUE(torch::equal(suffix, output.narrow(0, boundary, kFirstLength - boundary)));
+      EXPECT_TRUE(torch::equal(conv_history(restored, 1), conv_history(pool, 1)));
+      EXPECT_TRUE(torch::allclose(rec_state(restored, 1), rec_state(pool, 1), 1e-5, 1e-6));
+      EXPECT_TRUE(torch::equal(snapshot_conv[checkpoint].narrow(1, 0, kTaps), saved_conv));
+      EXPECT_TRUE(torch::equal(snapshot_rec[checkpoint].narrow(0, 0, rec_elements), saved_rec));
+    }
+    // Null/unused slots, MTP speculative rows, and per-slot padding remain untouched.
+    for (int slot : {0, 2}) {
+      EXPECT_TRUE(pool.conv[slot].eq(kGuard).all().item<bool>());
+      EXPECT_TRUE(pool.recurrent[slot].eq(kGuard).all().item<bool>());
+    }
+    for (int slot : {1, 3}) {
+      EXPECT_TRUE(pool.conv[slot].narrow(0, conv_dim * kStateWidth, 64).eq(kGuard).all().item<bool>());
+      EXPECT_TRUE(pool.conv[slot]
+                      .narrow(0, 0, conv_dim * kStateWidth)
+                      .view({conv_dim, kStateWidth})
+                      .narrow(1, kTaps, kStateWidth - kTaps)
+                      .eq(kGuard)
+                      .all()
+                      .item<bool>());
+      EXPECT_TRUE(
+          pool.recurrent[slot].narrow(0, rec_elements, rec_stride - rec_elements).eq(kGuard).all().item<bool>());
+    }
+    EXPECT_TRUE(pool.recurrent.narrow(0, kSlots, (kStateVersions - 1) * kSlots).eq(kGuard).all().item<bool>());
+  }
+}
+
+TEST(HygonKernelsTest, GdnSnapshotCopyPreservesMtpVersionsAndSlotOwnership) {
+  SKIP_IF_NO_DCU();
+  Qwen35Config config;
+  config.num_layer = 2;
+  config.gdn_config.num_key_heads = 2;
+  config.gdn_config.num_value_heads = 2;
+  config.gdn_config.head_k_dim = 8;
+  config.gdn_config.head_v_dim = 8;
+  config.gdn_config.conv_kernel_dim = 4;
+  config.gdn = &config.gdn_config;
+  PipelineConfig pipeline;
+  pipeline.lower_layer_idx = 0;
+  pipeline.upper_layer_idx = 1;
+  RuntimeConfig runtime;
+  runtime.max_batch_size = 2;
+  runtime.max_pp_batch_num = 1;
+  runtime.parallel_basic_config.attn_tensor_parallel_size = 1;
+  runtime.mtp_step_num = 3;
+  GdnBlockLayout work(config, pipeline, runtime);
+  GdnBlockLayout snapshot(config, pipeline, runtime, true);
+  ASSERT_EQ(snapshot.StateVersionNum(), 4);
+  ASSERT_EQ(snapshot.ConvStateLen(), 6);
+  const auto cpu_bytes = torch::TensorOptions().dtype(torch::kUInt8);
+  auto original = torch::arange(static_cast<int64_t>(work.TotalBytes()), torch::kInt64)
+                      .remainder(251)
+                      .to(torch::kUInt8)
+                      .contiguous();
+  const auto* src = original.data_ptr<uint8_t>();
+  for (int row : {0, 1, 3}) {
+    SCOPED_TRACE(row);
+    auto working = original.to(torch::Device(torch::kCUDA, 0));
+    auto saved =
+        torch::full({static_cast<int64_t>(2 * snapshot.GetBlockCacheSize())}, 0x5a, cpu_bytes.device(torch::kCUDA, 0));
+    auto tasks =
+        torch::tensor({1, 1, row}, torch::TensorOptions().dtype(torch::kInt32)).to(torch::Device(torch::kCUDA, 0));
+    GdnSnapshotCopyParams params;
+    params.work_base = working.data_ptr<uint8_t>();
+    params.snap_base = saved.data_ptr<uint8_t>();
+    params.tasks = tasks.data_ptr<int32_t>();
+    params.num_tasks = 1;
+    params.num_layers = 2;
+    params.state_versions = 4;
+    params.num_slots = work.GetNumSlots();
+    params.conv_dim = 48;
+    params.taps = 3;
+    params.work_slot_stride = work.SlotStride();
+    params.work_layer_stride = work.PerLayerStride();
+    params.work_conv_slot_stride = work.ConvSlotBytes();
+    params.work_conv_region = work.RecLayerOffset(0);
+    params.work_rec_row = work.RecRowStride();
+    params.work_conv_pitch = work.ConvStateLen() * 2;
+    params.snap_block = snapshot.GetBlockCacheSize();
+    params.snap_layer_stride = snapshot.PerLayerStride();
+    params.snap_conv_pitch = snapshot.ConvStateLen() * 2;
+    params.snap_rec_offset_in_layer = snapshot.RecLayerOffset(0);
+    InvokeGdnSnapshotCopy(params, false, nullptr);
+    HIP_OK(hipDeviceSynchronize());
+    EXPECT_TRUE(torch::equal(working.cpu(), original));
+    working.fill_(0xcd);
+    InvokeGdnSnapshotCopy(params, true, nullptr);
+    HIP_OK(hipDeviceSynchronize());
+    auto restored = working.cpu();
+    const auto* actual = restored.data_ptr<uint8_t>();
+    std::vector<uint8_t> expected(work.TotalBytes(), 0xcd);
+    for (int layer = 0; layer < 2; ++layer) {
+      const size_t source_rec = work.RecLayerOffset(layer) + (row * work.GetNumSlots() + 1) * work.RecRowStride();
+      const size_t target_rec = work.RecLayerOffset(layer) + work.RecRowStride();
+      std::copy_n(src + source_rec, work.RecSlotBytes(), expected.data() + target_rec);
+      for (int channel = 0; channel < 48; ++channel) {
+        const size_t target = work.ConvLayerOffset(layer) + work.ConvSlotStride() + channel * work.ConvStateLen() * 2;
+        std::copy_n(src + target + row * 2, 6, expected.data() + target);
+      }
+    }
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), actual));
+    auto saved_cpu = saved.cpu();
+    EXPECT_TRUE(saved_cpu.narrow(0, 0, snapshot.GetBlockCacheSize()).eq(0x5a).all().item<bool>());
+  }
+}
+
+TEST(HygonKernelsTest, QwenCompactFp8PrefixMatchesFullPrefillForShortSuffix) {
+  SKIP_IF_NO_DCU();
+  ASSERT_TRUE(HygonFlashAttentionBackend::GetInstance()->Initialize());
+  torch::manual_seed(91);
+  constexpr int length = 132, blocks = 3, dim = 256;
+  auto i32 = torch::TensorOptions().dtype(torch::kInt32);
+  auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA, 0);
+  auto table = torch::tensor({0, 1, 2}, i32).reshape({1, blocks}).to(torch::kCUDA);
+  auto key_lengths = torch::tensor({length}, i32).to(torch::kCUDA);
+  for (int kv_heads : {1, 2}) {
+    const int heads = kv_heads * 8;
+    auto q = torch::randn({length, heads, dim}, bf16) * 0.2;
+    auto k = (torch::randn({blocks, 64, kv_heads, dim}) * 0.2).to(at::kFloat8_e5m2).to(torch::kCUDA);
+    auto v = (torch::randn({blocks, 64, kv_heads, dim}) * 0.2).to(at::kFloat8_e5m2).to(torch::kCUDA);
+    auto full = torch::empty_like(q);
+    auto cu = torch::tensor({0, length}, i32).to(torch::kCUDA);
+    ASSERT_TRUE(InvokeDasPagedKvContiguousVarlenFwd(
+        q.data_ptr(), heads * dim, k.data_ptr(), v.data_ptr(), full.data_ptr(), cu.data_ptr(), key_lengths.data_ptr(),
+        table.data_ptr(), 1, length, length, heads, kv_heads, dim, length, length, blocks, 64, blocks, 1.0f / 16, true,
+        false, HygonAttnDtype::kBf16, HygonKvCacheDtype::kFp8E5M2, 0, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    for (int suffix : {1, 2, 3, 4}) {
+      SCOPED_TRACE(suffix);
+      auto input = q.narrow(0, length - suffix, suffix);
+      auto output = torch::empty_like(input);
+      auto offsets = torch::tensor({0, suffix}, i32).to(torch::kCUDA);
+      ASSERT_TRUE(InvokeDasPagedKvContiguousVarlenFwd(
+          input.data_ptr(), heads * dim, k.data_ptr(), v.data_ptr(), output.data_ptr(), offsets.data_ptr(),
+          key_lengths.data_ptr(), table.data_ptr(), 1, suffix, length, heads, kv_heads, dim, suffix, length, blocks, 64,
+          blocks, 1.0f / 16, true, false, HygonAttnDtype::kBf16, HygonKvCacheDtype::kFp8E5M2, 0, nullptr));
+      HIP_OK(hipDeviceSynchronize());
+      EXPECT_TRUE(torch::allclose(output.to(torch::kFloat32),
+                                  full.narrow(0, length - suffix, suffix).to(torch::kFloat32), 0.02, 0.002));
+    }
+  }
+}
+
+TEST(HygonKernelsTest, QwenCompactPrefillGrowthReleasesOldScratch) {
+  SKIP_IF_NO_DCU();
+  ASSERT_TRUE(HygonFlashAttentionBackend::GetInstance()->Initialize());
+  // Initialize the allocator before reading its per-device statistics.
+  ASSERT_NO_THROW(torch::empty({1}, torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, 0)));
+  auto retained_bytes = [](bool grow) {
+    int64_t retained = -1;
+    // Each worker owns independent thread-local scratch. Compare growth against a fresh final-size allocation.
+    std::thread worker([&]() {
+      HIP_OK(hipSetDevice(0));
+      const auto allocated_bytes = []() {
+        return c10::hip::HIPCachingAllocatorMasqueradingAsCUDA::getDeviceStats(0).allocated_bytes[0].current;
+      };
+      const int64_t before = allocated_bytes();
+      auto run = [](int length, int batch) {
+        constexpr int heads = 16, kv_heads = 2, dim = 256;
+        const int blocks = (length + 63) / 64;
+        auto i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, 0);
+        auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA, 0);
+        auto q = torch::zeros({batch, heads, dim}, bf16);
+        auto k = torch::zeros({batch * blocks, 64, kv_heads, dim}, bf16).to(at::kFloat8_e5m2);
+        auto v = torch::ones_like(k);
+        auto table = torch::arange(batch * blocks, i32).reshape({batch, blocks});
+        auto lengths = torch::full({batch}, length, i32);
+        auto cu = torch::arange(batch + 1, i32);
+        auto output = torch::empty_like(q);
+        ASSERT_TRUE(InvokeDasPagedKvContiguousVarlenFwd(
+            q.data_ptr(), heads * dim, k.data_ptr(), v.data_ptr(), output.data_ptr(), cu.data_ptr(), lengths.data_ptr(),
+            table.data_ptr(), batch, batch, static_cast<size_t>(batch) * length, heads, kv_heads, dim, 1, length,
+            batch * blocks, 64, blocks, 1.0f / 16, true, false, HygonAttnDtype::kBf16, HygonKvCacheDtype::kFp8E5M2, 0,
+            nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        EXPECT_TRUE(output.eq(1).all().item<bool>());
+      };
+      if (grow) run(64, 1);
+      run(257, 2);  // Grow both K/V capacity and batch metadata.
+      HIP_OK(hipDeviceSynchronize());
+      // Allocated bytes exclude the allocator's reusable cache after local input/output tensors are released.
+      retained = allocated_bytes() - before;
+    });
+    worker.join();
+    return retained;
+  };
+  const int64_t grown = retained_bytes(true);
+  const int64_t fresh = retained_bytes(false);
+  ASSERT_GT(fresh, 0);
+  EXPECT_EQ(grown, fresh);
+}
+
+TEST(DcuAttentionKernelTest, QkRmsNormRepeatable) {
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  torch::manual_seed(42);
+  constexpr int kTokens = 65;
+  constexpr int kHeads = 8;
+  constexpr int kKvHeads = 1;
+  constexpr int kDim = 256;
+  auto source = torch::randn({kTokens, kHeads + 2 * kKvHeads, kDim}).to(torch::kBFloat16);
+  auto weight = torch::randn({kDim}).to(torch::kBFloat16);
+  auto input = source.to(torch::kCUDA);
+  auto gamma = weight.to(torch::kCUDA);
+  const auto stream = c10::hip::getCurrentHIPStreamMasqueradingAsCUDA().stream();
+  torch::Tensor first;
+  int changed = 0;
+  for (int iteration = 0; iteration < 100; ++iteration) {
+    input.copy_(source);
+    InvokeQKRmsNorm<hip_bfloat16>(input.data_ptr(), gamma.data_ptr(), gamma.data_ptr(), 1e-6f, kTokens, kHeads,
+                                  kKvHeads, kDim, nullptr, stream);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    auto actual = input.cpu();
+    if (iteration == 0) {
+      first = actual.clone();
+    } else if (!torch::equal(first, actual)) {
+      ++changed;
+    }
+  }
+  EXPECT_EQ(changed, 0);
+  auto qk = source.narrow(1, 0, kHeads + kKvHeads).to(torch::kFloat);
+  auto reference = qk * torch::rsqrt(qk.square().mean(-1, true) + 1e-6f) * weight.to(torch::kFloat);
+  auto actual = first.narrow(1, 0, kHeads + kKvHeads).to(torch::kFloat);
+  EXPECT_TRUE(torch::isfinite(actual).all().item<bool>());
+  EXPECT_TRUE(((actual - reference).abs() <= 0.002f + 0.01f * reference.abs()).all().item<bool>());
+  EXPECT_TRUE(torch::equal(first.select(1, kHeads + kKvHeads), source.select(1, kHeads + kKvHeads)));
 }
 
 }  // namespace ksana_llm

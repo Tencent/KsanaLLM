@@ -78,10 +78,12 @@ class ModelInstance {
 
   // Get the base ptr of model's logits buf.
   float* GetLogitsPtr();
+  DataType GetLogitsDtype() const;
   float* GetPromptScoresPtr();
   size_t GetPromptScoresCapacity() const;
 
   std::shared_ptr<BaseModelConfig> GetBaseModelConfig() const { return base_cfg_; }
+  bool RequiresUnifiedForward() const { return runtime_config_.requires_unified_forward; }
 
   size_t GetMaxTokenNum() { return runtime_config_.max_seq_len; }
 

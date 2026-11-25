@@ -15,8 +15,10 @@
 #include "models/qwen3_5/qwen3_5_config.h"
 #include "models/qwen3_5/qwen3_5_mtp_layer.h"
 #include "modules/attention/gated_deltanet_attention.h"
-#include "modules/basic/add.h"
 #include "modules/attention/multihead_attention.h"
+#include "modules/basic/add.h"
+#include "modules/basic/add_norm.h"
+#include "modules/basic/fuse_pre_attention_add_norm.h"
 #include "modules/basic/layernorm.h"
 #include "modules/basic/linear.h"
 #include "modules/basic/moe.h"
@@ -46,10 +48,13 @@ class Qwen35MoeDecoderLayer {
   std::shared_ptr<Add> add_;
   std::shared_ptr<TpCommunicator> tp_comm_;
 
-  // Norms.
+  // Use fused norms only when selected by the backend. Other devices retain their existing norms.
+  std::shared_ptr<FusePreAttentionAddNorm> pre_attention_add_norm_;
+  std::shared_ptr<AddNorm> post_attention_add_norm_;
   std::shared_ptr<Layernorm> input_layernorm_;
   std::shared_ptr<Layernorm> post_attention_layernorm_;
-
+  bool need_add_residual_before_attn_ = false;
+  bool need_add_residual_after_mlp_ = true;
   // Attention: GDN or FA.
   std::shared_ptr<GatedDeltaNetAttention> deltanet_;
   std::shared_ptr<MultiHeadAttention> mha_;
@@ -62,6 +67,7 @@ class Qwen35MoeDecoderLayer {
   std::shared_ptr<Sigmoid> sigmoid_;
   // Shared-expert gating: sigmoid(gate) * shared_expert_out.
   std::shared_ptr<Mul> mul_;
+  bool enable_shared_expert_fusion_ = false;
 
   TensorBuffer* moe_buffer_;
   TensorBuffer* share_gating_buffer_;

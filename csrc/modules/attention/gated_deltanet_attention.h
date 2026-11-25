@@ -64,6 +64,8 @@ inline size_t GdnHiddenBufferElemsPerToken(const GdnHiddenBufferDims& d, bool ba
   return batch_shared ? 2 * per_token : per_token;
 }
 
+void ExecuteGdnSnapshotTasks(Qwen35SharedAttentionMeta& shared, bool restore, Stream& stream);
+
 /*
  * GatedDeltaNet attention module：模型侧投影壳。
  * 四个投影（in_proj_qkv / in_proj_z / in_proj_ba / out_proj）走 Linear；

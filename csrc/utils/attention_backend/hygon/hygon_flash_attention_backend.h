@@ -15,7 +15,7 @@ dynamic loader selects the exact libflash_attention.so paired with that
 extension. Concrete signatures live in
 csrc/kernels/hygon/flash_attn_hygon_wrapper.cpp.
 
-Runtime selection is controlled by env var KLLM_DCU_ATTN_BACKEND:
+Runtime selection is controlled by env var KSANA_DCU_ATTN_BACKEND:
   - "das"   (default) : require DAS, abort if unavailable.
   - "naive"           : do not load DAS; keep using the naive HIP kernels.
   - "auto"            : try DAS, fall back to naive with a WARN.
@@ -42,7 +42,7 @@ class HygonFlashAttentionBackend {
 
   static HygonFlashAttentionBackend* GetInstance();
 
-  // Idempotent. Parses KLLM_DCU_ATTN_BACKEND, attempts to load the DAS .so
+  // Idempotent. Parses KSANA_DCU_ATTN_BACKEND, attempts to load the DAS .so
   // when appropriate, and prints exactly one INFO/WARN line naming the
   // effective path. Returns true when the backend is ready (naive OR DAS).
   // Returns false only when mode==kDas AND loading failed — in that case the
@@ -62,6 +62,8 @@ class HygonFlashAttentionBackend {
   void* mha_varlen_fwd() const { return mha_varlen_fwd_; }
   void* hg_prefix_prefill_varlen_fwd() const { return hg_prefix_prefill_varlen_fwd_; }
   void* hg_prefix_decode_varlen_fwd() const { return hg_prefix_decode_varlen_fwd_; }
+  void* pagedkv_to_contiguouskv() const { return pagedkv_to_contiguouskv_; }
+  void* paged_attention() const { return paged_attention_; }
 
   // Diagnostics.
   const std::string& library_path() const { return library_path_; }
@@ -98,6 +100,8 @@ class HygonFlashAttentionBackend {
   void* mha_varlen_fwd_ = nullptr;
   void* hg_prefix_prefill_varlen_fwd_ = nullptr;
   void* hg_prefix_decode_varlen_fwd_ = nullptr;
+  void* pagedkv_to_contiguouskv_ = nullptr;
+  void* paged_attention_ = nullptr;
 };
 
 }  // namespace ksana_llm

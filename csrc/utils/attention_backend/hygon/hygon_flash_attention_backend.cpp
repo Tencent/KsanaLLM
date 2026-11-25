@@ -5,17 +5,16 @@ See hygon_flash_attention_backend.h for design context.
 
 #include "utils/attention_backend/hygon/hygon_flash_attention_backend.h"
 
-#include <cctype>
 #include <cstdio>
-#include <cstdlib>
 #include <string>
 
+#include "3rdparty/LLM_kernels/csrc/utils/hygon/env_utils.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
 
 namespace {
-constexpr const char* kEnvVar = "KLLM_DCU_ATTN_BACKEND";
+constexpr const char* kEnvVar = "KSANA_DCU_ATTN_BACKEND";
 constexpr const char* kModuleName = "flash_attn_2_cuda";
 constexpr const char* kDistName = "flash_attn";
 constexpr const char* kHgPrefixDecodeMangled =
@@ -35,17 +34,9 @@ HygonFlashAttentionBackend* HygonFlashAttentionBackend::GetInstance() {
 }
 
 HygonFlashAttentionBackend::Mode HygonFlashAttentionBackend::ParseMode() {
-  const char* raw = std::getenv(kEnvVar);
-  if (raw == nullptr || raw[0] == '\0') {
-    return Mode::kDas;  // strict default
-  }
-  std::string v = raw;
-  for (auto& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  if (v == "das") return Mode::kDas;
-  if (v == "naive") return Mode::kNaive;
-  if (v == "auto") return Mode::kAuto;
-  KLLM_LOG_WARNING << kEnvVar << "='" << raw << "' is not one of {das, naive, auto}, "
-                   << "falling back to 'das' (strict).";
+  const std::string value = llm_kernels::hygon::ReadEnumFromEnv(kEnvVar, "das", {"das", "naive", "auto"});
+  if (value == "naive") return Mode::kNaive;
+  if (value == "auto") return Mode::kAuto;
   return Mode::kDas;
 }
 
@@ -120,6 +111,11 @@ bool HygonFlashAttentionBackend::LoadDasLibrary() {
   };
 
   mha_varlen_fwd_ = resolve("mha_varlen_fwd");
+  pagedkv_to_contiguouskv_ = resolve("pagedkv_to_contiguouskv");
+  if (pagedkv_to_contiguouskv_ == nullptr) {
+    pagedkv_to_contiguouskv_ = resolve("_Z23pagedkv_to_contiguouskvRN2at6TensorES1_S1_S1_S1_S1_S1_ii");
+  }
+  paged_attention_ = resolve("paged_attention");
 
   // Prefix prefill/decode use HG entry points provided by
   // the extension's DT_NEEDED libflash_attention.so. Resolve them through the

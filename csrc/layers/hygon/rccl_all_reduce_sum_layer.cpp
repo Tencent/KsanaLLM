@@ -11,16 +11,31 @@ need_sync_ workaround.
 #include "device/hygon/hip_utils.h"
 #include "device/hygon/rccl_utils.h"
 #include "kernels/hygon/kernel_wrapper.h"
+#include "layers/hygon/custom_collectives.h"
 
 namespace ksana_llm {
 
 Status RcclAllReduceSumLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                    std::shared_ptr<Context> context, int rank) {
   BaseLayer::Init(parameters, runtime_config, context, rank);
+  if (!parameters.empty()) {
+    custom_collectives_ = std::make_shared<DcuCustomCollectives>(std::any_cast<size_t>(parameters.at(0)),
+                                                                 std::any_cast<size_t>(parameters.at(1)),
+                                                                 runtime_config, context_, rank_);
+  }
   return Status();
 }
 
-Status RcclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
+bool RcclAllReduceSumLayer::PrepareDecodeGraphCollective() {
+  return tp_size_ <= 1 || (custom_collectives_ && custom_collectives_->PrepareGraph());
+}
+
+Status RcclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
+                                      bool is_multi_token_forward, bool use_custom) {
+  if (custom_collectives_ && custom_collectives_->CanReduce(input_tensors[0], is_multi_token_forward, use_custom) &&
+      custom_collectives_->EnsureReady()) {
+    return custom_collectives_->Reduce(input_tensors[0], output_tensors[0]);
+  }
   hipStream_t* stream;
   if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
     stream = &(context_->device->GetPrimaryComputeStream().Get());

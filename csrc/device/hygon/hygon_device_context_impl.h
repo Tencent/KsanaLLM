@@ -34,6 +34,11 @@ class HygonDeviceContextExtension {
 
   const bool IsP2PAccessSupported() const { return is_p2p_supported_; }
 
+  void** GetCustomAllReduceSignals() { return reduce_signals_.data(); }
+  void** GetCustomAllReduceInputs() { return reduce_inputs_.data(); }
+  hipIpcMemHandle_t* GetCustomAllReduceSignalIpcHandles() { return reduce_signal_ipc_handles_.data(); }
+  hipIpcMemHandle_t* GetCustomAllReduceInputIpcHandles() { return reduce_input_ipc_handles_.data(); }
+
   // NVIDIA-only feature abstractions — DCU returns false / empty so upper-layer
   // code can call these uniformly without #ifdef ENABLE_CUDA guards. When DCU
   // grows its own multicast / fused-allreduce support, swap these.
@@ -77,6 +82,14 @@ class HygonDeviceContextExtension {
   std::atomic_bool init_done_{false};
 
   bool is_p2p_supported_{false};
+
+  // AITER custom-allreduce uses one fixed IPC-visible metadata/input buffer per
+  // rank. The engine exchanges the raw handles after model construction; AITER
+  // attaches peers before graph capture or on the first eligible eager collective.
+  std::vector<void*> reduce_signals_;
+  std::vector<void*> reduce_inputs_;
+  std::vector<hipIpcMemHandle_t> reduce_signal_ipc_handles_;
+  std::vector<hipIpcMemHandle_t> reduce_input_ipc_handles_;
 };
 
 template <>

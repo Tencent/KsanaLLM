@@ -14,6 +14,7 @@
 #include "executor/global_cache_put_worker.h"
 #include "executor/layer_progress_tracker.h"
 #include "executor/model_sampler.h"
+#include "models/base/model_delegate.h"
 #include "pd_v2/prefill/pd_v2_layer_event_tracker.h"
 #include "profiler/profile_event.h"
 #include "runtime/fast_path_controller.h"
@@ -26,6 +27,15 @@
 namespace ksana_llm {
 using model_runner_detail::ExecuteWithFailurePolicy;
 using model_runner_detail::ExecuteWithStatus;
+namespace {
+
+bool RequiresSuccessfulMtpForward(const Context& context, ModelInstance& model) {
+  if (context.global->GetMtpStepNum() == 0) return false;
+  auto* delegate = dynamic_cast<ModelDelegate*>(model.GetBaseModel().get());
+  return delegate != nullptr && delegate->RequiresSuccessfulMtpForward();
+}
+
+}  // namespace
 
 ModelRunner::ModelRunner(std::shared_ptr<Context> context) {
   context_ = context;
@@ -435,9 +445,16 @@ Status ModelRunner::HandleExecute() {
 
     if (model_output->execution_status.OK()) {
       PROFILE_EVENT_SCOPE(execute_forward_launch, execute_forward_event_name);
-      model_output->execution_status = ExecuteWithFailurePolicy(
-          "model forward", "Model forward", propagate_request_failure,
-          [&]() { return executor_runtime_->Forward(model_input, hidden_unit, model_output); });
+      bool forward_cancelled = false;
+      model_output->execution_status =
+          ExecuteWithFailurePolicy("model forward", "Model forward", propagate_request_failure, [&]() {
+            const Status status = executor_runtime_->Forward(model_input, hidden_unit, model_output);
+            // Shutdown wakes an MTP serialization wait; stop before publishing its cancelled output.
+            forward_cancelled = !propagate_request_failure && status.GetCode() == RET_SERVICE_TERMINATED &&
+                                terminated_.load(std::memory_order_relaxed);
+            return forward_cancelled ? Status() : status;
+          });
+      if (forward_cancelled) break;
     }
     if (!model_output->execution_status.OK()) {
       DeviceSynchronize();
@@ -576,7 +593,8 @@ Status ModelRunner::HandlePostprocess() {
           batch_status = ExecuteWithStatus(
               "sampling", [&]() { return executor_runtime_->Sampling(model_output, sampling_output); });
         } else {
-          executor_runtime_->Sampling(model_output, sampling_output);
+          const Status status = executor_runtime_->Sampling(model_output, sampling_output);
+          if (RequiresSuccessfulMtpForward(*context_, *model_instance_)) STATUS_CHECK_FAILURE(status);
         }
       }
     }

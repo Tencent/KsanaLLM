@@ -203,6 +203,9 @@ struct ForwardRequest {
   // The sampling config.
   SamplingConfig* sampling_config = nullptr;
 
+  // Only a complete decode-only batch may share contiguous BF16 logits storage.
+  bool allow_bf16_greedy_logits = false;
+
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager;
 
   // current froward request related attention data para group id

@@ -18,14 +18,50 @@ namespace {
 struct GraphKey {
   size_t bucket_tokens;
   size_t input_slot;
+  GraphExecutionStage stage;
+  GraphExecutionMode mode;
+  GraphWorkload workload;
+  size_t sequence_bucket;
+  size_t batch_size;
+  std::vector<size_t> query_shape;
   bool operator==(const GraphKey& other) const {
-    return bucket_tokens == other.bucket_tokens && input_slot == other.input_slot;
+    return bucket_tokens == other.bucket_tokens && input_slot == other.input_slot && stage == other.stage &&
+           mode == other.mode && workload == other.workload && sequence_bucket == other.sequence_bucket &&
+           batch_size == other.batch_size && query_shape == other.query_shape;
   }
 };
 
+GraphKey MakeGraphKey(const GraphExecuteRequest& request) {
+  const bool full = request.mode == GraphExecutionMode::FULL;
+  // GDN decode launches depend on request count, including piecewise programs.
+  const bool retain_batch = full || request.stage == GraphExecutionStage::DECODE;
+  return {request.bucket_tokens,
+          request.input_slot,
+          request.stage,
+          request.mode,
+          request.workload,
+          full ? request.sequence_bucket : 0,
+          retain_batch ? request.batch_size : 0,
+          full ? request.query_shape : std::vector<size_t>{}};
+}
+
 struct GraphKeyHash {
-  size_t operator()(const GraphKey& key) const { return key.bucket_tokens * 131 + key.input_slot; }
+  size_t operator()(const GraphKey& key) const {
+    size_t value = key.bucket_tokens * 131 + key.input_slot;
+    for (size_t item : {static_cast<size_t>(key.stage), static_cast<size_t>(key.mode),
+                        static_cast<size_t>(key.workload), key.sequence_bucket, key.batch_size})
+      value = value * 131 + item;
+    for (size_t item : key.query_shape) value = value * 131 + item;
+    return value;
+  }
 };
+
+const char* StageName(GraphExecutionStage stage) { return stage == GraphExecutionStage::DECODE ? "decode" : "prefill"; }
+const char* WorkloadName(GraphWorkload workload) {
+  if (workload == GraphWorkload::MTP_DRAFT) return "mtp_draft";
+  if (workload == GraphWorkload::MTP_TARGET_VERIFY) return "mtp_target_verify";
+  return "main";
+}
 
 class GraphProgram {
  public:
@@ -83,14 +119,25 @@ class GraphExecutor::Impl {
 
   Status Execute(const GraphExecuteRequest& request, const std::function<Status()>& workload,
                  const std::function<Status()>& fallback) {
-    const GraphKey key{request.bucket_tokens, request.input_slot};
+    const GraphKey key = MakeGraphKey(request);
     const GraphRuntimeContext context{request.actual_tokens, request.bucket_tokens, request.native_stream};
     auto found = programs_.find(key);
-    if (found != programs_.end()) return found->second->Replay(context);
+    if (found != programs_.end()) {
+      const Status status = found->second->Replay(context);
+      const unsigned bit =
+          1u << (static_cast<unsigned>(request.workload) * 2 + (request.mode == GraphExecutionMode::FULL ? 1 : 0));
+      if (status.OK() && (logged_replay_workloads_ & bit) == 0) {
+        logged_replay_workloads_ |= bit;
+        KLLM_LOG_INFO << "HIP graph cache replay: stage=" << StageName(request.stage)
+                      << ", mode=" << (request.mode == GraphExecutionMode::FULL ? "full" : "piecewise")
+                      << ", workload=" << WorkloadName(request.workload) << ", tokens=" << request.actual_tokens;
+      }
+      return status;
+    }
 
-    // Production requests never create graphs. Missing shapes retain actual
-    // tensor dimensions through the caller's fallback callback.
-    if (!request.startup_capture) {
+    // Startup-only cache misses retain actual dimensions through the fallback.
+    // Lazy policy warms/captures a shape on subsequent real requests.
+    if (config_.capture_policy == GraphCapturePolicy::STARTUP && !request.startup_capture) {
       if (miss_keys_.size() < config_.max_cached_programs && miss_keys_.insert(key).second) {
         KLLM_LOG_INFO << "HIP graph startup-cache miss; using eager: bucket=" << request.bucket_tokens
                       << ", actual_tokens=" << request.actual_tokens << ", slot=" << request.input_slot;
@@ -99,7 +146,9 @@ class GraphExecutor::Impl {
     }
     if (programs_.size() >= config_.max_cached_programs ||
         (warmups_.count(key) == 0 && warmups_.size() >= config_.max_cached_programs)) {
-      return Status(RET_GRAPH_CAPTURE_NOT_SUPPORTED, "HIP graph startup program capacity is exhausted.");
+      if (request.startup_capture)
+        return Status(RET_GRAPH_CAPTURE_NOT_SUPPORTED, "HIP graph startup program capacity is exhausted.");
+      return fallback();
     }
 
     active_request_ = request;
@@ -156,7 +205,9 @@ class GraphExecutor::Impl {
     if (!status.OK()) return Poison(status);
 
     KLLM_LOG_INFO << "HIP graph capture complete: backend=" << backend_->Name()
-                  << ", stage=prefill, mode=piecewise, bucket=" << request.bucket_tokens
+                  << ", stage=" << StageName(request.stage)
+                  << ", mode=" << (request.mode == GraphExecutionMode::FULL ? "full" : "piecewise")
+                  << ", workload=" << WorkloadName(request.workload) << ", bucket=" << request.bucket_tokens
                   << ", padding_tokens=" << request.bucket_tokens - request.actual_tokens
                   << ", segments=" << program->GraphCount() << ", eager_runners=" << program->EagerCount();
     // Capture records work without producing output. Complete this startup
@@ -168,6 +219,8 @@ class GraphExecutor::Impl {
 
   Status RunEager(std::unique_ptr<GraphEagerRunner> runner) {
     if (!runner) return Status(RET_INVALID_ARGUMENT, "Graph eager runner must not be null.");
+    if (active_request_.mode != GraphExecutionMode::PIECEWISE)
+      return Status(RET_INVALID_ARGUMENT, "Eager graph instructions require piecewise execution.");
     if (phase_ == SessionPhase::WARMUP) {
       return runner->Run({active_request_.actual_tokens, active_request_.bucket_tokens, active_request_.native_stream});
     }
@@ -233,6 +286,7 @@ class GraphExecutor::Impl {
   GraphProgram* active_program_ = nullptr;
   bool capture_active_ = false;
   bool poisoned_ = false;
+  unsigned logged_replay_workloads_ = 0;
   Status poison_status_;
 };
 
@@ -241,31 +295,56 @@ GraphExecutor::GraphExecutor(GraphExecutionConfig config, std::unique_ptr<Device
 GraphExecutor::~GraphExecutor() = default;
 
 bool GraphExecutor::Available() const {
-  return impl_->backend_ && impl_->config_.prefill_mode == GraphExecutionMode::PIECEWISE;
+  return impl_->backend_ && (impl_->config_.prefill_mode == GraphExecutionMode::PIECEWISE ||
+                             impl_->config_.decode_mode != GraphExecutionMode::DISABLED);
 }
 Status GraphExecutor::CheckUsable() const { return impl_->poisoned_ ? impl_->poison_status_ : Status(); }
 bool GraphExecutor::EnabledFor(size_t actual_tokens) const {
-  return Available() && actual_tokens > 0 && actual_tokens <= impl_->config_.max_prefill_tokens;
+  return EnabledFor(GraphExecutionStage::PREFILL, actual_tokens, 0);
+}
+bool GraphExecutor::EnabledFor(GraphExecutionStage stage, size_t actual_tokens, size_t batch_size) const {
+  if (!Available() || actual_tokens == 0) return false;
+  if (stage == GraphExecutionStage::DECODE)
+    return impl_->config_.decode_mode != GraphExecutionMode::DISABLED && batch_size > 0 &&
+           batch_size <= impl_->config_.max_decode_batch_size;
+  return impl_->config_.prefill_mode == GraphExecutionMode::PIECEWISE &&
+         actual_tokens <= impl_->config_.max_prefill_tokens;
 }
 bool GraphExecutor::HasProgram(const GraphExecuteRequest& request) const {
-  return Available() && !impl_->poisoned_ && impl_->programs_.count({request.bucket_tokens, request.input_slot}) != 0;
+  return Available() && !impl_->poisoned_ && impl_->programs_.count(MakeGraphKey(request)) != 0;
 }
 Status GraphExecutor::Execute(const GraphExecuteRequest& request, const std::function<Status()>& workload,
                               const std::function<Status()>& fallback) {
   STATUS_CHECK_RETURN(CheckUsable());
   if (!workload || !fallback) return Status(RET_INVALID_ARGUMENT, "HIP graph execution requires both callbacks.");
-  if (!EnabledFor(request.actual_tokens)) return fallback();
+  if (!EnabledFor(request.stage, request.actual_tokens, request.batch_size)) return fallback();
   if (request.bucket_tokens == 0 || request.actual_tokens > request.bucket_tokens ||
-      request.bucket_tokens > impl_->config_.max_prefill_tokens) {
+      (request.stage == GraphExecutionStage::PREFILL && request.bucket_tokens > impl_->config_.max_prefill_tokens)) {
     return Status(RET_INVALID_ARGUMENT, "HIP graph token bucket exceeds its input or configured capacity.");
   }
+  if (request.mode != GraphExecutionMode::FULL && request.mode != GraphExecutionMode::PIECEWISE)
+    return Status(RET_INVALID_ARGUMENT, "Graph execution requires a concrete full or piecewise mode.");
+  if (request.mode == GraphExecutionMode::FULL && request.bucket_tokens != request.actual_tokens)
+    return Status(RET_INVALID_ARGUMENT, "Full decode graphs require exact token rows.");
   return impl_->Execute(request, workload, fallback);
 }
 
 bool GraphCaptureContext::IsPiecewiseActive() {
   auto* executor = static_cast<GraphExecutor::Impl*>(g_capture_executor);
-  return executor && executor->phase_ != SessionPhase::INACTIVE;
+  return executor && executor->phase_ != SessionPhase::INACTIVE &&
+         executor->active_request_.mode == GraphExecutionMode::PIECEWISE;
 }
+bool GraphCaptureContext::IsCapturing() {
+  auto* executor = static_cast<GraphExecutor::Impl*>(g_capture_executor);
+  return executor != nullptr && executor->capture_active_;
+}
+
+bool GraphCaptureContext::IsFullActive() {
+  auto* executor = static_cast<GraphExecutor::Impl*>(g_capture_executor);
+  return executor && executor->phase_ != SessionPhase::INACTIVE &&
+         executor->active_request_.mode == GraphExecutionMode::FULL;
+}
+
 size_t GraphCaptureContext::BucketTokens() {
   auto* executor = static_cast<GraphExecutor::Impl*>(g_capture_executor);
   return executor ? executor->active_request_.bucket_tokens : 0;

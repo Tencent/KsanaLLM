@@ -10,16 +10,23 @@ the rccl gather to fold the tp-major buffer into the model's h-major layout.
 
 #include "device/hygon/rccl_utils.h"
 #include "kernels/hygon/kernel_wrapper.h"
+#include "layers/hygon/custom_collectives.h"
 
 namespace ksana_llm {
 
 Status RcclAllGatherLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                 std::shared_ptr<Context> context, int rank) {
   BaseLayer::Init(parameters, runtime_config, context, rank);
+  if (!parameters.empty()) {
+    custom_collectives_ = std::any_cast<std::shared_ptr<DcuCustomCollectives>>(parameters.at(0));
+  }
   return Status();
 }
 
 Status RcclAllGatherLayer::Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
+  if (custom_collectives_ && custom_collectives_->CanGather(input_tensors) && custom_collectives_->EnsureReady()) {
+    return custom_collectives_->Gather(input_tensors[0], output_tensors[0]);
+  }
   size_t tp_size = context_->global->GetTensorParallelSize();
   if (tp_size == 1) {
     return Status();

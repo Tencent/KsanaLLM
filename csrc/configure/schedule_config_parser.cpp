@@ -793,7 +793,7 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
   KLLM_LOG_INFO << "enable_xgrammar: " << batch_scheduler_config_.enable_xgrammar
                 << ", enable_executor_build_ahead: " << batch_scheduler_config_.enable_executor_build_ahead;
 
-  batch_scheduler_config_.prompt_score_late_freeze_wait_us = 500;
+  batch_scheduler_config_.prompt_score_late_freeze_wait_us = 0;
   if (batch_scheduler_node.IsMap() && batch_scheduler_node["prompt_score_late_freeze_wait_us"]) {
     const YAML::Node wait_node = batch_scheduler_node["prompt_score_late_freeze_wait_us"];
     KLLM_CHECK_WITH_INFO(wait_node.IsScalar(), "prompt_score_late_freeze_wait_us must be a non-negative integer.");
@@ -804,65 +804,6 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
                          "prompt_score_late_freeze_wait_us must be non-negative and fit the steady-clock duration.");
     batch_scheduler_config_.prompt_score_late_freeze_wait_us = wait_us;
   }
-
-#ifdef ENABLE_DCU
-  auto &graph = runtime_config_.graph_execution;
-  graph = GraphExecutionConfig{};
-  const auto graph_node = yaml_reader.GetRootNode()["setting"]["graph_execution"];
-  for (const char *removed : {"enable_prefill", "prefill_attention_mode", "max_decode_batch_size",
-                              "full_prefill_max_attention_shape_ratio"}) {
-    if (graph_node && graph_node.IsMap() && graph_node[removed]) {
-      KLLM_THROW(
-          fmt::format("setting.graph_execution.{} is no longer supported; use startup piecewise prefill, "
-                      "and set attention layout with setting.attn_backend.prefill_attention_mode.",
-                      removed));
-    }
-  }
-  const auto decode_mode =
-      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.graph_execution.decode_mode", "disabled");
-  if (decode_mode != "disabled" && decode_mode != "off") {
-    KLLM_THROW("setting.graph_execution.decode_mode supports only disabled; DCU decode Graph was removed.");
-  }
-  const auto capture_policy = yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(),
-                                                                 "setting.graph_execution.capture_policy", "startup");
-  if (capture_policy != "startup") {
-    KLLM_THROW("setting.graph_execution.capture_policy supports only startup; lazy capture was removed.");
-  }
-  const auto prefill_mode =
-      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.graph_execution.prefill_mode", "disabled");
-  if (prefill_mode == "piecewise") {
-    graph.prefill_mode = GraphExecutionMode::PIECEWISE;
-  } else if (prefill_mode != "disabled" && prefill_mode != "off") {
-    KLLM_THROW("setting.graph_execution.prefill_mode supports only disabled or piecewise; FULL modes were removed.");
-  }
-  const auto capture_mode =
-      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.graph_execution.capture_mode", "global");
-  if (capture_mode == "global")
-    graph.capture_mode = GraphCaptureMode::GLOBAL;
-  else if (capture_mode == "thread_local" || capture_mode == "stream")
-    graph.capture_mode = GraphCaptureMode::THREAD_LOCAL;
-  else if (capture_mode == "relaxed")
-    graph.capture_mode = GraphCaptureMode::RELAXED;
-  else
-    KLLM_THROW("Invalid setting.graph_execution.capture_mode; expected global, thread_local/stream, or relaxed.");
-  for (const auto &item :
-       yaml_reader.GetSequence(yaml_reader.GetRootNode(), "setting.graph_execution.startup_prefill_token_sizes")) {
-    const int64_t size = item.as<int64_t>();
-    if (size <= 0) KLLM_THROW("setting.graph_execution.startup_prefill_token_sizes must contain positive values.");
-    graph.startup_prefill_token_sizes.push_back(static_cast<size_t>(size));
-  }
-  auto &sizes = graph.startup_prefill_token_sizes;
-  std::sort(sizes.begin(), sizes.end());
-  sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
-  graph.max_prefill_tokens =
-      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.graph_execution.max_prefill_tokens", 2048);
-  graph.warmup_steps =
-      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.graph_execution.warmup_steps", 1);
-  graph.max_cached_programs =
-      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.graph_execution.max_cached_programs", 256);
-  if (graph.max_cached_programs == 0)
-    KLLM_THROW("setting.graph_execution.max_cached_programs must be greater than zero.");
-#endif
 
   // Parse ADP Balance Strategy configuration
   batch_scheduler_config_.attention_dp_lb_config.enable_balance = yaml_reader.GetScalar<bool>(
@@ -1087,6 +1028,7 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
 #ifdef ENABLE_DCU
   const std::string prefill_mode = yaml_reader.GetScalar<std::string>(
       yaml_reader.GetRootNode(), "setting.attn_backend.prefill_attention_mode", "prefix_varlen");
+  runtime_config_.requires_unified_forward = model_config.gdn != nullptr;
   if (prefill_mode == "prefix_varlen") {
     runtime_config_.attn_backend_config.prefill_attention_mode = PrefillAttentionMode::PREFIX_VARLEN;
   } else if (prefill_mode == "dense_varlen") {
@@ -1128,6 +1070,9 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
   // enable_blocked_multi_token_forwarding_kv 强制置真，若这里跟着抬到 256，多 token 精度会坏。
   constexpr size_t kFa2PagedBlockTokenAlignment = 256;
   if (model_config.use_linear_attn && model_config.mla == nullptr &&
+#ifdef ENABLE_DCU
+      model_config.gdn == nullptr &&
+#endif
       runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv &&
       block_manager_config_.device_allocator_config.block_token_num % kFa2PagedBlockTokenAlignment != 0) {
     block_manager_config_.device_allocator_config.block_token_num = kFa2PagedBlockTokenAlignment;
@@ -1354,6 +1299,10 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
     SetupRuntimeEnv(runtime_config_, model_config, yaml_reader);
   }
 
+#ifdef ENABLE_DCU
+  runtime_config_.graph_execution = GraphExecutionConfig::FromEnv(batch_scheduler_config_.max_batch_size);
+#endif
+
   return Status();
 }
 
@@ -1437,9 +1386,16 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
     // exempt. Keyed on the resolved use_hpc_attention (set in UpdateModelConfig) so both an
     // explicit `hpc` and auto->hpc are covered; ResolveUseHpcAttention has already held both paths
     // to the block_token_num (32 or 64) its paged kernels are built for.
-    const bool hpc_fp8_e4m3 = runtime_config_.attn_backend_config.use_hpc_attention && kv_cache_dtype_str == "fp8_e4m3";
+    bool supports_prefix_fp8 =
+        runtime_config_.attn_backend_config.use_hpc_attention && kv_cache_dtype_str == "fp8_e4m3";
+#ifdef ENABLE_DCU
+    // The DCU Qwen MoE attention path supports E5M2 for both prefill and MTP verification.
+    supports_prefix_fp8 =
+        supports_prefix_fp8 || (kv_cache_dtype_str == "fp8_e5m2" &&
+                                (model_config.type == "qwen3_5_moe" || model_config.type == "qwen3_5_moe_text"));
+#endif
     if (model_config.mla == nullptr && runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv &&
-        IsPrefixCachingEnabled() && !hpc_fp8_e4m3) {
+        IsPrefixCachingEnabled() && !supports_prefix_fp8) {
       kv_cache_dtype_str = "auto";
     } else {
       if (kv_cache_dtype_str == "fp8_e4m3") {
@@ -2117,6 +2073,18 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
   linear_attn_model_ = model_config.use_linear_attn;
   runtime_config_.linear_attn_snapshot_enabled =
       model_config.use_linear_attn && cache_manager_config_.enable_prefix_caching;
+  cache_manager_config_.linear_attn_sparse_snapshot_enabled = false;
+  runtime_config_.linear_attn_prefill_snapshot_enabled = false;
+#ifdef ENABLE_DCU
+  cache_manager_config_.linear_attn_sparse_snapshot_enabled =
+      runtime_config_.linear_attn_snapshot_enabled && model_config.gdn != nullptr &&
+      (model_config.type == "qwen3_5_moe" || model_config.type == "qwen3_5_moe_text");
+  runtime_config_.linear_attn_prefill_snapshot_enabled =
+      cache_manager_config_.linear_attn_sparse_snapshot_enabled && batch_scheduler_config_.split_fuse_token_num == 0 &&
+      batch_scheduler_config_.scheduler_type == SchedulerType::DEFAULT && !runtime_config_.separate_prefill_decode &&
+      block_manager_config_.device_allocator_config.block_token_num % 64 == 0;
+#endif
+  cache_manager_config_.linear_attn_prefill_snapshot_enabled = runtime_config_.linear_attn_prefill_snapshot_enabled;
 
   // 快照只在块末发布 ⇒ split_fuse 必须按块对齐，否则 chunk 停在块中间、快照发不出去（报错不 round-down）。
   if (runtime_config_.linear_attn_snapshot_enabled && batch_scheduler_config_.split_fuse_token_num > 0) {

@@ -18,6 +18,9 @@
 #include "layers/marlin_moe_layer.h"
 #include "layers/matmul_layer.h"
 #include "layers/moe_layer.h"
+#ifdef ENABLE_DCU
+#  include "layers/hygon_int8_matmul_layer.h"
+#endif
 #ifdef ENABLE_KUNLUN
 #  include "layers/kunlun_int8_matmul_layer.h"
 #endif
@@ -30,6 +33,10 @@ MatMulLayerFactory::MatMulLayerFactory(const RuntimeConfig& runtime_config, cons
   rank_ = rank;
   base_cfg_ = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
   runtime_config_ = runtime_config;
+#ifdef ENABLE_DCU
+  builder_map_[{TYPE_INT8, TYPE_BF16, TYPE_BF16, QUANT_W8A8_DCU, DEFAULT_LINEAR_BACKEND}] =
+      &MatMulLayerFactory::BuildLayer<DcuInt8MatMulLayer>;
+#endif
 
   builder_map_[{TYPE_FP32, TYPE_FP32, TYPE_FP32, QUANT_NONE, DEFAULT_LINEAR_BACKEND}] =
       &MatMulLayerFactory::BuildLayer<MatMulLayer>;
@@ -132,6 +139,20 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
                                      "selected quantized matmul layer does not support that layout",
                                      weight_name));
   };
+#ifdef ENABLE_DCU
+  if (!weight_name.empty() && base_cfg_->quant != nullptr && base_cfg_->quant->method == QUANT_W8A8_DCU) {
+    const auto& weight = base_weight->GetModelWeights(weight_name);
+    if (weight.dtype == TYPE_INT8) {
+      reject_untransposed();
+      KLLM_CHECK_WITH_INFO(weight.shape.size() == 2 && weight.weight_scales,
+                           "W8A8 matrix requires bound per-channel scales: " + weight_name);
+      return CreateLayer(
+          TYPE_INT8, input_type, output_type,
+          {DcuInt8MatMulParameters{runtime_config_.max_step_token_num, weight.shape[0], weight.shape[1]}},
+          QUANT_W8A8_DCU, DEFAULT_LINEAR_BACKEND);
+    }
+  }
+#endif
   if (weight_status.quant_mode == QUANT_W4A8_AWQ) {
     reject_untransposed();
     using Parameters = FinegrainedMixedDtypeGemmLayerParameters;
@@ -310,7 +331,8 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::CreateLayer(DataType weight
   auto it = builder_map_.find({weight_type, input_type, output_type, quant_mode, backend});
   if (it != builder_map_.end()) {
     std::shared_ptr<MatMulBaseLayer> layer = (this->*(it->second))();
-    layer->Init(init_params, runtime_config_, context_, rank_);
+    const Status status = layer->Init(init_params, runtime_config_, context_, rank_);
+    if (quant_mode == QUANT_W8A8_DCU) KLLM_CHECK_WITH_INFO(status.OK(), status.GetMessage());
     return layer;
   } else {
     KLLM_THROW(

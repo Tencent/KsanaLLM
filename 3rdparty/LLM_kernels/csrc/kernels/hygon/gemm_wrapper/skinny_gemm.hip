@@ -8,8 +8,9 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
-#include <cstdlib>
 #include <type_traits>
+
+#include "csrc/utils/hygon/env_utils.h"
 
 namespace llm_kernels {
 namespace hygon {
@@ -121,10 +122,7 @@ void LaunchKernel(const T* A, const T* B, T* C, int K, int N, hipStream_t stream
 }  // namespace
 
 bool SkinnyGemmEnabled() {
-  static const bool enabled = []() {
-    const char* v = std::getenv("KSANA_HYGON_NO_SKINNY_GEMM");
-    return !(v && v[0] == '1' && v[1] == '\0');
-  }();
+  static const bool enabled = !ReadBoolFromEnv("KSANA_DCU_DISABLE_SKINNY_GEMM");
   return enabled;
 }
 

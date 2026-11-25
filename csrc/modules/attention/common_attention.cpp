@@ -111,6 +111,7 @@ Status CommonAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   (void)is_multi_token_forward;
   bool wait_input_events = !forwarding_context.IsGraphCapturing();
 #ifdef ENABLE_DCU
+  wait_input_events = wait_input_events && !GraphCaptureContext::IsFullActive();
   // The DCU executor owns a separate capture context from the Kunlun path.
   if (GraphCaptureContext::IsPiecewiseActive()) {
     CREATE_BUFFER_SCOPE(kv_cache_buffer_tensors, forwarding_context.GetForwardingBuffers()->kv_cache_buffer);

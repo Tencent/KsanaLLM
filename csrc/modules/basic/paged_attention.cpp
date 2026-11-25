@@ -4,6 +4,9 @@
 
 #include "modules/basic/paged_attention.h"
 #include <algorithm>
+#ifdef ENABLE_DCU
+#  include "device/hygon/graph/graph_executor.h"
+#endif
 #include "layers/paged_attention_layer.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
 
@@ -14,6 +17,10 @@ PagedAttention::PagedAttention(bool is_neox, const LayerCreationContext& creatio
   output_hidden_units_ =
       static_cast<size_t>(attn_config.layer_info.head_num_per_tp) * attn_config.layer_info.base_cfg->size_per_head;
   use_draft_kv_pool_ = attn_config.use_draft_kv_pool;
+#ifdef ENABLE_DCU
+  use_qwen_paged_fa_ =
+      attn_config.layer_info.base_cfg->gdn != nullptr && attn_config.layer_info.base_cfg->moe != nullptr;
+#endif
   paged_attention_layer_ = std::make_shared<PagedAttentionLayer>();
 
   const int scale_idx = attn_config.idx + creation_context.pipeline_config.lower_layer_idx;
@@ -129,6 +136,10 @@ Status PagedAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
         use_draft_kv_pool_ ? &standard_meta->eagle3_draft_layer_kv_cache_ptr : &standard_meta->layer_kv_cache_ptr;
     inputs.block_table = use_draft_kv_pool_ ? &input_meta.eagle3_draft_block_table : &input_meta.block_table;
     inputs.allow_paged_fa3 = use_draft_kv_pool_;
+#  ifdef ENABLE_DCU
+    inputs.use_qwen_paged_fa = use_qwen_paged_fa_;
+    inputs.require_graph_safe_attention = GraphCaptureContext::IsCapturing();
+#  endif
     if (multi_bucket) {
       // The buckets must exactly tile the decode region: ModelInput::ParseFromRequests sums
       // dp_decode_tokens over the same kPage requests that BuildAttentionMetas distributes into

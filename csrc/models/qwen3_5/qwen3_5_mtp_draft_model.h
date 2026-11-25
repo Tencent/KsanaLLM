@@ -7,23 +7,24 @@
 #include <unordered_map>
 
 #include "models/base/draft_model_interface.h"
+#include "modules/basic/layernorm.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
 
 // Qwen3.5/3.6 (dense or MoE) draft model encapsulating the MTP forward pipeline.
-// The MTP layer runs only the FA decoder layer (mtp.layers.0, remapped to
-// model.layers.{num_layer}.*); the final norm + lm_head projection are handled
-// by CommonModel::LmHead (run_mode = kNextN applies nextn_shared_head_norm_),
-// so ForwardMhcNormLmHead is a no-op (no MHC on Qwen3.5).
+// The MTP layer runs the FA decoder layer (mtp.layers.0, remapped to
+// model.layers.{num_layer}.*). ForwardMhcNormLmHead applies the final draft norm;
+// CommonModel::LmHeadPost then gathers sampled rows and projects logits.
 //
 // Uses a non-owning reference to nextn_layers_ owned by the parent model.
 template <typename MtpLayerT>
 class Qwen35MtpDraftModel : public DraftModelInterface {
  public:
-  Qwen35MtpDraftModel(std::unordered_map<int, std::shared_ptr<MtpLayerT>>* nextn_layers,
-                       int16_t lower_nextn_layer_idx, int16_t upper_nextn_layer_idx)
+  Qwen35MtpDraftModel(std::unordered_map<int, std::shared_ptr<MtpLayerT>>* nextn_layers, int16_t lower_nextn_layer_idx,
+                      int16_t upper_nextn_layer_idx, Layernorm* final_norm)
       : nextn_layers_(nextn_layers),
+        final_norm_(final_norm),
         nextn_layer_idx_(lower_nextn_layer_idx),
         lower_nextn_layer_idx_(lower_nextn_layer_idx),
         upper_nextn_layer_idx_(upper_nextn_layer_idx) {
@@ -55,13 +56,15 @@ class Qwen35MtpDraftModel : public DraftModelInterface {
 
   Status ForwardMhcNormLmHead(std::vector<Tensor>& residual_buffer, std::shared_ptr<BaseWeight>& base_weight,
                               ForwardingContext& forwarding_context) override {
-    // Qwen3.5 has no MHC; the MTP final norm (mtp.norm via nextn_shared_head_norm_)
-    // and lm_head projection run in CommonModel::LmHead (run_mode = kNextN).
-    return Status();
+    if (final_norm_ == nullptr) {
+      return Status(RET_INVALID_ARGUMENT, "Qwen MTP final norm is not initialized");
+    }
+    return final_norm_->Forward(residual_buffer[0], residual_buffer[0]);
   }
 
  private:
   std::unordered_map<int, std::shared_ptr<MtpLayerT>>* nextn_layers_;  // non-owning reference
+  Layernorm* final_norm_;                                              // non-owning; held by the parent CommonModel
   int16_t nextn_layer_idx_;
   int16_t lower_nextn_layer_idx_;
   int16_t upper_nextn_layer_idx_;

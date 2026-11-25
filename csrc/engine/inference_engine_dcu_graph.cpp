@@ -27,7 +27,9 @@ Status InferenceEngine::DoGraphStartupCapture() {
   STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime));
   STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(scheduler));
   const auto& config = runtime.graph_execution;
-  if (!runtime.enable_cuda_graph || config.prefill_mode == GraphExecutionMode::DISABLED) return Status();
+  if (!runtime.enable_cuda_graph || config.capture_policy != GraphCapturePolicy::STARTUP ||
+      config.prefill_mode == GraphExecutionMode::DISABLED)
+    return Status();
   const auto model = env_->GetBaseModelConfig();
   if (!model) return Status(RET_MODEL_INVALID, "No model configuration before Graph startup capture.");
   const auto eligibility = ResolveDcuGraphEligibility(*model, runtime, context_->global->IsStandalone());

@@ -54,7 +54,8 @@ enum QuantMode {
   MOE_QUANT_BLOCK_FP8_E4M3,
   MOE_QUANT_FP8_E4M3,
   MOE_QUANT_GPTQ,
-  QUANT_W8A8_KLX  // Kunlun W8A8: per-channel INT8 weights, FP32 (max-abs) scales, dynamic per-token INT8 activations
+  QUANT_W8A8_KLX,  // Kunlun W8A8: per-channel INT8 weights, FP32 (max-abs) scales, dynamic per-token INT8 activations
+  QUANT_W8A8_DCU   // DCU W8A8 format: weight INT8 per-channel, dynamic per-token activation quant
 };
 
 inline std::string GetQuantModeString(QuantMode quant_mode) {
@@ -66,6 +67,7 @@ inline std::string GetQuantModeString(QuantMode quant_mode) {
       {QUANT_BLOCK_FP8_E4M3, "BLOCK_FP8_E4M3"},
       {QUANT_W4A8_AWQ, "W4A8_AWQ"},
       {QUANT_W4A8_KLX, "W4A8_KLX"},
+      {QUANT_W8A8_DCU, "W8A8_DCU"},
       {MOE_QUANT_NONE, "MOE_QUANT None"},
       {MOE_QUANT_BLOCK_FP8_E4M3, "MOE_QUANT BLOCK_FP8_E4M3"},
       {MOE_QUANT_FP8_E4M3, "MOE_QUANT FP8_E4M3"},

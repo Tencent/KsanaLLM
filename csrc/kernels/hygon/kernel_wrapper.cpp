@@ -147,6 +147,19 @@ template void InvokeRMSNorm<uint16_t>(void*, void*, float, int, int, void*, hipS
 template void InvokeRMSNorm<hip_bfloat16>(void*, void*, float, int, int, void*, hipStream_t);
 
 template <typename T>
+void InvokeFusedAddRMSNorm(const void* input, void* residual, const void* weight, float eps, int m, int n, void* output,
+                           hipStream_t stream) {
+  using K = DcuT<T>;
+  llm_kernels::hygon::InvokeFusedAddRMSNorm<K>(reinterpret_cast<K*>(output), reinterpret_cast<const K*>(input),
+                                               reinterpret_cast<K*>(residual), reinterpret_cast<const K*>(weight), eps,
+                                               m, static_cast<uint32_t>(n), stream);
+}
+
+template void InvokeFusedAddRMSNorm<float>(const void*, void*, const void*, float, int, int, void*, hipStream_t);
+template void InvokeFusedAddRMSNorm<uint16_t>(const void*, void*, const void*, float, int, int, void*, hipStream_t);
+template void InvokeFusedAddRMSNorm<hip_bfloat16>(const void*, void*, const void*, float, int, int, void*, hipStream_t);
+
+template <typename T>
 Status InvokeLayerNorm(const void* input, const void* weight, const void* bias, float layernorm_eps, int m, int n,
                        void* output, hipStream_t stream) {
   if constexpr (std::is_same_v<T, uint16_t>) {
@@ -330,15 +343,18 @@ template void InvokeArgMax<uint16_t>(const void*, const int32_t, const int32_t, 
 template void InvokeArgMax<hip_bfloat16>(const void*, const int32_t, const int32_t, void*, hipStream_t);
 
 // --------------------------------------------------------------------------
-// ksana_llm::ArgMax<T> — sampler-facing signature declared in csrc/kernels/argmax.h. Sampler only
-// ever passes fp32 logits (after DataToFloat), but the other backends instantiate fp16/bf16 too,
-// so we mirror that here for ABI compatibility.
+// Sampler-facing FP32 and BF16 greedy reduction, with persistent stream-ordered workspace.
 // --------------------------------------------------------------------------
+size_t GetArgMaxWorkspaceSize(int32_t max_batch_size) {
+  return llm_kernels::hygon::GetArgMaxWorkspaceSize(max_batch_size);
+}
+
 template <typename T>
 Status ArgMax(const T* input, const int32_t batch_size, const int32_t vocab_size, uint32_t* result, Stream& stream,
-              void* /*device_ctx*/, void* /*buffer_ptr*/) {
+              void* /*device_ctx*/, void* buffer_ptr) {
   using K = DcuT<T>;
-  llm_kernels::hygon::InvokeArgMax<K>(reinterpret_cast<const K*>(input), batch_size, vocab_size, result, stream.Get());
+  llm_kernels::hygon::InvokeArgMax<K>(reinterpret_cast<const K*>(input), batch_size, vocab_size, result, stream.Get(),
+                                      buffer_ptr);
   return KernelLaunchStatus("ArgMax");
 }
 
@@ -386,13 +402,13 @@ Status ApplyTokenBitmask(float*, const int32_t*, int, const std::vector<size_t>&
 }
 
 Status InvokeGreedySampling(float* logits, uint32_t* output_tokens, int batch_size, int vocab_size, const int* top_ks,
-                            const float* top_ps, const float* temperatures, Stream& stream) {
+                            const float* top_ps, const float* temperatures, Stream& stream, void* workspace) {
   if (batch_size == 0) return Status();
   if (top_ks != nullptr || top_ps != nullptr || temperatures != nullptr) {
     return Status(RET_NOT_IMPLEMENTED,
                   "DCU token selection implements greedy sampling without top-k, top-p or temperature transforms.");
   }
-  return ArgMax(logits, batch_size, vocab_size, output_tokens, stream);
+  return ArgMax(logits, batch_size, vocab_size, output_tokens, stream, nullptr, workspace);
 }
 
 Status InvokeSamplingSoftmax(float* logits, int batch_size, int vocab_size, const float* top_ps,

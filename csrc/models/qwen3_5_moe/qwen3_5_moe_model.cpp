@@ -28,11 +28,28 @@ Qwen35MoeDecoderLayer::Qwen35MoeDecoderLayer(int layer_idx, bool is_full_attn, T
   add_ = std::make_shared<Add>(creation_context);
   tp_comm_ = std::make_shared<TpCommunicator>();
 
-  input_layernorm_ = std::make_shared<Layernorm>(
-      layer_prefix + ".input_layernorm.weight", model_creation_config.layernorm_config.layernorm_eps, creation_context);
-  post_attention_layernorm_ =
-      std::make_shared<Layernorm>(layer_prefix + ".post_attention_layernorm.weight",
+  if (creation_context.context->device->PrefersFusedResidualNorm()) {
+    pre_attention_add_norm_ = std::make_shared<FusePreAttentionAddNorm>(
+        layer_prefix + ".input_layernorm.weight", model_creation_config.layernorm_config.layernorm_eps,
+        creation_context);
+    post_attention_add_norm_ =
+        std::make_shared<AddNorm>(layer_prefix + ".post_attention_layernorm.weight",
                                   model_creation_config.layernorm_config.layernorm_eps, creation_context);
+    const auto& pipeline = creation_context.pipeline_config;
+    const bool is_main_layer = layer_idx >= pipeline.lower_layer_idx && layer_idx <= pipeline.upper_layer_idx;
+    if (is_main_layer && (creation_context.weight_type == TYPE_FP16 || creation_context.weight_type == TYPE_BF16)) {
+      need_add_residual_before_attn_ = layer_idx != pipeline.lower_layer_idx;
+      need_add_residual_after_mlp_ = layer_idx == pipeline.upper_layer_idx;
+    }
+    // The standalone MTP layer retains false/true: it cannot inherit a main-layer residual.
+  } else {
+    input_layernorm_ =
+        std::make_shared<Layernorm>(layer_prefix + ".input_layernorm.weight",
+                                    model_creation_config.layernorm_config.layernorm_eps, creation_context);
+    post_attention_layernorm_ =
+        std::make_shared<Layernorm>(layer_prefix + ".post_attention_layernorm.weight",
+                                    model_creation_config.layernorm_config.layernorm_eps, creation_context);
+  }
 
   if (is_full_attn_) {
     mha_ = std::make_shared<MultiHeadAttention>(layer_idx, /*is_neox=*/true, /*add_qkv_bias=*/false,
@@ -50,10 +67,30 @@ Qwen35MoeDecoderLayer::Qwen35MoeDecoderLayer(int layer_idx, bool is_full_attn, T
 
   shared_expert_gate_ = std::make_shared<Linear>(layer_prefix + ".mlp.shared_expert_gate.weight", creation_context,
                                                  model_creation_config.attn_config.layer_info.quant_backend);
-  shared_mlp_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config,
-                                                ".mlp.shared_expert.{}.weight");
   sigmoid_ = std::make_shared<Sigmoid>(creation_context);
-  mul_ = std::make_shared<Mul>(creation_context);
+  if (creation_context.context->device->SupportsSharedExpertFusion()) {
+    const auto* qwen_cfg = dynamic_cast<const Qwen35Config*>(creation_context.base_cfg);
+    const Tensor& fused_up = moe_->GetUpGateProjWeight();
+    const bool supported_fused_weight =
+        fused_up.dtype == TYPE_BF16 ||
+        (fused_up.dtype == TYPE_INT8 && qwen_cfg != nullptr && qwen_cfg->quant_config.method == QUANT_W8A8_DCU &&
+         fused_up.weight_scales != nullptr);
+    enable_shared_expert_fusion_ =
+        qwen_cfg != nullptr && qwen_cfg->has_shared_experts && supported_fused_weight &&
+        qwen_cfg->moe_config.shared_expert_inter_size == qwen_cfg->moe_config.moe_inter_size &&
+        qwen_cfg->moe_config.routed_scaling_factor == 1.0f &&
+        !creation_context.runtime_config.enable_full_shared_expert &&
+        creation_context.runtime_config.parallel_basic_config.expert_parallel_size == 1 &&
+        creation_context.runtime_config.parallel_basic_config.expert_world_size == 1 && fused_up.shape.size() == 3 &&
+        fused_up.shape[0] == qwen_cfg->moe_config.num_experts + 1;
+  }
+  if (!enable_shared_expert_fusion_) {
+    shared_mlp_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config,
+                                                  ".mlp.shared_expert.{}.weight");
+    mul_ = std::make_shared<Mul>(creation_context);
+  } else {
+    KLLM_LOG_INFO << fmt::format("Qwen3.5 layer {} enabled shared-expert fusion", layer_idx);
+  }
 }
 
 Status Qwen35MoeDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
@@ -64,65 +101,61 @@ Status Qwen35MoeDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, cons
   CREATE_BUFFER_SCOPE(moe_buffer_tensors, moe_buffer_);
   CREATE_BUFFER_SCOPE(share_gating_buffer_tensors, share_gating_buffer_);
 
-  // --- Pre-norm + Attention ---
-  input_layernorm_->Forward(residual_buffer[0], hidden_buffer_tensors_0[0]);
-
+  if (pre_attention_add_norm_) {
+    STATUS_CHECK_RETURN(
+        pre_attention_add_norm_->Forward(hidden_buffer_tensors_0, residual_buffer, need_add_residual_before_attn_));
+  } else {
+    input_layernorm_->Forward(residual_buffer[0], hidden_buffer_tensors_0[0]);
+  }
   if (is_full_attn_) {
     STATUS_CHECK_RETURN(
         mha_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
   } else {
-    // module：投影 GEMM → kernel layer → out_proj。TP1 时 out_proj 直接写
-    // hidden_buffer_0（module 内处理），无需额外拷贝。
     STATUS_CHECK_RETURN(
         deltanet_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context, shared, flash));
   }
-
   tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
-  STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
-
-  // --- Post-norm + MoE MLP (Qwen2Moe pattern) ---
-  post_attention_layernorm_->Forward(residual_buffer[0], hidden_buffer_tensors_0[0]);
-
-  // Router: use reduce_buffer_tensors as temporary for gating output.
-  STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0[0], reduce_buffer_tensors[0]));
-
-  // Routed experts → moe_buffer_tensors.
-  STATUS_CHECK_RETURN(moe_->Forward(hidden_buffer_tensors_0[0], reduce_buffer_tensors[0], reduce_buffer_tensors[0],
-                                    moe_buffer_tensors));
-
-  // Shared expert gate.
-  STATUS_CHECK_RETURN(shared_expert_gate_->Forward(hidden_buffer_tensors_0[0], share_gating_buffer_tensors[0]));
-
-  // Shared MLP → reduce_buffer_tensors.
-  STATUS_CHECK_RETURN(
-      shared_mlp_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
-
-  // Sigmoid gating.
-  STATUS_CHECK_RETURN(sigmoid_->Forward(share_gating_buffer_tensors, share_gating_buffer_tensors));
-
-  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
-
-  if (forwarding_context.GetModelCommunicator()) {
-    // TP>1: shared MLP output is in reduce_buffer_tensors.
-    // sigmoid(gate) * shared_expert_out → hidden_buffer_tensors_1
-    STATUS_CHECK_RETURN(
-        mul_->Forward(share_gating_buffer_tensors[0], reduce_buffer_tensors[0], hidden_buffer_tensors_1));
-    // + routed expert output → reduce_buffer_tensors
-    STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_1[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+  if (post_attention_add_norm_) {
+    STATUS_CHECK_RETURN(post_attention_add_norm_->Forward(&hidden_buffer_tensors_0[0], &residual_buffer[0],
+                                                          &hidden_buffer_tensors_0[0]));
   } else {
-    // TP=1: TwoLayeredFFN::Forward swaps hidden_buffer_tensors_0 ↔ hidden_buffer_tensors_1 internally,
-    // so after the call hidden_buffer_tensors_0 holds the shared MLP output (same role as
-    // reduce_buffer_tensors in TP>1).
-    // sigmoid(gate) * shared_expert_out → hidden_buffer_tensors_1
-    STATUS_CHECK_RETURN(
-        mul_->Forward(share_gating_buffer_tensors[0], hidden_buffer_tensors_0[0], hidden_buffer_tensors_1));
-    // + routed expert output → hidden_buffer_tensors_0
-    STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_1[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+    STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
+    post_attention_layernorm_->Forward(residual_buffer[0], hidden_buffer_tensors_0[0]);
   }
 
-  tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
-  STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
+  STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0[0], reduce_buffer_tensors[0]));
+  if (enable_shared_expert_fusion_) {
+    // The fused expert dispatch consumes the activated shared gate.
+    STATUS_CHECK_RETURN(shared_expert_gate_->Forward(hidden_buffer_tensors_0[0], share_gating_buffer_tensors[0]));
+    STATUS_CHECK_RETURN(sigmoid_->Forward(share_gating_buffer_tensors, share_gating_buffer_tensors));
+    auto& output = forwarding_context.GetModelCommunicator() ? reduce_buffer_tensors : hidden_buffer_tensors_0;
+    STATUS_CHECK_RETURN(moe_->ForwardFusedSharedExpert(hidden_buffer_tensors_0[0], reduce_buffer_tensors[0],
+                                                       share_gating_buffer_tensors[0], moe_buffer_tensors[0], output));
+  } else {
+    STATUS_CHECK_RETURN(moe_->Forward(hidden_buffer_tensors_0[0], reduce_buffer_tensors[0], reduce_buffer_tensors[0],
+                                      moe_buffer_tensors));
+    STATUS_CHECK_RETURN(shared_expert_gate_->Forward(hidden_buffer_tensors_0[0], share_gating_buffer_tensors[0]));
+    STATUS_CHECK_RETURN(shared_mlp_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward,
+                                             forwarding_context));
+    STATUS_CHECK_RETURN(sigmoid_->Forward(share_gating_buffer_tensors, share_gating_buffer_tensors));
 
+    // TwoLayeredFFN releases hidden_buffer_1 before it is reused for the gated shared output.
+    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
+    if (forwarding_context.GetModelCommunicator()) {
+      STATUS_CHECK_RETURN(
+          mul_->Forward(share_gating_buffer_tensors[0], reduce_buffer_tensors[0], hidden_buffer_tensors_1));
+      STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_1[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+    } else {
+      // TP1 TwoLayeredFFN leaves its output in hidden_buffer_0 after swapping its work buffers.
+      STATUS_CHECK_RETURN(
+          mul_->Forward(share_gating_buffer_tensors[0], hidden_buffer_tensors_0[0], hidden_buffer_tensors_1));
+      STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_1[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+    }
+  }
+  tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
+  if (need_add_residual_after_mlp_) {
+    STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
+  }
   return Status();
 }
 
@@ -215,7 +248,7 @@ Status Qwen35MoeModel::CreateLayers(LayerCreationContext& creation_context,
     nextn_layers_[mtp_idx] =
         std::make_shared<Qwen35MtpLayer<Qwen35MoeDecoderLayer>>(creation_context, model_creation_config, mtp_decoder);
 
-    // mtp.norm -> CommonModel::nextn_shared_head_norm_ (applied in LmHead for kNextN).
+    // Reuse the parent-owned mtp.norm in both full-model and draft-interface forwards.
     if (context_->global->IsSamplingNode()) {
       nextn_shared_head_norm_ =
           std::make_unique<Layernorm>("mtp.norm.weight", model_config.layernorm_eps, creation_context);
@@ -230,7 +263,7 @@ Status Qwen35MoeModel::CreateLayers(LayerCreationContext& creation_context,
 
     draft_model_ = std::make_unique<Qwen35MtpDraftModel<Qwen35MtpLayer<Qwen35MoeDecoderLayer>>>(
         &nextn_layers_, static_cast<int16_t>(creation_context.pipeline_config.lower_nextn_layer_idx),
-        static_cast<int16_t>(creation_context.pipeline_config.upper_nextn_layer_idx));
+        static_cast<int16_t>(creation_context.pipeline_config.upper_nextn_layer_idx), nextn_shared_head_norm_.get());
 
     // 观测点：MTP 装配成功信号——nextn 层、next-step hidden 注入。
     KLLM_LOG_INFO << fmt::format(

@@ -1,0 +1,62 @@
+setting:
+  global:
+    enable_cuda_graph: true
+    tensor_para_size: 1
+    pipeline_para_size: 1
+    attn_data_para_size: 1
+    expert_world_size: 1
+    expert_para_size: 1
+    enable_lora_adapter: false
+    enable_full_shared_expert: false
+    force_fp16: false
+  batch_scheduler:
+    waiting_timeout_in_ms: 36000000
+    max_waiting_queue_len: 2000
+    max_step_tokens: 32768
+    mtp_step_num: 3
+    max_batch_size: 8
+    max_token_len: 32768
+    enable_auto_prefix_cache: true
+    split_fuse_token_num: 0
+  environment_variable_config:
+    # DCU 专用图参数，须同时启用 global.enable_cuda_graph。
+    hygon:
+      # decode 和 MTP verify 使用完整图，draft 当前使用分段图；关闭 prefill 图。
+      KSANA_DCU_GRAPH_DECODE_MODE: "full"
+      KSANA_DCU_GRAPH_PREFILL_MODE: "disabled"
+      # 按需捕获，最大 decode batch 与上方 max_batch_size 保持一致。
+      KSANA_DCU_GRAPH_CAPTURE_POLICY: "lazy"
+      KSANA_DCU_GRAPH_MAX_DECODE_BATCH_SIZE: "8"
+      # 捕获前预热次数与最多缓存的图数量。
+      KSANA_DCU_GRAPH_WARMUP_STEPS: "1"
+      KSANA_DCU_GRAPH_MAX_CACHED_PROGRAMS: "512"
+  attn_backend:
+    enable_blocked_multi_token_forwarding_kv: true
+    use_flashinfer_for_decode: false
+  block_manager:
+    block_token_num: 64
+    reserved_device_memory_ratio: 0.08
+    lora_deivce_memory_ratio: 0.0
+    lora_host_memory_factor: 10.0
+    block_device_memory_ratio: 0.2
+    block_host_memory_factor: 0.0
+    prefix_cache_len: 0
+  cache_manager:
+    mamba_block_num_ratio: 0.0
+    swa_block_num_ratio: 0.1
+    enable_non_contiguous_swa_mode: true
+  quantization_config:
+    kv_cache:
+      dtype: fp8_e5m2
+  profiler:
+    stat_interval_second: 5
+    stat_buffer_size: 1024
+    report_threadpool_size: 4
+  tokenization:
+    add_special_tokens: true
+    skip_special_tokens: true
+  log:
+    log_dir: /tmp/ksana_log_qwen36
+model_spec:
+  base_model:
+    model_dir: /models1/qwen3.6/Qwen3.6-35B-A3B-W8A8

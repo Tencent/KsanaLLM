@@ -100,7 +100,7 @@ class GdnBlockLayout : public BaseBlockCacheLayout {
   //     (fp32,fp32)，**没有 bf16 h0**；而 h0/ht 就是池行本身（就地更新），所以昆仑上池必须按
   //     算子能接受的 dtype 存，否则每步都要在池与 fp32 中转缓冲之间来回 cast。
   static constexpr DataType RecPoolDtype() {
-#ifdef ENABLE_KUNLUN
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_DCU)
     return TYPE_FP32;
 #else
     return TYPE_BF16;

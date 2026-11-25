@@ -6,6 +6,7 @@
 
 #include <limits>
 
+#include "3rdparty/LLM_kernels/csrc/kernels/hygon/activation/activation.h"
 #include "kernels/hygon/kernel_wrapper.h"
 
 namespace ksana_llm {
@@ -61,7 +62,24 @@ Status ActivationLayer::Forward(const Tensor* input, Tensor* output, const Tenso
 }
 
 Status SigmoidLayer::Forward(Tensor* inout, const LayerExecContext& exec_ctx) {
-  return Status(RET_UNDEFINED_REFERENCE, "SigmoidLayer not implemented on DCU (Phase-1).");
+  if (inout == nullptr) return Status(RET_INVALID_ARGUMENT, "DCU sigmoid requires a tensor.");
+  const size_t elements = inout->GetElementNumber();
+  const hipStream_t stream = GetComputeStream(exec_ctx);
+  switch (inout->dtype) {
+    case TYPE_BF16:
+      llm_kernels::hygon::InvokeSigmoid(inout->GetPtr<hip_bfloat16>(), elements, stream);
+      break;
+    case TYPE_FP16:
+      llm_kernels::hygon::InvokeSigmoid(inout->GetPtr<__half>(), elements, stream);
+      break;
+    case TYPE_FP32:
+      llm_kernels::hygon::InvokeSigmoid(inout->GetPtr<float>(), elements, stream);
+      break;
+    default:
+      return Status(RET_INVALID_ARGUMENT, "DCU sigmoid requires BF16, FP16 or FP32.");
+  }
+  const hipError_t error = hipGetLastError();
+  return error == hipSuccess ? Status() : Status(RET_RUNTIME_FAILED, hipGetErrorString(error));
 }
 
 }  // namespace ksana_llm

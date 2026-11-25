@@ -98,7 +98,7 @@ T ParseUnsignedDecimal(const std::string& value) {
   return parsed;
 }
 
-TunedConfigState ParseTunedConfig(std::istream& input, const std::string& source) {
+TunedConfigState ParseTunedConfig(std::istream& input, const std::string& source, bool w8a8 = false) {
   TunedConfigState state;
   state.config_path = source;
 
@@ -131,7 +131,8 @@ TunedConfigState ParseTunedConfig(std::istream& input, const std::string& source
       const int stage2_solution = ParseUnsignedDecimal<int>(fields[6]);
       const int64_t block_size = GetAiterAsmBlockSize(stage1_solution);
       if (token_num == 0 || shape.inter_size == 0 || shape.hidden_size == 0 || shape.expert_num == 0 ||
-          shape.topk == 0 || shape.topk > shape.expert_num || stage2_solution <= 0 || block_size == 0) {
+          shape.topk == 0 || shape.topk > shape.expert_num || stage2_solution <= 0 || block_size == 0 ||
+          (w8a8 && stage2_solution == 23002)) {
         state.error = fmt::format("{}:{} contains an invalid tuning entry", state.config_path, line_number);
         state.table.clear();
         return state;
@@ -173,6 +174,18 @@ const TunedConfigState& GetTunedConfigState() {
     return ParseTunedConfig(input, fmt::format("<embedded:{}>", KSANA_AITER_GPU_ARCH));
   }();
   return state;
+}
+
+const TunedConfigState& GetCanonicalTunedConfigState(bool w8a8) {
+  static const TunedConfigState bf16 = [] {
+    std::istringstream input(kEmbeddedAiterBf16MoeTunedConfig);
+    return ParseTunedConfig(input, "<embedded:bf16-canonical>");
+  }();
+  static const TunedConfigState w8 = [] {
+    std::istringstream input(kEmbeddedAiterW8A8MoeTunedConfig);
+    return ParseTunedConfig(input, "<embedded:w8a8-canonical>", true);
+  }();
+  return w8a8 ? w8 : bf16;
 }
 
 const std::vector<AiterAsmMoeTuningConfig>* FindTunedConfigs(const TunedConfigState& state, size_t hidden_size,
@@ -266,9 +279,11 @@ AiterAsmMoeTuningConfig GetAiterMoeConfig(size_t token_num, size_t hidden_size, 
   return config;
 }
 
-void LogTunedAiterMoeTokenBucketsOnce(size_t hidden_size, size_t inter_size, size_t expert_num, size_t topk, int rank) {
-  if (!LoadTunedConfig()) return;
-  const auto* configs = FindTunedConfigs(GetTunedConfigState(), hidden_size, inter_size, expert_num, topk);
+void LogTunedAiterMoeTokenBucketsOnce(size_t hidden_size, size_t inter_size, size_t expert_num, size_t topk, int rank,
+                                      bool canonical) {
+  if (!canonical && !LoadTunedConfig()) return;
+  const auto* configs = FindTunedConfigs((canonical ? GetCanonicalTunedConfigState(false) : GetTunedConfigState()),
+                                         hidden_size, inter_size, expert_num, topk);
   if (configs == nullptr || configs->empty()) {
     WarnMissingShapeOnce(hidden_size, inter_size, expert_num, topk);
     return;
@@ -288,10 +303,48 @@ void LogTunedAiterMoeTokenBucketsOnce(size_t hidden_size, size_t inter_size, siz
     buckets << configs->at(index).token_num;
   }
   KLLM_LOG_INFO << fmt::format(
-      "Rank[{}] loaded FP16 AITER ASM MoE shuffle tuning: arch={}, hidden={}, inter={}, experts={}, topk={}, "
+      "Rank[{}] loaded {} AITER ASM MoE tuning: arch={}, hidden={}, inter={}, experts={}, topk={}, "
       "token_buckets=[{}], config={}",
-      rank, KSANA_AITER_GPU_ARCH, hidden_size, inter_size, expert_num, topk, buckets.str(),
-      GetTunedConfigState().config_path);
+      rank, canonical ? "BF16 canonical" : "FP16 shuffle", KSANA_AITER_GPU_ARCH, hidden_size, inter_size, expert_num,
+      topk, buckets.str(), (canonical ? GetCanonicalTunedConfigState(false) : GetTunedConfigState()).config_path);
+}
+
+AiterAsmMoeTuningConfig GetAiterBf16MoeConfig(size_t token_num, size_t hidden_size, size_t inter_size,
+                                              size_t expert_num, size_t topk) {
+  AiterAsmMoeTuningConfig config = kDefaultAiterMoeConfig;
+  const auto& state = GetCanonicalTunedConfigState(false);
+  SelectTunedEntry(FindTunedConfigs(state, hidden_size, inter_size, expert_num, topk), token_num, config);
+  return config;
+}
+
+bool GetTunedAiterW8A8MoeConfig(size_t token_num, size_t hidden_size, size_t inter_size, size_t expert_num, size_t topk,
+                                AiterAsmMoeTuningConfig& config) {
+  const bool fused = expert_num == 257 && topk == 9;
+  if (token_num == 0 || hidden_size != 2048 || inter_size == 0 || (!fused && (expert_num != 256 || topk != 8)))
+    return false;
+  const auto& state = GetCanonicalTunedConfigState(true);
+  const auto* entries = FindTunedConfigs(state, hidden_size, inter_size, expert_num, topk);
+  if (entries != nullptr && !entries->empty() && token_num <= entries->back().token_num &&
+      SelectTunedEntry(entries, token_num, config))
+    return true;
+  if (fused && SelectTunedEntry(FindTunedConfigs(state, hidden_size, inter_size, 256, 8), token_num, config))
+    return true;
+  config = AiterAsmMoeTuningConfig{0, 10000, 20000, 16};
+  return true;
+}
+
+void LogTunedAiterW8A8MoeTokenBucketsOnce(size_t hidden_size, size_t inter_size, size_t expert_num, size_t topk,
+                                          int rank) {
+  static std::mutex log_mutex;
+  static std::unordered_set<std::string> logged_shapes;
+  const std::string key = fmt::format("{}:{}:{}:{}:{}", rank, hidden_size, inter_size, expert_num, topk);
+  std::lock_guard<std::mutex> lock(log_mutex);
+  if (!logged_shapes.insert(key).second) return;
+  AiterAsmMoeTuningConfig config;
+  if (GetTunedAiterW8A8MoeConfig(1, hidden_size, inter_size, expert_num, topk, config)) {
+    KLLM_LOG_INFO << fmt::format("Rank[{}] W8A8 canonical MoE tuning: stage1={}, stage2={}, block={}", rank,
+                                 config.stage1_solution, config.stage2_solution, config.block_size);
+  }
 }
 
 }  // namespace ksana_llm

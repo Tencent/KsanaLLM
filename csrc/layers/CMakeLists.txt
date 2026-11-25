@@ -130,11 +130,11 @@ if(WITH_DCU)
     SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/hygon/hygon_layer_test.cpp
     DEPS ${layers_test_common_DEPS})
   if(WITH_TESTING)
-    set_tests_properties(hygon_layers_test PROPERTIES ENVIRONMENT "KSANA_HYGON_GEMM_BACKEND=rocblas")
+    set_tests_properties(hygon_layers_test PROPERTIES ENVIRONMENT "KSANA_DCU_GEMM_BACKEND=rocblas")
     add_test(NAME hygon_layers_hipblaslt_test
       COMMAND hygon_layers_test --gtest_filter=HygonLayerTest.MatMulLayerTest)
     set_tests_properties(hygon_layers_hipblaslt_test PROPERTIES
-      ENVIRONMENT "KSANA_HYGON_GEMM_BACKEND=hipblaslt")
+      ENVIRONMENT "KSANA_DCU_GEMM_BACKEND=hipblaslt")
   endif()
 endif()
 

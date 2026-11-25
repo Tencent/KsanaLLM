@@ -57,7 +57,11 @@ Status LayernormLayer::Forward(const Tensor* input, Tensor* output, const LayerE
 Status LayernormLayer::Forward(const Tensor* input1, const Tensor* weight1, const Tensor* input2, const Tensor* weight2,
                                Tensor* output1, Tensor* output2, int stride1, int stride2,
                                const LayerExecContext& exec_ctx) {
-  return Status(RET_UNDEFINED_REFERENCE, "Parallel RMSNorm is not supported on DCU.");
+  if (stride1 != 0 || stride2 != 0) {
+    return Status(RET_UNDEFINED_REFERENCE, "Strided parallel RMSNorm is not supported on DCU.");
+  }
+  STATUS_CHECK_RETURN(Forward(input1, weight1, output1, nullptr, exec_ctx));
+  return Forward(input2, weight2, output2, nullptr, exec_ctx);
 }
 
 }  // namespace ksana_llm
