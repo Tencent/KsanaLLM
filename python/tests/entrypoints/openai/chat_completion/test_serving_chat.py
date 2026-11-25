@@ -525,3 +525,280 @@ async def test_final_reasoning_chunk_is_processed_for_existing_deepseek_parser()
     assert result['content'] == 'answer'
     assert len(result['tools']) == 1
     assert result['tools'][0]['arguments'] == {'x': 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_logprobs", [False, True])
+async def test_stream_splits_chunk_with_both_content_and_tool_calls(with_logprobs):
+    """【测试场景】：流式输出中同一 step 同时出现 content 和 tool_calls 时拆分为两次发送。"""
+    class CombinedToolParser:
+        def __init__(self, _tokenizer=None):
+            self.prev_tool_call_arr = []
+
+        def adjust_request(self, request):
+            return request
+
+        def extract_tool_calls_streaming(self, *_args, **_kwargs):
+            self.prev_tool_call_arr.append({"name": "get_weather", "arguments": '{"city":"Paris"}'})
+            return DeltaMessage(
+                content="Before tool",
+                tool_calls=[
+                    DeltaToolCall(
+                        index=0,
+                        id="call-0",
+                        type="function",
+                        function=DeltaFunctionCall(
+                            name="get_weather",
+                            arguments='{"city":"Paris"}',
+                        ),
+                    )
+                ],
+            )
+
+        def flush_streaming(self, _current_text):
+            return None
+
+    serving = _make_serving(tool_parser=CombinedToolParser)
+    request = _request(
+        tools=[WEATHER_TOOL],
+        stream=True,
+        logprobs=with_logprobs,
+        top_logprobs=1 if with_logprobs else None,
+    )
+    ksana_logprobs = [[[(ord("x"), -0.1)]]] if with_logprobs else None
+
+    async def outputs():
+        yield Output("x", logprobs=ksana_logprobs)
+
+    chunks = [
+        chunk
+        async for chunk in serving._chat_completion_stream_generator(
+            outputs(),
+            request_id="chatcmpl-split",
+            model_name="test-model",
+            tokenizer=serving.tokenizer,
+            request=request,
+            conversation=request.messages,
+            prompt_tokens_count=[3],
+            plugin_timing_metrics=Timing(),
+            request_logprobs=with_logprobs,
+        )
+    ]
+    payloads = [
+        json.loads(chunk.removeprefix("data: "))
+        for chunk in chunks
+        if chunk.startswith("data: {")
+    ]
+    deltas = [payload["choices"][0]["delta"] for payload in payloads]
+    for delta in deltas:
+        assert not (delta.get("content") and delta.get("tool_calls"))
+
+    content_idx = next(i for i, d in enumerate(deltas) if d.get("content") == "Before tool")
+    tool_idx = next(i for i, d in enumerate(deltas) if d.get("tool_calls"))
+    assert content_idx < tool_idx
+    assert deltas[content_idx] == {"content": "Before tool"}
+    assert list(deltas[tool_idx].keys()) == ["tool_calls"]
+    assert deltas[tool_idx]["tool_calls"][0]["function"]["name"] == "get_weather"
+    if with_logprobs:
+        assert payloads[content_idx]["choices"][0]["logprobs"] is not None
+        assert payloads[tool_idx]["choices"][0]["logprobs"] is None
+    assert payloads[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    assert chunks[-1] == "data: [DONE]\n\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indices,expect_tool_chunk", [((0, 1), True), ((1,), False)])
+async def test_stream_splits_chunk_respects_parallel_tool_calls_false(indices, expect_tool_chunk):
+    """【测试场景】：拆分 content 与 tool_calls 时遵守 parallel_tool_calls=False 过滤语义。"""
+    class MultiCallToolParser:
+        def __init__(self, _tokenizer=None):
+            self.prev_tool_call_arr = []
+
+        def adjust_request(self, request):
+            return request
+
+        def extract_tool_calls_streaming(self, *_args, **_kwargs):
+            self.prev_tool_call_arr.append({"name": "get_weather", "arguments": "{}"})
+            return DeltaMessage(
+                content="body",
+                tool_calls=[
+                    DeltaToolCall(
+                        index=idx,
+                        id=f"call-{idx}",
+                        type="function",
+                        function=DeltaFunctionCall(name="get_weather", arguments="{}"),
+                    )
+                    for idx in indices
+                ],
+            )
+
+        def flush_streaming(self, _current_text):
+            return None
+
+    serving = _make_serving(tool_parser=MultiCallToolParser)
+    request = _request(tools=[WEATHER_TOOL], stream=True, parallel_tool_calls=False)
+
+    async def outputs():
+        yield Output("x")
+
+    chunks = [
+        chunk
+        async for chunk in serving._chat_completion_stream_generator(
+            outputs(),
+            request_id="chatcmpl-parallel-split",
+            model_name="test-model",
+            tokenizer=serving.tokenizer,
+            request=request,
+            conversation=request.messages,
+            prompt_tokens_count=[3],
+            plugin_timing_metrics=Timing(),
+        )
+    ]
+    deltas = [
+        json.loads(chunk.removeprefix("data: "))["choices"][0]["delta"]
+        for chunk in chunks
+        if chunk.startswith("data: {")
+    ]
+    assert any(d == {"content": "body"} for d in deltas)
+    tool_deltas = [d for d in deltas if "tool_calls" in d]
+    if expect_tool_chunk:
+        assert len(tool_deltas) == 1
+        assert [c["index"] for c in tool_deltas[0]["tool_calls"]] == [0]
+    else:
+        assert tool_deltas == []
+
+
+@pytest.mark.asyncio
+async def test_stream_splits_final_reasoning_with_content_and_tool_calls():
+    """【测试场景】：流结束 flush_streaming 阶段同时产生 reasoning_content、content 与 tool_calls 时拆分发送。"""
+    class FlushCombinedReasoningParser:
+        def __init__(self, _tokenizer=None):
+            self._in_reasoning = True
+
+        def extract_reasoning_content_streaming(self, *_args):
+            return DeltaMessage(reasoning_content="r")
+
+        def is_reasoning_end(self, _ids):
+            return False
+
+        def extract_content_ids(self, _ids):
+            return []
+
+        def flush_streaming(self):
+            return DeltaMessage(reasoning_content="tail_r", content="tail_c")
+
+    class FlushToolParser:
+        def __init__(self, _tokenizer=None):
+            self.prev_tool_call_arr = []
+
+        def adjust_request(self, request):
+            return request
+
+        def extract_tool_calls_streaming(self, *_args, **_kwargs):
+            self.prev_tool_call_arr.append({"name": "get_weather", "arguments": "{}"})
+            return DeltaMessage(
+                content="tail_c",
+                tool_calls=[
+                    DeltaToolCall(
+                        index=0,
+                        id="call-0",
+                        type="function",
+                        function=DeltaFunctionCall(name="get_weather", arguments="{}"),
+                    )
+                ],
+            )
+
+        def flush_streaming(self, _current_text):
+            return None
+
+    serving = _make_serving(reasoning_parser=FlushCombinedReasoningParser, tool_parser=FlushToolParser)
+    request = _request(tools=[WEATHER_TOOL], stream=True)
+
+    async def outputs():
+        yield Output("x")
+
+    chunks = [
+        chunk
+        async for chunk in serving._chat_completion_stream_generator(
+            outputs(),
+            request_id="chatcmpl-flush-split",
+            model_name="test-model",
+            tokenizer=serving.tokenizer,
+            request=request,
+            conversation=request.messages,
+            prompt_tokens_count=[3],
+            plugin_timing_metrics=Timing(),
+        )
+    ]
+    deltas = [
+        json.loads(chunk.removeprefix("data: "))["choices"][0]["delta"]
+        for chunk in chunks
+        if chunk.startswith("data: {")
+    ]
+    for delta in deltas:
+        assert not (delta.get("content") and delta.get("tool_calls"))
+    assert {"reasoning_content": "tail_r", "content": "tail_c"} in deltas
+    tool_deltas = [d for d in deltas if d.get("tool_calls")]
+    assert len(tool_deltas) == 1
+    assert "content" not in tool_deltas[0]
+    assert "reasoning_content" not in tool_deltas[0]
+
+
+@pytest.mark.asyncio
+async def test_final_reasoning_flush_without_tool_calls_omits_empty_tool_calls():
+    """【测试场景】：flush_streaming 仅产生正文而无工具调用时，不附带空 tool_calls 键。"""
+    class FlushReasoningOnlyParser:
+        def __init__(self, _tokenizer=None):
+            self._in_reasoning = True
+
+        def extract_reasoning_content_streaming(self, *_args):
+            return DeltaMessage(reasoning_content="r")
+
+        def is_reasoning_end(self, _ids):
+            return False
+
+        def extract_content_ids(self, _ids):
+            return []
+
+        def flush_streaming(self):
+            return DeltaMessage(reasoning_content="tail_r", content="tail_c")
+
+    class PlainFlushToolParser:
+        def __init__(self, _tokenizer=None):
+            self.prev_tool_call_arr = []
+
+        def adjust_request(self, request):
+            return request
+
+        def extract_tool_calls_streaming(self, *_args, **_kwargs):
+            return DeltaMessage(content="tail_c")
+
+        def flush_streaming(self, _current_text):
+            return None
+
+    serving = _make_serving(reasoning_parser=FlushReasoningOnlyParser, tool_parser=PlainFlushToolParser)
+    request = _request(tools=[WEATHER_TOOL], stream=True)
+
+    async def outputs():
+        yield Output("x")
+
+    chunks = [
+        chunk
+        async for chunk in serving._chat_completion_stream_generator(
+            outputs(),
+            request_id="chatcmpl-flush-no-tools",
+            model_name="test-model",
+            tokenizer=serving.tokenizer,
+            request=request,
+            conversation=request.messages,
+            prompt_tokens_count=[3],
+            plugin_timing_metrics=Timing(),
+        )
+    ]
+    deltas = [
+        json.loads(chunk.removeprefix("data: "))["choices"][0]["delta"]
+        for chunk in chunks
+        if chunk.startswith("data: {")
+    ]
+    assert {"reasoning_content": "tail_r", "content": "tail_c"} in deltas
+    assert all("tool_calls" not in delta for delta in deltas)

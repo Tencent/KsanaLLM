@@ -34,7 +34,8 @@ from openaiapi.tool_parsers import ToolParser, ToolParserManager
 from openaiapi.tool_parsers.structural_tag import uses_model_tool_structural_tag
 from openaiapi.transformers_utils.chat_utils import (AnyTokenizer, ChatTemplateContentFormatOption,
                                                      get_history_tool_calls_cnt, make_tool_call_id)
-from openaiapi.utils import get_enable_thinking_from_request, is_multimodal_messages
+from openaiapi.utils import (get_enable_thinking_from_request, is_multimodal_messages,
+                             split_content_and_tool_calls)
 from partial_json_parser.core.options import Allow
 from pydantic import TypeAdapter
 from utilize.logger import get_logger
@@ -227,6 +228,62 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             current_output_token=current_output_token,
             num_output_top_logprobs=num_output_top_logprobs
         )
+
+    async def _generate_stream_chunks(
+        self,
+        request_id: str,
+        model_name: str,
+        tokenizer: AnyTokenizer,
+        *,
+        delta_message: DeltaMessage,
+        choice_index: int = 0,
+        logprobs: Optional[Dict[str, Any]] = None,
+        current_output_token: Optional[List[int]] = None,
+        num_output_top_logprobs: Optional[int] = 0,
+        parallel_tool_calls: Optional[bool] = True,
+    ) -> List[str]:
+        if delta_message.content and delta_message.tool_calls:
+            head, tail = split_content_and_tool_calls(delta_message)
+            chunks: List[str] = []
+            head_chunk = await self._generate_stream_chunk(
+                request_id,
+                model_name,
+                tokenizer,
+                parallel_tool_calls=parallel_tool_calls,
+                logprobs=logprobs,
+                delta_message=head,
+                choice_index=choice_index,
+                current_output_token=current_output_token,
+                num_output_top_logprobs=num_output_top_logprobs,
+            )
+            if head_chunk:
+                chunks.append(head_chunk)
+            if parallel_tool_calls is False:
+                tail.tool_calls = [call for call in tail.tool_calls if call.index == 0]
+            if tail.tool_calls:
+                tail_chunk = await self._generate_stream_chunk(
+                    request_id,
+                    model_name,
+                    tokenizer,
+                    parallel_tool_calls=parallel_tool_calls,
+                    delta_message=tail,
+                    choice_index=choice_index,
+                )
+                if tail_chunk:
+                    chunks.append(tail_chunk)
+            return chunks
+        chunk = await self._generate_stream_chunk(
+            request_id,
+            model_name,
+            tokenizer,
+            parallel_tool_calls=parallel_tool_calls,
+            logprobs=logprobs,
+            delta_message=delta_message,
+            choice_index=choice_index,
+            current_output_token=current_output_token,
+            num_output_top_logprobs=num_output_top_logprobs,
+        )
+        return [chunk] if chunk else []
 
     async def _chat_completion_stream_generator(
         self,
@@ -704,17 +761,30 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                         # 当有 logprobs 时，直接使用 delta_message，这样可以保留 reasoning_content 和 content 的区分
                         # 当没有 logprobs 时，也使用 delta_message 以保持一致性
                         if delta_message and delta_message != DeltaMessage(content=""):
-                            chunk = await self._generate_stream_chunk(
-                                request_id, model_name, tokenizer,
-                                parallel_tool_calls=request.parallel_tool_calls,
-                                logprobs=logprobs,
-                                delta_message=delta_message,
-                                choice_index=i,
-                                current_output_token=output_tokenids,
-                                num_output_top_logprobs=getattr(request, 'top_logprobs', 0) if request_logprobs else 0,
-                            )
-                            if chunk:
-                                yield chunk
+                            num_top_logprobs = getattr(request, 'top_logprobs', 0) if request_logprobs else 0
+                            if delta_message.content and delta_message.tool_calls:
+                                for chunk in await self._generate_stream_chunks(
+                                    request_id, model_name, tokenizer,
+                                    parallel_tool_calls=request.parallel_tool_calls,
+                                    logprobs=logprobs,
+                                    delta_message=delta_message,
+                                    choice_index=i,
+                                    current_output_token=output_tokenids,
+                                    num_output_top_logprobs=num_top_logprobs,
+                                ):
+                                    yield chunk
+                            else:
+                                chunk = await self._generate_stream_chunk(
+                                    request_id, model_name, tokenizer,
+                                    parallel_tool_calls=request.parallel_tool_calls,
+                                    logprobs=logprobs,
+                                    delta_message=delta_message,
+                                    choice_index=i,
+                                    current_output_token=output_tokenids,
+                                    num_output_top_logprobs=num_top_logprobs,
+                                )
+                                if chunk:
+                                    yield chunk
 
                         if all_previous_token_ids is not None:
                             previous_token_ids = current_token_ids
@@ -741,10 +811,12 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                         if final_tools.tool_calls:
                             self.post_process_tool_calls(
                                 final_tools.tool_calls, history_tool_call_counts[i])
-                        yield await self._generate_stream_chunk(
+                        for chunk in await self._generate_stream_chunks(
                             request_id, model_name, tokenizer,
                             parallel_tool_calls=request.parallel_tool_calls,
-                            delta_message=final_tools, choice_index=i)
+                            delta_message=final_tools, choice_index=i,
+                        ):
+                            yield chunk
                 elif pending:
                     yield await self._generate_stream_chunk(
                         request_id, model_name, tokenizer,
@@ -759,24 +831,25 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                 previous_texts[i], previous_texts[i], final_reasoning.content,
                                 all_previous_token_ids[i], all_previous_token_ids[i], [], request)
                             final_reasoning.content = final_tools.content if final_tools else None
-                            final_reasoning.tool_calls = final_tools.tool_calls if final_tools else []
-                            if final_reasoning.tool_calls:
+                            if final_tools and final_tools.tool_calls:
+                                final_reasoning.tool_calls = final_tools.tool_calls
                                 self.post_process_tool_calls(final_reasoning.tool_calls, history_tool_call_counts[i])
-                        yield await self._generate_stream_chunk(
+                        for chunk in await self._generate_stream_chunks(
                             request_id, model_name, tokenizer,
                             parallel_tool_calls=request.parallel_tool_calls,
-                            delta_message=final_reasoning, choice_index=i)
+                            delta_message=final_reasoning, choice_index=i,
+                        ):
+                            yield chunk
                 # 发送工具解析器暂存的前缀，保持它与结束标记的顺序。
                 if tool_parser_instance is not None:
                     final_delta = tool_parser_instance.flush_streaming(previous_texts[i])
                     if final_delta:
-                        chunk = await self._generate_stream_chunk(
+                        for chunk in await self._generate_stream_chunks(
                             request_id, model_name, tokenizer,
                             parallel_tool_calls=request.parallel_tool_calls,
                             delta_message=final_delta,
                             choice_index=i,
-                        )
-                        if chunk:
+                        ):
                             yield chunk
 
                 finish_reason = RequestConverter._determine_finish_reason(

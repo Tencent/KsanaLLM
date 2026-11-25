@@ -20,7 +20,7 @@ from openaiapi.openai_adapter import ErrorType, KsanaOpenAIServing, OpenAIConfig
 from openaiapi.openai_protocol import ChatCompletionRequest, DeltaMessage, PromptTokenUsageInfo, TimesInfo, UsageInfo
 from openaiapi.request_converter import RequestConverter
 from openaiapi.transformers_utils.chat_utils import ChatTemplateContentFormatOption, get_history_tool_calls_cnt
-from openaiapi.utils import is_multimodal_messages
+from openaiapi.utils import is_multimodal_messages, split_content_and_tool_calls
 from utilize.logger import get_logger
 
 logger = get_logger(__name__)
@@ -172,6 +172,10 @@ class KsanaOpenAIServingChatV2(KsanaOpenAIServing):
                 if finish_reason is not None and include_usage and index == num_choices - 1:
                     usage = self._usage(stream, prompt).model_dump(exclude_none=True)
                     times = _times(timing)
+                if delta is not None and delta.content and delta.tool_calls:
+                    head, delta = split_content_and_tool_calls(delta)
+                    yield formatter.format_stream_chunk(index, head, None, logprobs)
+                    logprobs = None
                 yield formatter.format_stream_chunk(index, delta, finish_reason, logprobs, usage, times)
             completed = True
             yield "data: [DONE]\n\n"

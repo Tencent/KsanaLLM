@@ -4,7 +4,7 @@
 """Shared helpers for OpenAI-compatible serving modules."""
 
 from collections.abc import Iterator
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Tuple
 
 # OpenAI content-part types that indicate a multimodal request.
 MULTIMODAL_CONTENT_TYPES = frozenset({"image_url", "video_url", "audio_url"})
@@ -111,3 +111,23 @@ def get_enable_thinking_from_request(
             or chat_template_kwargs.get("enable_thinking") is not False
         )
     return True
+
+
+def split_content_and_tool_calls(delta_message: Any) -> Tuple[Any, Any]:
+    """Split a delta carrying both content and tool_calls into ``(head, tail)``.
+
+    ``head`` preserves all explicitly set, non-None fields except ``tool_calls``
+    (keeping ``role`` and ``reasoning_content`` on the first chunk without
+    emitting ``"tool_calls": []`` or null fields under ``exclude_unset``).
+    ``tail`` carries only ``tool_calls``.
+    """
+    delta_cls = type(delta_message)
+    head = delta_cls(
+        **delta_message.model_dump(
+            exclude_unset=True,
+            exclude_none=True,
+            exclude={"tool_calls"},
+        )
+    )
+    tail = delta_cls(tool_calls=delta_message.tool_calls)
+    return head, tail

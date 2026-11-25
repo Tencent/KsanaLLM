@@ -301,3 +301,33 @@ def test_openai_v2_environment_switch(monkeypatch, value, impl):
     adapter = OpenAIAdapter(server, config)
     expected = KsanaOpenAIServingChatV2 if impl == "v2" else KsanaOpenAIServingChat
     assert type(adapter.chat_serving) is expected
+
+
+def test_stream_splits_content_and_tool_calls_into_separate_chunks():
+    """Single-step output containing both content and tool_calls emits content first, then tool_calls."""
+    text = "why</think>Sure." + CALL
+    token_ids = ids(text)
+    logprobs = [[[(token, -float(i))] for i, token in enumerate(token_ids)]]
+    chunks, stream, full = run(
+        [text],
+        {
+            "tools": [WEATHER_TOOL],
+            "chat_template_kwargs": {"thinking": True},
+            "logprobs": True,
+            "top_logprobs": 1,
+        },
+        step=1000,
+        logprobs=logprobs,
+    )
+    payloads = [json.loads(chunk[6:]) for chunk in chunks[:-1]]
+    deltas = [p["choices"][0]["delta"] for p in payloads]
+    for delta in deltas:
+        assert not (delta.get("content") and delta.get("tool_calls")), delta
+
+    content_idx = next(i for i, d in enumerate(deltas) if d.get("content") == "Sure.")
+    tool_idx = next(i for i, d in enumerate(deltas) if d.get("tool_calls"))
+    assert content_idx < tool_idx
+    assert payloads[content_idx]["choices"][0]["logprobs"] is not None
+    assert payloads[tool_idx]["choices"][0]["logprobs"] is None
+    assert without_ids(stream) == without_ids(full)
+    assert stream[0]["logprobs"] == [-float(i) for i in range(len(token_ids))]
