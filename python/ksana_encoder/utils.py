@@ -12,6 +12,7 @@ of requiring separate manual encoder_server startup.
 import ctypes
 import ctypes.util
 import importlib.util
+import logging
 import os
 import signal
 import subprocess
@@ -298,6 +299,156 @@ def build_encoder_urls(engine_args):
     _, host, ports = _parse_encoder_endpoints(engine_args)
     connect_host = "127.0.0.1" if host in ("", "0.0.0.0", "::", "[::]") else host
     return [f"tcp://{connect_host}:{port}" for port in ports]
+
+
+def configure_process_logging(config_file=None):
+    """按服务 YAML 配置日志，与插件编码器子进程的 EngineArgs.from_command_line() 相同。
+
+    未提供配置文件或读取失败时不改日志，调用方仍可写 stderr。
+    """
+    path = config_file if config_file is not None else os.environ.get('KSANA_ENCODER_CONFIG_FILE', '')
+    if not path:
+        return
+    try:
+        from utilize.logger import update_log_config_from_yaml
+        document, _ = encoder_settings(path)
+        update_log_config_from_yaml(document)
+        os.environ['KSANA_ENCODER_CONFIG_FILE'] = path
+    except Exception as error:
+        sys.stderr.write(f'[KSANA] WARNING Failed to configure encoder log from {path!r}: {error}\n')
+        sys.stderr.flush()
+
+
+def emit_startup_clue(message, *, error=False):
+    """写入 ksana_encoder 日志文件，并立刻刷到 stderr。
+
+    文件路径来自 configure_process_logging()，与插件编码器相同。
+    设备卡在驱动里时这条调用不会再返回，所以 stderr 也要留下同一行。
+    """
+    text = ' '.join(str(message).split())
+    if len(text) > 2000:
+        text = text[:2000] + '...'
+    try:
+        logger.log(logging.ERROR if error else logging.INFO, '%s', text)
+    except Exception:
+        pass
+    for handler in list(getattr(logger, 'handlers', ())):
+        try:
+            handler.flush()
+        except Exception:
+            pass
+    try:
+        sys.stderr.write(f'[KSANA] {"ERROR" if error else "INFO"} {text}\n')
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def describe_selected_device(torch_module):
+    """当前设备名和 PCI 地址。查询可能卡在设备上下文里，调用前要先打一行。"""
+    cuda = getattr(torch_module, 'cuda', None)
+    if cuda is None:
+        return 'cuda=missing'
+    try:
+        count = cuda.device_count()
+        if not count:
+            return 'device_count=0'
+        index = cuda.current_device()
+        props = cuda.get_device_properties(index)
+        name = getattr(props, 'name', '') or ''
+        bus = getattr(props, 'pci_bus_id', '') or getattr(props, 'pci_busid', '') or ''
+        if callable(bus):
+            bus = bus()
+    except Exception as error:
+        return f'device_unavailable={type(error).__name__}: {error}'
+    return (f'device_count={count} current_device={index} name={str(name)!r} '
+            f'bus_id={bus or "unavailable"}')
+
+
+def process_startup_clue(pid):
+    """从 /proc 读存活子进程的设备掩码、打开的设备节点和调度状态。
+
+    不向设备发任务；进程已退出或不可读时返回空字符串。
+    """
+    state = _proc_state(pid)
+    if state == '?':
+        return ''
+    env = _proc_env(pid)
+    devices, bdfs = _proc_devices(pid)
+    return (f'state={state} cuda_visible={env.get("CUDA_VISIBLE_DEVICES", "")!r} '
+            f'xpu_visible={env.get("XPU_VISIBLE_DEVICES", "")!r} '
+            f'cuda_device_order={env.get("CUDA_DEVICE_ORDER", "")!r} '
+            f'devices={devices or "-"} bdf={bdfs or "-"}')
+
+
+def _proc_state(pid):
+    try:
+        stat = open(f'/proc/{int(pid)}/stat', 'r', encoding='utf-8').read()
+    except (OSError, TypeError, ValueError):
+        return '?'
+    end = stat.rfind(')')
+    if end < 0 or end + 2 >= len(stat):
+        return '?'
+    return stat[end + 2]
+
+
+_DEVICE_ENV_KEYS = ('CUDA_VISIBLE_DEVICES', 'XPU_VISIBLE_DEVICES', 'CUDA_DEVICE_ORDER')
+
+
+def _parse_environ(raw):
+    found = {}
+    for item in raw.split(b'\0'):
+        key, sep, value = item.partition(b'=')
+        if not sep:
+            continue
+        name = key.decode('utf-8', 'replace')
+        if name in _DEVICE_ENV_KEYS:
+            found[name] = value.decode('utf-8', 'replace')
+    return found
+
+
+def _proc_env(pid):
+    try:
+        raw = open(f'/proc/{int(pid)}/environ', 'rb').read()
+    except (OSError, TypeError, ValueError):
+        return {}
+    return _parse_environ(raw)
+
+
+def _proc_devices(pid):
+    try:
+        names = os.listdir(f'/proc/{int(pid)}/fd')
+    except (OSError, TypeError, ValueError):
+        return '', ''
+    nodes = []
+    for name in names:
+        try:
+            target = os.readlink(f'/proc/{int(pid)}/fd/{name}')
+        except OSError:
+            continue
+        if target.startswith('/dev/nvidia') or target.startswith('/dev/xpu') or '/kunlun' in target:
+            nodes.append(target)
+    unique = sorted(set(nodes))[:8]
+    bdfs = []
+    for node in unique:
+        bdf = _pci_bdf(node)
+        if bdf:
+            bdfs.append(f'{os.path.basename(node)}={bdf}')
+    return ','.join(unique), ','.join(bdfs)
+
+
+def _pci_bdf(node):
+    """设备节点对应的 PCI 地址。只接受 sysfs 符号链接，猜不到就不打。"""
+    name = os.path.basename(node)
+    for base in ('/sys/class/kunlun', '/sys/class/xpu', '/sys/class/misc'):
+        try:
+            target = os.readlink(os.path.join(base, name, 'device'))
+        except OSError:
+            continue
+        bdf = os.path.basename(target)
+        if ':' in bdf:
+            return bdf
+    return ''
 
 
 def cleanup_encoder_processes(encoder_processes):

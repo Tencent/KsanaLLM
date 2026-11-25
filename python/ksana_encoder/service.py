@@ -23,6 +23,7 @@ from .config import EncoderConfig, parse_service_config
 from .model import RGBDecoder, load_adapter, processor_digest
 from .scheduler import Scheduler
 from .status import RET_ENCODER_UNAVAILABLE, RET_INVALID_ARGUMENT, RET_SUCCESS
+from .utils import process_startup_clue
 
 LOG = get_logger('multimodal')
 
@@ -49,6 +50,11 @@ class EncoderService:
         self.ready_processes = set()
         self.stopping = False
         self.failed = False
+        # 超过旧插件路径的 120 秒仍未就绪时打一行。这不是超时，真正的上限仍是 startup_timeout_ms。
+        self.startup_clue_s = 120
+        self.spawned_at = None
+        self.slow_startup_reported = False
+        self.startup_errors = {}
 
     def _release(self, job):
         if job.owner is not None:
@@ -311,6 +317,15 @@ class EncoderService:
             raise RuntimeError('Unknown Encoder actor rank')
         replica = rank // self.parallel.group_size
         message = msgpack.unpackb(parts[1].buffer, raw=False)
+        if message['kind'] == 'startup_failed':
+            if message.get('rank', rank) != rank:
+                raise RuntimeError('Mismatched Encoder startup failure')
+            error = ' '.join(str(message.get('error') or 'unknown startup failure').split())
+            self.startup_errors[rank] = error if len(error) <= 400 else error[:400] + '...'
+            LOG.error('Failed to initialize encoder rank=%d gpu=%s pid=%s: %s', rank, self.gpus[rank],
+                      message.get('pid'), self.startup_errors[rank])
+            self._flush_log()
+            return
         if message['kind'] == 'ready':
             if rank in self.ready_processes or message.get('rank', rank) != rank:
                 raise RuntimeError('Duplicate or mismatched Encoder actor READY')
@@ -464,6 +479,11 @@ class EncoderService:
                 replica = rank // self.parallel.group_size
                 mask = ','.join(self.gpus[member] for member in self.parallel.ranks(replica))
                 environment = dict(os.environ, CUDA_VISIBLE_DEVICES=mask, ENCODER_GPU=mask)
+                config_file = getattr(self.resolved, 'config_file', '')
+                if config_file:
+                    environment['KSANA_ENCODER_CONFIG_FILE'] = config_file
+                else:
+                    environment.pop('KSANA_ENCODER_CONFIG_FILE', None)
                 from .utils import _configure_visible_devices
                 _configure_visible_devices(mask, environment)
                 if self.parallel.group_size > 1:
@@ -484,6 +504,8 @@ class EncoderService:
                                     '--context-size', str(self.parallel.context_size),
                                     '--init-method', f'file://{rendezvous.name}/group-{replica}'))
                 self.processes.append(subprocess.Popen(command, env=environment))
+            self.spawned_at = time.monotonic()
+            self._log_spawned_workers()
             poller = zmq.Poller()
             for socket in (self.front, self.back):
                 poller.register(socket, zmq.POLLIN)
@@ -504,9 +526,12 @@ class EncoderService:
                         self._backend(self.back.recv_multipart(copy=False))
                 self._prepared()
                 self.scheduler.expire()
+                self._report_slow_startup()
                 for rank, process in enumerate(self.processes):
                     if process.poll() is not None:
-                        raise RuntimeError(f'Encoder rank {rank} exited: {process.returncode}')
+                        while self.back.poll(0):
+                            self._backend(self.back.recv_multipart(copy=False))
+                        raise RuntimeError(self._worker_failure(rank, process))
                 if self.stopping:
                     for identity in list(self.sessions):
                         self._close_session(identity, 'Encoder service stopping')
@@ -542,12 +567,85 @@ class EncoderService:
                 os.close(descriptor)
 
 
+    def _flush_log(self):
+        for handler in LOG.handlers:
+            try:
+                handler.flush()
+            except OSError:
+                pass
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except OSError:
+            pass
+
+    def _visible_gpu(self, rank):
+        replica = rank // self.parallel.group_size
+        return ','.join(self.gpus[member] for member in self.parallel.ranks(replica))
+
+    def _log_spawned_workers(self):
+        for rank, process in enumerate(self.processes):
+            pid = getattr(process, 'pid', 0)
+            LOG.info('Starting encoder rank=%d on GPU %s, pid=%d, %s', rank, self._visible_gpu(rank), pid,
+                     process_startup_clue(pid) if pid else 'state=?')
+        self._flush_log()
+
+    def _worker_failure(self, rank, process):
+        pid = getattr(process, 'pid', 0) or 0
+        text = (f'Encoder rank {rank} (gpu {self._visible_gpu(rank)}, pid {pid}) exited prematurely '
+                f'with return code {process.returncode}')
+        error = self.startup_errors.get(rank, '')
+        return f'{text}: {error}' if error else text
+
+    def _report_slow_startup(self):
+        if self.slow_startup_reported or self.spawned_at is None or not self.processes:
+            return
+        if len(self.ready_processes) >= len(self.processes):
+            return
+        if time.monotonic() - self.spawned_at < self.startup_clue_s:
+            return
+
+        def label(rank):
+            process = self.processes[rank]
+            pid = getattr(process, 'pid', 0) or 0
+            text = f'rank={rank} gpu={self._visible_gpu(rank)} pid={pid}'
+            proc = process_startup_clue(pid) if pid else ''
+            error = self.startup_errors.get(rank, '')
+            if proc:
+                text = f'{text} {proc}'
+            if error:
+                text = f'{text} error={error}'
+            return text
+
+        missing = [label(rank) for rank in range(len(self.processes)) if rank not in self.ready_processes]
+        ready = [label(rank) for rank in sorted(self.ready_processes)]
+        message = (f'Encoder ranks not ready after {self.startup_clue_s:g}s: '
+                   f'missing=[{"; ".join(missing) or "-"}]; ready=[{"; ".join(ready) or "-"}]')
+        LOG.warning('%s', message)
+        self._flush_log()
+        # 引擎日志只看 C++ 客户端。把同一句送回去，10 分钟的 READY 超时之前就能对上 rank 和设备。
+        reported = ' '.join(message.split())
+        if len(reported) > 1500:
+            reported = reported[:1500] + '...'
+        for identity in list(self.sessions):
+            self._send(identity, {'kind': 'startup_status', 'error': reported})
+        self.slow_startup_reported = True
+
+
 def run(config):
     """CPU 协调进程入口，会清空本进程可见设备并注册信号；宿主进程应通过 EncoderConfig.command() 启动。"""
     from .utils import _configure_visible_devices
     _configure_visible_devices('')
     os.environ['ENCODER_GPU'] = ''
-    update_log_config()
+    if config.config_file:
+        from .utils import configure_process_logging
+        configure_process_logging(config.config_file)
+    if not LOG.handlers:
+        update_log_config()
+    LOG.info('Starting encoder coordinator pid=%d parent=%d endpoint=%s gpus=%s startup_timeout_ms=%d',
+             os.getpid(), os.getppid(), config.endpoint, ','.join(config.encoder_gpu), config.startup_timeout_ms)
+    for handler in LOG.handlers:
+        handler.flush()
     if config.parent_pid:
         import ctypes
         import ctypes.util

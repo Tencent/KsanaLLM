@@ -421,6 +421,15 @@ def main():
     libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
     if libc.prctl(1, signal.SIGTERM) or os.getppid() != args.parent_pid:
         raise RuntimeError('Encoder service disappeared during actor startup')
+    from .utils import configure_process_logging, describe_selected_device, emit_startup_clue, process_startup_clue
+    # 与插件编码器相同，先按服务 YAML 打开 ksana_llm_python.log，再写启动线索。
+    configure_process_logging()
+    # import torch 之前先留下掩码。后面的设备查询和 model.to 都可能再也不返回。
+    emit_startup_clue(f'Encoder worker starting rank={args.rank} pid={os.getpid()} parent={os.getppid()} '
+                      f'local_rank={args.local_rank} tensor={args.tensor_size} context={args.context_size} '
+                      f'cuda_visible={os.environ.get("CUDA_VISIBLE_DEVICES", "")!r} '
+                      f'xpu_visible={os.environ.get("XPU_VISIBLE_DEVICES", "")!r} '
+                      f'cuda_device_order={os.environ.get("CUDA_DEVICE_ORDER", "")!r}')
     import msgpack
     import torch
     import zmq
@@ -433,16 +442,43 @@ def main():
     socket.connect(args.endpoint)
     backend, writers = None, None
     try:
-        if group_size > 1:
-            import torch.distributed as dist
-            torch.cuda.set_device(args.local_rank)
-            dist.init_process_group('nccl', init_method=args.init_method, rank=args.local_rank,
-                                    world_size=group_size, timeout=timedelta(seconds=120),
-                                    device_id=torch.device('cuda', args.local_rank))
-            if args.context_size > 1:
-                _warmup_context_parallel(torch, dist, group_size)
-        backend = adapter.create_backend(local_rank=args.local_rank,
-                                         tensor_size=args.tensor_size, context_size=args.context_size)
+        device_text = ''
+        started = time.perf_counter()
+        try:
+            if group_size > 1:
+                import torch.distributed as dist
+                torch.cuda.set_device(args.local_rank)
+                dist.init_process_group('nccl', init_method=args.init_method, rank=args.local_rank,
+                                        world_size=group_size, timeout=timedelta(seconds=120),
+                                        device_id=torch.device('cuda', args.local_rank))
+                if args.context_size > 1:
+                    _warmup_context_parallel(torch, dist, group_size)
+            emit_startup_clue(f'Encoder worker querying device rank={args.rank} pid={os.getpid()} '
+                              f'local_rank={args.local_rank}')
+            device_text = describe_selected_device(torch)
+            emit_startup_clue(f'Loading encoder rank={args.rank} pid={os.getpid()} local_rank={args.local_rank} '
+                              f'{device_text} {process_startup_clue(os.getpid())}')
+            backend = adapter.create_backend(local_rank=args.local_rank,
+                                             tensor_size=args.tensor_size, context_size=args.context_size)
+        except Exception as error:  # pylint: disable=broad-except
+            parts = (f'{type(error).__name__}: {error}', device_text)
+            detail = ' '.join('; '.join(part for part in parts if part).split())
+            if len(detail) > 400:
+                detail = detail[:400] + '...'
+            emit_startup_clue(f'Failed to initialize encoder rank={args.rank} pid={os.getpid()} '
+                              f'local_rank={args.local_rank}: {detail}', error=True)
+            try:
+                # LINGER 0 且 group_size>1 直接 _exit(70) 时会丢掉这条消息，须 term() 刷出。
+                socket.setsockopt(zmq.LINGER, 1000)
+                socket.send(msgpack.packb({'kind': 'startup_failed', 'rank': args.rank, 'pid': os.getpid(),
+                                           'error': detail}, use_bin_type=True))
+                socket.close()
+                context.term()
+            except Exception:  # pylint: disable=broad-except
+                pass
+            raise
+        emit_startup_clue(f'Encoder rank={args.rank} pid={os.getpid()} initialized successfully, '
+                          f'elapsed_s={time.perf_counter() - started:.3f}')
         if args.local_rank == 0:
             writers = OutputWriters()
         socket.send(msgpack.packb({'kind': 'ready', 'rank': args.rank, 'pid': os.getpid()}, use_bin_type=True))

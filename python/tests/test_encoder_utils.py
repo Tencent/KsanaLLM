@@ -14,6 +14,7 @@ Covers the two failure modes that made `encoder_gpu` look incompatible with
 """
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -218,6 +219,65 @@ def test_invalid_encoder_port_fails_before_spawning(monkeypatch, tmp_path, value
     })()
     with pytest.raises(ValueError, match="KSANA_ENCODER_PORT_2"):
         utils.start_encoder_processes(args)
+
+
+def test_process_startup_clue_reads_this_process_without_touching_a_device():
+    # /proc/pid/environ 是进程启动时的环境，运行中 setenv 不会改它。
+    clue = utils.process_startup_clue(os.getpid())
+    assert clue.startswith('state=') and 'state=?' not in clue
+    assert 'devices=' in clue and 'bdf=' in clue
+    assert utils.process_startup_clue(-1) == ''
+    parsed = utils._parse_environ(
+        b'CUDA_VISIBLE_DEVICES=3\0XPU_VISIBLE_DEVICES=3\0SECRET=no\0CUDA_DEVICE_ORDER=OAM_ID\0')
+    assert parsed == {'CUDA_VISIBLE_DEVICES': '3', 'XPU_VISIBLE_DEVICES': '3', 'CUDA_DEVICE_ORDER': 'OAM_ID'}
+
+
+def test_describe_selected_device_reports_bus_id():
+    runtime = SimpleNamespace(cuda=SimpleNamespace(
+        device_count=lambda: 1,
+        current_device=lambda: 0,
+        get_device_properties=lambda _index: SimpleNamespace(name='P800', pci_bus_id='0000:2E:00.0'),
+    ))
+    text = utils.describe_selected_device(runtime)
+    assert 'current_device=0' in text
+    assert "name='P800'" in text
+    assert 'bus_id=0000:2E:00.0' in text
+
+    def raise_driver_lost():
+        raise RuntimeError('driver lost')
+
+    broken = SimpleNamespace(cuda=SimpleNamespace(device_count=raise_driver_lost))
+    assert utils.describe_selected_device(broken) == 'device_unavailable=RuntimeError: driver lost'
+    assert utils.describe_selected_device(object()) == 'cuda=missing'
+    assert utils.describe_selected_device(SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: 0))) \
+        == 'device_count=0'
+
+
+def test_process_logging_writes_the_yaml_log_file(tmp_path, monkeypatch):
+    from utilize import logger as logmod
+    previous = logmod.KSANA_LOG_DIR
+    log_dir = tmp_path / 'logs'
+    config = tmp_path / 'ksana.yaml'
+    config.write_text(yaml.safe_dump({'setting': {'log': {'log_dir': str(log_dir)}, 'multimodal': {}}}))
+    monkeypatch.setenv('KSANA_ENCODER_CONFIG_FILE', str(config))
+    try:
+        utils.configure_process_logging()
+        utils.emit_startup_clue('native encoder file log')
+        text = (log_dir / 'ksana_llm_python.log').read_text(encoding='utf-8')
+        assert 'native encoder file log' in text
+    finally:
+        logmod.update_log_config(log_dir=previous)
+
+
+def test_configure_process_logging_ignores_missing_file(tmp_path, capsys):
+    missing = tmp_path / 'missing.yaml'
+    utils.configure_process_logging(str(missing))
+    assert 'Failed to configure encoder log' in capsys.readouterr().err
+
+
+def test_emit_startup_clue_reaches_stderr(capsys):
+    utils.emit_startup_clue('encoder clue visible')
+    assert 'encoder clue visible' in capsys.readouterr().err
 
 
 def test_duplicate_encoder_ports_fail_before_spawning(monkeypatch, tmp_path):

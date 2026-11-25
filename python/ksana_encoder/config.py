@@ -117,6 +117,7 @@ class EncoderConfig:
     output_transport: str = 'shmem'
     startup_timeout_ms: int = 600000
     parent_pid: int = 0
+    config_file: str = ''
 
     def __post_init__(self):
         from pathlib import Path
@@ -142,6 +143,8 @@ class EncoderConfig:
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f'{name} must be a nonnegative integer')
+        if not isinstance(self.config_file, str):
+            raise ValueError('config_file must be a string')
         if self.encoder_gpu:
             parallel = self.parallel
             object.__setattr__(self, 'encoder_data_para_size', parallel.replicas)
@@ -193,7 +196,7 @@ def parse_service_config(argv=None):
     parser.add_argument('--endpoint')
     parser.add_argument('--gpus')
     for field in fields(EncoderConfig):
-        if field.name in ('model', 'endpoint', 'encoder_gpu'):
+        if field.name in ('model', 'endpoint', 'encoder_gpu', 'config_file'):
             continue
         option = '--' + field.name.replace('_', '-')
         if field.name == 'enable_fast_image_decode':
@@ -207,8 +210,10 @@ def parse_service_config(argv=None):
         if any(value is not None for value in args.values()):
             raise ValueError('--config-json cannot be combined with other configuration flags')
         return EncoderConfig.from_json(snapshot)
-    document, values = encoder_settings(args.pop('config_file'))
+    config_path = args.pop('config_file')
+    document, values = encoder_settings(config_path)
     values = dict(values)
+    values['config_file'] = config_path or ''
     base = (document.get('model_spec') or {}).get('base_model') or {}
     model = args.pop('model') or base.get('model_dir')
     host, port = args.pop('host'), args.pop('port')

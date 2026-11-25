@@ -79,6 +79,39 @@ def hello(service):
             'processor_digest': service.digest, 'output_transport': 'shmem', 'arenas': [arena]}
 
 
+def test_startup_failure_is_kept_for_the_fatal_message(service):
+    service._backend(parts(b'1', {'kind': 'startup_failed', 'rank': 1, 'pid': 9,
+                                  'error': 'RuntimeError: wait for noc idle timeout'}))
+    process = SimpleNamespace(pid=99999999, returncode=1)
+    service.processes = [SimpleNamespace(pid=os.getpid(), returncode=0), process]
+    assert service._worker_failure(1, process) == (
+        'Encoder rank 1 (gpu 4, pid 99999999) exited prematurely with return code 1: '
+        'RuntimeError: wait for noc idle timeout')
+    assert service._worker_failure(0, SimpleNamespace(pid=99999998, returncode=2)) == (
+        'Encoder rank 0 (gpu 3, pid 99999998) exited prematurely with return code 2')
+
+
+def test_slow_startup_names_the_missing_rank_once(service):
+    service.processes = [SimpleNamespace(pid=os.getpid()), SimpleNamespace(pid=os.getpid())]
+    service.ready_processes.add(0)
+    service.spawned_at = 0
+    service.sessions[b'identity'] = {'client_id': 'client'}
+    service._report_slow_startup()
+    assert service.slow_startup_reported
+    identity, message = service.front.sent[-1]
+    assert identity == b'identity'
+    assert message['kind'] == 'startup_status' and message['client_id'] == 'client'
+    assert 'not ready after 120s' in message['error']
+    assert 'rank=1 gpu=4' in message['error'] and 'rank=0 gpu=3' in message['error']
+    service._report_slow_startup()
+    assert len(service.front.sent) == 1
+
+
+def test_mismatched_startup_failure_is_rejected(service):
+    with pytest.raises(RuntimeError, match='Mismatched Encoder startup failure'):
+        service._backend(parts(b'1', {'kind': 'startup_failed', 'rank': 0, 'pid': 9, 'error': 'no'}))
+
+
 def acknowledge(service, operation, rank):
     service._backend(parts(str(rank).encode(), {'kind': 'adapter_ready', 'op': operation, 'status': 0}))
 

@@ -442,7 +442,10 @@ void EncoderClient::Impl::Run() {
       CompleteReady();
       if (monitor->Disconnected() && !session_fenced)
         throw std::runtime_error("Encoder service disconnected after READY; writer completion is unknown");
-      if (!ready && Clock::now() >= setup_deadline) throw std::runtime_error("Encoder service READY timed out");
+      if (!ready && Clock::now() >= setup_deadline) {
+        throw std::runtime_error("Encoder service READY timed out after " +
+                                 std::to_string(options.startup_timeout_ms) + "ms");
+      }
       if (close_sent && Clock::now() >= close_deadline && !session_fenced)
         throw std::runtime_error("Encoder service did not fence session close");
     }
@@ -942,6 +945,9 @@ void EncoderClient::Impl::HandleResponse(const Json& message) {
     OnFatal(message);
   } else if (kind == "bye") {
     OnBye(message);
+  } else if (kind == "startup_status") {
+    // 协调进程在 worker 仍未就绪时送来的一行线索，不改变会话状态。
+    KLLM_LOG_WARNING << "Encoder startup: " << message.value("error", "");
   } else {
     throw std::runtime_error("Unknown encoder response kind");
   }

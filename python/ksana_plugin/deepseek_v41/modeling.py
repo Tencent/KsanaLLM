@@ -375,6 +375,14 @@ def _load_vision_state_dict(
 
 def load_vision_encoder(config, text_hidden_size, device, state_dict):
     """构造视觉模型并加载已筛选权重，供本地插件与 Native 后端共用。"""
+    import time
+
+    from ksana_encoder.utils import describe_selected_device, emit_startup_clue
+
+    emit_startup_clue(f'Loading vision encoder pid={os.getpid()} device={device} '
+                      f'cuda_visible={os.environ.get("CUDA_VISIBLE_DEVICES", "")!r} '
+                      f'xpu_visible={os.environ.get("XPU_VISIBLE_DEVICES", "")!r} '
+                      f'cuda_device_order={os.environ.get("CUDA_DEVICE_ORDER", "")!r}')
     if not torch.cuda.is_available():
         raise RuntimeError('DeepSeek-V4.1 vision encoder requires CUDA')
     torch.cuda.set_device(device)
@@ -382,4 +390,17 @@ def load_vision_encoder(config, text_hidden_size, device, state_dict):
     missing, unexpected = model.load_state_dict(state_dict, strict=False)
     if missing or unexpected:
         raise RuntimeError(f'DeepSeek-V4.1 vision weight mismatch: missing={missing}, unexpected={unexpected}')
-    return model.to(device=device).eval()
+    # model.to 是这次把权重拷上设备的调用。bus id 要打在它之前，卡住之后不会再有 Python 栈。
+    device_text = describe_selected_device(torch)
+    emit_startup_clue(f'Vision encoder copying weights pid={os.getpid()} device={device} {device_text}')
+    started = time.perf_counter()
+    try:
+        ready = model.to(device=device).eval()
+    except Exception as error:  # pylint: disable=broad-except
+        reason = ' '.join(f'{type(error).__name__}: {error}'.split())
+        emit_startup_clue(f'Failed to initialize vision encoder pid={os.getpid()} device={device} '
+                          f'{device_text}: {reason}', error=True)
+        raise
+    emit_startup_clue(f'Vision encoder initialized successfully pid={os.getpid()} device={device} '
+                      f'elapsed_s={time.perf_counter() - started:.3f}')
+    return ready

@@ -251,6 +251,7 @@ class EncoderRuntime:
                                              () if endpoint else values.get('encoder_gpu', ''),
                                              dict(values, model_id=self.model_id, output_transport=transport,
                                                   plugin_name=getattr(plugin_config, 'plugin_name', ''),
+                                                  config_file=str(getattr(plugin_config, 'config_file', '') or ''),
                                                   parent_pid=os.getpid()))
         self.resolved = resolved
         self.planner = CallerPlanner(vars(resolved), self.adapter)
@@ -258,12 +259,20 @@ class EncoderRuntime:
             if not endpoint:
                 self.adapter.validate_parallel(resolved.parallel)
                 environment = dict(os.environ, CUDA_VISIBLE_DEVICES='', ENCODER_GPU='', KSANA_ENCODER_SERVER='1')
+                if resolved.config_file:
+                    environment['KSANA_ENCODER_CONFIG_FILE'] = resolved.config_file
+                else:
+                    environment.pop('KSANA_ENCODER_CONFIG_FILE', None)
                 from .utils import _configure_visible_devices
                 _configure_visible_devices('', environment)
                 environment['PYTHONPATH'] = os.pathsep.join(filter(None, (
                     str(Path(__file__).resolve().parents[1]), environment.get('PYTHONPATH'))))
                 # 协调进程与 Worker 使用独立进程组，LLM 的组信号不应越过协议关闭和写入完成等待。
                 self.process = subprocess.Popen(resolved.command(), env=environment, start_new_session=True)
+                from .utils import emit_startup_clue
+                emit_startup_clue(f'Starting encoder coordinator pid={getattr(self.process, "pid", 0)} '
+                                  f'endpoint={self.endpoint} gpus={",".join(resolved.encoder_gpu)} '
+                                  f'startup_timeout_ms={resolved.startup_timeout_ms}')
             if native_class is None:
                 import libtorch_serving
                 native_class = libtorch_serving.NativeEncoderClient

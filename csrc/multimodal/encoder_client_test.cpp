@@ -119,6 +119,8 @@ class Service {
   std::atomic<bool> stopping{false};
   // 为 true 时只登记 hello 的 arena、不回 READY，用于构造 Open 等待期间的关闭。
   std::atomic<bool> hold_ready{false};
+  std::atomic<bool> send_startup_status{false};
+  std::atomic<bool> release_ready{false};
   std::atomic<size_t> greeted{0};
   std::vector<std::string> names;
   std::vector<std::vector<uint8_t>> LastPayloads() {
@@ -344,6 +346,15 @@ class Service {
         if (malformed.exchange(false)) {
           poisoned = true;
           for (const auto &id : clients) Send(&socket, id, {{"kind", "bad-message"}});
+        }
+        if (send_startup_status.exchange(false)) {
+          for (const auto &id : clients)
+            Send(&socket, id, {{"kind", "startup_status"}, {"error", "Encoder ranks not ready after 120s"}});
+        }
+        if (release_ready.exchange(false)) {
+          hold_ready = false;
+          for (const auto &id : clients)
+            Send(&socket, id, {{"kind", "ready"}, {"status", 0}, {"hidden_size", 4}, {"image_token_id", 9}});
         }
         if (released.load() && !waiting.empty() && (!group || waiting.size() >= 2)) {
           auto batch = std::move(waiting);
@@ -1215,6 +1226,38 @@ TEST(EncoderClientTest, OpenReportsCloseBeforeReady) {
   ASSERT_FALSE(status) << "open reported success after startup close";
   ASSERT_TRUE(status.code == ksana_llm::RET_ENCODER_UNAVAILABLE) << "open startup close code";
   ASSERT_TRUE(status.message == "Encoder session closed before open completed") << "open startup close message";
+}
+
+// 启动期间收到协调进程发来的 startup_status 线索不应破坏 READY 握手；超时错误应携带配置时限。
+TEST(EncoderClientTest, StartupStatusPreservesHandshakeAndTimeoutIncludesLimit) {
+  {
+    Service service;
+    service.hold_ready = true;
+    auto options = Options(service);
+    options.startup_timeout_ms = 5000;
+    ke::EncoderClient client(options);
+    auto opened = std::async(std::launch::async, [&] { return client.Open(); });
+    Await([&] { return service.greeted == 1; }, "startup hello not received");
+    service.send_startup_status = true;
+    Await([&] { return !service.send_startup_status.load(); }, "startup status not sent");
+    service.release_ready = true;
+    ASSERT_EQ(opened.wait_for(10s), std::future_status::ready);
+    ASSERT_TRUE(opened.get()) << "startup_status broke ready handshake";
+    ASSERT_TRUE(Wait(Submit(client)).status);
+    EXPECT_TRUE(client.Close());
+  }
+  {
+    Service service;
+    service.hold_ready = true;
+    auto options = Options(service);
+    options.startup_timeout_ms = 50;
+    ke::EncoderClient client(options);
+    const auto opened = client.Open();
+    EXPECT_FALSE(opened);
+    EXPECT_EQ(opened.code, ksana_llm::RET_ENCODER_UNAVAILABLE);
+    EXPECT_EQ(opened.message, "Encoder service READY timed out after 50ms");
+    EXPECT_EQ(client.Close().code, ksana_llm::RET_ENCODER_UNAVAILABLE);
+  }
 }
 
 TEST(EncoderClientTest, MalformedCachedEntryFailsOnlyItsOwnRequest) {
