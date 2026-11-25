@@ -46,8 +46,8 @@ def collect_n_values():
       N1 = H                 (GEMM1: full hidden_size)
       N2 = ceil(I / moe_tp)  (GEMM2: inter_size sharded by moe_tp = max(tp/ep, 1))
 
-    Both generators require N to be a multiple of 128, so a combination whose sharded
-    inter_size drops below that (e.g. DeepSeek-V4.1-Flash's I=2304 with moe_tp=8 -> 288)
+    Both generators require N to be a multiple of 64, so a combination whose sharded
+    inter_size is not divisible by 64 (e.g. DeepSeek-V4.1-Flash's I=2304 with moe_tp=8 -> 288)
     cannot be built at all and is skipped instead of aborting the whole batch.
     """
     n_set = set()
@@ -56,8 +56,8 @@ def collect_n_values():
             for ep in EPS:
                 moe_tp = max(tp // ep, 1)
                 for n in (h, -(-i // moe_tp)):  # ceil(I / moe_tp)
-                    if n % 128 != 0:
-                        print(f"skipping N={n} ({name}, moe_tp={moe_tp}): generators require a multiple of 128")
+                    if n % 64 != 0:
+                        print(f"skipping N={n} ({name}, moe_tp={moe_tp}): generators require a multiple of 64")
                         continue
                     n_set.add(n)
     return sorted(n_set)

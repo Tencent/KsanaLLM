@@ -258,7 +258,7 @@ def generate_kernel_variant(n: int, output_dir: str) -> None:
     Shared by the CLI entry point (main) and the batch creator script so the
     Triton/torch runtime is imported only once per process.
     """
-    assert n % 128 == 0, f"N must be divisible by 128, got {n}"
+    assert n % 64 == 0, f"N must be divisible by 64, got {n}"
     os.makedirs(output_dir, exist_ok=True)
 
     max_tokens = 4096
