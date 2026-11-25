@@ -38,6 +38,9 @@
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/request.h"
+#ifdef ENABLE_CUDA
+#  include <c10/cuda/CUDACachingAllocator.h>
+#endif
 #include "utils/singleton.h"
 #include "utils/string_utils.h"
 
@@ -409,6 +412,13 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   if (const auto& communicator = forwarding_context_->GetModelCommunicator()) {
     STATUS_CHECK_FAILURE(communicator->InitializeWorkspace(layer_creation_context_.workspace_mgr));
   }
+#endif
+#ifdef ENABLE_CUDA
+  // 模型层初始化期间（如 DeepGEMM/Humming 的 JIT 预热和 profile）会通过 PyTorch
+  // 分配大量不同尺寸的临时 CUDA tensor；释放后空闲显存仍滞留在 PyTorch caching
+  // allocator 中，导致后续 cudaMemGetInfo 计算 KV cache block 数时少算数 GB 显存。
+  // 在采样显存余量前把空缓存归还 CUDA 驱动，不影响已分配权重和永久张量。
+  c10::cuda::CUDACachingAllocator::emptyCache();
 #endif
   MemGetInfo(&free_device_mem_after_init, &total_device_mem);
   KLLM_LOG_INFO << "rank=" << rank_ << ": BufferManager used "

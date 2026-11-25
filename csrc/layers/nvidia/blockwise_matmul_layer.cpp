@@ -5,6 +5,7 @@
 #ifdef ENABLE_FP8
 #  include "layers/blockwise_matmul_layer.h"
 
+#  include <c10/cuda/CUDACachingAllocator.h>
 #  include <fmt/ranges.h>
 
 #  include <mutex>
@@ -311,6 +312,9 @@ void BlockwiseMatMulLayer::BuildBridgeDeepGemmKernel() {
   for (size_t m = kWgmmaBlockM_; m <= max_m_; m += kWgmmaBlockM_) {
     bridge_deepgemm_wrapper_->BuildFp8BlockGemmKernel(m, n_, k_, block_size_, stream);
   }
+  // 循环按递增值 m 为新 (n, k) 编译 JIT kernel 时，每次都会向 PyTorch caching
+  // allocator 申请互不复用尺寸的临时输出缓冲区；编完即归还驱动，避免逐层累积数 GB 死缓存。
+  c10::cuda::CUDACachingAllocator::emptyCache();
 
   KLLM_LOG_INFO << fmt::format("Rank[{}] BlockwiseMatMulLayer BuildBridgeDeepGemmKernel cost time: {} ms", rank_,
                                ProfileTimer::GetCurrentTimeInMs() - start_time);
