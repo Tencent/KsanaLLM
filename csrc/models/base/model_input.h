@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -87,8 +88,13 @@ class GatherIndexBuilderInterface;
 // Convert input ids to expected format.
 class ModelInput {
  public:
+  // Select the creator before allocating attention metadata.
+  using AttentionMetaCreatorFactory =
+      std::function<std::unique_ptr<AttentionMetaCreator>(const AttentionMetaCreator::Config&)>;
+
   ModelInput(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context,
-             std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+             std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
+             const AttentionMetaCreatorFactory& creator_factory = {}, bool is_speculative_draft = false);
   ~ModelInput();
 
   bool TracksInputConsumption() const { return track_input_consumption_; }
@@ -613,7 +619,7 @@ class ModelInput {
   // Shared config for all attention meta builders.
   std::unique_ptr<AttentionBuilderConfig> builder_config_;
   // Builders that construct flash_meta / page_metas for each forward step.
-  // Initialized in the constructor with the standard implementations;
+  // Initialized in the constructor by the selected creator;
   // can be replaced (e.g., via a setter) to swap in alternative backends.
   std::unique_ptr<AttentionMetaCreator> attention_meta_creator_;
   std::unique_ptr<FlashAttentionMetaBuilder> flash_builder_;

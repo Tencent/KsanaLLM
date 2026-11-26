@@ -24,14 +24,15 @@
 #include <string>
 #include <unordered_map>
 
-#include "configure/context.h"     // ksana_llm::Context
-#include "device/device_types.h"   // float16 / bfloat16
+#include "configure/context.h"    // ksana_llm::Context
+#include "device/device_types.h"  // float16 / bfloat16
 #include "utils/status.h"
 #include "utils/tensor.h"
 
 #ifdef ENABLE_KUNLUN
 #  include "device/kunlun/kunlun_device_context_impl.h"
 #  include "kernels/kunlun/quant_gemm_wrapper.h"
+#  include "models/base/host_weight_utils.h"
 #endif
 
 namespace ksana_llm {
@@ -90,8 +91,15 @@ Status QuantizeWeightToInt8(std::shared_ptr<Context> context, std::unordered_map
   const std::string scale_name = weight_name + ".int8_scale";
   weights[scale_name] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(rows)});
 
-  const int ret = XpuPerTokenQuantInt8<T>(ctx, weight.GetPtr<T>(), int8_weight.GetPtr<int8_t>(),
+  // Load host weights after the persistent destinations, leaving the source at the top of the XPU stack.
+  auto& stream = context->device->GetMemoryManageStream();
+  Tensor source = weight;
+  if (weight.location == MemoryLocation::LOCATION_HOST) {
+    STATUS_CHECK_RETURN(LoadHostWeight(weight, source, stream));
+  }
+  const int ret = XpuPerTokenQuantInt8<T>(ctx, source.GetPtr<T>(), int8_weight.GetPtr<int8_t>(),
                                           weights[scale_name].GetPtr<float>(), rows, cols);
+  StreamSynchronize(stream);
   if (ret != 0) {
     return Status(RET_RUNTIME_FAILED,
                   fmt::format("int8 quant of {} failed (ret={}, rows={}, cols={})", weight_name, ret, rows, cols));
@@ -115,9 +123,8 @@ inline Status QuantizeWeightToInt8(std::shared_ptr<Context> context, std::unorde
   if (it->second.dtype == TYPE_BF16) {
     return QuantizeWeightToInt8<bfloat16>(context, weights, weight_name);
   }
-  return Status(RET_INVALID_ARGUMENT,
-                fmt::format("int8 quant: cannot quantize {} of dtype {} to int8", weight_name,
-                            static_cast<int>(it->second.dtype)));
+  return Status(RET_INVALID_ARGUMENT, fmt::format("int8 quant: cannot quantize {} of dtype {} to int8", weight_name,
+                                                  static_cast<int>(it->second.dtype)));
 }
 
 #endif  // ENABLE_KUNLUN

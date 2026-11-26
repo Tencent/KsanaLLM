@@ -23,6 +23,7 @@
 #include "models/base/attention_meta/flash_attention_meta_builder.h"
 #include "models/base/attention_meta/mla_attention_meta_builder.h"
 #include "models/base/attention_meta/paged_attention_meta_builder.h"
+#include "models/base/forwarding_context.h"
 #include "models/base/model_input.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta_creator.h"
@@ -232,6 +233,61 @@ class ModelInputTest : public testing::Test {
   std::shared_ptr<BaseModelConfig> model_config_;
   std::unique_ptr<ModelInput> model_input;
 };
+
+TEST_F(ModelInputTest, CreatesCustomAttentionMetadataDuringConstruction) {
+  size_t factory_calls = 0;
+  std::vector<std::unique_ptr<ModelInput>> inputs;
+  for (bool is_draft : {false, true}) {
+    ModelInput::AttentionMetaCreatorFactory factory = [&](const AttentionMetaCreator::Config& config) {
+      ++factory_calls;
+      EXPECT_EQ(config.is_speculative_draft, is_draft);
+      return std::make_unique<DeepSeekV3AttentionMetaCreator>(config);
+    };
+    inputs.push_back(std::make_unique<ModelInput>(model_input->runtime_config_, 0, context_,
+                                                  model_input->block_cache_layout_, factory, is_draft));
+    const auto& input = inputs.back();
+    EXPECT_EQ(input->GetCreatorConfig().is_speculative_draft, is_draft);
+    EXPECT_NE(dynamic_cast<DeepSeekV3SharedAttentionMeta*>(&input->GetSharedAttentionMeta()), nullptr);
+    EXPECT_NE(dynamic_cast<DeepSeekV3FlashAttentionMeta*>(&input->GetFlashMeta()), nullptr);
+  }
+  EXPECT_EQ(factory_calls, inputs.size());
+  EXPECT_NE(&inputs[0]->GetSharedAttentionMeta(), &inputs[1]->GetSharedAttentionMeta());
+  EXPECT_NE(inputs[0]->GetSharedAttentionMeta().GetStandard()->rotary_embedding_pos.GetPtr<void>(false),
+            inputs[1]->GetSharedAttentionMeta().GetStandard()->rotary_embedding_pos.GetPtr<void>(false));
+}
+
+TEST_F(ModelInputTest, PassesCreatorFactoryToMainAndDraftSlots) {
+  RuntimeConfig runtime = model_input->runtime_config_;
+  runtime.max_batch_size = 2;
+  runtime.max_step_token_num = 16;
+  runtime.max_seq_len = 32;
+  std::vector<bool> draft_flags;
+  ModelInput::AttentionMetaCreatorFactory factory = [&](const AttentionMetaCreator::Config& config) {
+    draft_flags.push_back(config.is_speculative_draft);
+    return std::make_unique<DeepSeekV3AttentionMetaCreator>(config);
+  };
+  PipelineConfig pipeline;
+  ASSERT_TRUE(Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline).OK());
+  ForwardingBuffers buffers;
+  BufferManager buffer_manager;
+  ForwardingContext forwarding;
+  const auto& env = Singleton<Environment>::GetInstance();
+  BatchSchedulerConfig original_config;
+  ASSERT_TRUE(env->GetBatchSchedulerConfig(original_config).OK());
+  auto draft_config = original_config;
+  draft_config.mtp_step_num = 1;
+  env->SetBatchSchedulerConfig(draft_config);
+  forwarding.Init(context_, 0, runtime, pipeline, &buffers, &buffer_manager, model_input->block_cache_layout_, factory);
+  env->SetBatchSchedulerConfig(original_config);
+  ASSERT_EQ(draft_flags, (std::vector<bool>{false, true}));
+  const auto& main = forwarding.GetModelInput(ForwardingContext::kMainModelInputSlot);
+  const auto& draft = forwarding.GetModelInput(ForwardingContext::kDraftModelInputSlot);
+  ASSERT_NE(main, nullptr);
+  ASSERT_NE(draft, nullptr);
+  EXPECT_FALSE(main->GetCreatorConfig().is_speculative_draft);
+  EXPECT_TRUE(draft->GetCreatorConfig().is_speculative_draft);
+  EXPECT_NE(&main->GetSharedAttentionMeta(), &draft->GetSharedAttentionMeta());
+}
 
 TEST_F(ModelInputTest, PrepareInputRefitTest) {
   std::vector<float*> input_refit_emb_ptr;

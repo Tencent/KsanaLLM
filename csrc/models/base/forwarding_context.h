@@ -152,7 +152,8 @@ class ForwardingContext {
   ~ForwardingContext() {}
   void Init(std::shared_ptr<Context> context, int rank, const RuntimeConfig& runtime_config,
             const PipelineConfig& pipeline_config, ForwardingBuffers* buffers, BufferManager* buffer_mgr,
-            std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+            std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
+            const ModelInput::AttentionMetaCreatorFactory& creator_factory = {});
 
   // 切换当前激活的 ModelInput 槽位（build-ahead 在 0/1 ping-pong，慢路径恒为 0）。
   // 仅切 active_slot_，不做任何 device 操作；后续 GetModelInput() / UpdateBeforeForward 都基于该 slot。

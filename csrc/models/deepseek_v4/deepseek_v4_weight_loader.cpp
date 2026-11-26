@@ -15,6 +15,7 @@
 #endif  // ENABLE_KUNLUN
 #include "kernels/trans_layout.h"
 #include "model_loader/model_loader_utils.h"
+#include "models/base/host_weight_utils.h"
 #include "models/base/weight_status.h"
 #include "models/weight_method/w4a8_klx_expert_names.h"
 #include "models/weight_method/w4a8_klx_method.h"
@@ -33,7 +34,8 @@
 namespace ksana_llm {
 DeepSeekV4WeightLoader::DeepSeekV4WeightLoader(std::shared_ptr<BaseModelConfig> model_config,
                                                std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
-    : DeepSeekV3WeightLoader(model_config, env, context) {
+    : DeepSeekV3WeightLoader(model_config, env, context),
+      common_weight_loader_(model_config, env, context, /*host_weight_processing=*/true) {
   // Parent constructor already initializes pipeline_config_, runtime_config_, weights_to_permute_, and weight_impl_.
   deepseek_v4_config_ = std::dynamic_pointer_cast<DeepSeekV4Config>(model_config_);
 }
@@ -466,6 +468,13 @@ Status DeepSeekV4WeightLoader::PreProcessModelWeights(
   // (see model_weight_loader.cpp: *host_model_weights is a shared_ptr-owned map).
   auto& mutable_weights = const_cast<std::unordered_map<std::string, Tensor>&>(host_model_weights);
   for (auto& [weight_name, weight_tensor] : mutable_weights) {
+    if (GetWeightStagingLocation() == MemoryLocation::LOCATION_HOST &&
+        (weight_tensor.dtype == TYPE_FP16 || weight_tensor.dtype == TYPE_BF16) &&
+        (weight_name.find("gate.e_score_correction_bias") != std::string::npos ||
+         (deepseek_v4_config_->quant_config.method == QUANT_W4A8_KLX &&
+          weight_name.find("weight_scale_inv") != std::string::npos))) {
+      weight_tensor = CastHostWeight(weight_tensor, TYPE_FP32);
+    }
     if ((weight_name.find("scale") != std::string::npos && weight_name.find(".experts.") == std::string::npos) &&
         weight_tensor.dtype == DataType::TYPE_FP8_E8M0) {
       size_t n = weight_tensor.GetTotalBytes();  // 1 byte per element for E8M0
@@ -687,13 +696,17 @@ void DeepSeekV4WeightLoader::ProcessSharedExpertGateUpWeight(
   // width (see GlobalContext::GetModelTensorParallelSize). Flag off is bit-identical to before.
   const size_t mlp_tensor_para_size = GetSharedExpertTensorParallelSize();
   bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
-  weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size, !is_this_weight_quant);
+  STATUS_CHECK_FAILURE(common_weight_loader_.SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank,
+                                                           mlp_tensor_para_size, !is_this_weight_quant,
+                                                           GetWeightStagingLocation()));
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [shared expert gate_up fused] processed: {}, shape: {}, dtype: {}",
                                 dev_rank, file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),
                                 dev_tensor.dtype);
   // Combine gate & up proj
-  weight_impl_->ProcessGateUpProjWeight(file_weight_name, dev_tensor, device_model_weights, dev_rank,
-                                        is_this_weight_quant);
+  const bool is_gate = file_weight_name.find("gate_proj") != std::string::npos;
+  const auto fused_name = GetReplacedName(file_weight_name, is_gate ? "gate_proj" : "up_proj", "gate_up_proj");
+  STATUS_CHECK_FAILURE(common_weight_loader_.ConcatWeightSlice(dev_tensor, device_model_weights[fused_name],
+                                                               is_this_weight_quant ? 0 : 1, is_gate ? 0 : 1));
 }
 
 void DeepSeekV4WeightLoader::ProcessSharedExpertDownWeight(
@@ -709,8 +722,8 @@ void DeepSeekV4WeightLoader::ProcessSharedExpertDownWeight(
   if (is_w4a8_klx_scale) {
     CopyToDevice(host_weight_tensor, dev_tensor, context_);
   } else {
-    weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size,
-                                     is_this_weight_quant);
+    common_weight_loader_.TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size,
+                                             is_this_weight_quant);
   }
   device_model_weights[file_weight_name] = dev_tensor;
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [shared expert down] stored: {}, shape: {}, dtype: {}", dev_rank,
@@ -770,7 +783,7 @@ void DeepSeekV4WeightLoader::ProcessWqBWoAWeight(const std::string& file_weight_
                                                  std::unordered_map<std::string, Tensor>& device_model_weights) {
   Tensor dev_tensor;
   bool is_this_weight_quant = deepseek_v4_config_->quant != nullptr && !deepseek_v4_config_->is_compressed_tensors;
-  weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, !is_this_weight_quant);
+  common_weight_loader_.SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, !is_this_weight_quant);
   const bool is_wo_a = file_weight_name.find("attn.wo_a") != std::string::npos;
   if (is_wo_a && (dev_tensor.dtype == DataType::TYPE_FP16 || dev_tensor.dtype == DataType::TYPE_BF16)) {
     KLLM_CHECK_WITH_INFO(o_local_groups * o_lora_rank == dev_tensor.shape[0],
@@ -811,7 +824,8 @@ void DeepSeekV4WeightLoader::ProcessWoBWeight(const std::string& file_weight_nam
   if (is_w4a8_klx_scale) {
     CopyToDevice(host_weight_tensor, dev_tensor, context_);
   } else {
-    weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, is_this_weight_quant);
+    common_weight_loader_.TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size,
+                                             is_this_weight_quant);
   }
   device_model_weights[file_weight_name] = dev_tensor;
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [attn wo_b] stored: {}, shape: {}, dtype: {}", dev_rank,
@@ -843,7 +857,7 @@ void DeepSeekV4WeightLoader::ProcessGateWeight(const std::string& file_weight_na
   // KUNLUN trans_b keeps the router weight [experts, hidden] untransposed;
   // CUDA keeps the historical [hidden, experts] permute.
   if (file_weight_name.find("gate.weight") != std::string::npos && !fc_use_transb_layout_) {
-    weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+    common_weight_loader_.PermuteWeight(dev_tensor, {1, 0}, dev_rank);
   }
   device_model_weights[file_weight_name] = dev_tensor;
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [gate] stored: {}, shape: {}, dtype: {}", dev_rank, file_weight_name,
@@ -902,8 +916,8 @@ void DeepSeekV4WeightLoader::ProcessEmbedTokensWeight(const std::string& file_we
   // under-shard the weight relative to the AllGather's real width, inflating the reassembled hidden
   // dimension by a factor of cp_size. (Bug found 2026-11-03: this mismatch surfaced as MhcLayer's
   // "hidden.shape[1] == fn_w.shape[1]" assertion firing with hidden exactly cp_size x too wide.)
-  weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, context_->global->GetTensorParallelSize(),
-                                   true);
+  common_weight_loader_.TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank,
+                                           context_->global->GetTensorParallelSize(), true);
   device_model_weights[file_weight_name] = dev_tensor;
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [embed_tokens] stored: {}, shape: {}, dtype: {}", dev_rank,
                                 file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)), dev_tensor.dtype);
@@ -920,8 +934,8 @@ void DeepSeekV4WeightLoader::ProcessLmHeadWeight(const std::string& file_weight_
   // node-wide, never scoped to the CP group (see ProcessEmbedTokensWeight's comment for the same
   // reasoning and the bug this class of mismatch caused). GetTensorParallelSize() (full device
   // count), not GetModelTensorParallelSize(), is therefore correct here too.
-  weight_impl_->SplitOptTrans(host_weight_tensor, permute_dev_tensor, dev_rank,
-                              context_->global->GetTensorParallelSize(), !fc_use_transb_layout_);
+  common_weight_loader_.SplitOptTrans(host_weight_tensor, permute_dev_tensor, dev_rank,
+                                      context_->global->GetTensorParallelSize(), !fc_use_transb_layout_);
   device_model_weights[file_weight_name] = permute_dev_tensor;
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [lm_head] stored: {}, shape: {}, dtype: {}", dev_rank,
                                 file_weight_name, Vector2Str(std::vector<size_t>(permute_dev_tensor.shape)),
@@ -966,7 +980,7 @@ void DeepSeekV4WeightLoader::ProcessDsparkMarkovW2Weight(
   // KUNLUN trans_b keeps markov_w2 as the untransposed [V, R] table;
   // CUDA keeps the historical [R, V] permute.
   if (!fc_use_transb_layout_) {
-    weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+    common_weight_loader_.PermuteWeight(dev_tensor, {1, 0}, dev_rank);
   }
   device_model_weights[file_weight_name] = dev_tensor;
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [DSpark markov_w2] stored: {}, shape: {}, dtype: {}", dev_rank,
@@ -978,7 +992,7 @@ void DeepSeekV4WeightLoader::ProcessDsparkConfidenceHeadWeight(
     std::unordered_map<std::string, Tensor>& device_model_weights) {
   Tensor dev_tensor;
   CopyToDevice(host_weight_tensor, dev_tensor, context_);
-  weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+  common_weight_loader_.PermuteWeight(dev_tensor, {1, 0}, dev_rank);
   device_model_weights[file_weight_name] = dev_tensor;
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [DSpark confidence_head] stored: {}, shape: {}, dtype: {}", dev_rank,
                                 file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)), dev_tensor.dtype);
@@ -1090,12 +1104,12 @@ void DeepSeekV4WeightLoader::ProcessCsaHcaWeight(const std::string& file_weight_
     }
     // KUNLUN trans_b keeps both indexer projections untransposed; CUDA permutes.
     if (file_weight_name.find("attn.indexer.weights_proj") != std::string::npos && !fc_use_transb_layout_) {
-      weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+      common_weight_loader_.PermuteWeight(dev_tensor, {1, 0}, dev_rank);
     }
     if (file_weight_name.find("attn.indexer.wk.weight") != std::string::npos && !fc_use_transb_layout_ &&
         host_weight_tensor.dtype != DataType::TYPE_FP8_E4M3 &&
         host_weight_tensor.dtype != DataType::TYPE_BLOCK_FP8_E4M3) {
-      weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+      common_weight_loader_.PermuteWeight(dev_tensor, {1, 0}, dev_rank);
     }
     device_model_weights[file_weight_name] = dev_tensor;
     KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [CSA/HCA *] stored: {}, shape: {}, dtype: {}", dev_rank,
@@ -1371,7 +1385,7 @@ Status DeepSeekV4WeightLoader::CreateW4A8KlxScales(std::unordered_set<std::strin
   w4a8_klx_scales_converted_ = true;
 
   auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(
-      context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
+      context_->device->ext->GetXpuKernelContext(context_->device->GetMemoryManageStream().Get()));
 
   for (auto& [weight_name, weight_tensor] : dev_weights_map) {
     if (weight_tensor.dtype != DataType::TYPE_INT8) {
@@ -1674,21 +1688,21 @@ Status DeepSeekV4WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
        runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A8)) {
 #  endif
     cudaStream_t stream = context_->device->GetMemoryManageStream().Get();
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
+#  if (defined(HAS_SM120) || defined(HAS_SM120A))
     // W4A16 = bf16 activations, W4A8 = fp8 activations, W4A4 = fp4 activations (MXMMA).
     const auto backend = runtime_config_.fp4_moe_backend;
     auto compute_dtype = (backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A16)
-#else
+#  else
     auto compute_dtype = (runtime_config_.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A16)
-#endif
+#  endif
                              ? llm_kernels::nvidia::humming::ComputeDtype::BF16
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
+#  if (defined(HAS_SM120) || defined(HAS_SM120A))
                              : (backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A8)
                                    ? llm_kernels::nvidia::humming::ComputeDtype::FP8
                                    : llm_kernels::nvidia::humming::ComputeDtype::FP4;
-#else
+#  else
                              : llm_kernels::nvidia::humming::ComputeDtype::FP8;
-#endif
+#  endif
     size_t moe_inter_size_per_rank =
         DivRoundUp(deepseek_v4_config_->moe_config.moe_inter_size, deepseek_v4_config_->moe_tensor_para_size);
     size_t hidden_units = deepseek_v4_config_->hidden_units;
@@ -1831,9 +1845,9 @@ Status DeepSeekV4WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
                                     weight_tensor.dtype);
       if (weight_name.find("attn.wo_a") != std::string::npos) {
         KLLM_CHECK_WITH_INFO(weight_tensor.shape.size() == 3, "attn.wo_a shape size must be 3");
-        weight_impl_->PermuteWeight(weight_tensor, {0, 2, 1}, dev_rank);
+        common_weight_loader_.PermuteWeight(weight_tensor, {0, 2, 1}, dev_rank);
       } else {
-        weight_impl_->PermuteWeight(weight_tensor, {1, 0}, dev_rank);
+        common_weight_loader_.PermuteWeight(weight_tensor, {1, 0}, dev_rank);
       }
       KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [PostProcess] permute done: {}, shape after: {}", dev_rank,
                                     weight_name, Vector2Str(std::vector<size_t>(weight_tensor.shape)));

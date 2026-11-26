@@ -295,7 +295,7 @@ class CommonModel : public BaseModel, public ModelDelegate {
   bool IsPrefixCachingComputationReuse();
 
   // Override to return a model-specific AttentionMetaCreator.
-  // Called once in InitRunConfig() right after ForwardingContext is initialized.
+  // Called during InitRunConfig(), once for each allocated ModelInput slot.
   // Keep ModelInput's standard creator unless the selected backend supplies a
   // specialized layout. Model subclasses can override the selection.
   virtual std::unique_ptr<AttentionMetaCreator> CreateCustomAttentionMetaCreator(

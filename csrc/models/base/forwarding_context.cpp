@@ -430,7 +430,8 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const Runtim
 
 void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const RuntimeConfig& runtime_config,
                              const PipelineConfig& pipeline_config, ForwardingBuffers* buffers,
-                             BufferManager* buffer_mgr, std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
+                             BufferManager* buffer_mgr, std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
+                             const ModelInput::AttentionMetaCreatorFactory& creator_factory) {
   const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
 
   pipeline_config_ = pipeline_config;
@@ -473,13 +474,13 @@ void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const R
   block_cache_layout_ = block_cache_layout;
   // slot 0：始终分配，慢路径与 build-ahead 偶数步共用。
   model_inputs_[kMainModelInputSlot] =
-      std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
+      std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_, creator_factory);
 
   // FastPath 在所有 PP stage 都用双 slot：下一拍 MM 可以与当前 Forward 重叠，且不会覆盖
   // 当前拍仍在消费的 device input。
   if (FastPathController::GetInstance().IsEnabledAtStartup()) {
     model_inputs_[kBuildAheadModelInputSlot] =
-        std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
+        std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_, creator_factory);
     context_->device->EnableDualH2DStreams(true);
     KLLM_LOG_INFO << "ForwardingContext rank=" << rank_ << " allocated dual ModelInput + dual H2D streams (fast path).";
   }
@@ -491,7 +492,7 @@ void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const R
       context_->global->GetMtpStepNum() > 0 || context_->global->GetDSparkBlockSize() > 0;
   if (speculative_draft_forward) {
     model_inputs_[kDraftModelInputSlot] =
-        std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
+        std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_, creator_factory, true);
     KLLM_LOG_INFO << "ForwardingContext rank=" << rank_ << " allocated ModelInput slot " << kDraftModelInputSlot
                   << " for the concurrent speculative draft forward.";
   }

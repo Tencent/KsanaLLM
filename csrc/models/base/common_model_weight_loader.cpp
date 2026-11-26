@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "kernels/permute.h"
+#include "models/base/host_weight_utils.h"
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/basic_kernel_wrapper.h"
 #endif
@@ -21,8 +22,12 @@
 namespace ksana_llm {
 
 CommonModelWeightLoader::CommonModelWeightLoader(std::shared_ptr<BaseModelConfig> model_config,
-                                                 std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
-    : model_config_(model_config), env_(env), context_(context) {
+                                                 std::shared_ptr<Environment> env, std::shared_ptr<Context> context,
+                                                 bool host_weight_processing)
+    : model_config_(model_config),
+      env_(env),
+      context_(context),
+      host_weight_processing_(host_weight_processing && GetWeightStagingLocation() == MemoryLocation::LOCATION_HOST) {
   permute_buffers_.resize(context_->global->GetTensorParallelSize());
   tensor_buffers_.resize(context_->global->GetTensorParallelSize());
 }
@@ -80,6 +85,15 @@ Status CommonModelWeightLoader::PermuteWeight(Tensor& input_tensor, const std::v
   if (input_tensor.shape.size() != permutation.size()) {
     return Status(RetCode::RET_INVALID_ARGUMENT, "Permutation size must be equal to input tensor rank.");
   }
+  if (host_weight_processing_) {
+    Tensor permuted;
+    STATUS_CHECK_RETURN(
+        PermuteDeviceWeightViaHost(input_tensor, permuted, permutation, context_->device->GetMemoryManageStream()));
+    std::swap(input_tensor, permuted);
+    // Retain the old storage for borrowed views, matching the device permutation path.
+    permute_buffers_[dev_rank][permuted.GetTotalBytes()] = permuted;
+    return Status();
+  }
   const size_t key = input_tensor.GetTotalBytes();
   if (permute_buffers_[dev_rank].find(key) == permute_buffers_[dev_rank].end()) {
     permute_buffers_[dev_rank][key] = Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, input_tensor.shape);
@@ -105,7 +119,22 @@ Status CommonModelWeightLoader::Permute2D(Tensor& input_tensor, int dev_rank) {
 }
 
 Status CommonModelWeightLoader::SplitOptTrans(const Tensor& weight_tensor, Tensor& output_tensor, int dev_rank,
-                                              size_t para_size, bool transpose) {
+                                              size_t para_size, bool transpose, MemoryLocation output_location) {
+  if (output_location != MemoryLocation::LOCATION_HOST && output_location != MemoryLocation::LOCATION_DEVICE) {
+    return Status(RET_INVALID_ARGUMENT, "Weight slice output must be on host or device.");
+  }
+  if (output_location == MemoryLocation::LOCATION_HOST && weight_tensor.location != MemoryLocation::LOCATION_HOST) {
+    return Status(RET_INVALID_ARGUMENT, "Host weight slicing requires a host input.");
+  }
+  if (weight_tensor.location == MemoryLocation::LOCATION_HOST &&
+      (output_location == MemoryLocation::LOCATION_HOST || host_weight_processing_)) {
+    Tensor host_slice = SliceHostWeight2D(weight_tensor, dev_rank, para_size, 0, transpose);
+    if (output_location == MemoryLocation::LOCATION_DEVICE) {
+      return LoadHostWeight(host_slice, output_tensor, context_->device->GetMemoryManageStream());
+    }
+    output_tensor = host_slice;
+    return Status();
+  }
   std::vector<size_t> slice_shape = {static_cast<size_t>(DivRoundUp(weight_tensor.shape[0], para_size)),
                                      weight_tensor.shape[1]};
   Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, weight_tensor.dtype, slice_shape);
@@ -130,6 +159,13 @@ Status CommonModelWeightLoader::SplitOptTrans(const Tensor& weight_tensor, Tenso
 
 Status CommonModelWeightLoader::TransSplitOptTrans(const Tensor& weight_tensor, Tensor& output_tensor, int dev_rank,
                                                    size_t para_size, bool transpose) {
+  if (host_weight_processing_) {
+    if (weight_tensor.location != MemoryLocation::LOCATION_HOST) {
+      return Status(RET_INVALID_ARGUMENT, "Host weight slicing requires a host input.");
+    }
+    Tensor host_slice = SliceHostWeight2D(weight_tensor, dev_rank, para_size, 1, !transpose);
+    return LoadHostWeight(host_slice, output_tensor, context_->device->GetMemoryManageStream());
+  }
   Tensor& full_dev_tensor = GetTempTensor(weight_tensor.shape, weight_tensor.dtype, dev_rank);
 
   MemcpyAsync(full_dev_tensor.GetPtr<void>(), weight_tensor.GetPtr<void>(), weight_tensor.GetTotalBytes(),
@@ -138,6 +174,36 @@ Status CommonModelWeightLoader::TransSplitOptTrans(const Tensor& weight_tensor, 
 
   SplitOptTrans(full_dev_tensor, output_tensor, dev_rank, para_size, transpose);
 
+  return Status();
+}
+
+Status CommonModelWeightLoader::ConcatWeightSlice(const Tensor& slice, Tensor& output, size_t axis, size_t index,
+                                                  size_t parts) {
+  if (slice.shape.size() != 2 || axis > 1 || index >= parts) {
+    return Status(RET_INVALID_ARGUMENT, "Invalid weight concatenation slot.");
+  }
+  auto shape = slice.shape;
+  shape[axis] *= parts;
+  auto& stream = context_->device->GetMemoryManageStream();
+  if (output.dtype == TYPE_INVALID) {
+    output = Tensor(MemoryLocation::LOCATION_DEVICE, slice.dtype, shape, nullptr, &stream);
+  }
+  if (output.location != MemoryLocation::LOCATION_DEVICE || output.dtype != slice.dtype || output.shape != shape) {
+    return Status(RET_INVALID_ARGUMENT, "Incompatible weight concatenation destination.");
+  }
+  const auto kind = GetMemcpyKind(slice, output);
+  if (axis == 0) {
+    MemcpyAsync(output.GetPtr<uint8_t>() + index * slice.GetTotalBytes(), slice.GetPtr<void>(), slice.GetTotalBytes(),
+                kind, stream);
+  } else {
+    const size_t pitch = slice.shape[1] * GetTypeSize(slice.dtype);
+    Memcpy2DAsync(output.GetPtr<uint8_t>() + index * pitch, pitch * parts, slice.GetPtr<void>(), pitch, pitch,
+                  slice.shape[0], kind, stream);
+  }
+  if (slice.location == MemoryLocation::LOCATION_HOST) {
+    // Keep the host slice alive until the H2D copy completes.
+    StreamSynchronize(stream);
+  }
   return Status();
 }
 
@@ -240,8 +306,8 @@ Tensor CommonModelWeightLoader::TensorParallelSplit2D(const Tensor& input_tensor
   if (input_tensor.location == MemoryLocation::LOCATION_HOST) {
     Tensor host_slice = HostTensorParallelSlice2D(input_tensor, dev_rank, para_size, tp_mode);
     Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, slice_shape);
-    MemcpyAsync(dev_tensor.GetPtr<void>(), host_slice.GetPtr<void>(), host_slice.GetTotalBytes(),
-                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    MemcpyAsync(dev_tensor.GetPtr<void>(), host_slice.GetPtr<void>(), host_slice.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
     return dev_tensor;
   }
 #endif

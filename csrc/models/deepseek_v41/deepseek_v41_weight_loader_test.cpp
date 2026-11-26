@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -27,6 +28,8 @@
 #  include "device/nvidia/nccl_utils.h"
 #elif defined(ENABLE_KUNLUN)
 #  include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
+#  include "models/base/common_model_weight_loader.h"
+#  include "models/base/host_weight_utils.h"
 #endif
 
 using namespace ksana_llm;
@@ -432,8 +435,9 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
 
   std::vector<uint8_t> ReadDeviceBytes(const Tensor& t) {
     std::vector<uint8_t> host(t.GetTotalBytes());
-    Memcpy(host.data(), t.GetPtr<void>(), t.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    StreamSynchronize(context_->device->GetMemoryManageStream());
     DeviceSynchronize();
+    Memcpy(host.data(), t.GetPtr<void>(), t.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
     return host;
   }
 
@@ -749,12 +753,18 @@ class DeepSeekV41LmHeadInt8Test : public DeepSeekV41EngramWkvShardTest {
       }
       std::unordered_map<std::string, Tensor> device_weights, left_host_weights;
       ASSERT_TRUE(ProcessWeights(rank, host_weights, device_weights, left_host_weights).OK());
+      const Tensor& weight = device_weights.at("lm_head.weight");
+      ASSERT_EQ(weight.dtype, TYPE_INT8);
+      ASSERT_NE(weight.weight_scales, nullptr);
+      const void* weight_ptr = weight.GetPtr<void>();
+      const void* scale_ptr = weight.weight_scales->GetPtr<void>();
       const auto embed_before = ReadDeviceBytes(device_weights.at("model.embed_tokens.weight"));
       ASSERT_TRUE(weight_loader_->PostProcessModelWeights(device_weights, rank).OK());
-      const Tensor& weight = device_weights.at("lm_head.weight");
+      EXPECT_EQ(weight.GetPtr<void>(), weight_ptr);
       EXPECT_EQ(weight.dtype, TYPE_INT8);
       EXPECT_EQ(weight.shape, (std::vector<size_t>{kVocab / kTp, kHidden}));
       ASSERT_NE(weight.weight_scales, nullptr);
+      EXPECT_EQ(weight.weight_scales->GetPtr<void>(), scale_ptr);
       EXPECT_EQ(weight.weight_scales, &device_weights.at("lm_head.weight.int8_scale"));
       EXPECT_EQ(weight.weight_scales->dtype, TYPE_FP32);
       ASSERT_EQ(weight.weight_scales->GetElementNumber(), kVocab / kTp);
@@ -774,9 +784,9 @@ class DeepSeekV41LmHeadInt8Test : public DeepSeekV41EngramWkvShardTest {
   }
 };
 
-TEST_F(DeepSeekV41LmHeadInt8Test, QuantizesBf16HeadAfterTpSplit) { CheckQuantizedHead(TYPE_BF16); }
+TEST_F(DeepSeekV41LmHeadInt8Test, QuantizesBf16HeadDuringLoading) { CheckQuantizedHead(TYPE_BF16); }
 
-TEST_F(DeepSeekV41LmHeadInt8Test, QuantizesFp16HeadAfterTpSplit) { CheckQuantizedHead(TYPE_FP16); }
+TEST_F(DeepSeekV41LmHeadInt8Test, QuantizesFp16HeadDuringLoading) { CheckQuantizedHead(TYPE_FP16); }
 
 TEST_F(DeepSeekV41LmHeadInt8Test, DisabledPreservesHead) {
   BuildLoader(kTp, kHcMult, kHidden);
@@ -804,6 +814,231 @@ TEST_F(DeepSeekV41LmHeadInt8Test, UnsupportedDtypeIsSkipped) {
   EXPECT_TRUE(weight_loader_->PostProcessModelWeights(device_weights, 0).OK());
   EXPECT_EQ(device_weights.at("lm_head.weight").dtype, TYPE_FP32);
   EXPECT_EQ(device_weights.count("lm_head.weight.int8_scale"), 0u);
+}
+
+class KunlunWeightLoadingTest : public DeepSeekV41EngramWkvShardTest {};
+
+TEST_F(KunlunWeightLoadingTest, InvalidInputLocationsReturnStatusWithoutChangingTensors) {
+  BuildLoader(1, kHcMult, kHidden);
+  CommonModelWeightLoader common(model_config_, Singleton<Environment>::GetInstance(), context_, true);
+  Tensor host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2, 3});
+  std::fill_n(host.GetPtr<int32_t>(), host.GetElementNumber(), 7);
+  Tensor device;
+  auto& stream = context_->device->GetMemoryManageStream();
+  ASSERT_TRUE(LoadHostWeight(host, device, stream).OK());
+  const auto device_before = ReadDeviceBytes(device);
+  const void* host_ptr = host.GetPtr<void>();
+  EXPECT_EQ(common.PermuteWeight(host, {1, 0}, 0).GetCode(), RET_INVALID_ARGUMENT);
+  EXPECT_EQ(host.GetPtr<void>(), host_ptr);
+  EXPECT_EQ(host.shape, (std::vector<size_t>{2, 3}));
+  EXPECT_EQ(host.GetPtr<int32_t>()[0], 7);
+
+  Tensor output = host;
+  EXPECT_EQ(common.SplitOptTrans(device, output, 0, 1, false, MemoryLocation::LOCATION_HOST).GetCode(),
+            RET_INVALID_ARGUMENT);
+  EXPECT_EQ(output.GetPtr<void>(), host_ptr);
+  EXPECT_EQ(common.TransSplitOptTrans(device, output, 0, 1, false).GetCode(), RET_INVALID_ARGUMENT);
+  EXPECT_EQ(output.GetPtr<void>(), host_ptr);
+  EXPECT_EQ(LoadHostWeight(device, output, stream).GetCode(), RET_INVALID_ARGUMENT);
+  EXPECT_EQ(output.GetPtr<void>(), host_ptr);
+  EXPECT_EQ(output.location, MemoryLocation::LOCATION_HOST);
+  EXPECT_EQ(output.shape, host.shape);
+  EXPECT_EQ(ReadDeviceBytes(device), device_before);
+}
+
+TEST_F(KunlunWeightLoadingTest, HostSlicesPreserveLayoutPaddingAndLifetime) {
+  BuildLoader(4, kHcMult, kHidden);
+  CommonModelWeightLoader common(model_config_, Singleton<Environment>::GetInstance(), context_, true);
+  Tensor host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {3, 5});
+  for (size_t i = 0; i < 15; ++i) {
+    host.GetPtr<int32_t>()[i] = i + 1;
+  }
+  for (size_t axis : {0u, 1u}) {
+    for (int rank = 0; rank < 4; ++rank) {
+      for (bool transpose : {false, true}) {
+        Tensor slice = SliceHostWeight2D(host, rank, 4, axis, transpose);
+        if (axis == 0) {
+          Tensor common_slice;
+          ASSERT_TRUE(common.SplitOptTrans(host, common_slice, rank, 4, transpose, MemoryLocation::LOCATION_HOST).OK());
+          EXPECT_EQ(common_slice.location, MemoryLocation::LOCATION_HOST);
+          EXPECT_EQ(common_slice.shape, slice.shape);
+          EXPECT_EQ(std::memcmp(common_slice.GetPtr<void>(), slice.GetPtr<void>(), slice.GetTotalBytes()), 0);
+        }
+        const size_t rows = axis == 0 ? 1 : 3;
+        const size_t cols = axis == 0 ? 5 : 2;
+        EXPECT_EQ(slice.shape, (transpose ? std::vector<size_t>{cols, rows} : std::vector<size_t>{rows, cols}));
+        for (size_t r = 0; r < rows; ++r) {
+          for (size_t c = 0; c < cols; ++c) {
+            const size_t src_r = axis == 0 ? rank : r;
+            const size_t src_c = axis == 1 ? rank * cols + c : c;
+            const int32_t expected = src_r < 3 && src_c < 5 ? host.GetPtr<int32_t>()[src_r * 5 + src_c] : 0;
+            EXPECT_EQ(slice.GetPtr<int32_t>()[transpose ? c * rows + r : r * cols + c], expected);
+          }
+        }
+      }
+    }
+  }
+  Tensor first_row;
+  ASSERT_TRUE(common.SplitOptTrans(host, first_row, 0, 3, false, MemoryLocation::LOCATION_HOST).OK());
+  host = Tensor();
+  EXPECT_EQ(first_row.GetPtr<int32_t>()[4], 5);
+}
+
+TEST_F(KunlunWeightLoadingTest, SplitOptTransDefaultsToDeviceWithCorrectTranspose) {
+  BuildLoader(4, kHcMult, kHidden);
+  CommonModelWeightLoader common(model_config_, Singleton<Environment>::GetInstance(), context_, true);
+  Tensor host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {8, 5});
+  for (size_t i = 0; i < host.GetElementNumber(); ++i) {
+    host.GetPtr<int32_t>()[i] = i + 1;
+  }
+  for (bool transpose : {false, true}) {
+    Tensor actual;
+    ASSERT_TRUE(common.SplitOptTrans(host, actual, 2, 4, transpose).OK());
+    EXPECT_EQ(actual.location, MemoryLocation::LOCATION_DEVICE);
+    EXPECT_EQ(actual.shape, (transpose ? std::vector<size_t>{5, 2} : std::vector<size_t>{2, 5}));
+    std::vector<int32_t> data(actual.GetElementNumber());
+    Memcpy(data.data(), actual.GetPtr<void>(), actual.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    for (size_t r = 0; r < 2; ++r) {
+      for (size_t c = 0; c < 5; ++c) {
+        EXPECT_EQ(data[transpose ? c * 2 + r : r * 5 + c], (4 + r) * 5 + c + 1);
+      }
+    }
+  }
+}
+
+TEST_F(KunlunWeightLoadingTest, EmbeddingUsesColumnShardsWithCorrectContents) {
+  BuildLoader(4, kHcMult, kHidden);
+  Tensor host = HostBf16Rows(32, kHidden);
+  for (size_t i = 0; i < host.GetElementNumber(); ++i) {
+    host.GetPtr<uint16_t>()[i] = i;
+  }
+  for (int rank = 0; rank < 4; ++rank) {
+    std::unordered_map<std::string, Tensor> device, left;
+    ASSERT_TRUE(ProcessWeights(rank, {{"model.embed_tokens.weight", host}}, device, left).OK());
+    const auto& embed = device.at("model.embed_tokens.weight");
+    EXPECT_EQ(embed.shape, (std::vector<size_t>{32, kHidden / 4}));
+    std::vector<uint16_t> actual(embed.GetElementNumber());
+    Memcpy(actual.data(), embed.GetPtr<void>(), embed.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    for (size_t r = 0; r < 32; ++r) {
+      for (size_t c = 0; c < kHidden / 4; ++c) {
+        EXPECT_EQ(actual[r * (kHidden / 4) + c], host.GetPtr<uint16_t>()[r * kHidden + rank * (kHidden / 4) + c]);
+      }
+    }
+  }
+}
+
+TEST_F(KunlunWeightLoadingTest, DevicePermuteUsesSeparateBufferAndPreservesSourceView) {
+  BuildLoader(1, kHcMult, kHidden);
+  Tensor host(MemoryLocation::LOCATION_HOST, TYPE_INT8, {2, 3, 4});
+  for (size_t i = 0; i < host.GetElementNumber(); ++i) {
+    host.GetPtr<int8_t>()[i] = i;
+  }
+  Tensor device;
+  ASSERT_TRUE(LoadHostWeight(host, device, context_->device->GetMemoryManageStream()).OK());
+  Tensor view = device.GetView(device.shape);
+  const auto original = ReadDeviceBytes(view);
+  const void* device_ptr = device.GetPtr<void>();
+  CommonModelWeightLoader common(model_config_, Singleton<Environment>::GetInstance(), context_, true);
+  ASSERT_TRUE(common.PermuteWeight(device, {0, 2, 1}, 0).OK());
+  EXPECT_NE(device.GetPtr<void>(), device_ptr);
+  EXPECT_EQ(view.shape, host.shape);
+  EXPECT_EQ(ReadDeviceBytes(view), original);
+  EXPECT_EQ(device.shape, (std::vector<size_t>{2, 4, 3}));
+  const auto actual = ReadDeviceBytes(device);
+  for (size_t b = 0; b < 2; ++b) {
+    for (size_t r = 0; r < 3; ++r) {
+      for (size_t c = 0; c < 4; ++c) {
+        EXPECT_EQ(actual[(b * 4 + c) * 3 + r], host.GetPtr<uint8_t>()[(b * 3 + r) * 4 + c]);
+      }
+    }
+  }
+}
+
+TEST_F(KunlunWeightLoadingTest, DevicePermuteAcceptsCopiesAndViewsWithoutChangingSource) {
+  BuildLoader(1, kHcMult, kHidden);
+  CommonModelWeightLoader common(model_config_, Singleton<Environment>::GetInstance(), context_, true);
+  Tensor host(MemoryLocation::LOCATION_HOST, TYPE_INT8, {2, 3, 4});
+  for (size_t i = 0; i < host.GetElementNumber(); ++i) {
+    host.GetPtr<int8_t>()[i] = i;
+  }
+  Tensor device;
+  ASSERT_TRUE(LoadHostWeight(host, device, context_->device->GetMemoryManageStream()).OK());
+  const auto original = ReadDeviceBytes(device);
+  Tensor alias = device;
+  Tensor view = device.GetView(device.shape);
+  ASSERT_TRUE(common.PermuteWeight(device, {0, 2, 1}, 0).OK());
+  EXPECT_EQ(alias.shape, host.shape);
+  EXPECT_EQ(ReadDeviceBytes(alias), original);
+  EXPECT_EQ(ReadDeviceBytes(view), original);
+  ASSERT_TRUE(common.PermuteWeight(view, {0, 2, 1}, 0).OK());
+  EXPECT_EQ(ReadDeviceBytes(alias), original);
+  EXPECT_EQ(view.shape, device.shape);
+  EXPECT_EQ(ReadDeviceBytes(view), ReadDeviceBytes(device));
+}
+
+TEST_F(KunlunWeightLoadingTest, SharedGateUpCopiesHostSlicesIntoFinalTensor) {
+  BuildLoader(4, kHcMult, kHidden);
+  const std::string prefix = "model.layers.0.mlp.shared_expert.";
+  const std::unordered_map<std::string, Tensor> host{{prefix + "gate_proj.weight", HostWkvRows(128, kHidden)},
+                                                     {prefix + "up_proj.weight", HostWkvRows(128, kHidden)}};
+  std::unordered_map<std::string, Tensor> device, left;
+  ASSERT_TRUE(ProcessWeights(2, host, device, left).OK());
+  const auto& fused = device.at(prefix + "gate_up_proj.weight");
+  EXPECT_EQ(fused.shape, (std::vector<size_t>{64, kHidden}));
+  const auto actual = ReadDeviceBytes(fused);
+  for (size_t r = 0; r < 64; ++r) {
+    EXPECT_EQ(actual[r * kHidden], 64 + r % 32);
+  }
+}
+
+TEST_F(KunlunWeightLoadingTest, ConcatWeightSlicesPreservesRowAndColumnOrder) {
+  BuildLoader(1, kHcMult, kHidden);
+  CommonModelWeightLoader common(model_config_, Singleton<Environment>::GetInstance(), context_, true);
+  Tensor first(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2, 3});
+  Tensor second(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2, 3});
+  for (size_t i = 0; i < 6; ++i) {
+    first.GetPtr<int32_t>()[i] = i + 1;
+    second.GetPtr<int32_t>()[i] = i + 7;
+  }
+  for (size_t axis : {0u, 1u}) {
+    Tensor fused;
+    ASSERT_TRUE(common.ConcatWeightSlice(second, fused, axis, 1).OK());
+    ASSERT_TRUE(common.ConcatWeightSlice(first, fused, axis, 0).OK());
+    EXPECT_EQ(fused.shape, (axis == 0 ? std::vector<size_t>{4, 3} : std::vector<size_t>{2, 6}));
+    std::vector<int32_t> data(12);
+    Memcpy(data.data(), fused.GetPtr<void>(), fused.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    for (size_t i = 0; i < data.size(); ++i) {
+      const int32_t expected = axis == 0 ? i + 1 : (i / 6) * 3 + i % 3 + (i % 6 < 3 ? 1 : 7);
+      EXPECT_EQ(data[i], expected);
+    }
+  }
+}
+
+TEST_F(KunlunWeightLoadingTest, HostCastingOnlyChangesRequiredFp32Weights) {
+  BuildLoader(1, kHcMult, kHidden);
+  auto config = std::static_pointer_cast<DeepSeekV4Config>(model_config_);
+  const std::string bias = "model.layers.0.mlp.gate.e_score_correction_bias";
+  const std::string scale = "model.layers.0.attn.wq_a.weight_scale_inv";
+  const std::string other_scale = "model.layers.0.attn.other_scale";
+  const std::string gate_bias = "model.layers.0.mlp.gate.bias";
+  for (const auto method : {QUANT_W4A8_KLX, QUANT_NONE}) {
+    config->quant_config.method = method;
+    std::unordered_map<std::string, Tensor> weights;
+    for (const auto& name : {bias, scale, other_scale, gate_bias}) {
+      weights[name] = HostBf16Rows(2, 1);
+    }
+    ASSERT_TRUE(weight_loader_->PreProcessModelWeights(weights).OK());
+    for (const auto& name : {bias, scale, other_scale, gate_bias}) {
+      const auto& weight = weights.at(name);
+      const bool use_fp32 = name == bias || (name == scale && method == QUANT_W4A8_KLX);
+      EXPECT_EQ(weight.dtype, use_fp32 ? TYPE_FP32 : TYPE_BF16);
+      EXPECT_EQ(weight.location, MemoryLocation::LOCATION_HOST);
+      if (use_fp32) {
+        EXPECT_EQ(weight.GetPtr<float>()[0], 1.f);
+        EXPECT_EQ(weight.GetPtr<float>()[1], 2.f);
+      }
+    }
+  }
 }
 
 #endif  // ENABLE_KUNLUN

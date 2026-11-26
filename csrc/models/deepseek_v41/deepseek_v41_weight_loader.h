@@ -44,10 +44,6 @@ class DeepSeekV41WeightLoader : public DeepSeekV4WeightLoader {
                                      std::unordered_map<std::string, Tensor>& device_model_weights,
                                      std::unordered_map<std::string, Tensor>& left_host_weights) override;
 
-  // Apply optional Kunlun LM head INT8 quantization after the shared V4 layout/scale processing.
-  virtual Status PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
-                                         int dev_rank) override;
-
  protected:
   size_t GetSharedExpertTensorParallelSize() const override;
 
@@ -55,6 +51,10 @@ class DeepSeekV41WeightLoader : public DeepSeekV4WeightLoader {
   // Weights this loader handles itself instead of delegating to the V4 loader
   // (see IsV41OwnedWeightName in deepseek_v41_weight_utils.h).
   bool IsV41OwnedWeight(const std::string& weight_name) const;
+
+  bool ShouldQuantizeLmHeadFromHost(const std::string& weight_name, DataType dtype) const;
+  Status ProcessLmHeadWeightFromHost(const Tensor& host_weight, int dev_rank,
+                                     std::unordered_map<std::string, Tensor>& device_model_weights);
 
   // Load the weights claimed by IsV41OwnedWeight (Engram + un-fused compressor `wkv`).
   Status ProcessV41OwnedWeights(const std::unordered_map<std::string, Tensor>& host_model_weights, int dev_rank,

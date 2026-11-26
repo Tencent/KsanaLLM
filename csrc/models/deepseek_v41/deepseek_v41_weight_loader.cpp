@@ -6,6 +6,7 @@
 
 #include <algorithm>
 
+#include "models/base/host_weight_utils.h"
 #include "models/base/utils.h"
 #include "models/quant/kunlun_int8_weight_quant.h"
 #include "utils/logger.h"
@@ -59,6 +60,28 @@ bool DeepSeekV41WeightLoader::IsV41OwnedWeight(const std::string& weight_name) c
   return IsV41OwnedWeightName(weight_name, compress_ratios);
 }
 
+bool DeepSeekV41WeightLoader::ShouldQuantizeLmHeadFromHost(const std::string& weight_name, DataType dtype) const {
+#ifdef ENABLE_KUNLUN
+  return weight_name == "lm_head.weight" && runtime_config_.enable_lm_head_int8 &&
+         (dtype == TYPE_BF16 || dtype == TYPE_FP16);
+#else
+  return false;
+#endif
+}
+
+Status DeepSeekV41WeightLoader::ProcessLmHeadWeightFromHost(
+    const Tensor& host_weight, int dev_rank, std::unordered_map<std::string, Tensor>& device_model_weights) {
+  const std::string weight_name = "lm_head.weight";
+  STATUS_CHECK_RETURN(common_weight_loader_.SplitOptTrans(host_weight, device_model_weights[weight_name], dev_rank,
+                                                          context_->global->GetTensorParallelSize(), false,
+                                                          GetWeightStagingLocation()));
+#ifdef ENABLE_KUNLUN
+  return QuantizeWeightToInt8(context_, device_model_weights, weight_name);
+#else
+  return Status();
+#endif
+}
+
 Status DeepSeekV41WeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
   // The Python plugin owns the vision tower, aligner and image delimiter embeddings, so keep them
   // out of the C++ text backbone. CUDA also keeps the per-layer gate.bias_vl because it participates
@@ -97,6 +120,10 @@ Status DeepSeekV41WeightLoader::ProcessV41OwnedWeights(
   KLLM_CHECK_WITH_INFO(deepseek_v41_config_ != nullptr, "deepseek v41 weight loader requires a DeepSeekV41Config");
 
   for (const auto& [weight_name, host_weight_tensor] : host_model_weights) {
+    if (ShouldQuantizeLmHeadFromHost(weight_name, host_weight_tensor.dtype)) {
+      STATUS_CHECK_RETURN(ProcessLmHeadWeightFromHost(host_weight_tensor, dev_rank, device_model_weights));
+      continue;
+    }
     // `engram.embed.*` is the hashed n-gram table and always stays on host: the Engram module
     // mmaps the safetensors files itself (CreateEngram -> LoadEngramLayerWeights) and gathers from
     // host, so it is never copied to device. These names are normally already dropped by
@@ -137,7 +164,7 @@ Status DeepSeekV41WeightLoader::ProcessV41OwnedWeights(
                                        tp, kv_width));
       Tensor dev_tensor;
       STATUS_CHECK_RETURN(
-          weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, tp, /*transpose=*/false));
+          common_weight_loader_.SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, tp, /*transpose=*/false));
       device_model_weights[weight_name] = dev_tensor;
       KLLM_LOG_INFO << fmt::format("V4.1: [TP{}] column-sharded Engram wkv tensor: {}, shape: {}", tp, weight_name,
                                    Vector2Str(std::vector<size_t>(dev_tensor.shape)));
@@ -152,7 +179,7 @@ Status DeepSeekV41WeightLoader::ProcessV41OwnedWeights(
     // The KUNLUN trans_b layout keeps [N, K] untransposed, so the permute is CUDA-only.
     if (weight_name.find("compressor.wkv.weight") != std::string::npos &&
         host_weight_tensor.dtype == DataType::TYPE_BF16 && !fc_use_transb_layout_) {
-      weight_impl_->PermuteWeight(device_model_weights[weight_name], {1, 0}, dev_rank);
+      common_weight_loader_.PermuteWeight(device_model_weights[weight_name], {1, 0}, dev_rank);
     }
   }
   return Status();
@@ -169,7 +196,7 @@ Status DeepSeekV41WeightLoader::ProcessModelWeights(const std::unordered_map<std
   std::unordered_map<std::string, Tensor> v4_weights;
   std::unordered_map<std::string, Tensor> v41_weights;
   for (const auto& [weight_name, weight_tensor] : host_model_weights) {
-    if (IsV41OwnedWeight(weight_name)) {
+    if (IsV41OwnedWeight(weight_name) || ShouldQuantizeLmHeadFromHost(weight_name, weight_tensor.dtype)) {
       v41_weights.emplace(weight_name, weight_tensor);
       continue;
     }
@@ -194,32 +221,6 @@ Status DeepSeekV41WeightLoader::ProcessModelWeights(const std::unordered_map<std
   STATUS_CHECK_RETURN(
       DeepSeekV4WeightLoader::ProcessModelWeights(v4_weights, dev_rank, device_model_weights, left_host_weights));
   return ProcessV41OwnedWeights(v41_weights, dev_rank, device_model_weights);
-}
-
-Status DeepSeekV41WeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
-                                                        int dev_rank) {
-  STATUS_CHECK_RETURN(DeepSeekV4WeightLoader::PostProcessModelWeights(dev_weights_map, dev_rank));
-
-#ifdef ENABLE_KUNLUN
-  if (runtime_config_.enable_lm_head_int8) {
-    // ProcessLmHeadWeight already keeps the TP row slice in [V/tp, hidden] layout on Kunlun.
-    // Quantize only after the shared post-processing has finished, before Linear copies the weight
-    // and its scale holder. Main and MTP/DSpark forwards then share this same W8A8 head.
-    const std::string key = "lm_head.weight";
-    auto it = dev_weights_map.find(key);
-    if (it == dev_weights_map.end()) {
-      KLLM_LOG_WARNING << "DeepSeek V4.1 enable_lm_head_int8: lm_head.weight is absent on this rank; skipping.";
-    } else if (it->second.dtype != TYPE_BF16 && it->second.dtype != TYPE_FP16) {
-      KLLM_LOG_WARNING << fmt::format("DeepSeek V4.1 enable_lm_head_int8: skipping {} with dtype {}", key,
-                                      static_cast<int>(it->second.dtype));
-    } else {
-      STATUS_CHECK_RETURN(QuantizeWeightToInt8(context_, dev_weights_map, key));
-      KLLM_LOG_INFO << fmt::format("DeepSeek V4.1 LM head INT8 quantization complete on rank {}: [{}]", dev_rank,
-                                   Vector2Str(std::vector<size_t>(dev_weights_map.at(key).shape)));
-    }
-  }
-#endif
-  return Status();
 }
 
 }  // namespace ksana_llm

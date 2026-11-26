@@ -97,7 +97,8 @@ void ModelInput::BindInputPackDeviceViews() {
 }
 
 ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context,
-                       std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
+                       std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
+                       const AttentionMetaCreatorFactory& creator_factory, bool is_speculative_draft)
     : base_cfg_(Singleton<Environment>::GetInstance()->GetBaseModelConfig().get()),
       runtime_config_(runtime_config),
       rank_(rank),
@@ -290,10 +291,21 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   graph_dp_prefill_cu_seqlens_int32_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
 #endif
 
-  attention_meta_creator_ = std::make_unique<AttentionMetaCreator>(AttentionMetaCreator::Config{
-      *base_cfg_, runtime_config_, layer_num_on_node_, max_table_block_num, max_token_num, GetDecodeTokenNumThreshold(),
-      enable_blocked_multi_token_forwarding_kv_, rank_, pipeline_config.lower_layer_idx, block_cache_layout_, context_,
-      /*is_speculative_draft=*/false});
+  const AttentionMetaCreator::Config creator_config = {*base_cfg_,
+                                                       runtime_config_,
+                                                       layer_num_on_node_,
+                                                       max_table_block_num,
+                                                       max_token_num,
+                                                       GetDecodeTokenNumThreshold(),
+                                                       enable_blocked_multi_token_forwarding_kv_,
+                                                       rank_,
+                                                       pipeline_config.lower_layer_idx,
+                                                       block_cache_layout_,
+                                                       context_,
+                                                       is_speculative_draft};
+  attention_meta_creator_ =
+      creator_factory ? creator_factory(creator_config) : std::make_unique<AttentionMetaCreator>(creator_config);
+  KLLM_CHECK_WITH_INFO(attention_meta_creator_ != nullptr, "Attention metadata creator factory returned null");
   flash_meta = attention_meta_creator_->CreateFlashAttentionMeta();
   shared_attention_meta = attention_meta_creator_->CreateSharedAttentionMeta();
 

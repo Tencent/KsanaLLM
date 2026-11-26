@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "models/base/common_model_weight_loader.h"
 #include "models/deepseek_v3/deepseek_v3_weight_loader.h"
 #include "models/deepseek_v4/deepseek_v4_config.h"
 
@@ -37,6 +38,9 @@ class DeepSeekV4WeightLoader : public DeepSeekV3WeightLoader {
   virtual Status PreProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights) override;
 
  protected:
+  // V4/V4.1 opt into host processing.
+  CommonModelWeightLoader common_weight_loader_;
+
   // Matches the shared-expert reduction domain: V4 uses the CP-group width, V4.1 the node width.
   // Replicated shared experts use one shard in either model.
   virtual size_t GetSharedExpertTensorParallelSize() const;

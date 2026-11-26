@@ -33,9 +33,6 @@
 #include "layers/mhc_layer.h"
 #include "models/base/model_input.h"
 #include "models/deepseek_v41/deepseek_v41_tail_workspace.h"
-#ifdef ENABLE_KUNLUN
-#  include "cache_manager/cache_layout/deepseek_v41_cache_layout.h"
-#endif
 #include "test.h"
 #include "utils/logger.h"
 #ifdef ENABLE_KUNLUN
@@ -555,6 +552,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, CpTailBuildMatchesTheNonCpBuildRowForRow) {
   BaseModelConfig model;
   model.num_layer = 2;
   model.size_per_head = 512;
+  model.vocab_size = 1000;
   model.dsa = &dsa;
   model.dsv41_attn = &v41;
   model.dsv4_attn = &v4;
@@ -690,6 +688,7 @@ struct GuardModelConfigs {
     v4.compress_ratios = {0, 0};
     model.num_layer = 2;
     model.size_per_head = 512;
+    model.vocab_size = 1000;
     model.dsa = &dsa;
     model.dsv41_attn = &v41;
     model.dsv4_attn = &v4;
@@ -1618,9 +1617,13 @@ TEST_F(DeepSeekV41LateLayerTailTest, ClampsMmPrefixImageTokensInTailInputIds) {
   PipelineConfig pipeline;
   pipeline.lower_layer_idx = 0;
   pipeline.upper_layer_idx = 1;
-  BaseModelCacheLayout cache_layout;
+  struct TailCacheLayout : BaseModelCacheLayout {
+    explicit TailCacheLayout(std::shared_ptr<BaseBlockCacheLayout> swa_layout) {
+      RegisterBlockCacheLayout("SWA-cache", std::move(swa_layout));
+    }
+  };
   auto swa_layout = std::make_shared<DeepSeekV41SwaCacheLayout>(model, pipeline, runtime);
-  cache_layout.RegisterBlockCacheLayout("SWA-cache", swa_layout);
+  TailCacheLayout cache_layout(swa_layout);
   Tensor swa_pool(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {32, swa_layout->GetBlockCacheSize()});
 #  else
   full_shared.mla.tile_scheduler_metadatas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,

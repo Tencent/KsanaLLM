@@ -291,23 +291,30 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   {
     // Initialize all forwarding contexts in the buffer
     forwarding_context_ = std::make_unique<ForwardingContext>();
+    ModelInput::AttentionMetaCreatorFactory creator_factory;
+    if (base_model_config_->dsv41_attn != nullptr) {
+      // Select V4.1 metadata before allocating its device tensors.
+      creator_factory = [this](const AttentionMetaCreator::Config& config) {
+        return CreateCustomAttentionMetaCreator(config);
+      };
+    }
     forwarding_context_->Init(context_, rank_, runtime_config_, pipeline_config_, model_buffers_.buffers_.get(),
-                              GetBufferManager(), block_cache_layout);
+                              GetBufferManager(), block_cache_layout, creator_factory);
     KLLM_LOG_DEBUG << "Initialized forwarding context buffer.";
 
-    // Allow model subclasses to inject a model-specific AttentionMetaCreator.
-    // 所有已分配槽位都要换（含投机草稿槽），否则草稿 forward 会用通用 creator 建出
-    // 与该模型 kernel 不匹配的 attention meta。
-    for (size_t slot = 0; slot < ForwardingContext::kModelInputSlotCount; ++slot) {
-      auto& slot_model_input = forwarding_context_->GetModelInput(slot);
-      if (slot_model_input == nullptr) {
-        continue;
-      }
-      auto creator_config = slot_model_input->GetCreatorConfig();
-      creator_config.is_speculative_draft = (slot == ForwardingContext::kDraftModelInputSlot);
-      auto custom_creator = CreateCustomAttentionMetaCreator(creator_config);
-      if (custom_creator) {
-        slot_model_input->ReplaceAttentionMetaCreator(std::move(custom_creator));
+    // Other models retain their existing creator replacement path for every allocated slot.
+    if (!creator_factory) {
+      for (size_t slot = 0; slot < ForwardingContext::kModelInputSlotCount; ++slot) {
+        auto& slot_model_input = forwarding_context_->GetModelInput(slot);
+        if (slot_model_input == nullptr) {
+          continue;
+        }
+        auto creator_config = slot_model_input->GetCreatorConfig();
+        creator_config.is_speculative_draft = (slot == ForwardingContext::kDraftModelInputSlot);
+        auto custom_creator = CreateCustomAttentionMetaCreator(creator_config);
+        if (custom_creator) {
+          slot_model_input->ReplaceAttentionMetaCreator(std::move(custom_creator));
+        }
       }
     }
   }
