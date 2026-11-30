@@ -26,8 +26,10 @@ namespace ksana_llm {
 inline constexpr uint32_t kScheduleOutputIpcMagic = 0x4B534F32;  // "KSO2"
 // Bump whenever a field is added to, removed from, or reordered in the serialized stream below. The
 // deserializer only compares this constant, so two builds that claim the same version but lay the fields
-// out differently silently shift every following field.
-inline constexpr uint32_t kScheduleOutputIpcVersion = 5;
+// out differently silently shift every following field. v6: added the executor live-request set; v5 was
+// already taken upstream by the EmbeddingStore change, so reusing it here would let a mixed
+// master/executor deployment pass the check and misparse the whole tail of the stream.
+inline constexpr uint32_t kScheduleOutputIpcVersion = 6;
 
 struct ModelPerfScheduleConfig {
   bool capture_start = false;
@@ -81,6 +83,7 @@ struct ScheduleOutput {
     running_req_patches.clear();
     build_ahead_tokens.clear();
     build_ahead_dependencies.clear();
+    live_req_ids.clear();
   }
 
   // 检查 batch 内每个活跃 req 是否还能再 push 一个 inflight task.
@@ -184,6 +187,10 @@ struct ScheduleOutput {
 
   // recompute requests, should transfer the full struct.
   std::vector<std::vector<int64_t>> recompute_req_ids;
+
+  // 引擎侧全量存活请求集合（已准入未 Stop 的 req_id），executor 槽位对账的唯一判据。
+  // 每个下发的 schedule output 都必须填写；空集合代表引擎确实没有存活请求。
+  std::vector<int64_t> live_req_ids;
 
   // running, for master node.
   std::vector<std::shared_ptr<InferRequest>> running_reqs;

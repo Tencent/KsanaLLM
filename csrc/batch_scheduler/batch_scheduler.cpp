@@ -449,6 +449,10 @@ bool BatchScheduler::TryToLaunchPlannedScheduleOutput(size_t multi_batch_id, Sch
   }
   MergeScheduleInfoForWorkers(outputs, planned_schedule_output);
 
+  // The merge only sees this multi-batch's per-DP outputs; requests parked in another PP batch
+  // or a holding queue are still alive and their slots must not be swept.
+  FillLiveReqIds(planned_schedule_output);
+
   // 末位 token 占位 vs 真实 token 由 LaunchScheduleOutput 按 req 判定 (HasInflightTask),
   // 不再要求 batch 成员/顺序与上一步一致.
   KLLM_CHECK(planned_schedule_output.IsLaunchable(max_depth));
@@ -617,6 +621,31 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
     }
   }
   return schedule_output_snapshot;
+}
+
+void BatchScheduler::FillLiveReqIds(ScheduleOutput& schedule_output) {
+  schedule_output.live_req_ids.clear();
+  // The launching batch's running_reqs were swapped out of BatchState by TakeRunningReqs, so
+  // this output is the only scheduler-side record of them.
+  const size_t multi_batch_num = batch_states_.empty() ? 0 : batch_states_[0].size();
+  schedule_output.live_req_ids.reserve(schedule_output.running_reqs.size() +
+                                       dp_num_ * multi_batch_num * batch_scheduler_config_.max_batch_size);
+  for (const std::shared_ptr<InferRequest>& req : schedule_output.running_reqs) {
+    if (req != nullptr) {
+      schedule_output.live_req_ids.push_back(req->req_id);
+    }
+  }
+
+  for (size_t dp_idx = 0; dp_idx < dp_num_; ++dp_idx) {
+    for (size_t multi_batch_id = 0; multi_batch_id < batch_states_[dp_idx].size(); ++multi_batch_id) {
+      auto& batch_state = batch_states_[dp_idx][multi_batch_id];
+      std::lock_guard<std::mutex> guard(batch_state->queue_mutex);
+      batch_state->CollectLiveReqIdsUnderLock(schedule_output.live_req_ids);
+    }
+  }
+
+  // waiting_reqs_ is deliberately excluded: nothing in it has been dispatched, so it cannot hold
+  // an executor resource.
 }
 
 void BatchScheduler::ReportTotalState() {

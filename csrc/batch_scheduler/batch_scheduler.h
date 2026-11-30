@@ -95,6 +95,10 @@ class BatchScheduler : public BatchSchedulerInterface {
   // report the state of all instance
   void ReportTotalState();
 
+  // Fill ScheduleOutput::live_req_ids with every request this scheduler still holds (the batch
+  // being launched plus every DP group / PP multi-batch).
+  void FillLiveReqIds(ScheduleOutput &schedule_output);
+
   // ADP Balance related methods
   void BalanceADPRequests(size_t multi_batch_id);
   void CalculatePrefillWorkload(std::vector<float> &workload);

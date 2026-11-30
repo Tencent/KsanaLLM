@@ -204,6 +204,16 @@ void EventDrivenScheduleProcessor::ReleaseStoppedRequest(const std::shared_ptr<I
   schedule_state_.req_to_batch_idx.erase(req_id);
 }
 
+void EventDrivenScheduleProcessor::FillLiveReqIds(ScheduleOutput& schedule_output) const {
+  // req_id_to_req_ptr holds every admitted, not-yet-released request regardless of which PP batch
+  // or queue it sits in — exactly the engine-wide live set the executor needs.
+  schedule_output.live_req_ids.clear();
+  schedule_output.live_req_ids.reserve(schedule_state_.req_id_to_req_ptr.size());
+  for (const auto& entry : schedule_state_.req_id_to_req_ptr) {
+    schedule_output.live_req_ids.push_back(entry.first);
+  }
+}
+
 void EventDrivenScheduleProcessor::HoldReleaseIfNeeded(const std::shared_ptr<InferRequest>& req) {
   // is_last_prefill_step is written at planning time (ContinuousBatchingBackend);
   // nothing may rewrite it between planning and this launch-time check.
@@ -313,6 +323,9 @@ void EventDrivenScheduleProcessor::HandleHookFailAndEnd(const std::shared_ptr<In
   if (!already_finished) {
     req->Notify();
   }
+  // This path releases the request internally but skips ReleaseStoppedRequest's stop id; without
+  // it the executor never frees the request's resources (compressor slot included).
+  dp_state.schedule_ops_for_nodes.stopped_req_ids.push_back(req_id);
   // pd_v2 Decode: 该 req 彻底离场, 从 GlobalCacheQueryHook 的 in-flight 集合移除。
   if (schedule_hook_manager_) {
     schedule_hook_manager_->OnEvent(HookEvent(HookEventType::kRequestExited, req_id));
@@ -329,10 +342,19 @@ bool EventDrivenScheduleProcessor::HandleRecomputeRequest(const std::shared_ptr<
     return false;
   }
 
-  // 同步排除 aborted 请求：客户端已取消的请求不应再被 recompute。
+  // 客户端已取消的请求不应再被 recompute。但它已被移出所有调度队列，直接丢弃事件会让它
+  // 永远得不到释放（KV block、compressor slot 全部泄漏），因此改走 HandleStopRequest 完成清理。
   if (req->IsStoppedOrAborted()) {
-    KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << " is stopped/aborted, drop recompute event";
-    return false;
+    if (schedule_state_.req_to_batch_idx.find(req->req_id) == schedule_state_.req_to_batch_idx.end()) {
+      KLLM_LOG_SCHEDULER << "req_id=" << req->req_id
+                         << " is stopped/aborted and already gone from the schedule state, drop recompute event";
+      return false;
+    }
+    KLLM_LOG_WARNING << "HandleRecomputeRequest: req_id=" << req->req_id
+                     << " is stopped/aborted; routing the recompute to HandleStopRequest so it is fully released.";
+    return HandleStopRequest(
+        req, ret_status.OK() ? Status(RET_REQUEST_TERMINATED, "recompute on a stopped/aborted request") : ret_status,
+        dp_idx);
   }
 
   // Recompute would free blocks an external async reader still uses; fail the
@@ -1461,6 +1483,8 @@ bool EventDrivenScheduleProcessor::TryBuildAndLaunchBucketedScheduleResult(Sched
       dp_state.schedule_ops_for_nodes.Reset();
     }
 
+    FillLiveReqIds(*result->schedule_output);
+
     result->schedule_output->schedule_id = schedule_id_++;
     result->schedule_output->enable_profile_metrics = planning_batch->enable_profile_metrics;
     result->schedule_output->model_perf_config = planning_batch->model_perf_config;
@@ -1549,6 +1573,8 @@ bool EventDrivenScheduleProcessor::TryBuildAndLaunchScheduleResult(ScheduleConte
     result->schedule_output->recompute_req_ids[dp_idx] = dp_state.schedule_ops_for_nodes.recomputed_req_ids;
     dp_state.schedule_ops_for_nodes.Reset();
   }
+
+  FillLiveReqIds(*result->schedule_output);
 
   result->schedule_output->schedule_id = schedule_id_++;
   result->schedule_output->enable_profile_metrics = planning_batch->enable_profile_metrics;

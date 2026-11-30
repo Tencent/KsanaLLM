@@ -9,6 +9,7 @@
 #include "configure/schedule_config_parser.h"
 #include "executor/inflight_resource.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/qwen3_5/attention_meta/qwen3_5_compressor_slot_resource.h"
 #include "runtime/executor_infer_request.h"
 #include "runtime/schedule_output.h"
 
@@ -223,11 +224,14 @@ class InflightResourceManagerTest : public ::testing::Test {
     return so;
   }
 
-  // Helper: build a simple ScheduleOutput with running / finish / recompute lists.
+  // Helper: build a simple ScheduleOutput with running / finish / recompute lists. Like a real
+  // schedule output, the live set starts out equal to the running list; use MakeSOWithLive when
+  // the live set differs (other PP batches, waiting queues).
   static ScheduleOutput MakeSO(std::vector<int64_t> running_ids, std::vector<int64_t> finish_ids = {},
                                std::vector<int64_t> recompute_ids = {}) {
     ScheduleOutput so;
     for (auto id : running_ids) so.executor_running_reqs.push_back(MakeReq(id));
+    so.live_req_ids = running_ids;
     if (!finish_ids.empty()) {
       so.finish_req_ids.push_back(finish_ids);
       so.recompute_req_ids.push_back({});
@@ -238,6 +242,15 @@ class InflightResourceManagerTest : public ::testing::Test {
       so.finish_req_ids.push_back({});
       so.recompute_req_ids.push_back({});
     }
+    return so;
+  }
+
+  // Helper: MakeSO plus the engine's live request set (ScheduleOutput::live_req_ids).
+  // This is what a real scheduler-produced schedule output carries.
+  static ScheduleOutput MakeSOWithLive(std::vector<int64_t> running_ids, std::vector<int64_t> live_ids,
+                                       std::vector<int64_t> finish_ids = {}, std::vector<int64_t> recompute_ids = {}) {
+    ScheduleOutput so = MakeSO(std::move(running_ids), std::move(finish_ids), std::move(recompute_ids));
+    so.live_req_ids = std::move(live_ids);
     return so;
   }
 
@@ -384,47 +397,92 @@ TEST_F(InflightResourceManagerTest, GetTypedResourceMissingNameReturnsNull) {
   EXPECT_EQ(nullptr, mgr_->GetTypedResource<CompressorSlotResource>("nonexistent"));
 }
 
-// LiveRequestSet 必须把 running / finish / recompute 三类都算作 live：漏掉任何一类，
-// SweepStale 都会把还在收尾的请求的槽位回收掉。
-TEST_F(InflightResourceManagerTest, LiveRequestSetSeesRunningFinishAndRecompute) {
-  // MakeSO 只允许 finish / recompute 二选一，这里手搭三个列表都在的 ScheduleOutput。
-  ScheduleOutput so;
-  so.executor_running_reqs.push_back(MakeReq(1));
-  so.finish_req_ids.push_back({2});
-  so.recompute_req_ids.push_back({3});
+// 引擎下发的全量存活集合优先于本轮 SO 的内容：请求即使不在 running 里也算 live。
+TEST_F(InflightResourceManagerTest, LiveRequestSetUsesEngineLiveIds) {
+  // 42/43 停在 waiting_queue 或别的 PP batch，本轮 executor_running_reqs 里没有它们。
+  auto so = MakeSOWithLive({1}, {1, 42, 43});
   LiveRequestSet live(so);
   EXPECT_TRUE(live.Contains(1));
-  EXPECT_TRUE(live.Contains(2));
-  EXPECT_TRUE(live.Contains(3));
-  EXPECT_FALSE(live.Contains(4));
+  EXPECT_TRUE(live.Contains(42));
+  EXPECT_FALSE(live.Contains(44));
 }
 
-// 池子耗尽时（free*8 < capacity）对账：不在本轮 live 集合里的请求（块分配失败、
-// 传输失败、全局 cache 准入丢弃等路径离开 running）必须被回收，否则槽位永久泄漏。
-TEST_F(InflightResourceManagerTest, SweepStaleReclaimsLeakedSlotsWhenPoolExhausted) {
-  mgr_->ProcessScheduleOutput(MakeSO({1, 2, 3, 4}));
+// 引擎存活集合里已经没有、也从未收到 finish/recompute 的槽位必须回收，否则永久泄漏。
+TEST_F(InflightResourceManagerTest, SweepReclaimsLeakedSlotsAbsentFromLiveSet) {
+  mgr_->ProcessScheduleOutput(MakeSOWithLive({1, 2, 3, 4}, {1, 2, 3, 4}));
   EXPECT_TRUE(slot_res_->Has(1));
   EXPECT_TRUE(slot_res_->Has(4));
 
-  // 下一轮 running/finish/recompute 都不含 1..4：全部是泄漏槽位，池子已无空闲。
-  mgr_->ProcessScheduleOutput(MakeSO({}));
+  // 引擎侧存活集合为空：1..4 已经彻底离场，但从未收到 finish/recompute。
+  mgr_->ProcessScheduleOutput(MakeSOWithLive({}, {}));
   EXPECT_FALSE(slot_res_->Has(1));
   EXPECT_FALSE(slot_res_->Has(4));
+  EXPECT_EQ(4u, slot_res_->SweptStaleCount());
 
   // 回收后池子可再次分配满。
-  EXPECT_NO_THROW(mgr_->ProcessScheduleOutput(MakeSO({7, 8, 9, 10})));
+  EXPECT_NO_THROW(mgr_->ProcessScheduleOutput(MakeSOWithLive({7, 8, 9, 10}, {7, 8, 9, 10})));
   EXPECT_TRUE(slot_res_->Has(7));
   EXPECT_TRUE(slot_res_->Has(10));
 }
 
-// 对账不能误伤仍在 running 的请求。
-TEST_F(InflightResourceManagerTest, SweepStaleKeepsLiveRequestSlots) {
-  mgr_->ProcessScheduleOutput(MakeSO({1, 2, 3, 4}));
-  mgr_->ProcessScheduleOutput(MakeSO({1, 2, 3, 4}));
+// 核心回归：请求不在本轮 running 里、但仍在引擎存活集合里（续块停在
+// waiting_queue、被跳过一轮、或属于另一个 PP batch），池子耗尽时也绝不能回收。
+TEST_F(InflightResourceManagerTest, SweepKeepsLiveRequestAbsentFromRunningList) {
+  mgr_->ProcessScheduleOutput(MakeSOWithLive({1, 2, 3, 4}, {1, 2, 3, 4}));
+
+  // 本轮只跑 2、3，但 1、4 仍是 live（例如续块等待下一个 chunk）。池子已无空闲。
+  mgr_->ProcessScheduleOutput(MakeSOWithLive({2, 3}, {1, 2, 3, 4}));
   EXPECT_TRUE(slot_res_->Has(1));
-  EXPECT_TRUE(slot_res_->Has(2));
-  EXPECT_TRUE(slot_res_->Has(3));
   EXPECT_TRUE(slot_res_->Has(4));
+  EXPECT_EQ(0u, slot_res_->SweptStaleCount());
+}
+
+// pd_v2 Decode：chief 在请求进入任何 schedule output 之前就预留了槽位，此时它不在存活
+// 集合里，但槽位正被 Prefill RDMA 写入，绝不能被回收给别的请求。
+TEST_F(InflightResourceManagerTest, SweepKeepsPdV2ReservedSlotBeforeFirstScheduleOutput) {
+  // 先把池子填到只剩 1 个槽位，这样后面的 SweepStale 会真的进入对账分支。
+  mgr_->ProcessScheduleOutput(MakeSOWithLive({1, 2, 3}, {1, 2, 3}));
+  ASSERT_TRUE(slot_res_->TryAlloc(77));
+
+  // 池子已无空闲，而 77 还不在任何存活集合里（Prefill 正在往这个槽位 RDMA 写）。
+  mgr_->ProcessScheduleOutput(MakeSOWithLive({1, 2, 3}, {1, 2, 3}));
+  EXPECT_TRUE(slot_res_->Has(77));
+  EXPECT_EQ(0u, slot_res_->SweptStaleCount());
+
+  // 调度器接管（Alloc 幂等调用）后预留标记解除；此时它仍在 live 集合里，继续保留。
+  mgr_->ProcessScheduleOutput(MakeSOWithLive({1, 2, 3, 77}, {1, 2, 3, 77}));
+  EXPECT_TRUE(slot_res_->Has(77));
+  EXPECT_EQ(0u, slot_res_->SweptStaleCount());
+
+  // 之后它离开存活集合 → 正常回收。
+  mgr_->ProcessScheduleOutput(MakeSOWithLive({1, 2, 3}, {1, 2, 3}));
+  EXPECT_FALSE(slot_res_->Has(77));
+  EXPECT_EQ(1u, slot_res_->SweptStaleCount());
+}
+
+// 回收必须走虚函数 Free()：Qwen35 / KimiK3 在 Free 里重新武装 first_forward_，
+// 否则被回收后重新分配的请求会以为自己已经恢复过快照，读到新槽位里别人留下的数据。
+TEST_F(InflightResourceManagerTest, SweepReArmsSubclassFirstForwardState) {
+  InflightResourceManager mgr;
+  RuntimeConfig cfg;
+  cfg.max_batch_size = 4;
+  cfg.max_pp_batch_num = 1;
+  auto res = std::make_shared<Qwen35CompressorSlotResource>();
+  res->Init(cfg);
+  auto* slot_res = res.get();
+  mgr.RegisterResource("mamba_slot", std::move(res));
+
+  mgr.ProcessScheduleOutput(MakeSOWithLive({1, 2, 3, 4}, {1, 2, 3, 4}));
+  EXPECT_TRUE(slot_res->TakeFirstForward(1));  // 一次性标记被消费
+  EXPECT_FALSE(slot_res->TakeFirstForward(1));
+
+  // 1 离开存活集合，池子耗尽 → 被回收。
+  mgr.ProcessScheduleOutput(MakeSOWithLive({}, {}));
+  EXPECT_FALSE(slot_res->Has(1));
+
+  // 重新分配后一次性标记必须重新生效（Free 清过 first_forward_）。
+  mgr.ProcessScheduleOutput(MakeSOWithLive({1}, {1}));
+  EXPECT_TRUE(slot_res->TakeFirstForward(1));
 }
 
 TEST_F(InflightResourceManagerTest, ProcessWithNoResourcesIsNoop) {

@@ -41,7 +41,11 @@ int ExtractPdV2CompressorSlot(const std::shared_ptr<ExecutorInferRequest>& req) 
 
 
 void LiveRequestSet::Build() const {
-  ids_.reserve(std::max<size_t>(schedule_output_.executor_running_reqs.size(), 16));
+  ids_.reserve(
+      std::max<size_t>(schedule_output_.executor_running_reqs.size() + schedule_output_.live_req_ids.size(), 16));
+  // The engine's full live set: requests parked in a waiting queue or held by
+  // another PP batch are live without appearing in executor_running_reqs.
+  ids_.insert(schedule_output_.live_req_ids.begin(), schedule_output_.live_req_ids.end());
   for (const auto& req : schedule_output_.executor_running_reqs) {
     if (req != nullptr) {
       ids_.insert(req->req_id);
@@ -121,11 +125,8 @@ void InflightResourceManager::ProcessScheduleOutput(const ScheduleOutput& schedu
   }
 
   // ---- Reconcile stale holders before allocating new ones ----
-  // A request can leave `running` through paths other than finish/recompute (block
-  // allocation failure, transfer failure, global-cache admission drop). Its per-request
-  // resource would otherwise leak until the pool is exhausted and Alloc aborts. Each
-  // resource decides whether it needs reconciliation; LiveRequestSet is built lazily,
-  // so in steady state this costs one short check per resource per schedule output.
+  // Liveness comes from the engine's full live set, not from "appeared in this schedule
+  // output". LiveRequestSet is built lazily, so steady state costs one check.
   {
     LiveRequestSet live_reqs(schedule_output);
     for (auto& [name, resource] : resources_) {
@@ -158,9 +159,7 @@ void InflightResourceManager::ProcessScheduleOutput(const ScheduleOutput& schedu
           // in the preprocess thread, whose caller (model_runner.cpp) has no try/catch. Fall
           // through to a plain Alloc so the request still owns an in-range slot and the
           // downstream Get()/addressing stays memory-safe; its compressor state is already
-          // wrong regardless, and that is now on the record. Pool exhaustion is NOT covered:
-          // Alloc still KLLM_CHECKs, same as for every non-pd_v2 request below — skipping the
-          // req instead would only move the crash to Get() in PrepareCompressor.
+          // wrong regardless, and that is now on the record.
           KLLM_LOG_ERROR << "InflightResourceManager: req " << req->req_id
                          << " could not adopt the chief compressor slot " << compressor_slot
                          << "; falling back to a local slot. This request's compressor state is NOT the state "

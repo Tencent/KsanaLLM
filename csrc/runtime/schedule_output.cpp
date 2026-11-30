@@ -1026,6 +1026,9 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
   // recompute_req_ids（必须在 finish_req_ids 之后，反序列化顺序需保持一致）
   SerializeVectorOfVector<int64_t>(schedule_output->recompute_req_ids, ptr, *bytes);
 
+  // live_req_ids（引擎侧全量存活请求集合，见 ScheduleOutput::live_req_ids）
+  SerializeVector<int64_t>(schedule_output->live_req_ids, ptr, *bytes);
+
   // running reqs or executor running reqs, precomputed by SnapshotTransferState.
   // NOTE: Use lock & unlock here, because running_reqs maybe modified in scheduler thread.
   // And this will cause wrong serialized bytes.
@@ -1088,6 +1091,9 @@ Status ScheduleOutputParser::DeserializeScheduleOutput(const void* ptr, Schedule
 
   // recompute_req_ids（与序列化顺序保持一致）
   DeserializeVectorOfVector<int64_t>(schedule_output->recompute_req_ids, ptr, offset);
+
+  // live_req_ids（与序列化顺序保持一致）
+  DeserializeVector<int64_t>(schedule_output->live_req_ids, ptr, offset);
 
   // running reqs.
   {

@@ -184,6 +184,8 @@ TEST(ScheduleOutputTest, SerializeAndDeserializeScheduleOutput) {
   src.model_perf_config.tensor_save.output_dir = "/tmp/tensors";
   src.model_perf_config.tensor_save.format = "safetensors";
   src.model_perf_config.tensor_save.txt_elemt_size = 3;
+  // live_req_ids is part of the IPC ABI and must survive the round trip.
+  src.live_req_ids = {7, 8, 9};
   size_t bytes = ScheduleOutputParser::GetSerializedSize(&src);
   std::vector<uint8_t> buffer(bytes);
 
@@ -209,6 +211,7 @@ TEST(ScheduleOutputTest, SerializeAndDeserializeScheduleOutput) {
   EXPECT_EQ(src.model_perf_config.tensor_save.format, dst.model_perf_config.tensor_save.format);
   EXPECT_EQ(src.model_perf_config.tensor_save.txt_elemt_size, dst.model_perf_config.tensor_save.txt_elemt_size);
   EXPECT_TRUE(CheckVectorsVector(src.finish_req_ids, dst.finish_req_ids));
+  EXPECT_EQ(src.live_req_ids, dst.live_req_ids);
   EXPECT_TRUE(dst.executor_running_reqs.empty());
   EXPECT_TRUE(dst.running_req_patches.empty());
 }

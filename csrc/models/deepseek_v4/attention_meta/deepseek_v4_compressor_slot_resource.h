@@ -4,7 +4,9 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "configure/schedule_config_parser.h"
@@ -79,9 +81,11 @@ class CompressorSlotResource : public BaseInflightResource<int> {
   // affected requests were rejected. Exposed for tests / metrics.
   uint64_t AllocExhaustedCount() const;
 
-  // Self-healing reconciliation: reclaim slots held by req_ids that are no longer live.
-  // Only runs when the pool is close to exhaustion, so the steady-state path is a single
-  // size check under a shared lock. See the .cpp for the safety argument.
+  // Number of slots reclaimed by SweepStale since Init. Exposed for tests / metrics.
+  uint64_t SweptStaleCount() const;
+
+  // Self-healing reconciliation: reclaim slots held by req_ids absent from the engine's full live
+  // request set; absence from one schedule output alone is not death.
   void SweepStale(const LiveRequestSet& live_reqs) override;
 
  protected:
@@ -90,9 +94,12 @@ class CompressorSlotResource : public BaseInflightResource<int> {
   int DoGetUnderLock(int64_t req_id) override;
 
  private:
-  // Shared body of Alloc / TryAlloc. The write lock must already be held.
+  // Shared body of Alloc / TryAlloc / AllocWithSlot. The write lock must already be held.
   // Returns false only when the pool is exhausted; idempotent per req_id.
   bool DoAllocUnderLock(int64_t req_id);
+
+  // Called under the write lock: every holder and its slot, for the sweep / exhaustion dump.
+  std::string DescribeHoldersUnderLock() const;
 
   // Map from request id to allocated slot index.
   std::unordered_map<int64_t, int> req_to_slot_;
@@ -112,6 +119,13 @@ class CompressorSlotResource : public BaseInflightResource<int> {
   // Count of TryAlloc calls refused because free_slot_ was empty.
   // Written under LockForWrite, read under LockForRead.
   uint64_t alloc_exhausted_count_ = 0;
+
+  // pd_v2 decode chief's IPC reserve: the slot is held before the request appears in any schedule
+  // output, so the sweep must not treat that absence as staleness. Guarded by the same mutex.
+  std::unordered_set<int64_t> externally_held_;
+
+  // Slots reclaimed by SweepStale since Init.
+  uint64_t swept_stale_count_ = 0;
 };
 
 }  // namespace ksana_llm

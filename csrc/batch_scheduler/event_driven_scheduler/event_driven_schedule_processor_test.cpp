@@ -575,6 +575,10 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, HandleHookFailAndEndNormalSetsRunti
   EXPECT_TRUE(DpState().prefilling_reqs.empty());
   EXPECT_EQ(DpState().preprocessing_reqs.count(1), 0u);
   EXPECT_EQ(hook_->exited.size(), 1u);
+  // This path releases the request internally, so the executor must still be told to
+  // free its resources (compressor slot included) through the stop list.
+  ASSERT_EQ(DpState().schedule_ops_for_nodes.stopped_req_ids.size(), 1u);
+  EXPECT_EQ(DpState().schedule_ops_for_nodes.stopped_req_ids[0], 1);
 }
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, HandleHookFailAndEndPreservesStatusAndSkipsDoubleNotify) {
@@ -594,11 +598,21 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, HandleHookFailAndEndPreservesStatus
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, HandleRecomputeNullAndStopped) {
   HandleRecompute(nullptr, Status(), 0);  // null -> ERROR + return
-  auto req = MakeReq(1);
-  RegisterReq(req);
-  req->Stop();
-  HandleRecompute(req, Status(), 0);  // stopped -> drop
+
+  // 已 stopped 且已离场（不在调度索引里）→ 直接丢弃，不重复释放。
+  auto gone = MakeReq(2);
+  gone->Stop();
+  HandleRecompute(gone, Status(), 0);
   EXPECT_EQ(cache_->destroyed.size(), 0u);
+
+  // 客户端 abort（尚未 Stop）但仍被调度器持有 → 必须走停止路径释放，否则 KV block / compressor slot 泄漏。
+  auto held = MakeReq(1);
+  RegisterReq(held);
+  held->aborted = true;
+  HandleRecompute(held, Status(), 0);
+  EXPECT_EQ(cache_->destroyed.size(), 1u);
+  ASSERT_EQ(DpState().schedule_ops_for_nodes.stopped_req_ids.size(), 1u);
+  EXPECT_EQ(DpState().schedule_ops_for_nodes.stopped_req_ids[0], 1);
 }
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, HandleRecomputeNonPdV2RequeuesPrefill) {

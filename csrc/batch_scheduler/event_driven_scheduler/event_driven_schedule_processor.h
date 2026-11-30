@@ -146,6 +146,9 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface,
   // notifies after resource release; hold-clear has already notified at Stop time.
   void ReleaseStoppedRequest(const std::shared_ptr<InferRequest>& req, size_t dp_idx, bool notify_client = false);
 
+  // Fill ScheduleOutput::live_req_ids with every admitted, not-yet-stopped request.
+  void FillLiveReqIds(ScheduleOutput& schedule_output) const;
+
   // Set release_hold when the final prefill chunk is launched and the predicate accepts req.
   void HoldReleaseIfNeeded(const std::shared_ptr<InferRequest>& req);
   void OnEventReleaseHoldCleared(const std::shared_ptr<EventReleaseHoldClearedInfo>& info);

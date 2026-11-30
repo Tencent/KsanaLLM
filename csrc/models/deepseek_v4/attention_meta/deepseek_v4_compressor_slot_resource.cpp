@@ -5,6 +5,7 @@
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 
 #include <algorithm>
+#include <sstream>
 
 namespace ksana_llm {
 
@@ -40,17 +41,22 @@ bool CompressorSlotResource::DoAllocUnderLock(int64_t req_id) {
 
 void CompressorSlotResource::Alloc(int64_t req_id) {
   auto lock = LockForWrite();
+  // The scheduler now owns this request's slot, so it is no longer an external (pd_v2) reserve.
+  externally_held_.erase(req_id);
   KLLM_CHECK_WITH_INFO(DoAllocUnderLock(req_id),
                        fmt::format("CompressorSlotResource: free_slot pool exhausted (in-flight={}). "
                                    "Total concurrent compressor requests across all PP batches exceeded the slot pool "
                                    "capacity (max_batch_size * max_pp_batch_num = {}). This usually means "
-                                   "Free was not called for some finished or recomputed requests.",
-                                   req_to_slot_.size(), slot_pool_capacity_));
+                                   "Free was not called for some finished or recomputed requests. holders=[{}]",
+                                   req_to_slot_.size(), slot_pool_capacity_, DescribeHoldersUnderLock()));
 }
 
 bool CompressorSlotResource::TryAlloc(int64_t req_id) {
   auto lock = LockForWrite();
   if (DoAllocUnderLock(req_id)) {
+    // Reserved by the pd_v2 decode chief before the request exists in any schedule output; mark
+    // it so SweepStale never mistakes that absence for staleness.
+    externally_held_.insert(req_id);
     return true;
   }
   ++alloc_exhausted_count_;
@@ -118,6 +124,7 @@ bool CompressorSlotResource::AllocWithSlot(int64_t req_id, int slot) {
   }
   free_slot_.erase(it);
   req_to_slot_.emplace(req_id, slot);
+  externally_held_.erase(req_id);
   return true;
 }
 
@@ -133,6 +140,7 @@ uint64_t CompressorSlotResource::AllocExhaustedCount() const {
 
 void CompressorSlotResource::Free(int64_t req_id) {
   auto lock = LockForWrite();
+  externally_held_.erase(req_id);
   auto it = req_to_slot_.find(req_id);
   if (it == req_to_slot_.end()) {
     return;  // Not in map; nothing to free.
@@ -141,28 +149,67 @@ void CompressorSlotResource::Free(int64_t req_id) {
   req_to_slot_.erase(it);
 }
 
-void CompressorSlotResource::SweepStale(const LiveRequestSet& live_reqs) {
-  auto lock = LockForWrite();
-  // 只在空闲槽位接近耗尽时对账（< 1/8 容量）：正常水位直接返回，不构造 live 集合；
-  // 阈值内对账也不会误伤仍在上一个 schedule output 里执行 in-flight forward 的请求。
-  if (free_slot_.size() * 8 >= slot_pool_capacity_) {
-    return;
+std::string CompressorSlotResource::DescribeHoldersUnderLock() const {
+  std::ostringstream oss;
+  for (const auto& entry : req_to_slot_) {
+    oss << "req=" << entry.first << " slot=" << entry.second
+        << (externally_held_.count(entry.first) != 0 ? " pd_reserved" : "") << "; ";
   }
-  uint64_t reclaimed = 0;
-  for (auto it = req_to_slot_.begin(); it != req_to_slot_.end();) {
-    if (!live_reqs.Contains(it->first)) {
-      free_slot_.push_back(it->second);
-      it = req_to_slot_.erase(it);
-      ++reclaimed;
-    } else {
-      ++it;
+  return oss.str();
+}
+
+void CompressorSlotResource::SweepStale(const LiveRequestSet& live_reqs) {
+  std::vector<int64_t> stale;
+  std::string holders_desc;
+  {
+    auto lock = LockForWrite();
+    // Only reconcile when free slots are close to exhaustion (< 1/8 capacity); at normal
+    // watermark this stays a single size check.
+    if (free_slot_.size() * 8 >= slot_pool_capacity_) {
+      return;
+    }
+    stale.reserve(req_to_slot_.size());
+    for (const auto& entry : req_to_slot_) {
+      if (live_reqs.Contains(entry.first)) {
+        continue;
+      }
+      // pd_v2 reserve: the slot is about to be RDMA-written by Prefill, never reclaim it.
+      if (externally_held_.count(entry.first) != 0) {
+        continue;
+      }
+      stale.push_back(entry.first);
+    }
+    if (!stale.empty()) {
+      holders_desc = DescribeHoldersUnderLock();
     }
   }
-  if (reclaimed > 0) {
-    KLLM_LOG_WARNING << "CompressorSlotResource: reclaimed " << reclaimed
-                     << " stale slot(s) not present in the current schedule output, in-flight="
-                     << req_to_slot_.size() << ", free=" << free_slot_.size();
+
+  if (stale.empty()) {
+    return;
   }
+
+  // Free() must run with the write lock RELEASED: it re-acquires that non-recursive mutex and is
+  // virtual, so subclasses do their own cleanup there (e.g. Qwen35 re-arms first_forward_).
+  for (const int64_t req_id : stale) {
+    Free(req_id);
+  }
+
+  auto lock = LockForWrite();
+  swept_stale_count_ += stale.size();
+  std::ostringstream reclaimed_ids;
+  for (size_t i = 0; i < stale.size(); ++i) {
+    reclaimed_ids << (i == 0 ? "" : ",") << stale[i];
+  }
+  KLLM_LOG_WARNING << "CompressorSlotResource: reclaimed " << stale.size()
+                   << " slot(s) of requests absent from the engine's live request set, req_ids=[" << reclaimed_ids.str()
+                   << "], in-flight=" << req_to_slot_.size() << ", free=" << free_slot_.size()
+                   << ", capacity=" << slot_pool_capacity_ << ", swept_total=" << swept_stale_count_
+                   << ", holders_before=[" << holders_desc << "]";
+}
+
+uint64_t CompressorSlotResource::SweptStaleCount() const {
+  auto lock = LockForRead();
+  return swept_stale_count_;
 }
 
 bool CompressorSlotResource::Has(int64_t req_id) {
@@ -172,7 +219,12 @@ bool CompressorSlotResource::Has(int64_t req_id) {
 
 int CompressorSlotResource::DoGetUnderLock(int64_t req_id) {
   // Called under shared_lock held by BaseInflightResource::Get().
-  return req_to_slot_.at(req_id);
+  auto it = req_to_slot_.find(req_id);
+  KLLM_CHECK_WITH_INFO(it != req_to_slot_.end(),
+                       fmt::format("COMPRESSOR SLOT LOST: req {} holds no compressor slot (reclaimed while live or "
+                                   "never allocated), in-flight={}",
+                                   req_id, req_to_slot_.size()));
+  return it->second;
 }
 
 }  // namespace ksana_llm
