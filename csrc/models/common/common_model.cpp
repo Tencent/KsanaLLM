@@ -1282,8 +1282,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
 
 #if defined(ENABLE_KUNLUN)
   // Keep the host wait for split sub-forwards; mixed forward is ordered with sampling on the stream.
-  // GLM MTP runs context/decode split sub-forwards even with the mixed switch on, so it still needs the
-  // wait: the switch alone does not tell which routing this step actually took.
+  // GLM MTP keeps the host wait so CPU scheduling does not over-queue Prefill/Verify steps ahead of XPU.
   const bool split_sub_forwards =
       !runtime_config_.enable_kunlun_mixed_forward ||
       (base_model_config_->type == "glm5_next" && runtime_config_.mtp_step_num > 0);

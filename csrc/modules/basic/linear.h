@@ -31,6 +31,14 @@ class Linear {
   // 激活算子，且 GEMM 输出宽度从 [m, n] 变为 [m, n/2]。返回 false 表示本后端不支持。
   bool SetSwigluEpilogue(bool on) { return proj_layer_ ? proj_layer_->SetSwigluEpilogue(on) : false; }
 
+#ifdef ENABLE_KUNLUN
+  void DisableFastBfp16Fc() {
+    if (proj_layer_) {
+      proj_layer_->DisableFastBfp16Fc();
+    }
+  }
+#endif
+
  protected:
   std::shared_ptr<MatMulBaseLayer> proj_layer_;
   Tensor weight_;

@@ -61,6 +61,37 @@ class SparseMlaIndexer {
                  const Tensor* cp_full_rotary_pos = nullptr, Tensor* q_indexer_out = nullptr,
                  const Tensor* projected_input = nullptr);
 
+  struct PreparedForward {
+    size_t total_tokens{0};
+    size_t dp_decode_tokens{0};
+    size_t dp_context_tokens{0};
+    bool context_use_dsa{false};
+    Tensor k_indexer;
+    Tensor weights;
+    Tensor gate_score;
+    Tensor q_indexer;
+    Tensor quant_workspace;
+  };
+
+  Status ForwardProjections(const Tensor& x, const Tensor& qr, const Tensor& workspace, const bool context_use_dsa,
+                            ForwardingContext& forwarding_context, const Tensor* latent, Tensor* q_indexer_out,
+                            const Tensor* projected_input, PreparedForward* out);
+
+  Status ForwardIndexLayers(const PreparedForward& prep, Tensor& topk_indices, ForwardingContext& forwarding_context,
+                            const Tensor* cp_full_rotary_pos = nullptr,
+                            const LayerExecContext& exec_ctx = LayerExecContext{});
+
+#ifdef ENABLE_KUNLUN
+  bool SupportsSpInputGather(bool context_use_dsa, size_t dp_context_tokens) const;
+  size_t SpInputGatherRowBytes(DataType act_dtype) const;
+  Status ForwardSpInputProjections(const Tensor& local_x, size_t local_tokens, size_t total_tokens,
+                                   const Tensor& workspace, bool context_use_dsa,
+                                   ForwardingContext& forwarding_context, PreparedForward* out);
+  Status ForwardSpQueryAndQuant(const Tensor& qr, Tensor* q_indexer_out, PreparedForward* out);
+
+  uint32_t IndexKpool() const { return index_kpool_; }
+#endif
+
   Status ProjectWeights(const Tensor& x, Tensor& weights) { return weights_proj_->Forward(x, weights); }
 
  private:

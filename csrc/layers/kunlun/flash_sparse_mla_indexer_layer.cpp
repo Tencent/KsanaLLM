@@ -22,10 +22,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <utility>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 #include "cache_manager/cache_layout/glm5_int8_kv.h"
@@ -201,16 +202,33 @@ void SetIndexShape(Tensor* output, int q_tokens, int out_cols) {
 // lane i is position i and the rest of the shared buffer is -1. The per-row
 // payload is the packed lengths the meta builder uploaded once for the step, so
 // this layer only launches the expand kernel.
-Status WriteVisibleIndices(Tensor* workspace, xdnn::Context* xdnn_ctx, const int32_t* identity_pages, int32_t* dst,
+Status WriteVisibleIndices(xdnn::Context* xdnn_ctx, void* stream, const int32_t* identity_pages, int32_t* dst,
                            int dst_stride, int rows, const int32_t* row_data) {
   if (rows <= 0 || dst_stride <= 0) {
     return Status();
   }
-  if (workspace == nullptr || workspace->GetPtr<void>() == nullptr) {
-    return Status(RET_INVALID_ARGUMENT, "Kunlun kpool visible indices requires caller workspace");
+  struct VisibleScratch {
+    void* base{nullptr};
+    size_t cap{0};
+  };
+  thread_local VisibleScratch vis_scratch;
+  const size_t need = XpuKpoolVisibleIndicesWorkspaceSize(static_cast<size_t>(rows), dst_stride);
+  if (need > vis_scratch.cap) {
+    if (vis_scratch.base != nullptr) {
+      if (xpu_wait(static_cast<XPUStream>(stream)) != 0) {
+        return Status(RET_RUNTIME_FAILED, "Kunlun kpool visible index scratch wait failed");
+      }
+      xpu_free(vis_scratch.base);
+      vis_scratch.base = nullptr;
+      vis_scratch.cap = 0;
+    }
+    if (xpu_malloc(&vis_scratch.base, need) != 0) {
+      return Status(RET_OUT_OF_DEVICE_MEMORY, "Kunlun kpool visible index workspace allocation failed");
+    }
+    vis_scratch.cap = need;
   }
   if (XpuKpoolVisibleIndices(xdnn_ctx, dst, const_cast<int32_t*>(row_data), identity_pages, rows, dst_stride,
-                             workspace->GetPtr<void>(), workspace->GetTotalBytes()) != 0) {
+                             vis_scratch.base, vis_scratch.cap) != 0) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun kpool visible index kernel failed");
   }
   return Status();
@@ -219,9 +237,25 @@ Status WriteVisibleIndices(Tensor* workspace, xdnn::Context* xdnn_ctx, const int
 // The tail ring is stored per slot with a stride that covers every layer.
 // The XPU kernels address [max_req, tail_size, 128] with no stride, so the
 // used width is packed for the call and written back afterwards.
-// 128MiB fp32. The full (q_tokens, score_stride) matrix is what ReserveScratch
-// was growing, and that free-then-malloc fails once long prefills overlap.
-constexpr size_t kRaggedLogitsBudgetCells = 1u << 25;
+// Default 1GiB fp32 (up to 8192x32768 in a single launch); configurable via KSANA_KPOOL_LOGITS_BUDGET_MB.
+// Falls back to block_rows slicing beyond the budget, capped at kTopkU16SafeRows for u16 histograms.
+constexpr int kTopkU16SafeRows = 65504;
+
+size_t GetRaggedLogitsBudgetCells() {
+  static const size_t cells = []() -> size_t {
+    constexpr size_t kDefaultCells = size_t{1} << 28;  // 1 GiB of float
+    const char* env = std::getenv("KSANA_KPOOL_LOGITS_BUDGET_MB");
+    if (env == nullptr || *env == '\0') {
+      return kDefaultCells;
+    }
+    const int64_t mb = std::atoi(env);
+    if (mb <= 0) {
+      return kDefaultCells;
+    }
+    return static_cast<size_t>(mb) * (size_t{1} << 18);  // 1 MiB = 2^18 floats
+  }();
+  return cells;
+}
 
 struct KpoolScratch {
   uint8_t* base{nullptr};
@@ -370,6 +404,8 @@ struct KpoolScratchLayout {
   float* scaled_weights{nullptr};
   bfloat16* gathered{nullptr};
   bfloat16* rotated{nullptr};
+  xbfloat16_t* xgathered{nullptr};
+  xbfloat16_t* xrotated{nullptr};
   int32_t* pages{nullptr};
   int32_t* cu{nullptr};
   int32_t* lod{nullptr};
@@ -403,7 +439,7 @@ Status LayoutKpoolScratch(const KpoolGeom& g, const KpoolChecked& ck, const Kpoo
           ? static_cast<size_t>(g.q_tokens) * shape.kernel_stride * sizeof(int32_t)
           : 0;
   out->bytes = AlignUp(tail_bytes) * 2 + AlignUp(assemble_i64) + AlignUp(tail_i64) + AlignUp(weight_bytes) +
-               AlignUp(gathered_bytes) + AlignUp(rotated_bytes) + AlignUp(page_bytes) + AlignUp(cu_bytes) +
+               AlignUp(gathered_bytes) * 2 + AlignUp(rotated_bytes) * 2 + AlignUp(page_bytes) + AlignUp(cu_bytes) +
                AlignUp(packed_index_bytes) + kAlign;
   // No device contents outlive this call: the layout below only hands out pointers.
   STATUS_CHECK_RETURN(ReserveScratch(reinterpret_cast<void**>(&Scratch().base), &Scratch().cap, out->bytes, stream));
@@ -418,6 +454,8 @@ Status LayoutKpoolScratch(const KpoolGeom& g, const KpoolChecked& ck, const Kpoo
   out->scaled_weights = reinterpret_cast<float*>(Take(cursor, weight_bytes));
   out->gathered = reinterpret_cast<bfloat16*>(Take(cursor, gathered_bytes));
   out->rotated = reinterpret_cast<bfloat16*>(Take(cursor, rotated_bytes));
+  out->xgathered = reinterpret_cast<xbfloat16_t*>(Take(cursor, gathered_bytes));
+  out->xrotated = reinterpret_cast<xbfloat16_t*>(Take(cursor, rotated_bytes));
   out->pages = reinterpret_cast<int32_t*>(Take(cursor, page_bytes));
   out->cu = reinterpret_cast<int32_t*>(Take(cursor, cu_bytes));
   out->packed_indices = reinterpret_cast<int32_t*>(Take(cursor, packed_index_bytes));
@@ -507,7 +545,7 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
                 const FlashSparseMlaIndexerLayer::FlashSparseMlaIndexerParams& p, const std::vector<int32_t>& starts,
                 int q_tokens, int heads, int dim, int pool_size, int index_topk, int layer_index, float gate_scale,
                 bool context_use_dsa, Tensor* output, xpukernel::Context* xpu_ctx, baidu::xpu::api::Context* xdnn_ctx,
-                int block_size, int block_bytes, Tensor* workspace, const int32_t* identity_pages) {
+                int block_size, int block_bytes, const int32_t* identity_pages) {
   KpoolChecked ck;
   STATUS_CHECK_RETURN(CheckKpoolParams(p, output, q_tokens, dim, pool_size, index_topk, layer_index, context_use_dsa,
                                        block_size, block_bytes, &ck));
@@ -597,6 +635,8 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
   auto* scaled_weights = scr.scaled_weights;
   auto* gathered = scr.gathered;
   auto* rotated = scr.rotated;
+  auto* xgathered = scr.xgathered;
+  auto* xrotated = scr.xrotated;
   auto* pages = scr.pages;
   auto* packed_indices = scr.packed_indices;
 
@@ -642,7 +682,8 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
         vis_scratch.score_cap = score_bytes;
       }
       const bool wide_row = buffer_stride != kernel_stride;
-      if (wide_row) {
+      const bool fold_slots = p.fold_int8_slots && wide_row;
+      if (wide_row && !fold_slots) {
         STATUS_CHECK_RETURN(CheckKernel(xdnn::constant<int32_t>(xdnn_ctx, output->GetPtr<int32_t>(),
                                                                static_cast<int64_t>(q_tokens) * buffer_stride, -1),
                                         "kpool index clear"));
@@ -655,7 +696,12 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
                                      starts.data(), p.kpool_query_starts->GetPtr<int32_t>(), block_topk, pool_size,
                                      page_size),
           "kpool visible physical slots"));
-      if (wide_row) {
+      if (fold_slots) {
+        STATUS_CHECK_RETURN(CheckKernel(
+            XpuGlm5Int8FoldSlots(stream, packed_indices, output->GetPtr<int32_t>(), q_tokens, kernel_stride,
+                                 buffer_stride, Glm5Int8NumSlots(ck.num_blocks, block_size)),
+            "kpool index fold"));
+      } else if (wide_row) {
         STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<int32_t>(xpu_ctx, packed_indices, output->GetPtr<int32_t>(), q_tokens,
                                                           kernel_stride, buffer_stride, kernel_stride),
                                         "kpool index pack"));
@@ -667,13 +713,13 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
         static_cast<int64_t>(p.kpool_visible_row_data->shape[0]) < KpoolVisibleRowDataElements(q_tokens)) {
       return Status(RET_INVALID_ARGUMENT, "Kunlun kpool visible row data meta is missing or short");
     }
-    STATUS_CHECK_RETURN(WriteVisibleIndices(workspace, xdnn_ctx, identity_pages, output->GetPtr<int32_t>(),
-                                           buffer_stride, q_tokens, p.kpool_visible_row_data->GetPtr<int32_t>()));
+    STATUS_CHECK_RETURN(WriteVisibleIndices(xdnn_ctx, stream, identity_pages, output->GetPtr<int32_t>(),
+                                            buffer_stride, q_tokens, p.kpool_visible_row_data->GetPtr<int32_t>()));
     SetIndexShape(output, q_tokens, out_cols);
     return Status();
   }
   STATUS_CHECK_RETURN(CheckKernel(
-      kunlun_kpool::RotateQueries(xpu_ctx, xdnn_ctx, q, rotated, static_cast<int64_t>(q_tokens) * heads),
+      kunlun_kpool::RotateQueriesOut(xdnn_ctx, q, rotated, static_cast<int64_t>(q_tokens) * heads),
       "kpool hadamard"));
   STATUS_CHECK_RETURN(CheckKernel(
       XpuMulScalar<float>(xpu_ctx, p.weights->GetPtr<float>(), scaled_weights, gate_scale,
@@ -685,6 +731,14 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
   STATUS_CHECK_RETURN(CheckKernel(
       XpuEmbeddingLookup<bfloat16>(xpu_ctx, loc64, cache_dev, gathered, p.kpool_gather_pool_num, dim, buf_rows),
       "kpool gather"));
+  STATUS_CHECK_RETURN(CheckKernel(
+      XpuBf16ToXbf16<bfloat16, xbfloat16_t>(xdnn_ctx, rotated, xrotated,
+                                            static_cast<int64_t>(q_tokens) * heads * dim),
+      "kpool q bf16->xbf16"));
+  STATUS_CHECK_RETURN(CheckKernel(
+      XpuBf16ToXbf16<bfloat16, xbfloat16_t>(xdnn_ctx, gathered, xgathered,
+                                            static_cast<int64_t>(p.kpool_gather_pool_num) * dim),
+      "kpool k bf16->xbf16"));
   // The pool count and tail remainder are derived once per step in the attention
   // meta builder, so every layer reads the same device arrays.
   if (p.kpool_visible_lengths == nullptr || p.kpool_tail_lengths == nullptr) {
@@ -719,7 +773,8 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
   // the packed columns across with one device copy2d, so padding still loses to
   // every real index.
   const bool wide_row = buffer_stride != kernel_stride;
-  if (wide_row) {
+  const bool fold_slots = p.fold_int8_slots && wide_row;
+  if (wide_row && !fold_slots) {
     STATUS_CHECK_RETURN(CheckKernel(
         xdnn::constant<int32_t>(xdnn_ctx, output->GetPtr<int32_t>(),
                                 static_cast<int64_t>(q_tokens) * buffer_stride, -1),
@@ -746,7 +801,8 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
     const int score_cols = std::max(count, kernel_stride);
     const int width = score_cols == count ? score_cols : score_cols + count;
     // Grow to what this request needs, capped by the per-slice budget the block loop below assumes.
-    const size_t cells = std::min(static_cast<size_t>(rows) * static_cast<size_t>(width), kRaggedLogitsBudgetCells);
+    const size_t budget_cells = GetRaggedLogitsBudgetCells();
+    const size_t cells = std::min(static_cast<size_t>(rows) * static_cast<size_t>(width), budget_cells);
     const size_t need_bytes = cells * sizeof(float);
     if (logits_scratch.logits_cap < need_bytes) {
       if (xpu_wait(static_cast<XPUStream>(stream)) != 0) {
@@ -758,17 +814,25 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
       if (xpu_malloc(reinterpret_cast<void**>(&logits_scratch.logits), need_bytes) != 0) {
         logits_scratch.logits = nullptr;
         logits_scratch.logits_cap = 0;
-        return Status(RET_RUNTIME_FAILED, "Kunlun kpool logits scratch allocation failed");
+        return Status(RET_OUT_OF_DEVICE_MEMORY, "Kunlun kpool logits scratch allocation failed");
       }
       logits_scratch.logits_cap = need_bytes;
+      static bool logged_large_slab = false;
+      constexpr size_t kLegacyBudgetBytes = (size_t{1} << 25) * sizeof(float);  // 128 MiB
+      if (!logged_large_slab && need_bytes > kLegacyBudgetBytes) {
+        logged_large_slab = true;
+        KLLM_LOG_INFO << "Kunlun kpool logits scratch expanded to " << (need_bytes >> 20)
+                      << " MiB (budget=" << (budget_cells * sizeof(float) >> 20) << " MiB)";
+      }
     }
-    const int block_rows =
-        std::max(1, static_cast<int>(logits_scratch.logits_cap / (static_cast<size_t>(width) * sizeof(float))));
+    const int block_rows = std::min(
+        kTopkU16SafeRows,
+        std::max(1, static_cast<int>(logits_scratch.logits_cap / (static_cast<size_t>(width) * sizeof(float)))));
     const int32_t* kvlod_host = p.kpool_kvlod_host->data() + 2 * seq;
     const int32_t* kvlod = p.kpool_kvlod->GetPtr<int32_t>() + 2 * seq;
-    const bfloat16* q_rows = q + static_cast<int64_t>(begin) * heads * dim;
+    const xbfloat16_t* q_rows = xrotated + static_cast<int64_t>(begin) * heads * dim;
     const float* weight_rows = scaled_weights + static_cast<int64_t>(begin) * heads;
-    const bfloat16* k_pools = gathered + static_cast<int64_t>(gathered_pool) * dim;
+    const xbfloat16_t* k_pools = xgathered + static_cast<int64_t>(gathered_pool) * dim;
     int32_t* row_index = index_dst + static_cast<int64_t>(begin) * kernel_stride;
     const int32_t* row_lengths = lengths + begin;
     const int32_t* row_tails = tail_lengths + begin;
@@ -784,20 +848,16 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
       STATUS_CHECK_RETURN(CheckKernel(xdnn::constant<int32_t>(xdnn_ctx, logits_scratch.block_lod + 1, 1, n),
                                       "kpool block lod"));
       // count < kernel_stride needs a padded score row. The kernel writes count
-      // columns, so that case uses the front of the buffer and copies across.
+      // columns and downstream fast_topk_transform_expand masks strictly by row_lengths (<= count),
+      // so pre-filling the tail with -inf is redundant.
       const bool pad = score_cols != count;
       float* packed = logits_scratch.logits;
       float* score = pad ? packed + static_cast<size_t>(n) * static_cast<size_t>(count) : packed;
-      if (pad) {
-        STATUS_CHECK_RETURN(CheckKernel(xdnn::constant<float>(xdnn_ctx, score, static_cast<int64_t>(n) * score_cols,
-                                                             -std::numeric_limits<float>::infinity()),
-                                        "kpool logit clear"));
-      }
       STATUS_CHECK_RETURN(CheckKernel(
-          XpuDsaMqaLogits(xdnn_ctx, q_rows + static_cast<int64_t>(row0) * heads * dim,
-                          weight_rows + static_cast<int64_t>(row0) * heads, k_pools, pad ? packed : score,
-                          /*batch_num=*/1, n, count, heads, dim, host_lod, logits_scratch.block_lod, kvlod_host, kvlod,
-                          /*causal=*/false),
+          XpuDsaMqaLogitsXbf16(xdnn_ctx, q_rows + static_cast<int64_t>(row0) * heads * dim,
+                               weight_rows + static_cast<int64_t>(row0) * heads, k_pools, pad ? packed : score,
+                               /*batch_num=*/1, n, count, heads, dim, host_lod, logits_scratch.block_lod, kvlod_host,
+                               kvlod, /*causal=*/false),
           "kpool logits"));
       if (pad) {
         STATUS_CHECK_RETURN(
@@ -812,7 +872,12 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
     }
     gathered_pool += count;
   }
-  if (wide_row) {
+  if (fold_slots) {
+    STATUS_CHECK_RETURN(CheckKernel(
+        XpuGlm5Int8FoldSlots(stream, packed_indices, output->GetPtr<int32_t>(), q_tokens, kernel_stride, buffer_stride,
+                             Glm5Int8NumSlots(ck.num_blocks, block_size)),
+        "kpool index fold"));
+  } else if (wide_row) {
     STATUS_CHECK_RETURN(CheckKernel(
         XpuCopy2d<int32_t>(xpu_ctx, packed_indices, output->GetPtr<int32_t>(), q_tokens, kernel_stride, buffer_stride,
                            kernel_stride),
@@ -823,9 +888,11 @@ Status RunKpool(void* stream, bfloat16* q, const bfloat16* k,
 }
 
 size_t FlashSparseMlaIndexerLayer::GetWorkspaceSize() {
+  if (use_kpool_) {
+    return 0;
+  }
   const size_t tokens = std::max(max_step_token_num_, static_cast<size_t>(1));
-  const size_t dense_bytes = WorkspaceBytes(tokens, std::max(n_heads_, 1));
-  return use_kpool_ ? std::max(dense_bytes, XpuKpoolVisibleIndicesWorkspaceSize(tokens)) : dense_bytes;
+  return WorkspaceBytes(tokens, std::max(n_heads_, 1));
 }
 
 Status FlashSparseMlaIndexerLayer::Forward(const FlashSparseMlaIndexerParams& p, Tensor* output,
@@ -875,9 +942,10 @@ Status FlashSparseMlaIndexerLayer::Forward(const FlashSparseMlaIndexerParams& p,
       output->GetTotalBytes() < q_tokens * static_cast<size_t>(topk_cols) * sizeof(int32_t)) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun indexer topk output is too small");
   }
-  if (context_use_dsa &&
+  const size_t ws_need = GetWorkspaceSize();
+  if (context_use_dsa && ws_need > 0 &&
       (workspace_buffer_ == nullptr || workspace_buffer_->GetPtr<void>() == nullptr ||
-       workspace_buffer_->GetTotalBytes() < GetWorkspaceSize())) {
+       workspace_buffer_->GetTotalBytes() < ws_need)) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun indexer workspace is not set");
   }
   if (rope_head_dim_ > 0 && (p.rotary_embedding_pos == nullptr || p.rotary_embedding_pos->shape[0] < q_tokens)) {
@@ -935,7 +1003,7 @@ Status FlashSparseMlaIndexerLayer::Forward(const FlashSparseMlaIndexerParams& p,
     }
     return RunKpool(stream, q, k, p, query_starts, static_cast<int>(q_tokens), n_heads_, head_dim_,
                     static_cast<int>(compress_ratio_), index_topk_, layer_index_, n_heads_inv_sqrt_ * softmax_scale_,
-                    context_use_dsa, output, xpu_ctx, xdnn_ctx, block_size_, block_stride_, workspace_buffer_.get(),
+                    context_use_dsa, output, xpu_ctx, xdnn_ctx, block_size_, block_stride_,
                     visible_identity_pages_.GetPtr<int32_t>());
   }
 

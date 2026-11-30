@@ -264,6 +264,10 @@ struct BlockManagerConfig {
   // mamba_block_num_ratio lives in BatchSchedulerConfig next to swa_block_num_ratio.
   AllocatorConfig mamba_device_allocator_config;
 
+  // Per-block byte cost of the Kunlun GLM-5.3-Flash INT8 flat attention sidecar pool (0 when unused).
+  // Folded into effective_block_size in CalculateBlockNumber so the sidecar shares the block memory budget.
+  size_t int8_sidecar_block_size = 0;
+
   // The ratio of reserved device memory.
   float reserved_device_memory_ratio = 0.05;
 

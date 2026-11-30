@@ -30,6 +30,12 @@ int XpuDsaMqaLogits(baidu::xpu::api::Context* ctx, const T* q, const float* weig
                     const int* qlod_host, const int* qlod_device, const int* klod_host, const int* klod_device,
                     bool causal);
 
+// xbfloat16 packed-MAC variant: q and k are already xbfloat16 (passed as void*), logits is fp32.
+int XpuDsaMqaLogitsXbf16(baidu::xpu::api::Context* ctx, const void* q, const float* weights, const void* k,
+                         float* logits, int64_t batch_num, int64_t max_seq_q, int64_t max_seq_k, int64_t num_heads,
+                         int64_t head_dim, const int* qlod_host, const int* qlod_device, const int* klod_host,
+                         const int* klod_device, bool causal);
+
 // Sparse MLA attention from the installed XFA kernel (bf16 q and kv, float gemm).
 // q is [total_q, num_heads, kv_lora_rank + rope_head_dim], kv is
 // [total_kv, kv_lora_rank + rope_head_dim], indices is int32 [total_q, topk]

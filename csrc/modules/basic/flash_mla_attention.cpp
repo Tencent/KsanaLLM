@@ -4,6 +4,9 @@
 
 #include "modules/basic/flash_mla_attention.h"
 
+#ifdef ENABLE_KUNLUN
+#  include "cache_manager/cache_layout/glm5_int8_kv.h"
+#endif
 #include "layers/flash_mla_attention_layer.h"
 #include "layers/flash_sparse_mla_attention_layer.h"
 #include "models/base/attention_meta/attention_meta.h"
@@ -147,6 +150,11 @@ Status FlashMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
     sparse_inputs.tile_scheduler_metadata = &flash_mla.tile_scheduler_metadata;
     sparse_inputs.num_splits = &flash_mla.num_splits;
     sparse_inputs.indices = &indices_tensor;
+#ifdef ENABLE_KUNLUN
+    sparse_inputs.indices_folded = Glm5Int8KvEnabled() && model_input->flash_meta->GetKpool() != nullptr &&
+                                   indices_tensor.shape.size() >= 2 && indices_tensor.shape[1] >= 2052 &&
+                                   (indices_tensor.shape[1] & 1) == 0;
+#endif
     STATUS_CHECK_RETURN(flash_sparse_mla_attention_layer_->Forward(sparse_inputs, &output_tensors[0]));
 #ifdef ENABLE_CUDA
     // shape[2] is the CUDA flash_mla/DSA "meta initialized" flag. On Kunlun,

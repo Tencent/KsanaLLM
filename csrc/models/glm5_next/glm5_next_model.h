@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <memory>
+
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/concat_layer.h"
 #include "models/base/attention_meta/attention_meta_creator.h"
@@ -20,11 +22,14 @@
 
 namespace ksana_llm {
 
+class SpCommunicator;
+
 class Glm5NextDecoderLayer {
  public:
   Glm5NextDecoderLayer(int layer_idx, LayerCreationContext& creation_context,
                        ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers, MlaBuffers& mla_buffers,
-                       TensorBuffer* moe_buffer);
+                       TensorBuffer* moe_buffer, TensorBuffer* shared_expert_buffer = nullptr,
+                       SpCommunicator* sp_communicator = nullptr);
 
   ~Glm5NextDecoderLayer() = default;
 
@@ -32,6 +37,10 @@ class Glm5NextDecoderLayer {
                  ForwardingContext& forwarding_context);
 
  private:
+#ifdef ENABLE_KUNLUN
+  Status ForwardSequenceParallel(const bool is_multi_token_forward, ForwardingContext& forwarding_context);
+#endif
+
   // Dispatches to MLA or KDA depending on this layer's type.
   Status CommonAttn(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                     const bool is_multi_token_forward, ForwardingContext& forwarding_context);
@@ -53,6 +62,7 @@ class Glm5NextDecoderLayer {
 
   int layer_idx_;
   int rank_;
+  bool enable_full_shared_expert_ = false;
 
   std::shared_ptr<TwoLayeredFFN> mlp_;
   std::shared_ptr<SharedExpertLayer> shared_expert_;
@@ -60,6 +70,8 @@ class Glm5NextDecoderLayer {
   std::shared_ptr<MoE> moe_;
 
   TensorBuffer* const moe_buffer_;
+  TensorBuffer* const shared_expert_buffer_;
+  SpCommunicator* const sp_communicator_;
 };
 
 class Glm5NextMtpLayer {
@@ -76,12 +88,14 @@ class Glm5NextMtpLayer {
   std::unique_ptr<ConcatLayer> concat_layer_;
   std::shared_ptr<TpCommunicator> tp_comm_;
   std::shared_ptr<Glm5NextDecoderLayer> decoder_layer_;
+  bool eh_proj_sharded_{true};
 };
 
 class Glm5NextModel : public CommonModel {
  public:
   Glm5NextModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
                 std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+  ~Glm5NextModel() override;
 
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override;
 
@@ -107,6 +121,10 @@ class Glm5NextModel : public CommonModel {
 
   MlaBuffers mla_buffers_;
   TensorBuffer* moe_buffer_;
+  TensorBuffer* shared_expert_buffer_{nullptr};
+#ifdef ENABLE_KUNLUN
+  std::unique_ptr<SpCommunicator> sp_communicator_;
+#endif
 };
 
 }  // namespace ksana_llm

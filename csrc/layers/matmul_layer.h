@@ -40,6 +40,12 @@ class MatMulLayer : public MatMulBaseLayer {
     swiglu_epilogue_ = on && use_fast_bfp16_fc_;
     return swiglu_epilogue_;
   }
+
+  void DisableFastBfp16Fc() override {
+    if (!weight_converted_ && !swiglu_epilogue_) {
+      use_fast_bfp16_fc_ = false;
+    }
+  }
 #endif
 
  private:

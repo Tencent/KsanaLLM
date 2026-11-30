@@ -14,6 +14,9 @@
 #include "device/device_utils.h"
 #include "model_loader/model_loader_utils.h"
 #include "models/base/utils.h"
+#ifdef ENABLE_KUNLUN
+#  include "models/quant/kunlun_int8_weight_quant.h"
+#endif
 #include "utils/indexer_skip_config.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
@@ -153,8 +156,69 @@ Status Glm5NextWeightLoader::ProcessModelWeights(const std::unordered_map<std::s
   for (const auto& [name, tensor] : host_model_weights) {
     canonical_weights.emplace(CanonicalizeName(name), tensor);
   }
+#ifdef ENABLE_KUNLUN
+  // When enable_lm_head_int8 is set, keep lm_head in untransposed [vocab/tp, hidden] layout so
+  // QuantizeWeightToInt8 + KunlunInt8MatMulLayer consume [N, K] directly without a post-load transpose.
+  if (runtime_config_.enable_lm_head_int8 && !config_->is_embedding_model && !config_->tie_word_embeddings) {
+    auto lm_it = canonical_weights.find("lm_head.weight");
+    if (lm_it != canonical_weights.end()) {
+      Tensor dev_tensor;
+      STATUS_CHECK_RETURN(weight_impl_->SplitOptTrans(lm_it->second, dev_tensor, dev_rank,
+                                                      context_->global->GetTensorParallelSize(),
+                                                      /*transpose=*/false));
+      device_model_weights["lm_head.weight"] = dev_tensor;
+      canonical_weights.erase(lm_it);
+    }
+  }
+#endif
   return KimiLinearWeightLoader::ProcessModelWeights(canonical_weights, dev_rank, device_model_weights,
                                                      left_host_weights);
+}
+
+Status Glm5NextWeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
+                                                     int dev_rank) {
+  STATUS_CHECK_RETURN(KimiLinearWeightLoader::PostProcessModelWeights(dev_weights_map, dev_rank));
+#ifdef ENABLE_KUNLUN
+  if (runtime_config_.enable_lm_head_int8 && !config_->is_embedding_model && !config_->tie_word_embeddings) {
+    const std::string key = "lm_head.weight";
+    auto it = dev_weights_map.find(key);
+    if (it == dev_weights_map.end()) {
+      KLLM_LOG_WARNING << "Glm5Next enable_lm_head_int8: lm_head.weight is absent on this rank; skipping.";
+    } else if (it->second.dtype != TYPE_BF16 && it->second.dtype != TYPE_FP16) {
+      KLLM_LOG_WARNING << fmt::format("Glm5Next enable_lm_head_int8: skipping {} with dtype {}", key,
+                                      static_cast<int>(it->second.dtype));
+    } else {
+      STATUS_CHECK_RETURN(QuantizeWeightToInt8(context_, dev_weights_map, key));
+      KLLM_LOG_INFO << fmt::format("Glm5Next LM head INT8 quantization complete on rank {}: [{}]", dev_rank,
+                                   Vector2Str(std::vector<size_t>(dev_weights_map.at(key).shape)));
+    }
+  }
+  if (IsEnvEnabled("KSANA_KDA_INT8_WEIGHT")) {
+    size_t quantized_count = 0;
+    for (int layer_idx = 0; layer_idx < static_cast<int>(config_->num_layer); ++layer_idx) {
+      if (!config_->kimi_linear_config.IsKdaLayer(layer_idx)) continue;
+      const std::string prefix = fmt::format("model.layers.{}.self_attn", layer_idx);
+      for (const char* suffix : {".fused_qkvbfg_a_proj.weight", ".o_proj.weight"}) {
+        const std::string key = prefix + suffix;
+        auto it = dev_weights_map.find(key);
+        if (it == dev_weights_map.end()) continue;
+        if (it->second.dtype != TYPE_BF16 && it->second.dtype != TYPE_FP16) continue;
+        STATUS_CHECK_RETURN(QuantizeWeightToInt8(context_, dev_weights_map, key));
+        ++quantized_count;
+      }
+    }
+    if (quantized_count == 0) {
+      KLLM_LOG_WARNING << fmt::format(
+          "Glm5Next KDA INT8 weight quantization quantized 0 tensors on rank {} "
+          "(requires KSANA_KDA_FUSED_A=1 / .fused_qkvbfg_a_proj.weight and BF16/FP16 dtype).",
+          dev_rank);
+    } else {
+      KLLM_LOG_INFO << fmt::format("Glm5Next KDA INT8 weight quantization complete on rank {}: {} tensors", dev_rank,
+                                   quantized_count);
+    }
+  }
+#endif
+  return Status();
 }
 
 #if defined(ENABLE_KUNLUN)
@@ -346,6 +410,15 @@ bool Glm5NextWeightLoader::TryProcessCustomWeight(const std::string& name, const
   // 4. Kunlun stores KDA Linear weights as [N, K]. CUDA keeps the Kimi-Linear layout.
 #if defined(ENABLE_KUNLUN)
   if (TryStoreKunlunKdaGemm(name, host_tensor, dev_rank, device_weights)) {
+    return true;
+  }
+  // Replicate NextN eh_proj [H, 2H] on every rank in trans_b layout so MTP steps
+  // avoid a per-step BKCL AllGather + Permute (only +48 MiB/rank on GLM-5.3-Flash).
+  if (fc_use_transb_layout_ && CheckWeightNameEndMatched(name, {".eh_proj.weight"})) {
+    Tensor dev_tensor;
+    STATUS_CHECK_FAILURE(CopyHostTensorToDevice(host_tensor, dev_rank, dev_tensor));
+    device_weights[name] = dev_tensor;
+    device_weights[name + ".replicated"] = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {1});
     return true;
   }
 #endif

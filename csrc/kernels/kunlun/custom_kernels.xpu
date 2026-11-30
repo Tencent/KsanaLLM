@@ -503,11 +503,111 @@ __global__ void kda_row_copy_kernel(uint8_t* dst, const uint8_t* src, const int3
     for (int64_t task = tid; task < num_rows * tiles_per_row; task += threads) {
         const int64_t row = task / tiles_per_row;
         const int64_t offset = (task - row * tiles_per_row) * tile_size;
-        const int32_t dst_row = dst_rows[row];
+        const int64_t dst_row = dst_rows == nullptr ? row : dst_rows[row];
         const int64_t src_row = src_rows == nullptr ? row : src_rows[row];
         if (dst_row < 0 || src_row < 0) continue;
         GM2LM(reinterpret_cast<_global_ptr_ const void*>(src + src_row * src_row_stride + offset), tile, tile_size);
-        LM2GM(tile, reinterpret_cast<_global_ptr_ void*>(dst + static_cast<int64_t>(dst_row) * dst_row_stride + offset),
-              tile_size);
+        LM2GM(tile, reinterpret_cast<_global_ptr_ void*>(dst + dst_row * dst_row_stride + offset), tile_size);
+    }
+}
+
+// 4-way split of fused KDA A projection [num_tokens, src_stride] -> qkv, beta, f_a, g_a.
+__global__ void kda_split_fused_a_kernel(const uint16_t* src, uint16_t* qkv, uint16_t* beta, uint16_t* f_a,
+                                         uint16_t* g_a, int64_t num_tokens, int64_t src_stride, int64_t qkv_cols,
+                                         int64_t beta_cols, int64_t gate_dim) {
+    const int64_t tid = core_id() * cluster_num() + cluster_id();
+    const int64_t threads = core_num() * cluster_num();
+    constexpr int kTile = 512;
+    __local__ __simd__ uint16_t tile[kTile];
+    const int64_t qkv_tiles = (qkv_cols + kTile - 1) / kTile;
+    const int64_t tail_cols = beta_cols + 2 * gate_dim;
+    if (tail_cols <= kTile) {
+        const int64_t tasks_per_row = qkv_tiles + 1;
+        const int64_t total_tasks = num_tokens * tasks_per_row;
+        for (int64_t task = tid; task < total_tasks; task += threads) {
+            const int64_t row = task / tasks_per_row;
+            const int64_t local_task = task - row * tasks_per_row;
+            _global_ptr_ const uint16_t* row_src = src + row * src_stride;
+            if (local_task < qkv_tiles) {
+                const int64_t col = local_task * kTile;
+                const int64_t rem = qkv_cols - col;
+                const int count = static_cast<int>(rem < kTile ? rem : kTile);
+                GM2LM(reinterpret_cast<_global_ptr_ const void*>(row_src + col), tile, count * sizeof(uint16_t));
+                LM2GM(tile, reinterpret_cast<_global_ptr_ void*>(qkv + row * qkv_cols + col),
+                      count * sizeof(uint16_t));
+            } else {
+                GM2LM(reinterpret_cast<_global_ptr_ const void*>(row_src + qkv_cols), tile,
+                      static_cast<int>(tail_cols) * sizeof(uint16_t));
+                LM2GM(tile, reinterpret_cast<_global_ptr_ void*>(beta + row * beta_cols),
+                      static_cast<int>(beta_cols) * sizeof(uint16_t));
+                LM2GM(tile + beta_cols, reinterpret_cast<_global_ptr_ void*>(f_a + row * gate_dim),
+                      static_cast<int>(gate_dim) * sizeof(uint16_t));
+                LM2GM(tile + beta_cols + gate_dim, reinterpret_cast<_global_ptr_ void*>(g_a + row * gate_dim),
+                      static_cast<int>(gate_dim) * sizeof(uint16_t));
+            }
+        }
+        return;
+    }
+    const int64_t beta_tiles = (beta_cols + kTile - 1) / kTile;
+    const int64_t gate_tiles = (gate_dim + kTile - 1) / kTile;
+    const int64_t tasks_per_row = qkv_tiles + beta_tiles + 2 * gate_tiles;
+    const int64_t total_tasks = num_tokens * tasks_per_row;
+    for (int64_t task = tid; task < total_tasks; task += threads) {
+        const int64_t row = task / tasks_per_row;
+        const int64_t local_task = task - row * tasks_per_row;
+        _global_ptr_ const uint16_t* row_src = src + row * src_stride;
+        _global_ptr_ uint16_t* dst = nullptr;
+        int64_t src_col = 0;
+        int64_t dst_col = 0;
+        int64_t seg_width = 0;
+        if (local_task < qkv_tiles) {
+            dst = qkv + row * qkv_cols;
+            dst_col = local_task * kTile;
+            src_col = dst_col;
+            seg_width = qkv_cols;
+        } else if (local_task < qkv_tiles + beta_tiles) {
+            dst = beta + row * beta_cols;
+            dst_col = (local_task - qkv_tiles) * kTile;
+            src_col = qkv_cols + dst_col;
+            seg_width = beta_cols;
+        } else if (local_task < qkv_tiles + beta_tiles + gate_tiles) {
+            dst = f_a + row * gate_dim;
+            dst_col = (local_task - qkv_tiles - beta_tiles) * kTile;
+            src_col = qkv_cols + beta_cols + dst_col;
+            seg_width = gate_dim;
+        } else {
+            dst = g_a + row * gate_dim;
+            dst_col = (local_task - qkv_tiles - beta_tiles - gate_tiles) * kTile;
+            src_col = qkv_cols + beta_cols + gate_dim + dst_col;
+            seg_width = gate_dim;
+        }
+        const int64_t rem = seg_width - dst_col;
+        const int count = static_cast<int>(rem < kTile ? rem : kTile);
+        GM2LM(reinterpret_cast<_global_ptr_ const void*>(row_src + src_col), tile, count * sizeof(uint16_t));
+        LM2GM(tile, reinterpret_cast<_global_ptr_ void*>(dst + dst_col), count * sizeof(uint16_t));
+    }
+}
+
+// 3-way split of conv QKV [num_tokens, qkv_stride] -> q, k, v [num_tokens, channels].
+__global__ void kda_split_qkv_kernel(const uint16_t* qkv, uint16_t* q, uint16_t* k, uint16_t* v,
+                                     int64_t num_tokens, int64_t qkv_stride, int64_t channels) {
+    const int64_t tid = core_id() * cluster_num() + cluster_id();
+    const int64_t threads = core_num() * cluster_num();
+    constexpr int kTile = 512;
+    __local__ __simd__ uint16_t tile[kTile];
+    const int64_t seg_tiles = (channels + kTile - 1) / kTile;
+    const int64_t tasks_per_row = 3 * seg_tiles;
+    const int64_t total_tasks = num_tokens * tasks_per_row;
+    for (int64_t task = tid; task < total_tasks; task += threads) {
+        const int64_t row = task / tasks_per_row;
+        const int64_t local_task = task - row * tasks_per_row;
+        const int64_t seg = local_task / seg_tiles;
+        const int64_t col = (local_task - seg * seg_tiles) * kTile;
+        const int64_t rem = channels - col;
+        const int count = static_cast<int>(rem < kTile ? rem : kTile);
+        _global_ptr_ uint16_t* dst = (seg == 0) ? q : ((seg == 1) ? k : v);
+        GM2LM(reinterpret_cast<_global_ptr_ const void*>(qkv + row * qkv_stride + seg * channels + col), tile,
+              count * sizeof(uint16_t));
+        LM2GM(tile, reinterpret_cast<_global_ptr_ void*>(dst + row * channels + col), count * sizeof(uint16_t));
     }
 }

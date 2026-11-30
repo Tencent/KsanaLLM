@@ -1620,6 +1620,58 @@ TEST_F(KunlunMoeKernelTest, MoeFfnPostFusionFloatScore) {
   XPU_CHECK(xpu_free(dev_moe_index));
 }
 
+TEST_F(KunlunMoeKernelTest, Glm53MoeW4A8V5TuningCoversBothFcShapes) {
+  constexpr int64_t kExperts = 72;
+  constexpr int64_t kTokens = 256;  // input_tokens = 32 (256 / 8) hits MoeDescV5 tuning
+  struct Shape {
+    int64_t n;
+    int64_t k;
+  };
+  int8_t* dev_act = nullptr;
+  int8_t* dev_w = nullptr;
+  bfloat16* dev_out = nullptr;
+  float* dev_as = nullptr;
+  float* dev_ws = nullptr;
+  int* dev_ids = nullptr;
+  int* dev_lod = nullptr;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_act), kTokens * 4096, XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_w), kExperts * 4096 * 4096 / 2, XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_out), kTokens * 4096 * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_as), kTokens * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_ws), kExperts * 4096 * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_ids), kTokens * sizeof(int), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_lod), (kExperts + 1) * sizeof(int), XPU_MEM_MAIN));
+
+  std::vector<int8_t> h_act(kTokens * 4096, 1);
+  std::vector<int8_t> h_w(kExperts * 4096 * 4096 / 2, 0x11);
+  std::vector<float> h_as(kTokens, 0.05f), h_ws(kExperts * 4096, 0.05f);
+  std::vector<int> h_ids(kTokens), h_lod(kExperts + 1, 0);
+  for (int64_t i = 0; i < kTokens; ++i) {
+    h_ids[i] = static_cast<int>(i);
+    h_lod[(i % kExperts) + 1]++;
+  }
+  for (int64_t e = 1; e <= kExperts; ++e) h_lod[e] += h_lod[e - 1];
+  XPU_CHECK(xpu_memcpy(dev_act, h_act.data(), h_act.size(), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_w, h_w.data(), h_w.size(), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_as, h_as.data(), h_as.size() * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_ws, h_ws.data(), h_ws.size() * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_ids, h_ids.data(), h_ids.size() * sizeof(int), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_lod, h_lod.data(), h_lod.size() * sizeof(int), XPU_HOST_TO_DEVICE));
+
+  for (const Shape s : {Shape{4096, 4096}, Shape{4096, 2048}}) {
+    ASSERT_EQ(0, (XpuMoeW4A8FcFusion<bfloat16, int>(ctx, dev_act, dev_w, dev_out, dev_as, dev_ws, kTokens,
+                                                    /*topk=*/1, kTokens, s.n, s.k, kExperts, dev_ids, dev_lod)));
+  }
+  XPU_CHECK(xpu_wait(stream));
+  XPU_CHECK(xpu_free(dev_act));
+  XPU_CHECK(xpu_free(dev_w));
+  XPU_CHECK(xpu_free(dev_out));
+  XPU_CHECK(xpu_free(dev_as));
+  XPU_CHECK(xpu_free(dev_ws));
+  XPU_CHECK(xpu_free(dev_ids));
+  XPU_CHECK(xpu_free(dev_lod));
+}
+
 #endif  // ENABLE_KUNLUN
 
 }  // namespace ksana_llm

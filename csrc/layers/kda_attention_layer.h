@@ -118,6 +118,11 @@ class KdaAttentionLayer : public BaseLayer {
   // run on the compute stream. JoinDeferredVerifyPublish waits for that copy.
   void DeferVerifyPublish();
   void JoinDeferredVerifyPublish(void* compute_stream);
+  // Prefetch the verify chain's seed conv_state rows into scratch on the side
+  // stream while Fused-A / gate projections execute on the compute stream.
+  void PrefetchVerifyConvState(void* conv_state, int conv_state_slot_stride, const Tensor* state_indices,
+                               size_t tokens_per_sequence, size_t state_group_size, void* compute_stream);
+  bool LastVerifyUsedPrefetch() const { return last_verify_used_prefetch_; }
 #endif
 
  private:
@@ -143,13 +148,23 @@ class KdaAttentionLayer : public BaseLayer {
   std::vector<int32_t> verify_commit_host_;
   size_t verify_capacity_{0};
   bool defer_verify_publish_{false};
+  bool last_verify_used_prefetch_{false};
+  uint64_t step_epoch_{0};
+  void* last_verify_compute_stream_{nullptr};
   // Publish of verify state off the compute stream. Owned by the layer, so two layers (or the MTP draft and the
   // main forward) never share one pending event pair, and the side stream is released with the layer.
   struct Publish {
     void* side{nullptr};
     void* ready{nullptr};
     void* done{nullptr};
+    void* prefetch_done{nullptr};
     bool pending{false};
+    bool prefetch_pending{false};
+    uint64_t prefetch_epoch{0};
+    const void* prefetch_conv_state{nullptr};
+    const int32_t* prefetch_indices{nullptr};
+    size_t prefetch_batch{0};
+    size_t prefetch_steps{0};
   } publish_;
   // Create the publish stream/events on first use; returns -1 (and stays closed) on failure.
   int OpenPublish();

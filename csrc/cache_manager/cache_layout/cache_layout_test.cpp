@@ -286,6 +286,34 @@ TEST_F(DsaCacheLayoutTest, Glm5Int8MixedBlockMatchesPagedRowMath) {
   EXPECT_EQ(Glm5Int8NumSlots(8, static_cast<int64_t>(block_token_num)), 512);
 }
 
+#ifdef ENABLE_KUNLUN
+TEST_F(DsaCacheLayoutTest, Glm5NextInt8SidecarOmitsMainPoolAttentionAndPreservesOffsets) {
+  const uint32_t num_layer = 4;
+  KimiLinearAttnConfig kimi_linear;
+  kimi_linear.kda_layers = {1, 3};  // layers 0 and 2 are KDA (non-full); layers 1 and 3 are DSA
+  auto model_cfg = MakeDsaModelConfig(num_layer, /*kv_lora_rank=*/512, /*qk_rope_head_dim=*/0, /*index_head_dim=*/128);
+  model_cfg->type = "glm5_next";
+  model_cfg->kimi_linear = &kimi_linear;
+  auto pipeline_cfg = MakePipelineConfig(num_layer);
+  auto runtime_cfg = MakeMlaRuntimeConfig(/*block_token_num=*/64, TYPE_INT8);
+
+  struct Int8KvGuard {
+    explicit Int8KvGuard(bool enabled) : saved(Glm5Int8KvEnabled()) { Glm5Int8KvResolve(enabled); }
+    ~Int8KvGuard() { Glm5Int8KvResolve(saved); }
+    bool saved;
+  } int8_kv_guard(true);
+
+  DsaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+  const size_t indexer_per_layer = (128 * GetTypeSize(TYPE_FP8_E4M3) + 1 * GetTypeSize(TYPE_FP32)) * 64;
+  EXPECT_EQ(indexer_per_layer, 8448u);
+  EXPECT_EQ(layout.GetBlockCacheSize(), 2u * indexer_per_layer);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(0, "attention").k_offset, 0u);
+  EXPECT_NE(layout.GetKvCacheLayerOffsets(1, "attention").k_offset, 0u);
+  EXPECT_EQ(layout.GetKvCacheLayerOffsets(2, "attention").k_offset, 0u);
+  EXPECT_NE(layout.GetKvCacheLayerOffsets(3, "attention").k_offset, 0u);
+}
+#endif
+
 TEST_F(DsaCacheLayoutTest, GetActiveKvCacheTypesReturnsIndexerAndAttention) {
   auto model_cfg = MakeDsaModelConfig(2, 512, 64, 256);
   auto pipeline_cfg = MakePipelineConfig(2);

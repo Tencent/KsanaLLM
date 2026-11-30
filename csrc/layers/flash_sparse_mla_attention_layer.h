@@ -34,6 +34,9 @@ struct FlashSparseMlaAttentionInputs {
   const Tensor* tile_scheduler_metadata;
   const Tensor* num_splits;
   const Tensor* indices;
+  // Contract: true only when the caller already folded invalid/out-of-range slots to 0 and `indices`
+  // has an even row stride matching `launch_cols` (see Glm5Int8ShouldPreFoldSlots / Glm5Int8CanSkipFold).
+  bool indices_folded = false;
 };
 
 class FlashSparseMlaAttentionLayer : public AttentionLayer {

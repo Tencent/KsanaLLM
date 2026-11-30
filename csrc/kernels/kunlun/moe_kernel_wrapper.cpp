@@ -672,6 +672,15 @@ MoeW4A8TuningConfig GetMoeW4A8TuningConfig(int64_t tokens, int64_t n, int64_t k,
   } else if (num_experts == 32 && fc1 && tokens % 3 == 0) {
     const int64_t input_tokens = tokens / 3;
     if (input_tokens >= 60 && input_tokens <= 192) config.recommended_tokens = 128;
+  } else if (num_experts == 72 && tokens % 8 == 0) {
+    const int64_t input_tokens = tokens / 8;
+    if (input_tokens >= 32 && input_tokens <= 8192) {
+      if (n == 4096 && k == 4096) {
+        config.recommended_tokens = 144;
+      } else if (n == 4096 && k == 2048) {
+        config.recommended_tokens = 128;
+      }
+    }
   }
   return config;
 }

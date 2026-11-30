@@ -25,6 +25,7 @@
 
 #include "cache_manager/cache_layout/glm5_int8_kv.h"
 #include "device/kunlun/kunlun_device_context_impl.h"
+#include "kernels/kunlun/attention_kernel_wrapper.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
 #include "kernels/kunlun/dsa_indexer_kernel_wrapper.h"
 #include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
@@ -195,20 +196,23 @@ Status ApplyKpoolWrites(xpukernel::Context* xpu_ctx, baidu::xpu::api::Context* x
   if (n_scatter == 0 && n_pools == 0) {
     return Status();
   }
+  const bool compact_tail = (stride_req == tail_elems);
   const size_t tail_bytes = static_cast<size_t>(slot_capacity) * static_cast<size_t>(tail_elems) * sizeof(bfloat16);
+  const size_t pack_bytes = compact_tail ? 0 : tail_bytes;
+  const size_t save_bytes = (n_pools > 0) ? tail_bytes : 0;
   const size_t assemble_i64 = static_cast<size_t>(std::max(n_pools, 1)) * 3 * sizeof(int64_t);
   const size_t scatter_i64 = static_cast<size_t>(std::max(n_scatter, 1)) * 2 * sizeof(int64_t);
   const int n_index = std::max(std::max(n_scatter, n_pools), 1);
   const size_t index_bytes = static_cast<size_t>(n_index) * sizeof(int32_t);
-  const size_t bytes =
-      AlignUp(tail_bytes) * 4 + AlignUp(assemble_i64) + AlignUp(scatter_i64) + AlignUp(index_bytes) * 4;
+  const size_t bytes = AlignUp(pack_bytes) * 2 + AlignUp(save_bytes) * 2 + AlignUp(assemble_i64) +
+                       AlignUp(scatter_i64) + AlignUp(index_bytes) * 4;
   KpoolScratch& scratch = TailWriteScratch();
   STATUS_CHECK_RETURN(ReserveScratchRetiring(scratch, bytes, stream));
   uint8_t* cursor = scratch.base;
-  auto* pack_k = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
-  auto* pack_score = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
-  auto* saved_k = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
-  auto* saved_score = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
+  auto* pack_k = compact_tail ? tail_k : reinterpret_cast<bfloat16*>(Take(cursor, pack_bytes));
+  auto* pack_score = compact_tail ? tail_score : reinterpret_cast<bfloat16*>(Take(cursor, pack_bytes));
+  auto* saved_k = reinterpret_cast<bfloat16*>(Take(cursor, save_bytes));
+  auto* saved_score = reinterpret_cast<bfloat16*>(Take(cursor, save_bytes));
   auto* req64 = reinterpret_cast<int64_t*>(Take(cursor, assemble_i64));
   auto* src64 = req64 + std::max(n_pools, 1);
   auto* loc64 = src64 + std::max(n_pools, 1);
@@ -219,12 +223,14 @@ Status ApplyKpoolWrites(xpukernel::Context* xpu_ctx, baidu::xpu::api::Context* x
   auto* scatter_dst32 = reinterpret_cast<int32_t*>(Take(cursor, index_bytes));
   auto* scatter_n32 = reinterpret_cast<int32_t*>(Take(cursor, index_bytes));
 
-  STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, tail_k, pack_k, slot_capacity, stride_req, tail_elems,
-                                                     tail_elems),
-                                  "paged indexer pack tail k"));
-  STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, tail_score, pack_score, slot_capacity, stride_req,
-                                                     tail_elems, tail_elems),
-                                  "paged indexer pack tail score"));
+  if (!compact_tail) {
+    STATUS_CHECK_RETURN(CheckKernel(
+        XpuCopy2d<bfloat16>(xpu_ctx, tail_k, pack_k, slot_capacity, stride_req, tail_elems, tail_elems),
+        "paged indexer pack tail k"));
+    STATUS_CHECK_RETURN(CheckKernel(
+        XpuCopy2d<bfloat16>(xpu_ctx, tail_score, pack_score, slot_capacity, stride_req, tail_elems, tail_elems),
+        "paged indexer pack tail score"));
+  }
   if (n_scatter > 0) {
     std::vector<int64_t> req_host(n_scatter), src_host(n_scatter);
     std::vector<int32_t> dst_host(n_scatter), n_host(n_scatter);
@@ -274,12 +280,14 @@ Status ApplyKpoolWrites(xpukernel::Context* xpu_ctx, baidu::xpu::api::Context* x
     STATUS_CHECK_RETURN(CheckKernel(XpuCopy<bfloat16>(xpu_ctx, saved_score, pack_score, pack_elems),
                                     "paged indexer restore tail score"));
   }
-  STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, pack_k, tail_k, slot_capacity, tail_elems, stride_req,
-                                                     tail_elems),
-                                  "paged indexer unpack tail k"));
-  STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, pack_score, tail_score, slot_capacity, tail_elems,
-                                                     stride_req, tail_elems),
-                                  "paged indexer unpack tail score"));
+  if (!compact_tail) {
+    STATUS_CHECK_RETURN(CheckKernel(
+        XpuCopy2d<bfloat16>(xpu_ctx, pack_k, tail_k, slot_capacity, tail_elems, stride_req, tail_elems),
+        "paged indexer unpack tail k"));
+    STATUS_CHECK_RETURN(CheckKernel(
+        XpuCopy2d<bfloat16>(xpu_ctx, pack_score, tail_score, slot_capacity, tail_elems, stride_req, tail_elems),
+        "paged indexer unpack tail score"));
+  }
   return Status();
 }
 
@@ -373,10 +381,7 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   return CheckKernel(kunlun_kpool::InitHadamardMatrix(), "paged kpool hadamard");
 }
 
-size_t PagedSparseMlaIndexerLayer::GetWorkspaceSize() {
-  const size_t rows = static_cast<size_t>(std::max(max_batch_size_, 1)) * std::max(max_decode_tokens_per_req_, 1);
-  return XpuKpoolVisibleIndicesWorkspaceSize(rows);
-}
+size_t PagedSparseMlaIndexerLayer::GetWorkspaceSize() { return 0; }
 
 // Uniform multi-token bucket. Tokens of request b occupy rows [b * N, (b + 1) * N).
 namespace {
@@ -528,16 +533,33 @@ Status BuildWritePlanSteps(const PagedSparseMlaIndexerLayer::PagedSparseMlaIndex
 // the vendor expand kernel into `output`. The decode plan and the multi-token write plan do the
 // same thing and differ only in where the lengths and the caller workspace come from, so the
 // sequence lives here instead of being written twice.
-Status PublishVisibleIndices(xdnn::Context* xdnn_ctx, Tensor* output, int32_t* lengths_dev,
-                            std::vector<int32_t>& row_lengths, const int32_t* identity_pages, int rows,
-                            int buffer_stride, int out_cols, Tensor* workspace) {
-  if (workspace == nullptr || workspace->GetPtr<void>() == nullptr) {
-    return Status(RET_INVALID_ARGUMENT, "Kunlun paged indexer visible indices requires caller workspace");
+Status PublishVisibleIndices(xdnn::Context* xdnn_ctx, void* stream, Tensor* output, int32_t* lengths_dev,
+                             std::vector<int32_t>& row_lengths, const int32_t* identity_pages, int rows,
+                             int buffer_stride, int out_cols) {
+  struct VisibleScratch {
+    void* base{nullptr};
+    size_t cap{0};
+  };
+  thread_local VisibleScratch vis_scratch;
+  const size_t need = XpuKpoolVisibleIndicesWorkspaceSize(static_cast<size_t>(rows), buffer_stride);
+  if (need > vis_scratch.cap) {
+    if (vis_scratch.base != nullptr) {
+      if (xpu_wait(static_cast<XPUStream>(stream)) != 0) {
+        return Status(RET_RUNTIME_FAILED, "Kunlun paged indexer visible index scratch wait failed");
+      }
+      xpu_free(vis_scratch.base);
+      vis_scratch.base = nullptr;
+      vis_scratch.cap = 0;
+    }
+    if (xpu_malloc(&vis_scratch.base, need) != 0) {
+      return Status(RET_OUT_OF_DEVICE_MEMORY, "Kunlun paged indexer visible indices allocation failed");
+    }
+    vis_scratch.cap = need;
   }
   PackKpoolVisibleRowData(&row_lengths);
   STATUS_CHECK_RETURN(Upload(row_lengths.data(), lengths_dev, row_lengths.size() * sizeof(int32_t)));
   if (XpuKpoolVisibleIndices(xdnn_ctx, output->GetPtr<int32_t>(), lengths_dev, identity_pages, rows, buffer_stride,
-                             workspace->GetPtr<void>(), workspace->GetTotalBytes()) != 0) {
+                             vis_scratch.base, vis_scratch.cap) != 0) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun paged indexer visible indices failed");
   }
   output->dtype = DataType::TYPE_INT32;
@@ -552,7 +574,7 @@ Status PublishVisibleIndices(xdnn::Context* xdnn_ctx, Tensor* output, int32_t* l
 Status ForwardKpoolWritePlan(const PagedSparseMlaIndexerLayer::PagedSparseMlaIndexerParams& p, Tensor* output,
                              void* stream, Context* context, int n_heads, int head_dim, int index_topk, int pool_size,
                              int block_token_num, int block_stride, int layer_index, int max_decode_tokens,
-                             Tensor* workspace, const int32_t* identity_pages) {
+                             const int32_t* identity_pages) {
   const KpoolWritePlan& plan = *p.kpool_write_plan;
   if (plan.req.shape.size() != 1 || plan.write_start.shape.size() != 1 || plan.write_loc.shape.size() != 2) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun paged indexer write plan rank is wrong");
@@ -630,12 +652,82 @@ Status ForwardKpoolWritePlan(const PagedSparseMlaIndexerLayer::PagedSparseMlaInd
   const int buffer_stride = (output->shape.size() >= 2 && static_cast<int>(output->shape[1]) >= kernel_stride)
                                 ? static_cast<int>(output->shape[1])
                                 : kernel_stride;
-  const size_t index_bytes = KpoolVisibleRowDataElements(total) * sizeof(int32_t);
   KpoolScratch& vscratch = PublishScratch();
+  if (Glm5Int8KvEnabled()) {
+    if (p.block_table == nullptr || p.block_table->dtype != TYPE_INT32 || p.block_table->shape.size() != 2 ||
+        static_cast<int>(p.block_table->shape[0]) < batch || static_cast<int>(p.block_table->shape[1]) <= 0) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun paged indexer int8 write plan requires a valid block table");
+    }
+    const int table_cols = static_cast<int>(p.block_table->shape[1]);
+    const bool wide_row = buffer_stride != kernel_stride;
+    std::vector<int32_t> lengths_host(static_cast<size_t>(total));
+    std::vector<int32_t> tails_host(static_cast<size_t>(total));
+    std::vector<int32_t> cu_host(static_cast<size_t>(batch) + 1);
+    for (int r = 0; r < total; ++r) {
+      lengths_host[static_cast<size_t>(r)] = token_seq[static_cast<size_t>(r)] / pool_size;
+      tails_host[static_cast<size_t>(r)] = token_seq[static_cast<size_t>(r)] % pool_size;
+    }
+    for (int b = 0; b <= batch; ++b) {
+      cu_host[static_cast<size_t>(b)] = b * num_tokens;
+    }
+    const size_t lens_bytes = static_cast<size_t>(total) * sizeof(int32_t);
+    const size_t cu_bytes = static_cast<size_t>(batch + 1) * sizeof(int32_t);
+    const size_t score_bytes = static_cast<size_t>(total) * static_cast<size_t>(kernel_stride) * sizeof(float);
+    const size_t packed_bytes =
+        wide_row ? static_cast<size_t>(total) * static_cast<size_t>(kernel_stride) * sizeof(int32_t) : 0;
+    STATUS_CHECK_RETURN(ReserveScratchRetiring(
+        vscratch, 2 * AlignUp(lens_bytes) + AlignUp(cu_bytes) + AlignUp(score_bytes) + AlignUp(packed_bytes),
+        stream));
+    uint8_t* cur = vscratch.base;
+    auto* lengths_dev = reinterpret_cast<int32_t*>(Take(cur, lens_bytes));
+    auto* tails_dev = reinterpret_cast<int32_t*>(Take(cur, lens_bytes));
+    auto* cu_dev = reinterpret_cast<int32_t*>(Take(cur, cu_bytes));
+    // score_pad is never read by XpuFastTopkTransformExpand here because all rows are unranked
+    // (lengths_host[r] <= block_topk), so it masks strictly by row lengths without touching scores.
+    auto* score_pad = reinterpret_cast<float*>(Take(cur, score_bytes));
+    auto* packed_indices = wide_row ? reinterpret_cast<int32_t*>(Take(cur, packed_bytes)) : nullptr;
+    auto xpu_stream = static_cast<XPUStream>(stream);
+    if (xpu_memcpy_async(lengths_dev, lengths_host.data(), lens_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+        xpu_memcpy_async(tails_dev, tails_host.data(), lens_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+        xpu_memcpy_async(cu_dev, cu_host.data(), cu_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0) {
+      return Status(RET_RUNTIME_FAILED, "Kunlun paged indexer int8 write plan upload failed");
+    }
+    const bool fold_slots = p.fold_int8_slots && wide_row;
+    if (wide_row && !fold_slots) {
+      STATUS_CHECK_RETURN(CheckKernel(
+          xdnn::constant<int32_t>(xdnn_ctx, output->GetPtr<int32_t>(), static_cast<int64_t>(total) * buffer_stride, -1),
+          "paged write plan int8 output clear"));
+    }
+    int32_t* index_dst = wide_row ? packed_indices : output->GetPtr<int32_t>();
+    STATUS_CHECK_RETURN(CheckKernel(
+        XpuFastTopkTransformExpand(xdnn_ctx, score_pad, lengths_dev, tails_dev, p.block_table->GetPtr<int32_t>(),
+                                   index_dst, total, batch, kernel_stride, table_cols, kernel_stride,
+                                   cu_host.data(), cu_dev, block_topk, pool_size, block_token_num),
+        "paged write plan int8 physical slots"));
+    if (fold_slots) {
+      STATUS_CHECK_RETURN(CheckKernel(
+          XpuGlm5Int8FoldSlots(stream, packed_indices, output->GetPtr<int32_t>(), total, kernel_stride, buffer_stride,
+                               Glm5Int8NumSlots(ck.num_blocks, block_token_num)),
+          "paged write plan int8 fold"));
+    } else if (wide_row) {
+      STATUS_CHECK_RETURN(CheckKernel(
+          XpuCopy2d<int32_t>(xpu_ctx, packed_indices, output->GetPtr<int32_t>(), total, kernel_stride, buffer_stride,
+                             kernel_stride),
+          "paged write plan int8 index pack"));
+    }
+    output->dtype = DataType::TYPE_INT32;
+    if (output->shape.size() < 2 || static_cast<int>(output->shape[1]) < out_cols) {
+      output->shape = {static_cast<size_t>(total), static_cast<size_t>(out_cols)};
+    } else {
+      output->shape[0] = static_cast<size_t>(total);
+    }
+    return Status();
+  }
+  const size_t index_bytes = KpoolVisibleRowDataElements(total) * sizeof(int32_t);
   STATUS_CHECK_RETURN(ReserveScratchRetiring(vscratch, index_bytes, stream));
   auto* lengths = reinterpret_cast<int32_t*>(vscratch.base);
-  STATUS_CHECK_RETURN(PublishVisibleIndices(xdnn_ctx, output, lengths, token_seq, identity_pages, total, buffer_stride,
-                                            out_cols, workspace));
+  STATUS_CHECK_RETURN(PublishVisibleIndices(xdnn_ctx, stream, output, lengths, token_seq, identity_pages, total,
+                                            buffer_stride, out_cols));
   return Status();
 }
 
@@ -843,51 +935,68 @@ Status ForwardRankedVerify(const PagedSparseMlaIndexerLayer::PagedSparseMlaIndex
   thread_local KpoolScratch scratch;
   STATUS_CHECK_RETURN(ReserveScratchRetiring(
       scratch,
-      AlignUp(norm_bytes) + 2 * AlignUp(q_bytes) + AlignUp(weight_bytes) + AlignUp(logit_bytes) +
-          AlignUp(index_bytes) + AlignUp(table_bytes) + 2 * AlignUp(lens_bytes) + AlignUp(cu_bytes) +
-          AlignUp(req_bytes) + 2 * AlignUp(start_bytes) + AlignUp(loc_bytes) + AlignUp(gate_bytes),
+      AlignUp(norm_bytes) + AlignUp(q_bytes) + AlignUp(weight_bytes) + AlignUp(logit_bytes) + AlignUp(index_bytes) +
+          AlignUp(table_bytes),
       stream));
   uint8_t* cursor = scratch.base;
   auto* norm_k = reinterpret_cast<bfloat16*>(Take(cursor, norm_bytes));
   auto* rot_q = reinterpret_cast<bfloat16*>(Take(cursor, q_bytes));
-  auto* gemm_scratch = reinterpret_cast<bfloat16*>(Take(cursor, q_bytes));
   auto* scaled_w = reinterpret_cast<float*>(Take(cursor, weight_bytes));
   auto* logits = reinterpret_cast<float*>(Take(cursor, logit_bytes));
   auto* packed = reinterpret_cast<int32_t*>(Take(cursor, index_bytes));
   auto* table_rep = reinterpret_cast<int32_t*>(Take(cursor, table_bytes));
-  auto* lens_dev = reinterpret_cast<int32_t*>(Take(cursor, lens_bytes));
-  auto* tails_dev = reinterpret_cast<int32_t*>(Take(cursor, lens_bytes));
-  auto* cu_dev = reinterpret_cast<int32_t*>(Take(cursor, cu_bytes));
-  auto* req_dev = reinterpret_cast<int64_t*>(Take(cursor, req_bytes));
-  auto* start_dev = reinterpret_cast<int32_t*>(Take(cursor, start_bytes));
-  auto* logical_dev = reinterpret_cast<int32_t*>(Take(cursor, start_bytes));
-  auto* loc_dev = reinterpret_cast<int64_t*>(Take(cursor, loc_bytes));
-  auto* cache_gate_dev = reinterpret_cast<int64_t*>(Take(cursor, gate_bytes));
+
+  // Share the invariant H2D verify metadata across all 12 DSA layers of the same step.
+  struct RankedVerifyUploadCache {
+    int q_len{0};
+    int rows_per_block{0};
+    std::vector<int32_t> lens;
+    std::vector<int32_t> tails;
+    std::vector<int64_t> req;
+    std::vector<int32_t> start;
+    std::vector<int64_t> loc;
+    KpoolScratch dev;
+  };
+  thread_local RankedVerifyUploadCache rcache;
+  STATUS_CHECK_RETURN(ReserveScratchRetiring(
+      rcache.dev,
+      2 * AlignUp(lens_bytes) + AlignUp(cu_bytes) + AlignUp(req_bytes) + 2 * AlignUp(start_bytes) +
+          AlignUp(loc_bytes) + AlignUp(gate_bytes),
+      stream));
+  uint8_t* mcur = rcache.dev.base;
+  auto* lens_dev = reinterpret_cast<int32_t*>(Take(mcur, lens_bytes));
+  auto* tails_dev = reinterpret_cast<int32_t*>(Take(mcur, lens_bytes));
+  auto* cu_dev = reinterpret_cast<int32_t*>(Take(mcur, cu_bytes));
+  auto* req_dev = reinterpret_cast<int64_t*>(Take(mcur, req_bytes));
+  auto* start_dev = reinterpret_cast<int32_t*>(Take(mcur, start_bytes));
+  auto* logical_dev = reinterpret_cast<int32_t*>(Take(mcur, start_bytes));
+  auto* loc_dev = reinterpret_cast<int64_t*>(Take(mcur, loc_bytes));
+  auto* cache_gate_dev = reinterpret_cast<int64_t*>(Take(mcur, gate_bytes));
 
   STATUS_CHECK_RETURN(CheckKernel(XpuLayerNorm<bfloat16, bfloat16>(
                                       xpu_ctx, p.k->GetPtr<bfloat16>(), norm_k, tokens, head_dim, p.k_norm_eps,
                                       p.k_norm_weight->GetPtr<bfloat16>(), checked.bias, nullptr, nullptr),
                                   "ranked verify K layernorm"));
   STATUS_CHECK_RETURN(CheckKernel(
-      XpuCopy<bfloat16>(xpu_ctx, p.q->GetPtr<bfloat16>(), rot_q, static_cast<int64_t>(tokens) * n_heads * head_dim),
-      "ranked verify query copy"));
-  STATUS_CHECK_RETURN(CheckKernel(kunlun_kpool::RotateQueries(xpu_ctx, xdnn_ctx, rot_q, gemm_scratch,
-                                                             static_cast<int64_t>(tokens) * n_heads),
-                                  "ranked verify hadamard"));
+      kunlun_kpool::RotateQueriesOut(xdnn_ctx, p.q->GetPtr<bfloat16>(), rot_q, static_cast<int64_t>(tokens) * n_heads),
+      "ranked verify hadamard"));
   STATUS_CHECK_RETURN(CheckKernel(XpuMulScalar<float>(xpu_ctx, p.weights->GetPtr<float>(), scaled_w, weight_scale,
                                                      static_cast<int64_t>(tokens) * n_heads),
                                   "ranked verify weight scale"));
 
-  auto* pack_k = pack.tail_k.GetPtr<bfloat16>();
-  auto* pack_score = pack.tail_score.GetPtr<bfloat16>();
   const int tail_elems = checked.tail_elems;
-  STATUS_CHECK_RETURN(CheckKernel(
-      XpuCopy2d<bfloat16>(xpu_ctx, checked.tail_k, pack_k, slot_capacity, checked.stride_req, tail_elems, tail_elems),
-      "ranked verify tail key pack"));
-  STATUS_CHECK_RETURN(
-      CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, checked.tail_score, pack_score, slot_capacity, checked.stride_req,
-                                      tail_elems, tail_elems),
-                  "ranked verify tail score pack"));
+  const bool compact_tail = (checked.stride_req == tail_elems);
+  auto* pack_k = compact_tail ? checked.tail_k : pack.tail_k.GetPtr<bfloat16>();
+  auto* pack_score = compact_tail ? checked.tail_score : pack.tail_score.GetPtr<bfloat16>();
+  if (!compact_tail) {
+    STATUS_CHECK_RETURN(CheckKernel(
+        XpuCopy2d<bfloat16>(xpu_ctx, checked.tail_k, pack_k, slot_capacity, checked.stride_req, tail_elems, tail_elems),
+        "ranked verify tail key pack"));
+    STATUS_CHECK_RETURN(CheckKernel(
+        XpuCopy2d<bfloat16>(xpu_ctx, checked.tail_score, pack_score, slot_capacity, checked.stride_req, tail_elems,
+                            tail_elems),
+        "ranked verify tail score pack"));
+  }
   if (p.kpool_write_req_host == nullptr || p.kpool_write_start_host == nullptr || p.block_table_host == nullptr ||
       p.kpool_write_req_host_count < static_cast<size_t>(batch) ||
       p.kpool_write_start_host_count < static_cast<size_t>(batch) ||
@@ -929,12 +1038,27 @@ Status ForwardRankedVerify(const PagedSparseMlaIndexerLayer::PagedSparseMlaIndex
     }
   }
   auto xpu_stream = static_cast<XPUStream>(stream);
-  if (xpu_memcpy_async(req_dev, req_host.data(), req_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
-      xpu_memcpy_async(start_dev, start_host.data(), start_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
-      xpu_memcpy_async(logical_dev, logical_host.data(), start_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
-      xpu_memcpy_async(loc_dev, loc_host.data(), loc_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
-      xpu_memcpy_async(cache_gate_dev, cache_gate_host.data(), gate_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0) {
-    return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify write plan upload failed");
+  const bool cache_hit =
+      (rcache.q_len == q_len && rcache.rows_per_block == checked.rows_per_block && rcache.lens == lens_host &&
+       rcache.tails == tails_host && rcache.req == req_host && rcache.start == start_host && rcache.loc == loc_host);
+  if (!cache_hit) {
+    if (xpu_memcpy_async(req_dev, req_host.data(), req_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+        xpu_memcpy_async(start_dev, start_host.data(), start_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+        xpu_memcpy_async(logical_dev, logical_host.data(), start_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+        xpu_memcpy_async(loc_dev, loc_host.data(), loc_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+        xpu_memcpy_async(cache_gate_dev, cache_gate_host.data(), gate_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+        xpu_memcpy_async(lens_dev, lens_host.data(), lens_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+        xpu_memcpy_async(tails_dev, tails_host.data(), lens_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
+        xpu_memcpy_async(cu_dev, cu_host.data(), cu_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0) {
+      return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify metadata upload failed");
+    }
+    rcache.q_len = q_len;
+    rcache.rows_per_block = checked.rows_per_block;
+    rcache.lens = lens_host;
+    rcache.tails = tails_host;
+    rcache.req = req_host;
+    rcache.start = start_host;
+    rcache.loc = loc_host;
   }
   const int64_t cache_rows = checked.num_blocks * checked.rows_per_block;
   STATUS_CHECK_RETURN(
@@ -943,13 +1067,15 @@ Status ForwardRankedVerify(const PagedSparseMlaIndexerLayer::PagedSparseMlaIndex
                       p.index_kpool_compress_ape->GetPtr<float>(), req_dev, start_dev, logical_dev, loc_dev,
                       cache_gate_dev, batch, slot_capacity, tail_size, q_len, max_closed, cache_rows),
                   "ranked verify kpool write"));
-  STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, pack_k, checked.tail_k, slot_capacity, tail_elems,
-                                                     checked.stride_req, tail_elems),
-                                  "ranked verify tail key unpack"));
-  STATUS_CHECK_RETURN(CheckKernel(
-      XpuCopy2d<bfloat16>(xpu_ctx, pack_score, checked.tail_score, slot_capacity, tail_elems, checked.stride_req,
-                          tail_elems),
-      "ranked verify tail score unpack"));
+  if (!compact_tail) {
+    STATUS_CHECK_RETURN(CheckKernel(
+        XpuCopy2d<bfloat16>(xpu_ctx, pack_k, checked.tail_k, slot_capacity, tail_elems, checked.stride_req, tail_elems),
+        "ranked verify tail key unpack"));
+    STATUS_CHECK_RETURN(CheckKernel(
+        XpuCopy2d<bfloat16>(xpu_ctx, pack_score, checked.tail_score, slot_capacity, tail_elems, checked.stride_req,
+                            tail_elems),
+        "ranked verify tail score unpack"));
+  }
 
   const auto* src_table = p.block_table->GetPtr<int32_t>();
   for (int t = 0; t < q_len; ++t) {
@@ -958,24 +1084,22 @@ Status ForwardRankedVerify(const PagedSparseMlaIndexerLayer::PagedSparseMlaIndex
                                        table_cols, static_cast<int64_t>(q_len) * table_cols, table_cols),
                     "ranked verify block table replicate"));
   }
-  if (xpu_memcpy_async(lens_dev, lens_host.data(), lens_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
-      xpu_memcpy_async(tails_dev, tails_host.data(), lens_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0 ||
-      xpu_memcpy_async(cu_dev, cu_host.data(), cu_bytes, XPU_HOST_TO_DEVICE, xpu_stream) != 0) {
-    return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify length upload failed");
-  }
   const int64_t k_stride = static_cast<int64_t>(checked.rows_per_block) * head_dim;
   STATUS_CHECK_RETURN(
       CheckKernel(XpuDsaPagedMqaLogits<bfloat16>(xdnn_ctx, rot_q, scaled_w, checked.cache, logits, tokens, max_pool,
                                                 n_heads, head_dim, pools_per_block, table_cols, k_stride,
-                                                /*clean_logits=*/true, lens_host.data(), lens_dev, table_rep, nullptr,
+                                                /*clean_logits=*/false, lens_host.data(), lens_dev, table_rep, nullptr,
                                                 nullptr, tokens),
                   "ranked verify paged MQA"));
 
-  const int32_t* page_table = pack.pages.GetPtr<int32_t>();
-  int64_t src_stride = static_cast<int64_t>(pack.pages.shape[1]);
+  const int32_t* page_table = nullptr;
+  int64_t src_stride = 0;
   if (Glm5Int8KvEnabled()) {
     page_table = src_table;
     src_stride = table_cols;
+  } else if (pack.pages.shape.size() >= 2) {
+    page_table = pack.pages.GetPtr<int32_t>();
+    src_stride = static_cast<int64_t>(pack.pages.shape[1]);
   }
   if (page_table == nullptr || src_stride <= 0) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun ranked verify expand page table is missing");
@@ -985,12 +1109,19 @@ Status ForwardRankedVerify(const PagedSparseMlaIndexerLayer::PagedSparseMlaIndex
                                             max_pool, src_stride, packed_cols, cu_host.data(), cu_dev,
                                             index_topk / pool_size, pool_size, 64),
                   "ranked verify topk expand"));
-  STATUS_CHECK_RETURN(CheckKernel(xdnn::constant<int32_t>(xdnn_ctx, output->GetPtr<int32_t>(),
-                                                         static_cast<int64_t>(tokens) * out_stride, -1),
-                                  "ranked verify output clear"));
-  STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<int32_t>(xpu_ctx, packed, output->GetPtr<int32_t>(), tokens, packed_cols,
-                                                    out_stride, packed_cols),
-                                  "ranked verify index publish"));
+  if (p.fold_int8_slots && out_stride > packed_cols) {
+    STATUS_CHECK_RETURN(CheckKernel(
+        XpuGlm5Int8FoldSlots(stream, packed, output->GetPtr<int32_t>(), tokens, packed_cols, out_stride,
+                             Glm5Int8NumSlots(checked.num_blocks, block_tokens)),
+        "ranked verify index fold"));
+  } else {
+    STATUS_CHECK_RETURN(CheckKernel(xdnn::constant<int32_t>(xdnn_ctx, output->GetPtr<int32_t>(),
+                                                           static_cast<int64_t>(tokens) * out_stride, -1),
+                                    "ranked verify output clear"));
+    STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<int32_t>(xpu_ctx, packed, output->GetPtr<int32_t>(), tokens, packed_cols,
+                                                      out_stride, packed_cols),
+                                    "ranked verify index publish"));
+  }
   output->shape[0] = static_cast<size_t>(tokens);
   output->dtype = TYPE_INT32;
   return Status();
@@ -1035,8 +1166,7 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
     }
     return ForwardKpoolWritePlan(p, output, GetComputeStream(exec_ctx), context_.get(), n_heads_, head_dim_,
                                  index_topk_, static_cast<int>(compress_ratio_), block_size_, block_stride_,
-                                 layer_index_, max_decode_tokens_per_req_, workspace_buffer_.get(),
-                                 visible_identity_pages_.GetPtr<int32_t>());
+                                 layer_index_, max_decode_tokens_per_req_, visible_identity_pages_.GetPtr<int32_t>());
   }
   const int batch = static_cast<int>(p.q->shape[0]);
   if (batch == 0) {
@@ -1067,12 +1197,13 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
   auto* tail_k_dev = reinterpret_cast<uint16_t*>(ck.tail_k);
   auto* tail_score_dev = reinterpret_cast<uint16_t*>(ck.tail_score);
   auto* cache_dev = reinterpret_cast<uint16_t*>(ck.cache);
-  if (p.block_table == nullptr || p.block_table->shape.size() != 2 || p.kpool_state_indices == nullptr ||
-      p.kpool_seq_lens == nullptr) {
+  if (p.block_table == nullptr || p.block_table->dtype != TYPE_INT32 || p.block_table->shape.size() != 2 ||
+      p.kpool_state_indices == nullptr || p.kpool_seq_lens == nullptr) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun paged indexer is missing its block table, tail, or cache");
   }
   if (p.kpool_state_indices->shape[0] < static_cast<size_t>(batch) ||
-      p.kpool_seq_lens->shape[0] < static_cast<size_t>(batch) || p.block_table->shape[0] < static_cast<size_t>(batch)) {
+      p.kpool_seq_lens->shape[0] < static_cast<size_t>(batch) || p.block_table->shape[0] < static_cast<size_t>(batch) ||
+      p.block_table->shape[1] == 0) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun paged indexer metadata is shorter than the batch");
   }
   const int table_cols = static_cast<int>(p.block_table->shape[1]);
@@ -1107,17 +1238,22 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
         m.weights.GetElementNumber() < static_cast<size_t>(batch) * n_heads_) {
       return Status(RET_INVALID_ARGUMENT, "Kunlun kpool persistent decode workspace is too small");
     }
-    auto* pack_k = m.tail_k.GetPtr<bfloat16>();
-    auto* pack_score = m.tail_score.GetPtr<bfloat16>();
+    const bool compact_tail = (stride_req == tail_elems);
+    auto* pack_k = compact_tail ? reinterpret_cast<bfloat16*>(tail_k_dev) : m.tail_k.GetPtr<bfloat16>();
+    auto* pack_score = compact_tail ? reinterpret_cast<bfloat16*>(tail_score_dev) : m.tail_score.GetPtr<bfloat16>();
     auto* params = m.params.GetPtr<int64_t>();
     auto* host = m.meta_host.GetPtr<int32_t>();
     auto* device = m.meta.GetPtr<int32_t>();
-    STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, reinterpret_cast<bfloat16*>(tail_k_dev), pack_k,
-                                                        slot_capacity, stride_req, tail_elems, tail_elems),
-                                    "paged F1 tail key pack"));
-    STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, reinterpret_cast<bfloat16*>(tail_score_dev),
-                                                        pack_score, slot_capacity, stride_req, tail_elems, tail_elems),
-                                    "paged F1 tail score pack"));
+    if (!compact_tail) {
+      STATUS_CHECK_RETURN(CheckKernel(
+          XpuCopy2d<bfloat16>(xpu_ctx, reinterpret_cast<bfloat16*>(tail_k_dev), pack_k, slot_capacity, stride_req,
+                              tail_elems, tail_elems),
+          "paged F1 tail key pack"));
+      STATUS_CHECK_RETURN(CheckKernel(
+          XpuCopy2d<bfloat16>(xpu_ctx, reinterpret_cast<bfloat16*>(tail_score_dev), pack_score, slot_capacity,
+                              stride_req, tail_elems, tail_elems),
+          "paged F1 tail score pack"));
+    }
     // This branch writes K straight into the pool cache and returns, so it must
     // normalize K first exactly like the paths below. The F1 kernel has no norm
     // weight/bias/eps and cannot apply it, so skipping this would store K in a
@@ -1127,22 +1263,24 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
                                                      p.k_norm_weight->GetPtr<bfloat16>(), bias, nullptr, nullptr),
                     "paged persistent K layernorm"));
     STATUS_CHECK_RETURN(
-        CheckKernel(XpuKpoolDecodeUpdateWrite(xdnn_ctx, reinterpret_cast<bfloat16*>(cache_dev), pack_k, pack_score, k,
-                                              p.gate_score->GetPtr<bfloat16>(),
-                                              p.index_kpool_compress_ape->GetPtr<float>(), m.table.GetPtr<int32_t>(),
-                                              params, params + batch, m.seq_lens.GetPtr<int32_t>(), params + 2 * batch,
-                                              batch, slot_capacity, tail_size, static_cast<int64_t>(m.table.shape[1]),
-                                              rows_per_block, block_size_ / pool_size, num_blocks * rows_per_block),
+        CheckKernel(XpuKpoolDecodeUpdateWrite(
+                        xdnn_ctx, reinterpret_cast<bfloat16*>(cache_dev), pack_k, pack_score, k,
+                        p.gate_score->GetPtr<bfloat16>(), p.index_kpool_compress_ape->GetPtr<float>(),
+                        m.table.GetPtr<int32_t>(), params, params + batch, m.seq_lens.GetPtr<int32_t>(),
+                        params + 2 * batch, batch, slot_capacity, tail_size, static_cast<int64_t>(m.table.shape[1]),
+                        rows_per_block, block_size_ / pool_size, num_blocks * rows_per_block),
                     "paged F1 decode update"));
-    STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, pack_k, reinterpret_cast<bfloat16*>(tail_k_dev),
-                                                        slot_capacity, tail_elems, stride_req, tail_elems),
-                                    "paged F1 tail key unpack"));
-    STATUS_CHECK_RETURN(
-        CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, pack_score, reinterpret_cast<bfloat16*>(tail_score_dev), slot_capacity,
-                                        tail_elems, stride_req, tail_elems),
-                    "paged F1 tail score unpack"));
-    STATUS_CHECK_RETURN(CheckKernel(kunlun_kpool::RotateQueries(xpu_ctx, xdnn_ctx, q, m.rotated.GetPtr<bfloat16>(),
-                                                                static_cast<int64_t>(batch) * n_heads_),
+    if (!compact_tail) {
+      STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, pack_k, reinterpret_cast<bfloat16*>(tail_k_dev),
+                                                          slot_capacity, tail_elems, stride_req, tail_elems),
+                                      "paged F1 tail key unpack"));
+      STATUS_CHECK_RETURN(
+          CheckKernel(XpuCopy2d<bfloat16>(xpu_ctx, pack_score, reinterpret_cast<bfloat16*>(tail_score_dev),
+                                          slot_capacity, tail_elems, stride_req, tail_elems),
+                      "paged F1 tail score unpack"));
+    }
+    STATUS_CHECK_RETURN(CheckKernel(kunlun_kpool::RotateQueriesOut(xdnn_ctx, q, m.rotated.GetPtr<bfloat16>(),
+                                                                   static_cast<int64_t>(batch) * n_heads_),
                                     "paged persistent hadamard"));
     STATUS_CHECK_RETURN(
         CheckKernel(XpuMulScalar<float>(xpu_ctx, p.weights->GetPtr<float>(), m.weights.GetPtr<float>(),
@@ -1164,15 +1302,13 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
                                                  reinterpret_cast<bfloat16*>(cache_dev), m.gathered.GetPtr<bfloat16>(),
                                                  gather_rows, head_dim_, num_blocks * rows_per_block),
                     "paged persistent pool gather"));
-    STATUS_CHECK_RETURN(CheckKernel(
-        xdnn::constant<float>(xdnn_ctx, m.logits.GetPtr<float>(), static_cast<int64_t>(batch) * score_stride,
-                              -std::numeric_limits<float>::infinity()),
-        "paged persistent logits clear"));
+    // fast_topk_transform_expand masks columns by device[row] (<= max_pools), so the
+    // [max_pools, score_stride) tail is never read and -inf pre-fill is redundant.
     STATUS_CHECK_RETURN(
-        CheckKernel(XpuDsaMqaLogits<bfloat16>(xdnn_ctx, q, m.weights.GetPtr<float>(), m.gathered.GetPtr<bfloat16>(),
-                                              m.mqa_logits.GetPtr<float>(), batch, 1, max_pools, n_heads_, head_dim_,
-                                              host + 2 * batch, device + 2 * batch, host + 3 * batch + 1,
-                                              device + 3 * batch + 1, false),
+        CheckKernel(XpuDsaMqaLogits<bfloat16>(xdnn_ctx, m.rotated.GetPtr<bfloat16>(), m.weights.GetPtr<float>(),
+                                              m.gathered.GetPtr<bfloat16>(), m.mqa_logits.GetPtr<float>(), batch, 1,
+                                              max_pools, n_heads_, head_dim_, host + 2 * batch, device + 2 * batch,
+                                              host + 3 * batch + 1, device + 3 * batch + 1, false),
                     "paged persistent batched MQA scores"));
     STATUS_CHECK_RETURN(CheckKernel(XpuCopy2d<float>(xpu_ctx, m.mqa_logits.GetPtr<float>(), m.logits.GetPtr<float>(),
                                                      batch, max_pools, score_stride, max_pools),
@@ -1194,13 +1330,20 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
                                                src_stride, out_cols, host + 2 * batch, device + 2 * batch,
                                                index_topk_ / pool_size, pool_size, 64),
                     "paged persistent visible or ranked expand"));
-    STATUS_CHECK_RETURN(CheckKernel(
-        xdnn::constant<int32_t>(xdnn_ctx, output->GetPtr<int32_t>(), static_cast<int64_t>(batch) * buffer_stride, -1),
-        "paged persistent output clear"));
-    STATUS_CHECK_RETURN(
-        CheckKernel(XpuCopy2d<int32_t>(xpu_ctx, m.packed_indices.GetPtr<int32_t>(), output->GetPtr<int32_t>(), batch,
-                                       out_cols, buffer_stride, out_cols),
-                    "paged persistent output publish"));
+    if (p.fold_int8_slots && buffer_stride > out_cols) {
+      STATUS_CHECK_RETURN(CheckKernel(
+          XpuGlm5Int8FoldSlots(stream, m.packed_indices.GetPtr<int32_t>(), output->GetPtr<int32_t>(), batch, out_cols,
+                               buffer_stride, Glm5Int8NumSlots(num_blocks, block_size_)),
+          "paged persistent output fold"));
+    } else {
+      STATUS_CHECK_RETURN(CheckKernel(
+          xdnn::constant<int32_t>(xdnn_ctx, output->GetPtr<int32_t>(), static_cast<int64_t>(batch) * buffer_stride, -1),
+          "paged persistent output clear"));
+      STATUS_CHECK_RETURN(
+          CheckKernel(XpuCopy2d<int32_t>(xpu_ctx, m.packed_indices.GetPtr<int32_t>(), output->GetPtr<int32_t>(), batch,
+                                         out_cols, buffer_stride, out_cols),
+                      "paged persistent output publish"));
+    }
     output->dtype = TYPE_INT32;
     output->shape[0] = static_cast<size_t>(batch);
     return Status();
@@ -1284,8 +1427,11 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
   KpoolScratch& dscratch = FallbackScratch();
   STATUS_CHECK_RETURN(ReserveScratchRetiring(dscratch, need, stream));
   uint8_t* cursor = dscratch.base;
-  auto* pack_k = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
-  auto* pack_score = reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
+  const bool compact_tail = (stride_req == tail_elems);
+  auto* pack_k =
+      compact_tail ? reinterpret_cast<bfloat16*>(tail_k_dev) : reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
+  auto* pack_score = compact_tail ? reinterpret_cast<bfloat16*>(tail_score_dev)
+                                  : reinterpret_cast<bfloat16*>(Take(cursor, tail_bytes));
   auto* req64 = reinterpret_cast<int64_t*>(Take(cursor, assemble_i64));
   auto* src64 = req64 + std::max(n_pools, 1);
   auto* loc64 = src64 + std::max(n_pools, 1);
@@ -1310,7 +1456,7 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
   auto* packed_indices = reinterpret_cast<int32_t*>(Take(cursor, sizes.packed_index_bytes));
 
   const bool touch_tail = n_pools > 0 || n_scatter > 0;
-  if (touch_tail) {
+  if (!compact_tail && touch_tail) {
     STATUS_CHECK_RETURN(CheckKernel(
         XpuCopy2d<bfloat16>(xpu_ctx, reinterpret_cast<bfloat16*>(tail_k_dev), pack_k, slot_capacity, stride_req,
                             tail_elems, tail_elems),
@@ -1355,7 +1501,7 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
                                    batch),
         "paged indexer scatter tail"));
   }
-  if (touch_tail) {
+  if (!compact_tail && touch_tail) {
     STATUS_CHECK_RETURN(CheckKernel(
         XpuCopy2d<bfloat16>(xpu_ctx, pack_k, reinterpret_cast<bfloat16*>(tail_k_dev), slot_capacity, tail_elems,
                             stride_req, tail_elems),
@@ -1376,14 +1522,14 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
     for (int row = 0; row < batch; ++row) {
       row_n[static_cast<size_t>(row)] = std::min(seq_lens[row], buffer_stride);
     }
-    STATUS_CHECK_RETURN(PublishVisibleIndices(xdnn_ctx, output, visible_lengths, row_n,
-                                              visible_identity_pages_.GetPtr<int32_t>(), batch, buffer_stride, out_cols,
-                                              workspace_buffer_.get()));
+    STATUS_CHECK_RETURN(PublishVisibleIndices(xdnn_ctx, stream, output, visible_lengths, row_n,
+                                              visible_identity_pages_.GetPtr<int32_t>(), batch, buffer_stride,
+                                              out_cols));
     return Status();
   }
 
   STATUS_CHECK_RETURN(CheckKernel(
-      kunlun_kpool::RotateQueries(xpu_ctx, xdnn_ctx, q, rotated, static_cast<int64_t>(batch) * n_heads_),
+      kunlun_kpool::RotateQueriesOut(xdnn_ctx, q, rotated, static_cast<int64_t>(batch) * n_heads_),
       "paged kpool hadamard"));
   STATUS_CHECK_RETURN(CheckKernel(
       XpuMulScalar<float>(xpu_ctx, p.weights->GetPtr<float>(), scaled_weights, gate_scale,
@@ -1395,10 +1541,7 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
       XpuEmbeddingLookup<bfloat16>(xpu_ctx, score_loc64, reinterpret_cast<bfloat16*>(cache_dev), gathered, n_score,
                                    head_dim_, num_blocks * rows_per_block),
       "paged indexer gather"));
-  STATUS_CHECK_RETURN(CheckKernel(
-      xdnn::constant<float>(xdnn_ctx, logits, static_cast<int64_t>(logit_bytes / sizeof(float)),
-                            -std::numeric_limits<float>::infinity()),
-      "paged indexer logit clear"));
+  // fast_topk_transform_expand masks strictly by length_host[row] == count; -inf clear is redundant.
   int gathered_pool = 0;
   for (int row = 0; row < batch; ++row) {
     const int count = pool_counts[row];
@@ -1408,7 +1551,7 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
     const int lod_host[4] = {0, 1, 0, count};
     STATUS_CHECK_RETURN(Upload(lod_host, lod, sizeof(lod_host)));
     STATUS_CHECK_RETURN(CheckKernel(
-        XpuDsaMqaLogits(xdnn_ctx, q + static_cast<int64_t>(row) * n_heads_ * head_dim_,
+        XpuDsaMqaLogits(xdnn_ctx, rotated + static_cast<int64_t>(row) * n_heads_ * head_dim_,
                         scaled_weights + static_cast<int64_t>(row) * n_heads_,
                         gathered + static_cast<int64_t>(gathered_pool) * head_dim_, logit_tmp, /*batch_num=*/1,
                         /*max_seq_q=*/1, count, n_heads_, head_dim_, lod_host, lod, lod_host + 2, lod + 2,
@@ -1445,7 +1588,8 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
   // observed to work, so write a packed row and publish it with one device copy2d
   // after clearing the wide row to -1.
   const bool wide_row = buffer_stride != kernel_stride;
-  if (wide_row) {
+  const bool fold_slots = p.fold_int8_slots && wide_row;
+  if (wide_row && !fold_slots) {
     STATUS_CHECK_RETURN(CheckKernel(
         xdnn::constant<int>(xdnn_ctx, output->GetPtr<int>(), static_cast<int64_t>(batch) * buffer_stride, -1),
         "paged indexer index clear"));
@@ -1455,7 +1599,12 @@ Status PagedSparseMlaIndexerLayer::Forward(const PagedSparseMlaIndexerParams& p,
       XpuFastTopkTransformExpand(xdnn_ctx, logits, lengths, tail_lengths, pages, index_dst, batch, batch, score_stride,
                                  page_stride, kernel_stride, cu_host.data(), cu, block_topk, pool_size, page_size),
       "paged indexer topk"));
-  if (wide_row) {
+  if (fold_slots) {
+    STATUS_CHECK_RETURN(CheckKernel(
+        XpuGlm5Int8FoldSlots(stream, packed_indices, output->GetPtr<int32_t>(), batch, kernel_stride, buffer_stride,
+                             Glm5Int8NumSlots(num_blocks, block_size_)),
+        "paged indexer index fold"));
+  } else if (wide_row) {
     STATUS_CHECK_RETURN(CheckKernel(
         XpuCopy2d<int32_t>(xpu_ctx, packed_indices, output->GetPtr<int32_t>(), batch, kernel_stride, buffer_stride,
                            kernel_stride),

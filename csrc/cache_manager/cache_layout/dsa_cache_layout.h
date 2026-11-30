@@ -137,6 +137,15 @@ class DsaBlockCacheLayout : public BaseBlockCacheLayout {
 
     // mla have only one head.
     size_t attention_cache_size = key_value_head_bytes * runtime_config.attn_backend_config.block_token_num;
+#ifdef ENABLE_KUNLUN
+    // On Kunlun GLM-5.3-Flash int8 mixed mode, attention reads/writes the flat sidecar pool
+    // (InstallGlm5Int8AttentionPool), so reserving attention bytes inside the main KV block wastes ~80%
+    // of the main pool. Keep attention_k_offset > 0 so DSA layers stay distinguishable from KDA layers,
+    // and zero attention_cache_size in the main pool while folding the sidecar cost into CalculateBlockNumber.
+    if (is_int8_mixed_ && model_config.type == "glm5_next") {
+      attention_cache_size = 0;
+    }
+#endif
 
     // The key and value used same offset.
     dsa_layer_cache_layout->attention_k_offset = dsa_layer_cache_layout->base_offset + indexer_cache_size;

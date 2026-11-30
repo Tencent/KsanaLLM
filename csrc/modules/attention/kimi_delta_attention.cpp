@@ -27,6 +27,7 @@
 #ifdef ENABLE_KUNLUN
 #include "device/kunlun/kunlun_device_context_impl.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
+#include "kernels/kunlun/kda_kernel_wrapper.h"
 namespace xpukernel = xpytorch::xpu::api;
 #endif
 
@@ -182,6 +183,12 @@ KimiDeltaAttention::KimiDeltaAttention(int layer_idx, LayerCreationContext& crea
     b_proj_ = std::make_unique<Linear>(attn_prefix + ".b_proj.weight", creation_context, linear_backend);
   }
   o_proj_ = std::make_unique<Linear>(attn_prefix + ".o_proj.weight", creation_context, linear_backend);
+#ifdef ENABLE_KUNLUN
+  if (f_b_proj_) f_b_proj_->DisableFastBfp16Fc();
+  if (g_b_proj_) g_b_proj_->DisableFastBfp16Fc();
+  if (f_a_proj_) f_a_proj_->DisableFastBfp16Fc();
+  if (g_a_proj_) g_a_proj_->DisableFastBfp16Fc();
+#endif
 
   conv_weight_ = creation_context.base_weight->GetModelWeights(attn_prefix + ".qkv_conv1d.weight");
   a_log_ = creation_context.base_weight->GetModelWeights(attn_prefix + ".A_log");
@@ -219,7 +226,9 @@ Status KimiDeltaAttention::ProjectFused(const Tensor& hidden, Tensor& hidden0, T
   const size_t beta_cols = n_local_heads_;
   const size_t n_fused = qkv_cols + beta_cols + 2 * head_dim_;
   const size_t gate_cols = local_proj_size_;
+#ifndef ENABLE_KUNLUN
   const size_t elem = GetTypeSize(hidden.dtype);
+#endif
   const size_t qkv_offset = num_tokens * n_local_heads_;
   const size_t gate_offset = qkv_offset + num_tokens * qkv_cols;
   const size_t scratch_offset = qkv_offset + num_tokens * 4 * local_proj_size_;
@@ -244,6 +253,19 @@ Status KimiDeltaAttention::ProjectFused(const Tensor& hidden, Tensor& hidden0, T
     beta = fused.GetView({1, beta_cols}, qkv_cols);
     f_a = fused.GetView({1, head_dim_}, qkv_cols + beta_cols);
     g_a = fused.GetView({1, head_dim_}, qkv_cols + beta_cols + head_dim_);
+  } else if (num_tokens <= 16) {
+    qkv = hidden1.GetView({num_tokens, qkv_cols}, qkv_offset);
+    beta = hidden1.GetView({num_tokens, beta_cols}, 0);
+    f_a = hidden1.GetView({num_tokens, head_dim_}, scratch_offset);
+    g_a = hidden1.GetView({num_tokens, head_dim_}, scratch_offset + num_tokens * head_dim_);
+    const int ret = XpuKdaSplitFusedA(
+        fused.GetPtr<bfloat16>(), qkv.GetPtr<bfloat16>(), beta.GetPtr<bfloat16>(), f_a.GetPtr<bfloat16>(),
+        g_a.GetPtr<bfloat16>(), static_cast<int64_t>(num_tokens), static_cast<int64_t>(src_cols),
+        static_cast<int64_t>(qkv_cols), static_cast<int64_t>(beta_cols), static_cast<int64_t>(head_dim_),
+        stream.Get());
+    if (ret != 0) {
+      return Status(RET_RUNTIME_FAILED, "Kunlun fused-A column split failed");
+    }
   } else {
     qkv = hidden1.GetView({num_tokens, qkv_cols}, qkv_offset);
     beta = hidden1.GetView({num_tokens, beta_cols}, 0);
@@ -308,6 +330,25 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   if (kda_layer_idx_ == 0) {
     InvokeKdaSnapshotCopyFor(shared_meta, /*restore=*/true, snapshot_stream);
   }
+#ifdef ENABLE_KUNLUN
+  {
+    const KimiK3PagedAttentionMeta* verify_meta = nullptr;
+    size_t verify_buckets = 0;
+    for (const auto& page_meta_base : model_input->page_metas) {
+      const auto* pm = dynamic_cast<const KimiK3PagedAttentionMeta*>(page_meta_base.get());
+      if (pm != nullptr && pm->q_seq_len > 1) {
+        verify_meta = pm;
+        ++verify_buckets;
+      }
+    }
+    if (verify_buckets == 1 && verify_meta != nullptr) {
+      const int conv_stride = static_cast<int>(state_block_size / sizeof(bfloat16));
+      kda_attention_layer_->PrefetchVerifyConvState(layer_ptrs[2 * layer_idx_], conv_stride,
+                                                    &verify_meta->state_indices_tensor, verify_meta->q_seq_len,
+                                                    state_group_size, snapshot_stream.Get());
+    }
+  }
+#endif
 
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
   Tensor& hidden1 = hidden_buffer_tensors_1[0];

@@ -444,5 +444,234 @@ TEST_F(KdaAttentionLayerTest, DecodeRejectsMissingWorkspaceAndBadShapes) {
   EXPECT_EQ(bad_shape.GetCode(), RET_INVALID_ARGUMENT);
 }
 
+TEST_F(KdaAttentionLayerTest, SplitFusedAAndQkvMatchReference) {
+  constexpr int64_t qkv_cols = kQkvDim;
+  constexpr int64_t beta_cols = kHeads;
+  constexpr int64_t gate_dim = kHeadDim;
+  constexpr int64_t src_stride = qkv_cols + beta_cols + 2 * gate_dim + 16;  // strided row
+  void* stream = context_->device->GetPrimaryComputeStream().Get();
+
+  for (int64_t T : {int64_t{16}, int64_t{65}}) {
+    SCOPED_TRACE(T);
+    std::vector<bfloat16> host_src(T * src_stride);
+    for (size_t i = 0; i < host_src.size(); ++i) {
+      const float val = static_cast<float>(static_cast<int>(i % 97) - 48) * 0.125f;
+      host_src[i] = kunlun_host::Fp32ToBf16Rounded(val);
+    }
+    Tensor src = Upload<bfloat16>(TYPE_BF16, host_src, {static_cast<size_t>(T), static_cast<size_t>(src_stride)});
+    Tensor qkv(LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(T), static_cast<size_t>(qkv_cols)});
+    Tensor beta(LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(T), static_cast<size_t>(beta_cols)});
+    Tensor f_a(LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(T), static_cast<size_t>(gate_dim)});
+    Tensor g_a(LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(T), static_cast<size_t>(gate_dim)});
+    ASSERT_EQ(XpuKdaSplitFusedA(src.GetPtr<bfloat16>(), qkv.GetPtr<bfloat16>(), beta.GetPtr<bfloat16>(),
+                                f_a.GetPtr<bfloat16>(), g_a.GetPtr<bfloat16>(), T, src_stride, qkv_cols, beta_cols,
+                                gate_dim, stream),
+              0);
+
+    Tensor q(LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(T), static_cast<size_t>(kChannels)});
+    Tensor k(LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(T), static_cast<size_t>(kChannels)});
+    Tensor v(LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(T), static_cast<size_t>(kChannels)});
+    ASSERT_EQ(XpuKdaSplitQkv(qkv.GetPtr<bfloat16>(), q.GetPtr<bfloat16>(), k.GetPtr<bfloat16>(), v.GetPtr<bfloat16>(),
+                             T, qkv_cols, kChannels, stream),
+              0);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+    std::vector<bfloat16> got_beta(T * beta_cols), got_fa(T * gate_dim), got_ga(T * gate_dim);
+    std::vector<bfloat16> got_q(T * kChannels), got_k(T * kChannels), got_v(T * kChannels);
+    Memcpy(got_beta.data(), beta.GetPtr<void>(), beta.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(got_fa.data(), f_a.GetPtr<void>(), f_a.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(got_ga.data(), g_a.GetPtr<void>(), g_a.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(got_q.data(), q.GetPtr<void>(), q.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(got_k.data(), k.GetPtr<void>(), k.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(got_v.data(), v.GetPtr<void>(), v.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+
+    for (int64_t t = 0; t < T; ++t) {
+      const int64_t base = t * src_stride;
+      for (int64_t c = 0; c < beta_cols; ++c) {
+        EXPECT_EQ(got_beta[t * beta_cols + c], host_src[base + qkv_cols + c]);
+      }
+      for (int64_t c = 0; c < gate_dim; ++c) {
+        EXPECT_EQ(got_fa[t * gate_dim + c], host_src[base + qkv_cols + beta_cols + c]);
+        EXPECT_EQ(got_ga[t * gate_dim + c], host_src[base + qkv_cols + beta_cols + gate_dim + c]);
+      }
+      for (int64_t c = 0; c < kChannels; ++c) {
+        EXPECT_EQ(got_q[t * kChannels + c], host_src[base + c]);
+        EXPECT_EQ(got_k[t * kChannels + c], host_src[base + kChannels + c]);
+        EXPECT_EQ(got_v[t * kChannels + c], host_src[base + 2 * kChannels + c]);
+      }
+    }
+  }
+}
+
+TEST_F(KdaAttentionLayerTest, PrefetchVerifyConvStateMatchesPlainVerify) {
+  constexpr size_t kBatch = 2;
+  constexpr size_t kSteps = 6;
+  constexpr size_t kTokens = kBatch * kSteps;
+  constexpr size_t kGroupSize = 8;
+  constexpr size_t kStates = 20;
+  const size_t conv_stride = 3 * kQkvDim + 256;
+  const size_t ssm_stride = kChannels * kHeadDim + 128;
+  auto bf = [](float v) { return kunlun_host::Fp32ToBf16Rounded(v); };
+
+  std::vector<bfloat16> host_qkv(kTokens * kQkvDim), host_g(kTokens * kChannels);
+  for (size_t i = 0; i < host_qkv.size(); ++i) host_qkv[i] = bf((static_cast<int>(i % 29) - 14) / 64.f);
+  for (size_t i = 0; i < host_g.size(); ++i) host_g[i] = bf((static_cast<int>(i % 11) - 5) / 16.f);
+  std::vector<float> host_w(kQkvDim * kConvWidth);
+  for (size_t i = 0; i < host_w.size(); ++i) host_w[i] = ((i % 4) + 1) * 0.0625f;
+  std::vector<bfloat16> host_conv(kStates * conv_stride, bf(0.03125f));
+  std::vector<float> host_ssm(kStates * ssm_stride, 0.00390625f);
+
+  std::vector<int32_t> seed_slots{1, 10};
+  std::vector<int32_t> base_rows{2, 11};
+  std::vector<int32_t> commit_dst{0, -1};
+
+  auto run_verify = [&](bool with_prefetch, Tensor* out_tensor, Tensor* out_conv, Tensor* out_ssm) {
+    KdaAttentionLayer layer;
+    KdaAttentionLayerParameters params;
+    params.num_heads = kHeads;
+    params.head_dim = kHeadDim;
+    params.norm_eps = 1e-5f;
+    ASSERT_TRUE(layer.Init({std::any(params)}, runtime_config_, context_, 0).OK());
+    ASSERT_TRUE(layer.SetWorkspaceBuffer(workspace_).OK());
+
+    Tensor qkv = Upload<bfloat16>(TYPE_BF16, host_qkv, {kTokens, kQkvDim});
+    Tensor g = Upload<bfloat16>(TYPE_BF16, host_g, {kTokens, kChannels});
+    Tensor beta = Upload<bfloat16>(TYPE_BF16, std::vector<bfloat16>(kTokens * kHeads, bf(0.3f)), {kTokens, kHeads});
+    Tensor out_gate =
+        Upload<bfloat16>(TYPE_BF16, std::vector<bfloat16>(kTokens * kChannels, bf(0.5f)), {kTokens, kChannels});
+    Tensor norm = Upload<bfloat16>(TYPE_BF16, std::vector<bfloat16>(kHeadDim, bf(1.f)), {kHeadDim});
+    Tensor weight = Upload<float>(TYPE_FP32, host_w, {kQkvDim, kConvWidth});
+    Tensor a_log = Upload<float>(TYPE_FP32, std::vector<float>(kHeads, -1.f), {kHeads});
+    Tensor dt_bias = Upload<float>(TYPE_FP32, std::vector<float>(kChannels, 0.1f), {kChannels});
+    *out_conv = Upload<bfloat16>(TYPE_BF16, host_conv, {host_conv.size()});
+    *out_ssm = Upload<float>(TYPE_FP32, host_ssm, {host_ssm.size()});
+    Tensor indices = Upload<int32_t>(TYPE_INT32, seed_slots, {kBatch});
+
+    void* stream = context_->device->GetPrimaryComputeStream().Get();
+    if (with_prefetch) {
+      layer.DeferVerifyPublish();
+      layer.PrefetchVerifyConvState(out_conv->GetPtr<void>(), static_cast<int>(conv_stride), &indices, kSteps,
+                                    kGroupSize, stream);
+    }
+
+    KdaVerifyInputs inputs;
+    inputs.common.qkv = &qkv;
+    inputs.common.forget_gate = &g;
+    inputs.common.beta = &beta;
+    inputs.common.output_gate = &out_gate;
+    inputs.common.conv_weight = &weight;
+    inputs.common.a_log = &a_log;
+    inputs.common.dt_bias = &dt_bias;
+    inputs.common.norm_weight = &norm;
+    inputs.common.conv_state = out_conv->GetPtr<void>();
+    inputs.common.ssm_state = out_ssm->GetPtr<void>();
+    inputs.common.num_cache_lines = static_cast<int>(kStates);
+    inputs.common.conv_state_slot_stride = static_cast<int>(conv_stride);
+    inputs.common.ssm_state_slot_stride = static_cast<int>(ssm_stride);
+    inputs.common.state_indices = &indices;
+    inputs.tokens_per_sequence = kSteps;
+    inputs.state_group_size = kGroupSize;
+    inputs.state_group_base_rows_host = base_rows.data();
+    inputs.state_group_base_rows_host_count = base_rows.size();
+    inputs.commit_dst_indices_host = commit_dst.data();
+    inputs.commit_dst_indices_host_count = commit_dst.size();
+
+    *out_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kTokens, kHeads, kHeadDim});
+    ASSERT_TRUE(layer.ForwardVerify(inputs, out_tensor).OK());
+    EXPECT_EQ(layer.LastVerifyUsedPrefetch(), with_prefetch);
+    if (with_prefetch) layer.JoinDeferredVerifyPublish(stream);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  };
+
+  Tensor out_plain, conv_plain, ssm_plain;
+  Tensor out_pref, conv_pref, ssm_pref;
+  run_verify(false, &out_plain, &conv_plain, &ssm_plain);
+  run_verify(true, &out_pref, &conv_pref, &ssm_pref);
+
+  auto compare = [&](Tensor& a, Tensor& b) {
+    std::vector<uint8_t> va(a.GetTotalBytes()), vb(b.GetTotalBytes());
+    Memcpy(va.data(), a.GetPtr<void>(), va.size(), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(vb.data(), b.GetPtr<void>(), vb.size(), MEMCPY_DEVICE_TO_HOST);
+    EXPECT_EQ(va, vb);
+  };
+  compare(out_plain, out_pref);
+  compare(conv_plain, conv_pref);
+  compare(ssm_plain, ssm_pref);
+
+  // Mismatched prefetch (steps=4 vs actual kSteps=6) must fall back to regular gather cleanly.
+  {
+    KdaAttentionLayer layer;
+    KdaAttentionLayerParameters params;
+    params.num_heads = kHeads;
+    params.head_dim = kHeadDim;
+    params.norm_eps = 1e-5f;
+    ASSERT_TRUE(layer.Init({std::any(params)}, runtime_config_, context_, 0).OK());
+    ASSERT_TRUE(layer.SetWorkspaceBuffer(workspace_).OK());
+    Tensor qkv = Upload<bfloat16>(TYPE_BF16, host_qkv, {kTokens, kQkvDim});
+    Tensor g = Upload<bfloat16>(TYPE_BF16, host_g, {kTokens, kChannels});
+    Tensor beta = Upload<bfloat16>(TYPE_BF16, std::vector<bfloat16>(kTokens * kHeads, bf(0.3f)), {kTokens, kHeads});
+    Tensor out_gate =
+        Upload<bfloat16>(TYPE_BF16, std::vector<bfloat16>(kTokens * kChannels, bf(0.5f)), {kTokens, kChannels});
+    Tensor norm = Upload<bfloat16>(TYPE_BF16, std::vector<bfloat16>(kHeadDim, bf(1.f)), {kHeadDim});
+    Tensor weight = Upload<float>(TYPE_FP32, host_w, {kQkvDim, kConvWidth});
+    Tensor a_log = Upload<float>(TYPE_FP32, std::vector<float>(kHeads, -1.f), {kHeads});
+    Tensor dt_bias = Upload<float>(TYPE_FP32, std::vector<float>(kChannels, 0.1f), {kChannels});
+    Tensor conv = Upload<bfloat16>(TYPE_BF16, host_conv, {host_conv.size()});
+    Tensor ssm = Upload<float>(TYPE_FP32, host_ssm, {host_ssm.size()});
+    Tensor indices = Upload<int32_t>(TYPE_INT32, seed_slots, {kBatch});
+    void* stream = context_->device->GetPrimaryComputeStream().Get();
+    layer.PrefetchVerifyConvState(conv.GetPtr<void>(), static_cast<int>(conv_stride), &indices, /*steps=*/4,
+                                  kGroupSize, stream);
+    KdaVerifyInputs inputs;
+    inputs.common.qkv = &qkv;
+    inputs.common.forget_gate = &g;
+    inputs.common.beta = &beta;
+    inputs.common.output_gate = &out_gate;
+    inputs.common.conv_weight = &weight;
+    inputs.common.a_log = &a_log;
+    inputs.common.dt_bias = &dt_bias;
+    inputs.common.norm_weight = &norm;
+    inputs.common.conv_state = conv.GetPtr<void>();
+    inputs.common.ssm_state = ssm.GetPtr<void>();
+    inputs.common.num_cache_lines = static_cast<int>(kStates);
+    inputs.common.conv_state_slot_stride = static_cast<int>(conv_stride);
+    inputs.common.ssm_state_slot_stride = static_cast<int>(ssm_stride);
+    inputs.common.state_indices = &indices;
+    inputs.tokens_per_sequence = kSteps;
+    inputs.state_group_size = kGroupSize;
+    inputs.state_group_base_rows_host = base_rows.data();
+    inputs.state_group_base_rows_host_count = base_rows.size();
+    inputs.commit_dst_indices_host = commit_dst.data();
+    inputs.commit_dst_indices_host_count = commit_dst.size();
+    Tensor out_mismatch(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kTokens, kHeads, kHeadDim});
+    ASSERT_TRUE(layer.ForwardVerify(inputs, &out_mismatch).OK());
+    EXPECT_FALSE(layer.LastVerifyUsedPrefetch());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    compare(out_plain, out_mismatch);
+
+    // Interleaving a decode step after a matching prefetch must invalidate the pending prefetch epoch.
+    layer.PrefetchVerifyConvState(conv.GetPtr<void>(), static_cast<int>(conv_stride), &indices, kSteps, kGroupSize,
+                                  stream);
+    Tensor dqkv = Upload<bfloat16>(TYPE_BF16, std::vector<bfloat16>(kBatch * kQkvDim, bf(0.1f)), {kBatch, kQkvDim});
+    Tensor dg = Upload<bfloat16>(TYPE_BF16, std::vector<bfloat16>(kBatch * kChannels, bf(0.1f)), {kBatch, kChannels});
+    Tensor dbeta = Upload<bfloat16>(TYPE_BF16, std::vector<bfloat16>(kBatch * kHeads, bf(0.3f)), {kBatch, kHeads});
+    Tensor dgate =
+        Upload<bfloat16>(TYPE_BF16, std::vector<bfloat16>(kBatch * kChannels, bf(0.5f)), {kBatch, kChannels});
+    KdaDecodeInputs din;
+    din.common = inputs.common;
+    din.common.qkv = &dqkv;
+    din.common.forget_gate = &dg;
+    din.common.beta = &dbeta;
+    din.common.output_gate = &dgate;
+    din.state_indices_host = seed_slots.data();
+    din.state_indices_host_count = seed_slots.size();
+    Tensor dout(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kBatch, kHeads, kHeadDim});
+    ASSERT_TRUE(layer.ForwardDecode(din, &dout).OK());
+    ASSERT_TRUE(layer.ForwardVerify(inputs, &out_mismatch).OK());
+    EXPECT_FALSE(layer.LastVerifyUsedPrefetch());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  }
+}
+
 }  // namespace
 }  // namespace ksana_llm

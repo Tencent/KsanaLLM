@@ -40,6 +40,9 @@ struct PagedSparseMlaAttentionInputs {
   const KunlunSparseMlaDecodeMeta* kunlun_decode_meta = nullptr;
   size_t q_seq_len = 1;
 #endif
+  // Contract: true only when the caller already folded invalid/out-of-range slots to 0 and `indices`
+  // has an even row stride matching `launch_cols` (see Glm5Int8ShouldPreFoldSlots / Glm5Int8CanSkipFold).
+  bool indices_folded = false;
 };
 
 class PagedSparseMlaAttentionLayer : public AttentionLayer {

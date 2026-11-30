@@ -4,6 +4,9 @@
 
 #include "modules/basic/paged_mla_attention.h"
 
+#ifdef ENABLE_KUNLUN
+#  include "cache_manager/cache_layout/glm5_int8_kv.h"
+#endif
 #include "layers/attention_layer.h"
 #include "layers/paged_mla_attention_layer.h"
 #include "layers/paged_sparse_mla_attention_layer.h"
@@ -115,6 +118,8 @@ Status PagedMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
     if (kpool != nullptr && kpool->kunlun_sparse_decode.max_seq_len > 0) {
       inputs.kunlun_decode_meta = &kpool->kunlun_sparse_decode;
     }
+    inputs.indices_folded = Glm5Int8KvEnabled() && kpool != nullptr && indices_tensor.shape.size() >= 2 &&
+                            indices_tensor.shape[1] >= 2052 && (indices_tensor.shape[1] & 1) == 0;
 #endif
     STATUS_CHECK_RETURN(paged_sparse_mla_layer_->Forward(inputs, &output_tensors[0]));
   } else {

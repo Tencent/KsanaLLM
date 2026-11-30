@@ -9,19 +9,19 @@
 #include <unordered_map>
 #include <vector>
 
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "models/base/utils.h"
 #include "models/glm5_next/glm5_next_config.h"
 #include "models/kimi_linear/kimi_linear_config.h"
 #include "test.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
+#include "utils/singleton.h"
 #include "utils/tensor.h"
 
 #ifdef ENABLE_CUDA
-#  include "configure/context.h"
-#  include "configure/environment.h"
 #  include "device/nvidia/nccl_utils.h"
-#  include "utils/singleton.h"
 #endif
 
 namespace ksana_llm {
@@ -611,5 +611,295 @@ TEST_F(Glm5NextWeightLoaderIntegrationTest, KdaProjectionsArePackedIntoTheFusedB
 }
 
 #endif  // ENABLE_CUDA
+
+#ifdef ENABLE_KUNLUN
+namespace {
+struct EnvConfigGuard {
+  Environment* env;
+  RuntimeConfig saved_rt;
+  std::shared_ptr<BaseModelConfig> saved_base;
+  explicit EnvConfigGuard(Environment* e)
+      : env(e),
+        saved_rt(e->schedule_config_parser_.runtime_config_),
+        saved_base(e->GetBaseModelConfig()) {}
+  ~EnvConfigGuard() {
+    env->schedule_config_parser_.runtime_config_ = saved_rt;
+    env->SetBaseModelConfig(saved_base);
+  }
+};
+}  // namespace
+
+TEST(Glm5NextEhProjKunlunTest, ReplicatesEhProjInTransbLayoutAndShardsOtherwise) {
+  InitLoguru();
+  SetDevice(0);
+  const auto& env = Singleton<Environment>::GetInstance();
+  EnvConfigGuard cfg_guard(env.get());
+  env->schedule_config_parser_.runtime_config_ = RuntimeConfig{};
+  env->schedule_config_parser_.runtime_config_.parallel_basic_config.tensor_parallel_size = 2;
+  env->schedule_config_parser_.runtime_config_.parallel_basic_config.attn_tensor_parallel_size = 2;
+  env->schedule_config_parser_.runtime_config_.mtp_step_num = 1;
+
+  auto context = std::make_shared<Context>();
+  context->global.reset(new GlobalContext(2, 2, 1, env));
+  context->global->InitDistributedConfig();
+  context->device = std::make_shared<DeviceContext>(2);
+
+  auto config = std::make_shared<Glm5NextConfig>();
+  config->type = "glm5_next";
+  config->num_layer = 2;
+  config->num_nextn_predict_layers = 1;
+  config->hidden_units = 16;
+  config->head_num = 2;
+  config->num_key_value_heads = 2;
+  config->vocab_size = 32;
+  config->weight_data_type = TYPE_BF16;
+  config->is_compressed_tensors = false;
+  config->mla = &config->mla_config;
+  config->mla_config.q_lora_rank = 4;
+  config->mla_config.kv_lora_rank = 4;
+  config->mla_config.qk_nope_head_dim = 4;
+  config->mla_config.qk_rope_head_dim = 0;
+  config->mla_config.v_head_dim = 4;
+  config->moe = &config->moe_config;
+  config->moe_config.num_experts = 2;
+  config->moe_config.moe_inter_size = 16;
+  config->tensor_para_size = 2;
+  config->expert_para_size = 2;
+  config->moe_tensor_para_size = 2;
+  config->expert_parallel_config.expert_para_size = 2;
+  config->expert_parallel_config.expert_world_size = 1;
+  config->expert_parallel_config.expert_node_rank = 0;
+  config->kimi_linear = &config->kimi_linear_config;
+  config->kimi_linear_config.kda_layers = {1};
+  config->kimi_linear_config.head_dim = 8;
+  config->kimi_linear_config.short_conv_kernel_size = 4;
+  env->SetBaseModelConfig(config);
+
+  const std::string name = "model.layers.2.eh_proj.weight";
+  Tensor host(MemoryLocation::LOCATION_HOST, TYPE_BF16, {16, 32});
+  for (size_t i = 0; i < host.GetElementNumber(); ++i) {
+    const float v = static_cast<float>((static_cast<int>(i) % 31) - 15) * 0.25f;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    uint16_t hi = static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    std::memcpy(host.GetPtr<bfloat16>() + i, &hi, sizeof(hi));
+  }
+
+  auto loader = std::make_unique<Glm5NextWeightLoader>(config, env, context);
+  loader->runtime_config_.mtp_step_num = 1;
+  loader->fc_use_transb_layout_ = true;
+  for (int rank = 0; rank < 2; ++rank) {
+    std::unordered_map<std::string, Tensor> dev, left;
+    ASSERT_TRUE(loader->ProcessModelWeights({{name, host}}, rank, dev, left).OK());
+    ASSERT_TRUE(loader->PostProcessModelWeights(dev, rank).OK());
+    StreamSynchronize(context->device->GetMemoryManageStream());
+    const auto& replicated = dev.at(name);
+    EXPECT_EQ(replicated.dtype, TYPE_BF16);
+    EXPECT_EQ(replicated.shape, (std::vector<size_t>{16u, 32u}));
+    EXPECT_EQ(dev.count(name + ".replicated"), 1u);
+    std::vector<bfloat16> vals(replicated.GetElementNumber());
+    Memcpy(vals.data(), replicated.GetPtr<void>(), replicated.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    for (size_t i = 0; i < vals.size(); ++i) {
+      EXPECT_EQ(static_cast<float>(vals[i]), static_cast<float>(host.GetPtr<bfloat16>()[i]));
+    }
+  }
+}
+
+TEST(Glm5NextLmHeadInt8KunlunTest, QuantizesUntransposedLmHeadAndBindsScale) {
+  InitLoguru();
+  SetDevice(0);
+  const auto& env = Singleton<Environment>::GetInstance();
+  EnvConfigGuard cfg_guard(env.get());
+  env->schedule_config_parser_.runtime_config_ = RuntimeConfig{};
+  env->schedule_config_parser_.runtime_config_.parallel_basic_config.tensor_parallel_size = 1;
+  env->schedule_config_parser_.runtime_config_.parallel_basic_config.attn_tensor_parallel_size = 1;
+  env->schedule_config_parser_.runtime_config_.enable_lm_head_int8 = true;
+
+  auto context = std::make_shared<Context>();
+  context->global.reset(new GlobalContext(1, 1, 1, env));
+  context->global->InitDistributedConfig();
+  context->device = std::make_shared<DeviceContext>(1);
+
+  auto config = std::make_shared<Glm5NextConfig>();
+  config->type = "glm5_next";
+  config->num_layer = 2;
+  config->hidden_units = 16;
+  config->head_num = 2;
+  config->num_key_value_heads = 2;
+  config->vocab_size = 32;
+  config->weight_data_type = TYPE_BF16;
+  config->is_compressed_tensors = false;
+  config->tie_word_embeddings = false;
+  config->mla = &config->mla_config;
+  config->mla_config.q_lora_rank = 4;
+  config->mla_config.kv_lora_rank = 4;
+  config->mla_config.qk_nope_head_dim = 4;
+  config->mla_config.qk_rope_head_dim = 4;
+  config->mla_config.v_head_dim = 4;
+  config->moe = &config->moe_config;
+  config->moe_config.num_experts = 2;
+  config->moe_config.moe_inter_size = 16;
+  config->tensor_para_size = 1;
+  config->expert_para_size = 1;
+  config->moe_tensor_para_size = 1;
+  config->expert_parallel_config.expert_para_size = 1;
+  config->expert_parallel_config.expert_world_size = 1;
+  config->expert_parallel_config.expert_node_rank = 0;
+  config->kimi_linear = &config->kimi_linear_config;
+  config->kimi_linear_config.kda_layers = {1};
+  config->kimi_linear_config.head_dim = 8;
+  config->kimi_linear_config.short_conv_kernel_size = 4;
+  env->SetBaseModelConfig(config);
+
+  auto loader = std::make_unique<Glm5NextWeightLoader>(config, env, context);
+  Tensor head(MemoryLocation::LOCATION_HOST, TYPE_BF16, {32, 16});
+  for (size_t r = 0; r < 32; ++r) {
+    const float v = static_cast<float>(r + 1);
+    bfloat16 bf;
+    uint32_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    uint16_t hi = static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    std::memcpy(&bf, &hi, sizeof(bf));
+    std::fill_n(head.GetPtr<bfloat16>() + r * 16, 16, bf);
+  }
+  std::unordered_map<std::string, Tensor> dev, left;
+  ASSERT_TRUE(loader->ProcessModelWeights({{"lm_head.weight", head}}, 0, dev, left).OK());
+  ASSERT_TRUE(loader->PostProcessModelWeights(dev, 0).OK());
+  StreamSynchronize(context->device->GetMemoryManageStream());
+
+  const Tensor& weight = dev.at("lm_head.weight");
+  EXPECT_EQ(weight.dtype, TYPE_INT8);
+  EXPECT_EQ(weight.shape, (std::vector<size_t>{32u, 16u}));
+  ASSERT_NE(weight.weight_scales, nullptr);
+  EXPECT_EQ(weight.weight_scales, &dev.at("lm_head.weight.int8_scale"));
+  EXPECT_EQ(weight.weight_scales->dtype, TYPE_FP32);
+  ASSERT_EQ(weight.weight_scales->GetElementNumber(), 32u);
+  std::vector<float> scales(32);
+  Memcpy(scales.data(), weight.weight_scales->GetPtr<void>(), 32 * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+  for (size_t r = 0; r < 32; ++r) {
+    EXPECT_FLOAT_EQ(scales[r], static_cast<float>(r + 1));
+  }
+}
+
+TEST(Glm5NextKdaInt8KunlunTest, QuantizesKdaFusedAAndOProjInNkLayout) {
+  struct EnvGuard {
+    const char* name;
+    bool had_prev{false};
+    std::string prev;
+    EnvGuard(const char* n, const char* v) : name(n) {
+      if (const char* p = std::getenv(n)) {
+        had_prev = true;
+        prev = p;
+      }
+      setenv(n, v, 1);
+    }
+    ~EnvGuard() {
+      if (had_prev) {
+        setenv(name, prev.c_str(), 1);
+      } else {
+        unsetenv(name);
+      }
+    }
+  };
+  EnvGuard fused_guard("KSANA_KDA_FUSED_A", "1");
+  EnvGuard int8_guard("KSANA_KDA_INT8_WEIGHT", "1");
+
+  InitLoguru();
+  SetDevice(0);
+  const auto& env = Singleton<Environment>::GetInstance();
+  EnvConfigGuard cfg_guard(env.get());
+  env->schedule_config_parser_.runtime_config_ = RuntimeConfig{};
+  env->schedule_config_parser_.runtime_config_.parallel_basic_config.tensor_parallel_size = 1;
+  env->schedule_config_parser_.runtime_config_.parallel_basic_config.attn_tensor_parallel_size = 1;
+
+  auto context = std::make_shared<Context>();
+  context->global.reset(new GlobalContext(1, 1, 1, env));
+  context->global->InitDistributedConfig();
+  context->device = std::make_shared<DeviceContext>(1);
+
+  auto config = std::make_shared<Glm5NextConfig>();
+  config->type = "glm5_next";
+  config->num_layer = 2;
+  config->hidden_units = 16;
+  config->head_num = 2;
+  config->num_key_value_heads = 2;
+  config->vocab_size = 32;
+  config->weight_data_type = TYPE_BF16;
+  config->is_compressed_tensors = false;
+  config->tie_word_embeddings = false;
+  config->mla = &config->mla_config;
+  config->mla_config.q_lora_rank = 4;
+  config->mla_config.kv_lora_rank = 4;
+  config->mla_config.qk_nope_head_dim = 4;
+  config->mla_config.qk_rope_head_dim = 0;
+  config->mla_config.v_head_dim = 4;
+  config->moe = &config->moe_config;
+  config->moe_config.num_experts = 2;
+  config->moe_config.moe_inter_size = 16;
+  config->tensor_para_size = 1;
+  config->expert_para_size = 1;
+  config->moe_tensor_para_size = 1;
+  config->expert_parallel_config.expert_para_size = 1;
+  config->expert_parallel_config.expert_world_size = 1;
+  config->expert_parallel_config.expert_node_rank = 0;
+  config->kimi_linear = &config->kimi_linear_config;
+  config->kimi_linear_config.kda_layers = {1};  // 1-based -> layer 0
+  config->kimi_linear_config.head_dim = 8;
+  config->kimi_linear_config.short_conv_kernel_size = 4;
+  env->SetBaseModelConfig(config);
+
+  auto make_bf16 = [](std::vector<size_t> shape, float val) {
+    Tensor t(MemoryLocation::LOCATION_HOST, TYPE_BF16, shape);
+    bfloat16 bf;
+    uint32_t bits;
+    std::memcpy(&bits, &val, sizeof(bits));
+    uint16_t hi = static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    std::memcpy(&bf, &hi, sizeof(bf));
+    std::fill_n(t.GetPtr<bfloat16>(), t.GetElementNumber(), bf);
+    return t;
+  };
+
+  auto loader = std::make_unique<Glm5NextWeightLoader>(config, env, context);
+  const size_t channels = config->head_num * config->kimi_linear_config.head_dim;  // 16
+  const size_t hidden = config->hidden_units;                                      // 16
+  const std::string p = "model.layers.0.self_attn.";
+  std::unordered_map<std::string, Tensor> host = {
+      {p + "q_proj.weight", make_bf16({channels, hidden}, 1.0f)},
+      {p + "k_proj.weight", make_bf16({channels, hidden}, 2.0f)},
+      {p + "v_proj.weight", make_bf16({channels, hidden}, 3.0f)},
+      {p + "b_proj.weight", make_bf16({config->head_num, hidden}, 0.5f)},
+      {p + "f_a_proj.weight", make_bf16({config->kimi_linear_config.head_dim, hidden}, 1.5f)},
+      {p + "g_a_proj.weight", make_bf16({config->kimi_linear_config.head_dim, hidden}, 2.5f)},
+      {p + "o_proj.weight", make_bf16({hidden, channels}, 4.0f)},
+  };
+  std::unordered_map<std::string, Tensor> dev, left;
+  ASSERT_TRUE(loader->ProcessModelWeights(host, 0, dev, left).OK());
+  ASSERT_TRUE(loader->PostProcessModelWeights(dev, 0).OK());
+  StreamSynchronize(context->device->GetMemoryManageStream());
+
+  const size_t fused_rows = 3 * channels + config->head_num + 2 * config->kimi_linear_config.head_dim;  // 66
+  const Tensor& fused = dev.at(p + "fused_qkvbfg_a_proj.weight");
+  EXPECT_EQ(fused.dtype, TYPE_INT8);
+  EXPECT_EQ(fused.shape, (std::vector<size_t>{fused_rows, hidden}));
+  ASSERT_NE(fused.weight_scales, nullptr);
+  EXPECT_EQ(fused.weight_scales->GetElementNumber(), fused_rows);
+
+  const Tensor& o_proj = dev.at(p + "o_proj.weight");
+  EXPECT_EQ(o_proj.dtype, TYPE_INT8);
+  EXPECT_EQ(o_proj.shape, (std::vector<size_t>{hidden, channels}));
+  ASSERT_NE(o_proj.weight_scales, nullptr);
+  EXPECT_EQ(o_proj.weight_scales->GetElementNumber(), hidden);
+
+  // Non-fused / unsupported dtype weights should be skipped cleanly (no crash or spurious scale).
+  std::unordered_map<std::string, Tensor> non_fused_dev;
+  non_fused_dev[p + "fused_qkv_proj.weight"] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {hidden, hidden});
+  non_fused_dev[p + "o_proj.weight"] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {hidden, channels});
+  ASSERT_TRUE(loader->PostProcessModelWeights(non_fused_dev, 0).OK());
+  EXPECT_EQ(non_fused_dev.at(p + "fused_qkv_proj.weight").dtype, TYPE_BF16);
+  EXPECT_EQ(non_fused_dev.count(p + "fused_qkv_proj.weight.int8_scale"), 0u);
+  EXPECT_EQ(non_fused_dev.at(p + "o_proj.weight").dtype, TYPE_INT8);
+  EXPECT_EQ(non_fused_dev.count(p + "o_proj.weight.int8_scale"), 0u);
+}
+#endif
 
 }  // namespace ksana_llm

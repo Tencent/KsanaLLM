@@ -36,7 +36,7 @@ struct KdaScratch {
   size_t h_cap{0};
 };
 
-int EnsureScratch(void** ptr, size_t* cap, size_t bytes, XPUStream stream) {
+int EnsureScratch(void** ptr, size_t* cap, size_t bytes, XPUStream stream, XPUStream sync_stream = nullptr) {
   if (bytes == 0) {
     return 0;
   }
@@ -45,6 +45,9 @@ int EnsureScratch(void** ptr, size_t* cap, size_t bytes, XPUStream stream) {
   }
   if (*ptr != nullptr) {
     if (xpu_wait(stream) != 0) {
+      return -1;
+    }
+    if (sync_stream != nullptr && sync_stream != stream && xpu_wait(sync_stream) != 0) {
       return -1;
     }
     xpu_free(*ptr);
@@ -103,8 +106,7 @@ int VendorKdaPrefill(const XpuKdaRecurrentParams& params, int64_t n_chunks) {
   auto* ht_ptr = static_cast<float*>(scratch.ht);
   if (baidu::xpu::api::cast<::bfloat16, float>(ctx, reinterpret_cast<const ::bfloat16*>(params.raw_g), g,
                                                tokens * heads * dim) != 0 ||
-      baidu::xpu::api::sigmoid<float>(ctx, params.raw_beta, beta_sig, tokens * heads) != 0 ||
-      baidu::xpu::api::constant<float>(ctx, h0_ptr, sequences * state_elems, 0.f) != 0) {
+      baidu::xpu::api::sigmoid<float>(ctx, params.raw_beta, beta_sig, tokens * heads) != 0) {
     return -1;
   }
 
@@ -115,16 +117,20 @@ int VendorKdaPrefill(const XpuKdaRecurrentParams& params, int64_t n_chunks) {
                        "KDA prefill is missing state_indices on the host");
   const int32_t* slots = params.slots_host;
   auto* pool = static_cast<float*>(params.state);
+  // Zero only sequences without an initial state, avoiding redundant 1MB+ writes per active sequence.
   for (int64_t seq = 0; seq < sequences; ++seq) {
     const int32_t slot = slots[seq];
     const bool use_initial =
         params.has_initial_state != nullptr && params.has_initial_state[static_cast<size_t>(seq)] != 0;
-    if (!use_initial || slot < 0) {
-      continue;
-    }
-    if (baidu::xpu::api::copy<float>(ctx, pool + static_cast<int64_t>(slot) * state_stride, h0_ptr + seq * state_elems,
-                                     state_elems) != 0) {
-      return -1;
+    if (use_initial && slot >= 0) {
+      if (baidu::xpu::api::copy<float>(ctx, pool + static_cast<int64_t>(slot) * state_stride,
+                                       h0_ptr + seq * state_elems, state_elems) != 0) {
+        return -1;
+      }
+    } else {
+      if (baidu::xpu::api::constant<float>(ctx, h0_ptr + seq * state_elems, state_elems, 0.f) != 0) {
+        return -1;
+      }
     }
   }
 
@@ -146,22 +152,44 @@ int VendorKdaPrefill(const XpuKdaRecurrentParams& params, int64_t n_chunks) {
     return launched;
   }
 
-  for (int64_t seq = 0; seq < sequences; ++seq) {
-    const int32_t slot = slots[seq];
-    const int32_t begin = params.cu_host[static_cast<size_t>(seq)];
-    const int32_t end = params.cu_host[static_cast<size_t>(seq) + 1];
-    if (slot < 0) {
-      const int64_t rows = static_cast<int64_t>(end - begin) * heads * dim;
-      if (rows > 0 && baidu::xpu::api::constant<::bfloat16>(
-                          ctx, reinterpret_cast<::bfloat16*>(params.output) + static_cast<int64_t>(begin) * heads * dim,
-                          rows, ::bfloat16(0.f)) != 0) {
+  const int64_t row_bytes = state_elems * static_cast<int64_t>(sizeof(float));
+  const int64_t pool_stride_bytes = state_stride * static_cast<int64_t>(sizeof(float));
+  // Batch writeback requires row_bytes to be 512-byte aligned (tile requirement of kda_row_copy_kernel);
+  // kda_row_copy_kernel skips negative dst_rows (matching slots[seq] < 0) while writing active slots.
+  if (sequences > 1 && params.state_indices != nullptr && row_bytes % 512 == 0) {
+    if (XpuKdaRowCopy(reinterpret_cast<uint8_t*>(pool), reinterpret_cast<const uint8_t*>(ht_ptr),
+                      params.state_indices, nullptr, sequences, row_bytes, row_bytes, pool_stride_bytes,
+                      params.stream) != 0) {
+      return -1;
+    }
+    for (int64_t seq = 0; seq < sequences; ++seq) {
+      if (slots[seq] < 0) {
+        const int32_t begin = params.cu_host[static_cast<size_t>(seq)];
+        const int32_t end = params.cu_host[static_cast<size_t>(seq) + 1];
+        const int64_t rows = static_cast<int64_t>(end - begin) * heads * dim;
+        auto* out_ptr = reinterpret_cast<::bfloat16*>(params.output) + static_cast<int64_t>(begin) * heads * dim;
+        if (rows > 0 && baidu::xpu::api::constant<::bfloat16>(ctx, out_ptr, rows, ::bfloat16(0.f)) != 0) {
+          return -1;
+        }
+      }
+    }
+  } else {
+    for (int64_t seq = 0; seq < sequences; ++seq) {
+      const int32_t slot = slots[seq];
+      const int32_t begin = params.cu_host[static_cast<size_t>(seq)];
+      const int32_t end = params.cu_host[static_cast<size_t>(seq) + 1];
+      if (slot < 0) {
+        const int64_t rows = static_cast<int64_t>(end - begin) * heads * dim;
+        auto* out_ptr = reinterpret_cast<::bfloat16*>(params.output) + static_cast<int64_t>(begin) * heads * dim;
+        if (rows > 0 && baidu::xpu::api::constant<::bfloat16>(ctx, out_ptr, rows, ::bfloat16(0.f)) != 0) {
+          return -1;
+        }
+        continue;
+      }
+      if (baidu::xpu::api::copy<float>(ctx, ht_ptr + seq * state_elems,
+                                       pool + static_cast<int64_t>(slot) * state_stride, state_elems) != 0) {
         return -1;
       }
-      continue;
-    }
-    if (baidu::xpu::api::copy<float>(ctx, ht_ptr + seq * state_elems, pool + static_cast<int64_t>(slot) * state_stride,
-                                     state_elems) != 0) {
-      return -1;
     }
   }
   // Scratch stays allocated, and the state copies are queued on this stream.
@@ -205,6 +233,11 @@ int XpuFusedRecurrentKda(const XpuKdaRecurrentParams& params) {
 extern "C" int launch_kda_row_copy_kernel(uint8_t* dst, const uint8_t* src, const int32_t* dst_rows,
                                           const int32_t* src_rows, int64_t num_rows, int64_t row_bytes,
                                           int64_t src_row_stride, int64_t dst_row_stride, void* stream);
+extern "C" int launch_kda_split_fused_a_kernel(const uint16_t* src, uint16_t* qkv, uint16_t* beta, uint16_t* f_a,
+                                               uint16_t* g_a, int64_t num_tokens, int64_t src_stride,
+                                               int64_t qkv_cols, int64_t beta_cols, int64_t gate_dim, void* stream);
+extern "C" int launch_kda_split_qkv_kernel(const uint16_t* qkv, uint16_t* q, uint16_t* k, uint16_t* v,
+                                           int64_t num_tokens, int64_t qkv_stride, int64_t channels, void* stream);
 
 namespace {
 struct KdaVerifyScratch {
@@ -223,17 +256,36 @@ int XpuKdaRowCopy(uint8_t* dst, const uint8_t* src, const int32_t* dst_rows, con
                                     stream);
 }
 
+int XpuKdaSplitFusedA(const bfloat16* src, bfloat16* qkv, bfloat16* beta, bfloat16* f_a, bfloat16* g_a,
+                      int64_t num_tokens, int64_t src_stride, int64_t qkv_cols, int64_t beta_cols, int64_t gate_dim,
+                      void* stream) {
+  return launch_kda_split_fused_a_kernel(reinterpret_cast<const uint16_t*>(src), reinterpret_cast<uint16_t*>(qkv),
+                                         reinterpret_cast<uint16_t*>(beta), reinterpret_cast<uint16_t*>(f_a),
+                                         reinterpret_cast<uint16_t*>(g_a), num_tokens, src_stride, qkv_cols, beta_cols,
+                                         gate_dim, stream);
+}
+
+int XpuKdaSplitQkv(const bfloat16* qkv, bfloat16* q, bfloat16* k, bfloat16* v, int64_t num_tokens, int64_t qkv_stride,
+                   int64_t channels, void* stream) {
+  return launch_kda_split_qkv_kernel(reinterpret_cast<const uint16_t*>(qkv), reinterpret_cast<uint16_t*>(q),
+                                     reinterpret_cast<uint16_t*>(k), reinterpret_cast<uint16_t*>(v), num_tokens,
+                                     qkv_stride, channels, stream);
+}
+
 int XpuKdaPrepareVerifyScratch(int64_t conv_rows, int64_t conv_steps, int64_t conv_row_bytes, int64_t rec_rows,
-                               int64_t rec_row_bytes, void* stream_raw, XpuKdaVerifyScratchView* out) {
-  // KDA layers serialize on one compute stream, as with the existing prefill scratch.
+                               int64_t rec_row_bytes, void* stream_raw, XpuKdaVerifyScratchView* out,
+                               void* sync_stream) {
+  // Static verify scratch can be accessed by both the prefetch side stream and the verify compute stream;
+  // growth waits on both streams before freeing the previous allocation.
   static KdaVerifyScratch scratch;
   const XPUStream stream = static_cast<XPUStream>(stream_raw);
+  const XPUStream other = static_cast<XPUStream>(sync_stream);
   const size_t conv_in_bytes = static_cast<size_t>(conv_rows * conv_row_bytes);
   const size_t conv_win_bytes = static_cast<size_t>(conv_rows * conv_steps * conv_row_bytes);
   const size_t rec_bytes = static_cast<size_t>(rec_rows * rec_row_bytes);
-  if (EnsureScratch(&scratch.conv_in, &scratch.conv_in_cap, conv_in_bytes, stream) != 0 ||
-      EnsureScratch(&scratch.conv_win, &scratch.conv_win_cap, conv_win_bytes, stream) != 0 ||
-      EnsureScratch(&scratch.rec_cache, &scratch.rec_cap, rec_bytes, stream) != 0) {
+  if (EnsureScratch(&scratch.conv_in, &scratch.conv_in_cap, conv_in_bytes, stream, other) != 0 ||
+      EnsureScratch(&scratch.conv_win, &scratch.conv_win_cap, conv_win_bytes, stream, other) != 0 ||
+      EnsureScratch(&scratch.rec_cache, &scratch.rec_cap, rec_bytes, stream, other) != 0) {
     return -1;
   }
   out->conv_in = scratch.conv_in;
@@ -246,10 +298,12 @@ int XpuKdaConvVerify(const XpuKdaVerifyParams& p, void* scratch_conv_in, void* s
   auto* ctx = static_cast<xdnn::Context*>(p.ctx);
   const int64_t rows = p.num_sequences;
   const int64_t conv_row_bytes = p.state_len * p.conv_dim * static_cast<int64_t>(sizeof(bfloat16));
-  int rc = XpuKdaRowCopy(static_cast<uint8_t*>(scratch_conv_in), static_cast<const uint8_t*>(p.conv_state),
-                         static_cast<const int32_t*>(scratch_ids), p.state_indices, rows, conv_row_bytes,
-                         p.conv_row_stride_bytes, conv_row_bytes, p.stream);
-  if (rc != 0) return rc;
+  if (!p.skip_conv_gather) {
+    int rc = XpuKdaRowCopy(static_cast<uint8_t*>(scratch_conv_in), static_cast<const uint8_t*>(p.conv_state),
+                           static_cast<const int32_t*>(scratch_ids), p.state_indices, rows, conv_row_bytes,
+                           p.conv_row_stride_bytes, conv_row_bytes, p.stream);
+    if (rc != 0) return rc;
+  }
   baidu::xpu::api::VectorParam<int> cache_indices{nullptr, rows, static_cast<int*>(scratch_ids)};
   baidu::xpu::api::VectorParam<int> window_indices{nullptr, 0, nullptr};
   // Packed qkv is overwritten in-place; every intermediate conv window goes to compact [N, S] scratch.

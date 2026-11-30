@@ -67,6 +67,13 @@ int XpuFusedRecurrentKda(const XpuKdaRecurrentParams& params);
 int XpuKdaRowCopy(uint8_t* dst, const uint8_t* src, const int32_t* dst_rows, const int32_t* src_rows, int64_t num_rows,
                   int64_t row_bytes, int64_t src_row_stride, int64_t dst_row_stride, void* stream);
 
+int XpuKdaSplitFusedA(const bfloat16* src, bfloat16* qkv, bfloat16* beta, bfloat16* f_a, bfloat16* g_a,
+                      int64_t num_tokens, int64_t src_stride, int64_t qkv_cols, int64_t beta_cols, int64_t gate_dim,
+                      void* stream);
+
+int XpuKdaSplitQkv(const bfloat16* qkv, bfloat16* q, bfloat16* k, bfloat16* v, int64_t num_tokens, int64_t qkv_stride,
+                   int64_t channels, void* stream);
+
 // Request-major KDA verify chain. The SDK writes per-token state into compact scratch;
 // the layer then publishes each version to its physical pool row without overwriting the seed early.
 struct XpuKdaVerifyParams {
@@ -102,6 +109,7 @@ struct XpuKdaVerifyParams {
   float lower_bound{0.f};
   bool has_dt_bias{false};
   bool has_lower_bound{false};
+  bool skip_conv_gather{false};
 };
 
 struct XpuKdaVerifyScratchView {
@@ -111,7 +119,8 @@ struct XpuKdaVerifyScratchView {
 };
 
 int XpuKdaPrepareVerifyScratch(int64_t conv_rows, int64_t conv_steps, int64_t conv_row_bytes, int64_t rec_rows,
-                               int64_t rec_row_bytes, void* stream, XpuKdaVerifyScratchView* out);
+                               int64_t rec_row_bytes, void* stream, XpuKdaVerifyScratchView* out,
+                               void* sync_stream = nullptr);
 int XpuKdaConvVerify(const XpuKdaVerifyParams& params, void* scratch_conv_in, void* scratch_conv_win,
                      void* scratch_ids);
 int XpuKdaRecurrentVerify(const XpuKdaVerifyParams& params, void* scratch_rec_cache);

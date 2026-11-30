@@ -33,7 +33,7 @@ void CheckCollectiveBuffers(const Tensor& full, const Tensor& local, size_t rows
 }  // namespace
 
 SpCommunicator::SpCommunicator(const RuntimeConfig& cfg, const MhcConfig& mhc, std::shared_ptr<Context> context,
-                               size_t min_tokens)
+                               size_t min_tokens, bool require_shift_mhc)
     : context_(context),
       dtype_(cfg.inter_data_type),
       tp_size_(cfg.parallel_basic_config.tensor_parallel_size),
@@ -45,7 +45,7 @@ SpCommunicator::SpCommunicator(const RuntimeConfig& cfg, const MhcConfig& mhc, s
   const auto& bkcl = context_->device->ext->GetBKCLParam();
   enabled_ = tp_size_ > 1 && static_cast<size_t>(bkcl.world_size) == tp_size_ &&
              parallel.attn_data_parallel_size == 1 && parallel.attn_cp_size == 1 && !cfg.enable_full_shared_expert &&
-             dtype_ == TYPE_BF16 && mhc.hc_use_shift;
+             dtype_ == TYPE_BF16 && (!require_shift_mhc || mhc.hc_use_shift);
   if (!enabled_) return;
   KLLM_CHECK_WITH_INFO(rank_ < tp_size_, "SP TP rank is outside the communicator");
   copy_layer_ = std::make_unique<CopyLayer>();

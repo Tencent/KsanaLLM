@@ -18,6 +18,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
@@ -30,6 +31,7 @@
 #  include "device/nvidia/nccl_utils.h"
 #endif
 #ifdef ENABLE_KUNLUN
+#  include "cache_manager/cache_layout/glm5_int8_kv.h"
 #  include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #  include "layers/paged_sparse_mla_attention_layer.h"
 #  include "modules/attention/multihead_latent_attention.h"
@@ -1038,6 +1040,9 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, KpoolDecodeMetadataAdaptsSlotsPagesAndR
   EXPECT_EQ(loc[0], 0);  // visible row scores are unused
   EXPECT_EQ(loc[1], 10 * 3179);
   EXPECT_EQ(loc[1 + 512], 42 * 3179);
+  for (size_t i = 514; i < loc.size(); ++i) {
+    EXPECT_EQ(loc[i], 0) << "score_loc tail must be zero-initialized at index " << i;
+  }
   auto* params_address = m.params.GetPtr<void>();
   auto* table_address = m.table.GetPtr<void>();
   auto* logits_address = m.logits.GetPtr<void>();
@@ -1055,6 +1060,21 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, KpoolDecodeMetadataAdaptsSlotsPagesAndR
          MEMCPY_DEVICE_TO_HOST);
   EXPECT_EQ(params[0], 0);
   EXPECT_EQ(params[1], 3);
+
+  // Reuse slot 3 with a shorter request (10 tokens -> 1 page) and verify trailing block IDs are cleared.
+  std::vector<ForwardRequest> short_reqs = {MakeReq(1, 2050, 11), MakeReq(1, 9, 13)};
+  Glm5NextPagedAttentionMeta third;
+  third.q_seq_len = 1;
+  for (auto& req : short_reqs) third.dp_reqs.push_back(&req);
+  third.kpool.kpool_state_indices_host = {0, 3};
+  builder.PrepareSparseMlaDecode(third, shared);
+  builder.PrepareKpoolDecode(third, shared);
+  StreamSynchronize(context_->device->GetH2DStream());
+  Memcpy(table.data(), third.kpool.kunlun_kpool_decode.table.GetPtr<void>(), table.size() * sizeof(int32_t),
+         MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(table[3 * 129], 10);
+  EXPECT_EQ(table[3 * 129 + 4], 0);
+  EXPECT_EQ(table[3 * 129 + 128], 0);
 }
 
 TEST_F(Glm5NextAttentionMetaBuilderTest, RankedVerifyKeepsCausalInputsIndependentAndAddressStable) {
@@ -1282,5 +1302,175 @@ TEST_F(Glm5NextAttentionMetaBuilderTest, KpoolWriteLocUsesTokenStride) {
   EXPECT_EQ(KpoolWriteLoc(7, 2, 64) - KpoolWriteLoc(6, 2, 64), 64);
   EXPECT_EQ(KpoolWriteLoc(2, 1, 64), 2 * 64 + 1);
 }
+
+#ifdef ENABLE_KUNLUN
+// Real DsaKpoolTailCacheLayout aligns on tail_region_bytes, so Kunlun switches
+// dsa_kpool_state_buffer to layer-major [slot_pool_capacity, tail_region_bytes, num_regions]
+// so stride_req == tail_elems and pack/unpack copies become zero-copy.
+TEST_F(Glm5NextAttentionMetaBuilderTest, SharedInit_LayerMajorTailLayoutOnRealDsaTailLayout) {
+  constexpr int kLayerNum = 2;
+  model_config_->weight_data_type = TYPE_BF16;
+  const size_t tail_region_bytes =
+      (static_cast<size_t>(model_config_->dsa->index_kpool) - 1 + GetDecodeTokenNumThreshold()) *
+      model_config_->dsa->index_head_dim * GetTypeSize(model_config_->weight_data_type);
+  const size_t per_layer = 2u * tail_region_bytes;
+  class RealLikeTailLayout : public FakeBlockCacheLayout {
+   public:
+    explicit RealLikeTailLayout(size_t tail_bytes) : tail_bytes_(tail_bytes) {}
+    size_t GetBlockCacheSize() override { return 4u * tail_bytes_; }
+    KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) override {
+      const size_t base = static_cast<size_t>(layer_index) * 2u * tail_bytes_;
+      const size_t off = (kv_cache_type == "k") ? base : base + tail_bytes_;
+      return {off, off};
+    }
+   private:
+    size_t tail_bytes_;
+  };
+  auto tail = std::make_shared<RealLikeTailLayout>(tail_region_bytes);
+  auto layout = std::make_shared<FakeModelCacheLayout>(tail);
+  runtime_config_.max_pp_batch_num = 2;  // slot_pool_capacity = 16
+
+  Glm5NextSharedAttentionMeta glm5_shared;
+  glm5_shared.Init(runtime_config_, kLayerNum, /*rank=*/0, layout);
+
+  ASSERT_EQ(glm5_shared.kpool.dsa_kpool_state_buffer.shape,
+            (std::vector<size_t>{16u, tail_region_bytes, 4u}));
+  const int64_t* ptr = glm5_shared.kpool.layer_kpool_state_ptr_tensor.GetPtr<int64_t>();
+  EXPECT_EQ(ptr[1], 0);
+  EXPECT_EQ(ptr[2], static_cast<int64_t>(16u * tail_region_bytes));
+  EXPECT_EQ(ptr[3], static_cast<int64_t>(16u * per_layer));
+  EXPECT_EQ(ptr[4], static_cast<int64_t>(16u * (per_layer + tail_region_bytes)));
+}
+
+TEST_F(Glm5NextAttentionMetaBuilderTest, DraftInt8SidecarAllocatesNextnLayersOnly) {
+  struct Int8KvGuard {
+    explicit Int8KvGuard(bool enabled) : saved(Glm5Int8KvEnabled()) { Glm5Int8KvResolve(enabled); }
+    ~Int8KvGuard() { Glm5Int8KvResolve(saved); }
+    bool saved;
+  } int8_kv_guard(true);
+
+  const auto& env = Singleton<Environment>::GetInstance();
+  CacheManagerConfig saved_cache_cfg;
+  const bool had_cache_cfg = env->GetCacheManagerConfig(saved_cache_cfg).OK();
+  CacheManagerConfig tmp_cache_cfg = had_cache_cfg ? saved_cache_cfg : CacheManagerConfig{};
+  tmp_cache_cfg.kunlun_dummy_block_num = 1;
+  env->SetCacheManagerConfig(tmp_cache_cfg);
+  struct CacheCfgGuard {
+    const Environment* env;
+    CacheManagerConfig saved;
+    bool restore;
+    ~CacheCfgGuard() {
+      if (restore) {
+        const_cast<Environment*>(env)->SetCacheManagerConfig(saved);
+      }
+    }
+  } cache_guard{env.get(), saved_cache_cfg, had_cache_cfg};
+
+  model_config_->type = "glm5_next";
+  model_config_->num_layer = 2;
+  model_config_->num_nextn_predict_layers = 1;
+  model_config_->mla = &model_config_->mla_config;
+  model_config_->mla_config.kv_lora_rank = 512;
+  model_config_->mla_config.qk_rope_head_dim = 0;
+  runtime_config_.mtp_step_num = 1;
+  runtime_config_.attn_backend_config.block_token_num = 64;
+
+  // 3 local layers: layers 0,1 = backbone (both DSA), layer 2 = NextN (DSA).
+  kv_cache_layer_offsets_["attention"] = {{1, 1}, {2, 2}, {3, 3}};
+  runtime_config_.parallel_basic_config.attn_tensor_parallel_size = 1;
+  runtime_config_.max_chunked_kv_tokens = 64;
+  KimiK3CompressorSlotResource slots;
+  slots.Init(runtime_config_);
+  slots.Alloc(7);
+  reqs_ = {MakeReq(5, 0, 7)};
+  auto run_build = [&](bool is_draft) {
+    auto shared = MakeGlm5NextSharedMeta(runtime_config_);
+    shared.is_speculative_draft = is_draft;
+    shared.layer_num_on_node = 3;
+    shared.indexer.Init(runtime_config_, 0);
+    for (auto* tensor : {&shared.indexer.cu_seq_len_end_tensor, &shared.indexer.cu_seq_len_k_start_tensor,
+                         &shared.indexer.cu_seq_len_k_end_tensor, &shared.indexer.batch_indices_tensor,
+                         &shared.indexer.compressed_seq_len_offset_tensor}) {
+      tensor->shape = {0};
+    }
+    PrepareKdaMtpTestBacking(shared, 2);
+    shared.slot_resource_ = &slots;
+    shared.kpool_slot_resource_ = &slots;
+    shared.kpool.dsa_kpool_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {8, 32});
+    shared.kpool.layer_kpool_state_ptr_initialized = true;
+    shared.layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + 3 * 2});
+    auto* tbl = shared.layer_kv_cache_ptr.GetPtr<int64_t>();
+    tbl[0] = 4;  // dummy + 3 blocks
+    shared.layer_kv_cache_ptr_initialized = true;
+    auto config = MakeConfig();
+    if (is_draft) {
+      config.run_mode = RunMode::kNextN;
+    }
+    Glm5NextFlashAttentionMetaBuilder builder(config);
+    Glm5NextFlashAttentionMeta meta;
+    meta.use_cache = false;
+    meta.dp_reqs.clear();
+    meta.total_dp_input_ids_len = 0;
+    meta.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 8});
+    builder.Build(meta, shared, /*dp_total_prefix_len=*/0);
+    StreamSynchronize(context_->device->GetH2DStream());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    return std::pair<size_t, std::vector<int64_t>>{
+        shared.int8_attention_pool.GetTotalBytes(),
+        std::vector<int64_t>(tbl + 1, tbl + 1 + 6)};
+  };
+
+  const size_t per_layer_bytes = 4u * 64u * Glm5Int8MixedTokenBytes(512);
+  auto [main_bytes, main_ptrs] = run_build(false);
+  auto [draft_bytes, draft_ptrs] = run_build(true);
+  EXPECT_EQ(main_bytes, 3u * per_layer_bytes);
+  EXPECT_EQ(draft_bytes, 1u * per_layer_bytes);
+  EXPECT_NE(main_ptrs[0], 0);
+  EXPECT_NE(main_ptrs[2], 0);
+  EXPECT_NE(main_ptrs[4], 0);
+  EXPECT_EQ(draft_ptrs[0], 0);
+  EXPECT_EQ(draft_ptrs[2], 0);
+  EXPECT_NE(draft_ptrs[4], 0);
+
+  // Edge case: layers == nextn_layers (no backbone layers -> layer_begin == 0, draft still allocates all layers).
+  model_config_->num_layer = 1;
+  model_config_->num_nextn_predict_layers = 1;
+  kv_cache_layer_offsets_["attention"] = {{1, 1}};
+  auto run_nextn_only = [&](bool is_draft) {
+    auto shared = MakeGlm5NextSharedMeta(runtime_config_);
+    shared.is_speculative_draft = is_draft;
+    shared.layer_num_on_node = 1;
+    shared.indexer.Init(runtime_config_, 0);
+    for (auto* tensor : {&shared.indexer.cu_seq_len_end_tensor, &shared.indexer.cu_seq_len_k_start_tensor,
+                         &shared.indexer.cu_seq_len_k_end_tensor, &shared.indexer.batch_indices_tensor,
+                         &shared.indexer.compressed_seq_len_offset_tensor}) {
+      tensor->shape = {0};
+    }
+    PrepareKdaMtpTestBacking(shared, 2);
+    shared.slot_resource_ = &slots;
+    shared.kpool_slot_resource_ = &slots;
+    shared.kpool.dsa_kpool_state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {8, 32});
+    shared.kpool.layer_kpool_state_ptr_initialized = true;
+    shared.layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + 1 * 2});
+    auto* tbl = shared.layer_kv_cache_ptr.GetPtr<int64_t>();
+    tbl[0] = 4;
+    shared.layer_kv_cache_ptr_initialized = true;
+    auto config = MakeConfig();
+    if (is_draft) config.run_mode = RunMode::kNextN;
+    Glm5NextFlashAttentionMetaBuilder builder(config);
+    Glm5NextFlashAttentionMeta meta;
+    meta.use_cache = false;
+    meta.dp_reqs.clear();
+    meta.total_dp_input_ids_len = 0;
+    meta.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 8});
+    builder.Build(meta, shared, /*dp_total_prefix_len=*/0);
+    StreamSynchronize(context_->device->GetH2DStream());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    return shared.int8_attention_pool.GetTotalBytes();
+  };
+  EXPECT_EQ(run_nextn_only(false), 1u * per_layer_bytes);
+  EXPECT_EQ(run_nextn_only(true), 1u * per_layer_bytes);
+}
+#endif
 
 }  // namespace ksana_llm

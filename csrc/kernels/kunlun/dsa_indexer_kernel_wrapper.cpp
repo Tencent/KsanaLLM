@@ -45,6 +45,25 @@ int XpuDsaMqaLogits(baidu::xpu::api::Context* ctx, const T* q, const float* weig
                                                                   /*clean_logits=*/true);
 }
 
+int XpuDsaMqaLogitsXbf16(baidu::xpu::api::Context* ctx, const void* q, const float* weights, const void* k,
+                         float* logits, int64_t batch_num, int64_t max_seq_q, int64_t max_seq_k, int64_t num_heads,
+                         int64_t head_dim, const int* qlod_host, const int* qlod_device, const int* klod_host,
+                         const int* klod_device, bool causal) {
+  KLLM_CHECK_WITH_INFO(ctx != nullptr && q != nullptr && weights != nullptr && k != nullptr && logits != nullptr &&
+                           qlod_host != nullptr && qlod_device != nullptr && klod_host != nullptr &&
+                           klod_device != nullptr,
+                       "DSA MQA logits xbf16 is missing a device pointer or a host/device LoD");
+  KLLM_CHECK_WITH_INFO(batch_num > 0, "DSA MQA logits xbf16 requires a positive batch");
+  xdnn::VectorParam<int> qlod{const_cast<int*>(qlod_host), static_cast<int64_t>(batch_num + 1),
+                              const_cast<int*>(qlod_device)};
+  xdnn::VectorParam<int> klod{const_cast<int*>(klod_host), static_cast<int64_t>(batch_num + 1),
+                              const_cast<int*>(klod_device)};
+  return xfa::dsa_mqa_logits<xbfloat16_t, float, xbfloat16_t, float, int>(
+      ctx, reinterpret_cast<const xbfloat16_t*>(q), weights, reinterpret_cast<const xbfloat16_t*>(k),
+      /*k_scale=*/nullptr, logits, batch_num, max_seq_q, max_seq_k, num_heads, head_dim, /*kv_head_num=*/1, qlod,
+      klod, causal, /*clean_logits=*/false);
+}
+
 // xsglang keeps one 90MB L3 arena for the multi-stream gather and puts the
 // context's own arena back as soon as the launch returns. The kernel has
 // already captured this pointer; later ops must not see it.

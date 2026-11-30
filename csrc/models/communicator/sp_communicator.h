@@ -34,7 +34,7 @@ class SpCommunicator {
   };
 
   SpCommunicator(const RuntimeConfig& runtime_config, const MhcConfig& mhc_config, std::shared_ptr<Context> context,
-                 size_t min_tokens);
+                 size_t min_tokens, bool require_shift_mhc = true);
 
   ~SpCommunicator();
 

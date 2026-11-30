@@ -108,4 +108,18 @@ TEST_F(SpCommunicatorTest, StepScopeClearsLayoutAndAllowsNextForward) {
   EXPECT_EQ(communicator_->ValidRows(), 3u);
 }
 
+TEST_F(SpCommunicatorTest, StandardMhcEnabledWhenShiftNotRequired) {
+  MhcConfig std_mhc = mhc_config_;
+  std_mhc.hc_use_shift = false;
+
+  SpCommunicator shift_only(runtime_config_, std_mhc, context_, /*min_tokens=*/4);
+  EXPECT_TRUE(shift_only.Reserve(12, 8, 4).OK());
+  EXPECT_FALSE(shift_only.Active(12));
+
+  SpCommunicator non_shift(runtime_config_, std_mhc, context_, /*min_tokens=*/4, /*require_shift_mhc=*/false);
+  EXPECT_TRUE(non_shift.Reserve(12, 8, 4).OK());
+  EXPECT_TRUE(non_shift.Active(12));
+  EXPECT_EQ(non_shift.ValidRows(), 3u);
+}
+
 }  // namespace ksana_llm

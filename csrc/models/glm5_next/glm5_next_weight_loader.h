@@ -24,6 +24,8 @@ class Glm5NextWeightLoader : public KimiLinearWeightLoader {
                              std::unordered_map<std::string, Tensor>& device_model_weights,
                              std::unordered_map<std::string, Tensor>& left_host_weights) override;
 
+  Status PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map, int dev_rank) override;
+
 
  protected:
   bool TryProcessCustomWeight(const std::string& name, const Tensor& host_tensor, int dev_rank,

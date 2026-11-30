@@ -29,6 +29,8 @@
 
 namespace ksana_llm {
 
+class SpCommunicator;
+
 // Buffers used in mla.
 // TODO(robertyuan): Some maybe reused with other modules
 struct MlaBuffers {
@@ -74,10 +76,12 @@ class MultiHeadLatentAttention {
  public:
   MultiHeadLatentAttention(int layer_idx, bool is_neox, LayerCreationContext& creation_context,
                            ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers);
+  ~MultiHeadLatentAttention();
 
   Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                  std::shared_ptr<TpCommunicator> tp_comm, std::shared_ptr<CpCommunicator> cp_communicator,
-                 bool is_multi_token_forward, ForwardingContext& forwarding_context);
+                 bool is_multi_token_forward, ForwardingContext& forwarding_context,
+                 SpCommunicator* sp_communicator = nullptr);
 
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
                               const RuntimeConfig& runtime_config, MlaBuffers& mla_buffers);
@@ -129,6 +133,14 @@ class MultiHeadLatentAttention {
   // Draft step 0 stores each request's last indexer row; later draft steps reuse it.
   bool index_share_nextn_steps_ = false;
   std::unordered_map<int64_t, std::vector<int32_t>> nextn_saved_topk_;
+#ifdef ENABLE_KUNLUN
+  Tensor nextn_saved_topk_dev_;
+  size_t nextn_saved_topk_cols_{0};
+  std::unordered_map<int64_t, size_t> nextn_saved_row_idx_;
+  Event indexer_proj_event_{};
+  Event indexer_done_event_{};
+  bool indexer_events_ready_{false};
+#endif
 
   Status CaptureNextnIndexShare(const Tensor& indices, ForwardingContext& forwarding_context);
   Status ReuseNextnIndexShare(Tensor& indices, ForwardingContext& forwarding_context);

@@ -5,6 +5,7 @@
 #include "modules/attention/sparse_mla_indexer.h"
 
 #ifdef ENABLE_KUNLUN
+#  include "cache_manager/cache_layout/glm5_int8_kv.h"
 #  include "layers/kunlun/dsv4_indexer_layer.h"
 #endif
 #include "models/base/attention_meta/attention_meta.h"
@@ -123,6 +124,10 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
     index_kpool_compress_ape_ =
         creation_context.base_weight->GetModelWeights(layer_prefix + ".indexer.index_kpool_compress_ape");
   }
+#ifdef ENABLE_KUNLUN
+  if (weights_proj_) weights_proj_->DisableFastBfp16Fc();
+  if (index_kpool_compress_gate_) index_kpool_compress_gate_->DisableFastBfp16Fc();
+#endif
 
   // Initialize flash and paged indexer layers with local layer index
 #ifdef ENABLE_KUNLUN
@@ -183,6 +188,16 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
                                  Tensor& topk_indices, ForwardingContext& forwarding_context, const Tensor* latent,
                                  const Tensor* cp_full_rotary_pos, Tensor* q_indexer_out,
                                  const Tensor* projected_input) {
+  PreparedForward prep;
+  STATUS_CHECK_RETURN(ForwardProjections(x, qr, workspace, context_use_dsa, forwarding_context, latent, q_indexer_out,
+                                         projected_input, &prep));
+  return ForwardIndexLayers(prep, topk_indices, forwarding_context, cp_full_rotary_pos);
+}
+
+Status SparseMlaIndexer::ForwardProjections(const Tensor& x, const Tensor& qr, const Tensor& workspace,
+                                            const bool context_use_dsa, ForwardingContext& forwarding_context,
+                                            const Tensor* latent, Tensor* q_indexer_out,
+                                            const Tensor* projected_input, PreparedForward* out) {
   if (projected_input) {
     KLLM_CHECK(context_use_dsa && projected_input->dtype == TYPE_FP32);
     KLLM_CHECK_WITH_INFO(index_kpool_ <= 1, "projected_input path assumes x is not readable");
@@ -196,6 +211,8 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
   PROFILE_EVENT_SCOPE(mla_forward, "sparse_mla_index_forward", rank);
   // x.shape = [total_tokens, hidden_dim]
   const size_t total_tokens = x.shape[0];
+  out->total_tokens = total_tokens;
+  out->context_use_dsa = context_use_dsa;
 
   KLLM_LOG_DEBUG << fmt::format("SparseMlaIndexer Forward: layer={}, total_tokens={}", layer_idx_, total_tokens);
 
@@ -212,32 +229,11 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
 
   // Calculate token counts
   const auto& model_input = forwarding_context.GetModelInput();
-#ifdef ENABLE_KUNLUN
-  // GLM5 keeps the per-field views through the shared meta (its k-pool path reads the chunk ranges below); V4.1 on
-  // Kunlun reads the same two accessors, so both pointers stay available.
-  auto* flash_indexer = model_input->GetFlashMeta().GetIndexer();
-  auto* shared_indexer = model_input->GetSharedAttentionMeta().GetIndexer();
-#else
-  auto* flash_indexer = v41_compress_ratio_ == 2
-                            ? &static_cast<DeepSeekV41FlashAttentionMeta&>(model_input->GetFlashMeta()).c2_indexer
-                            : model_input->GetFlashMeta().GetIndexer();
-  auto* shared_indexer =
-      v41_compress_ratio_ == 2
-          ? &static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta()).c2_indexer
-          : model_input->GetSharedAttentionMeta().GetIndexer();
-  // PCP (cp_size > 1, prefill rows present): the decoder layer narrowed model_input->
-  // dp_context_tokens to this rank's local zigzag share, but the caller reconstructs the CP
-  // group's FULL gathered prefill set (+ this rank's decode rows) as x -- the indexer must run at
-  // full width. Derive the flash/paged split from x itself (identical to the narrowed values on
-  // every non-CP path, where x is exactly context+decode). C4Indexer sidesteps this by reading the
-  // meta-recorded full value (c4_shared_indexer.dp_context_tokens); this module has no such twin,
-  // hence the x-derived form.
-#endif
-  // TODO(zhongzhicao): CUDA could read the full prefill count straight from shared meta (c1/c2_indexer, C4Indexer's
-  // approach), but KUNLUN's V4.1 meta has no IndexerSharedAttentionMeta twin, forcing this x.shape[0]-derived form.
   const size_t dp_decode_tokens = model_input->dp_decode_tokens;
   const size_t dp_context_tokens =
       total_tokens > dp_decode_tokens ? total_tokens - dp_decode_tokens : model_input->dp_context_tokens;
+  out->dp_decode_tokens = dp_decode_tokens;
+  out->dp_context_tokens = dp_context_tokens;
 
   if (compressor_layer_) {
     auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta());
@@ -287,17 +283,6 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
   }
 
   // Step 3: Query projection q = wq_b(qr)
-  // Input: qr [total_tokens, q_lora_rank]
-  // Output: q [total_tokens, n_local_heads * head_dim]
-  //
-  // Prefer the caller's dedicated scratch. Without one the Q is written OVER `x` -- x is dead from
-  // here on (every caller has already consumed it for wk/weights_proj/the gate above), so its rows
-  // double as a [total_tokens, n_heads_ * head_dim_] pad. That only holds while an indexer row is no
-  // wider than a hidden row: Tensor::GetView is pure pointer arithmetic with NO bounds check, so a
-  // model whose index_n_heads * index_head_dim exceeded hidden_size would silently write past x's
-  // allocation. DeepSeekV4's C4Indexer sidesteps this entirely by always taking a dedicated
-  // q_indexer_buffer (see Dsv4AttnBuffer::q_indexer_buffer); do the same when given one, and
-  // otherwise enforce the invariant loudly instead of assuming it.
   const Tensor* q_scratch_src = q_indexer_out != nullptr ? q_indexer_out : &x;
   if (q_indexer_out == nullptr) {
     KLLM_CHECK_WITH_INFO(
@@ -326,27 +311,140 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
     }
   }
 
-  // Step 4: Process flash and paged attention separately
-  // Workspace for FP8 quantization of Q: fp8 payload followed immediately by its per-token fp32
-  // dequant scales, which the indexer layers address as `q_fp8_ptr + q_fp8_bytes`. Both regions
-  // must be inside this view, otherwise the scale writes land past it (see c4_indexer.cpp).
+  // Step 4: Prepare workspace for FP8 quantization of Q and bind outputs for ForwardIndexLayers.
   const size_t quant_fp8_bytes = total_tokens * n_heads_ * head_dim_;
   const size_t quant_scale_bytes = total_tokens * n_heads_ * sizeof(float);
   const size_t workspace_elem_bytes = workspace.GetDTypeSize();
   const size_t quant_workspace_elems =
       (quant_fp8_bytes + workspace_elem_bytes - 1) / workspace_elem_bytes + quant_scale_bytes / workspace_elem_bytes;
-  Tensor quant_workspace = workspace.GetView({quant_workspace_elems}, workspace_offset);
+  out->k_indexer = k_indexer_tensors[0];
+  out->weights = weights_tensors[0];
+  out->gate_score = gate_score;
+  out->q_indexer = q_indexer_tensors[0];
+  out->quant_workspace = workspace.GetView({quant_workspace_elems}, workspace_offset);
+  return Status();
+}
+
+#ifdef ENABLE_KUNLUN
+bool SparseMlaIndexer::SupportsSpInputGather(bool context_use_dsa, size_t dp_context_tokens) const {
+  return !compressor_layer_ && is_kv_source_ && (context_use_dsa || dp_context_tokens == 0);
+}
+
+size_t SparseMlaIndexer::SpInputGatherRowBytes(DataType act_dtype) const {
+  const size_t elem_bytes = GetTypeSize(act_dtype);
+  size_t bytes = head_dim_ * elem_bytes + n_heads_ * sizeof(float);
+  if (index_kpool_ > 1) {
+    bytes += head_dim_ * elem_bytes;
+  }
+  return bytes;
+}
+
+Status SparseMlaIndexer::ForwardSpInputProjections(const Tensor& local_x, size_t local_tokens, size_t total_tokens,
+                                                   const Tensor& workspace, bool context_use_dsa,
+                                                   ForwardingContext& forwarding_context, PreparedForward* out) {
+  const auto& model_input = forwarding_context.GetModelInput();
+  const size_t dp_decode_tokens = model_input->dp_decode_tokens;
+  const size_t dp_context_tokens =
+      total_tokens > dp_decode_tokens ? total_tokens - dp_decode_tokens : model_input->dp_context_tokens;
+  out->total_tokens = total_tokens;
+  out->dp_decode_tokens = dp_decode_tokens;
+  out->dp_context_tokens = dp_context_tokens;
+  out->context_use_dsa = context_use_dsa;
+
+  // Reserve full-sequence strides so SpCommunicator::GatherInputs can expand each field in place.
+  size_t workspace_offset = 0;
+  std::vector<Tensor> k_indexer_tensors{workspace.GetView({local_tokens, head_dim_}, workspace_offset)};
+  workspace_offset += total_tokens * head_dim_;
+
+  std::vector<Tensor> weights_tensors{workspace.GetView({local_tokens, n_heads_}, workspace_offset)};
+  weights_tensors[0].dtype = DataType::TYPE_FP32;
+  workspace_offset += total_tokens * n_heads_ * 2;
+
+  Tensor gate_score;
+  if (index_kpool_ > 1) {
+    gate_score = workspace.GetView({local_tokens, head_dim_}, workspace_offset);
+    workspace_offset += total_tokens * head_dim_;
+  }
+
+  if (local_tokens > 0) {
+    const int rank = forwarding_context.GetCurrentRank();
+    {
+      PROFILE_EVENT_SCOPE(wk_forward, "indexer_wk", rank);
+      STATUS_CHECK_RETURN(wk_->Forward(local_x, k_indexer_tensors));
+    }
+    {
+      PROFILE_EVENT_SCOPE(weights_proj_forward, "indexer_weights_proj", rank);
+      STATUS_CHECK_RETURN(weights_proj_->Forward(local_x, weights_tensors));
+    }
+    if (index_kpool_ > 1) {
+      PROFILE_EVENT_SCOPE(gate_forward, "indexer_kpool_compress_gate", rank);
+      STATUS_CHECK_RETURN(index_kpool_compress_gate_->Forward(local_x, gate_score));
+    }
+  }
+
+  const size_t quant_fp8_bytes = total_tokens * n_heads_ * head_dim_;
+  const size_t quant_scale_bytes = total_tokens * n_heads_ * sizeof(float);
+  const size_t workspace_elem_bytes = workspace.GetDTypeSize();
+  const size_t quant_workspace_elems =
+      (quant_fp8_bytes + workspace_elem_bytes - 1) / workspace_elem_bytes + quant_scale_bytes / workspace_elem_bytes;
+
+  out->k_indexer = k_indexer_tensors[0];
+  out->weights = weights_tensors[0];
+  out->gate_score = gate_score;
+  out->quant_workspace = workspace.GetView({quant_workspace_elems}, workspace_offset);
+  return Status();
+}
+
+Status SparseMlaIndexer::ForwardSpQueryAndQuant(const Tensor& qr, Tensor* q_indexer_out, PreparedForward* out) {
+  KLLM_CHECK_WITH_INFO(
+      q_indexer_out != nullptr && q_indexer_out->GetElementNumber() >= out->total_tokens * n_heads_ * head_dim_,
+      "SparseMlaIndexer::ForwardSpQueryAndQuant requires a dedicated q_indexer_out buffer");
+  std::vector<Tensor> q_indexer_tensors{q_indexer_out->GetView({out->total_tokens, n_heads_, head_dim_})};
+  if (out->total_tokens > 0) {
+    STATUS_CHECK_RETURN(wq_b_->Forward(qr, q_indexer_tensors));
+  }
+  out->q_indexer = q_indexer_tensors[0];
+  return Status();
+}
+#endif
+
+Status SparseMlaIndexer::ForwardIndexLayers(const PreparedForward& prep, Tensor& topk_indices,
+                                            ForwardingContext& forwarding_context, const Tensor* cp_full_rotary_pos,
+                                            const LayerExecContext& exec_ctx) {
+  const auto& model_input = forwarding_context.GetModelInput();
+#ifdef ENABLE_KUNLUN
+  auto* flash_indexer = model_input->GetFlashMeta().GetIndexer();
+  auto* shared_indexer = model_input->GetSharedAttentionMeta().GetIndexer();
+#else
+  auto* flash_indexer = model_input->GetFlashMeta().GetIndexer();
+  auto* shared_indexer = model_input->GetSharedAttentionMeta().GetIndexer();
+  if (v41_compress_ratio_ == 2) {
+    auto& c2_flash = static_cast<DeepSeekV41FlashAttentionMeta&>(model_input->GetFlashMeta());
+    auto& c2_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta());
+    flash_indexer = &c2_flash.c2_indexer;
+    shared_indexer = &c2_shared.c2_indexer;
+  }
+#endif
+  const size_t total_tokens = prep.total_tokens;
+  const size_t dp_decode_tokens = prep.dp_decode_tokens;
+  const size_t dp_context_tokens = prep.dp_context_tokens;
+  const bool context_use_dsa = prep.context_use_dsa;
+  Tensor quant_workspace = prep.quant_workspace;
   auto& attn_ctx = forwarding_context.GetAttentionForwardContext();
 
   if (dp_context_tokens > 0) {
     // Flash attention for prefill tokens (first dp_context_tokens)
-    Tensor context_q_indexer = q_indexer_tensors[0].GetView({dp_context_tokens, n_heads_, head_dim_});
+    Tensor context_q_indexer = prep.q_indexer.GetView({dp_context_tokens, n_heads_, head_dim_});
     Tensor context_k_indexer =
-        k_indexer_tensors[0].GetView({(is_kv_source_ && !compressor_layer_) ? dp_context_tokens : 0, head_dim_});
-    Tensor context_weights = (context_use_dsa ? weights_tensors[0].GetView({dp_context_tokens, n_heads_}) : Tensor{});
+        prep.k_indexer.GetView({(is_kv_source_ && !compressor_layer_) ? dp_context_tokens : 0, head_dim_});
+    Tensor context_weights = (context_use_dsa ? prep.weights.GetView({dp_context_tokens, n_heads_}) : Tensor{});
 
     std::vector<Tensor> context_output_tensors = {topk_indices.GetView({dp_context_tokens, topk_indices.shape[1]})};
     FlashSparseMlaIndexerLayer::FlashSparseMlaIndexerParams fparams{};
+#ifdef ENABLE_KUNLUN
+    fparams.fold_int8_slots = Glm5Int8ShouldPreFoldSlots(
+        Glm5Int8KvEnabled(), index_kpool_, topk_indices.shape.size() >= 2 ? topk_indices.shape[1] : 0, index_topk_);
+#endif
     fparams.q = &context_q_indexer;
     fparams.k = &context_k_indexer;
     fparams.k_norm_weight = &k_norm_weight_;
@@ -398,7 +496,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
     // GLM-5.3-Flash index kpool branch
     Tensor context_gate_score;
     if (index_kpool_ > 1) {
-      context_gate_score = gate_score.GetView({dp_context_tokens, head_dim_});
+      context_gate_score = prep.gate_score.GetView({dp_context_tokens, head_dim_});
       // Recorded for the test hook: a flash stage must score its context rows only, never the decode rows that share
       // the batch.
       last_gate_rows_ = static_cast<int64_t>(dp_context_tokens);
@@ -436,7 +534,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       fparams.hierarchical_candidate_blocks = &dsa_shared->hierarchical_candidate_blocks;
       fparams.cu_seq_len_blocks = &flash_indexer->cu_seq_len_blocks_tensor;
     }
-    STATUS_CHECK_RETURN(flash_sparse_mla_indexer_layer_->Forward(fparams, &context_output_tensors[0]));
+    STATUS_CHECK_RETURN(flash_sparse_mla_indexer_layer_->Forward(fparams, &context_output_tensors[0], exec_ctx));
   }
 
   if (dp_decode_tokens > 0) {
@@ -459,10 +557,10 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
 #endif
 
       Tensor current_q_indexer =
-          q_indexer_tensors[0].GetView({current_tokens, n_heads_, head_dim_}, skip_tokens * n_heads_ * head_dim_);
-      Tensor current_k_indexer = k_indexer_tensors[0].GetView(
+          prep.q_indexer.GetView({current_tokens, n_heads_, head_dim_}, skip_tokens * n_heads_ * head_dim_);
+      Tensor current_k_indexer = prep.k_indexer.GetView(
           {(is_kv_source_ && !compressor_layer_) ? current_tokens : 0, head_dim_}, skip_tokens * head_dim_);
-      Tensor current_weights = weights_tensors[0].GetView({current_tokens, n_heads_}, skip_tokens * n_heads_);
+      Tensor current_weights = prep.weights.GetView({current_tokens, n_heads_}, skip_tokens * n_heads_);
 
       // Offset output tensor for current page
       std::vector<Tensor> current_output_tensors = {
@@ -506,7 +604,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
       // GLM-5.3-Flash index kpool branch
       Tensor current_gate_score;
       if (index_kpool_ > 1) {
-        current_gate_score = gate_score.GetView({current_tokens, head_dim_}, skip_tokens * head_dim_);
+        current_gate_score = prep.gate_score.GetView({current_tokens, head_dim_}, skip_tokens * head_dim_);
         pparams.gate_score = &current_gate_score;
         pparams.index_kpool_compress_ape = &index_kpool_compress_ape_;
 
@@ -556,6 +654,10 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
           pparams.kpool_write_loc_host_count = paged_kpool->kpool_write_loc_host.size();
         }
       }
+#ifdef ENABLE_KUNLUN
+      pparams.fold_int8_slots = Glm5Int8ShouldPreFoldSlots(
+          Glm5Int8KvEnabled(), index_kpool_, topk_indices.shape.size() >= 2 ? topk_indices.shape[1] : 0, index_topk_);
+#endif
       Tensor current_candidate_blocks;
       if (hierarchical_mode_ != 0) {
         auto* dsa_shared = model_input->GetSharedAttentionMeta().GetDSA();
@@ -565,7 +667,7 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
         pparams.hierarchical_candidate_blocks = &current_candidate_blocks;
         pparams.cu_seq_len_blocks = &page_indexer->cu_seq_len_blocks_tensor;
       }
-      STATUS_CHECK_RETURN(paged_sparse_mla_indexer_layer_->Forward(pparams, &current_output_tensors[0]));
+      STATUS_CHECK_RETURN(paged_sparse_mla_indexer_layer_->Forward(pparams, &current_output_tensors[0], exec_ctx));
       // shape[2] is the CUDA DSA "meta initialized" flag. PrepareFlashMla only
       // fills this tensor on CUDA, so on Kunlun it is a default Tensor with an
       // empty shape. Writing shape[2] there segfaults the first decode step.

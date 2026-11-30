@@ -2828,6 +2828,44 @@ TEST_F(KunlunKernelWrapperTest, KdaRecurrentEmptyStepIsNoOp) {
   EXPECT_EQ(0, XpuFusedRecurrentKda(params));
 }
 
+TEST_F(KunlunKernelWrapperTest, KdaVerifyScratchGrowAndRowCopyNegativeSlot) {
+  constexpr int64_t kStates = 2;
+  constexpr int64_t kRowBytes = 512;
+  std::vector<uint8_t> h_src(kStates * kRowBytes, 0x2a);
+  std::vector<uint8_t> h_dst(kStates * kRowBytes, 0x00);
+  std::vector<int32_t> h_dst_rows = {1, -1};
+  std::vector<int32_t> h_src_rows = {0, 1};
+  void *dev_src = nullptr, *dev_dst = nullptr;
+  int32_t *dev_drows = nullptr, *dev_srows = nullptr;
+  XPU_CHECK(xpu_malloc(&dev_src, h_src.size(), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(&dev_dst, h_dst.size(), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_drows), 8, XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_srows), 8, XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_src, h_src.data(), h_src.size(), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_dst, h_dst.data(), h_dst.size(), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_drows, h_dst_rows.data(), 8, XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_srows, h_src_rows.data(), 8, XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, XpuKdaRowCopy(static_cast<uint8_t*>(dev_dst), static_cast<const uint8_t*>(dev_src), dev_drows, dev_srows,
+                             2, kRowBytes, kRowBytes, kRowBytes, stream));
+  XPU_CHECK(xpu_wait(stream));
+  XPU_CHECK(xpu_memcpy(h_dst.data(), dev_dst, h_dst.size(), XPU_DEVICE_TO_HOST));
+  EXPECT_EQ(h_dst[0], 0x00);
+  EXPECT_EQ(h_dst[kRowBytes], 0x2a);
+
+  XPUStream side_stream = nullptr;
+  XPU_CHECK(xpu_stream_create(&side_stream));
+  XpuKdaVerifyScratchView v{};
+  ASSERT_EQ(0, XpuKdaPrepareVerifyScratch(1, 2, 512, 2, 2048, stream, &v, side_stream));
+  ASSERT_EQ(0, XpuKdaPrepareVerifyScratch(4, 6, 4096, 24, 16384, stream, &v, side_stream));
+  EXPECT_NE(v.conv_in, nullptr);
+  EXPECT_NE(v.rec_cache, nullptr);
+  xpu_stream_destroy(side_stream);
+  XPU_CHECK(xpu_free(dev_src));
+  XPU_CHECK(xpu_free(dev_dst));
+  XPU_CHECK(xpu_free(dev_drows));
+  XPU_CHECK(xpu_free(dev_srows));
+}
+
 
 // The elementwise wrappers below are only reachable from a layer, so their
 // instantiations had no caller in this suite. One small device round-trip per

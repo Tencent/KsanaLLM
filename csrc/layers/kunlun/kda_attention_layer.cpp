@@ -95,13 +95,16 @@ Status CheckXpu(int ret, const char* what) {
 
 // Packed [T, 3C] -> contiguous q/k/v [T, C] for the recurrent kernel. One token
 // keeps each band contiguous, so the splits disappear.
-Status SplitConvQkv(xpukernel::Context* xpu_ctx, bfloat16* qkv, int64_t num_tokens, int64_t qkv_dim,
+Status SplitConvQkv(xpukernel::Context* xpu_ctx, void* stream, bfloat16* qkv, int64_t num_tokens, int64_t qkv_dim,
                     int64_t channels, bfloat16*& q, bfloat16*& k, bfloat16*& v) {
   if (num_tokens == 1) {
     q = qkv;
     k = qkv + channels;
     v = qkv + 2 * channels;
     return Status();
+  }
+  if (num_tokens <= 16) {
+    return CheckXpu(XpuKdaSplitQkv(qkv, q, k, v, num_tokens, qkv_dim, channels, stream), "conv split qkv");
   }
   STATUS_CHECK_RETURN(
       CheckXpu(XpuCopy2d<bfloat16>(xpu_ctx, qkv, q, num_tokens, qkv_dim, channels, channels), "conv split q"));
@@ -134,7 +137,7 @@ Status VendorCausalConv1dUpdate(xdnn::Context* ctx, XPUStream stream, xpukernel:
       state_seq_stride, /*is_ncw=*/false, /*intermediate_state_indices*/ {}, /*trans_weight=*/true,
       /*conv_window_dedup=*/false);
   STATUS_CHECK_RETURN(CheckXpu(rc, "causal_conv1d_update"));
-  return SplitConvQkv(xpu_ctx, qkv, num_tokens, qkv_dim, channels, q, k, v);
+  return SplitConvQkv(xpu_ctx, stream, qkv, num_tokens, qkv_dim, channels, q, k, v);
 }
 
 // Same launch as xsglang sgl-kernel causal_conv1d_fwd: one xpudnn kernel for the
@@ -169,7 +172,7 @@ Status VendorCausalConv1d(xdnn::Context* ctx, XPUStream stream, xpukernel::Conte
       cache_indices, has_initial_state, act, /*pad_slot_id=*/-1, state_seq_stride, /*is_ncw=*/false);
   STATUS_CHECK_RETURN(CheckXpu(rc, "causal_conv1d_fn"));
 
-  return SplitConvQkv(xpu_ctx, qkv, num_tokens, qkv_dim, channels, q, k, v);
+  return SplitConvQkv(xpu_ctx, stream, qkv, num_tokens, qkv_dim, channels, q, k, v);
 }
 
 // Repack the already-cast BF16 cache, not the FP32 checkpoint bytes. The copy
@@ -206,6 +209,7 @@ KdaAttentionLayer::~KdaAttentionLayer() {
     (void)xpu_wait(static_cast<XPUStream>(publish_.side));
     if (publish_.ready != nullptr) xpu_event_destroy(static_cast<XPUEvent>(publish_.ready));
     if (publish_.done != nullptr) xpu_event_destroy(static_cast<XPUEvent>(publish_.done));
+    if (publish_.prefetch_done != nullptr) xpu_event_destroy(static_cast<XPUEvent>(publish_.prefetch_done));
     xpu_stream_destroy(static_cast<XPUStream>(publish_.side));
     publish_ = Publish{};
   }
@@ -611,6 +615,9 @@ Status KdaAttentionLayer::ForwardPacked(const KdaAttentionInputs& inputs, bool d
   }
 
   void* stream = GetComputeStream(exec_ctx);
+  // Any non-verify packed forward (decode/prefill) advances the epoch and invalidates unconsumed prefetches.
+  ++step_epoch_;
+  publish_.prefetch_pending = false;
   auto* xpu_ctx = static_cast<xpukernel::Context*>(context_->device->ext->GetXpuKernelContext(stream));
   auto* xdnn_ctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream));
   KdaWorkspace ws = BindWorkspace(workspace_buffer_->GetPtr<void>(), max_step_token_num_,
@@ -645,18 +652,22 @@ int KdaAttentionLayer::OpenPublish() {
   XPUStream side = nullptr;
   XPUEvent ready = nullptr;
   XPUEvent done = nullptr;
+  XPUEvent prefetch_done = nullptr;
   // Partial failure must not leak the handles it already created: publish_ is only populated on success, so the
   // destructor would never see them.
-  const bool ok = xpu_stream_create(&side) == 0 && xpu_event_create(&ready) == 0 && xpu_event_create(&done) == 0;
+  const bool ok = xpu_stream_create(&side) == 0 && xpu_event_create(&ready) == 0 && xpu_event_create(&done) == 0 &&
+                  xpu_event_create(&prefetch_done) == 0;
   if (!ok) {
     if (side != nullptr) xpu_stream_destroy(side);
     if (ready != nullptr) xpu_event_destroy(ready);
     if (done != nullptr) xpu_event_destroy(done);
+    if (prefetch_done != nullptr) xpu_event_destroy(prefetch_done);
     return -1;
   }
   publish_.side = side;
   publish_.ready = ready;
   publish_.done = done;
+  publish_.prefetch_done = prefetch_done;
   return 0;
 }
 
@@ -673,6 +684,50 @@ void KdaAttentionLayer::JoinDeferredVerifyPublish(void* compute_stream) {
   }
   publish.pending = false;
   defer_verify_publish_ = false;
+}
+
+void KdaAttentionLayer::PrefetchVerifyConvState(void* conv_state, int conv_state_slot_stride,
+                                                const Tensor* state_indices, size_t tokens_per_sequence,
+                                                size_t state_group_size, void* compute_stream) {
+  if (conv_state == nullptr || state_indices == nullptr || compute_stream == nullptr) return;
+  ++step_epoch_;
+  publish_.prefetch_pending = false;
+  const size_t batch = state_indices->GetElementNumber();
+  const size_t num_tokens = batch * tokens_per_sequence;
+  if (batch == 0 || tokens_per_sequence < 2 || tokens_per_sequence > state_group_size || batch > max_batch_size_ ||
+      num_tokens > verify_capacity_ || num_tokens > max_step_token_num_) {
+    return;
+  }
+  if (OpenPublish() != 0) return;
+  if (xpu_event_record(static_cast<XPUEvent>(publish_.ready), static_cast<XPUStream>(compute_stream)) != 0 ||
+      xpu_stream_wait_event(static_cast<XPUStream>(publish_.side), static_cast<XPUEvent>(publish_.ready)) != 0) {
+    return;
+  }
+  const int64_t channels = static_cast<int64_t>(num_heads_) * head_dim_;
+  const int64_t qkv_dim = 3 * channels;
+  const int64_t conv_row_bytes = static_cast<int64_t>(kConvStateLen * qkv_dim * sizeof(bfloat16));
+  const int64_t rec_row_bytes = static_cast<int64_t>(channels * head_dim_ * sizeof(float));
+  const int64_t conv_row_stride_bytes =
+      conv_state_slot_stride > 0 ? static_cast<int64_t>(conv_state_slot_stride) * sizeof(bfloat16) : conv_row_bytes;
+  XpuKdaVerifyScratchView scratch;
+  if (XpuKdaPrepareVerifyScratch(batch, tokens_per_sequence, conv_row_bytes, num_tokens, rec_row_bytes, publish_.side,
+                                 &scratch, last_verify_compute_stream_) != 0) {
+    return;
+  }
+  if (XpuKdaRowCopy(static_cast<uint8_t*>(scratch.conv_in), static_cast<const uint8_t*>(conv_state),
+                    verify_ids_.GetPtr<int32_t>(), state_indices->GetPtr<int32_t>(), batch, conv_row_bytes,
+                    conv_row_stride_bytes, conv_row_bytes, publish_.side) != 0) {
+    return;
+  }
+  if (xpu_event_record(static_cast<XPUEvent>(publish_.prefetch_done), static_cast<XPUStream>(publish_.side)) != 0) {
+    return;
+  }
+  publish_.prefetch_pending = true;
+  publish_.prefetch_epoch = step_epoch_;
+  publish_.prefetch_conv_state = conv_state;
+  publish_.prefetch_indices = state_indices->GetPtr<int32_t>();
+  publish_.prefetch_batch = batch;
+  publish_.prefetch_steps = tokens_per_sequence;
 }
 
 Status KdaAttentionLayer::ForwardVerify(const KdaVerifyInputs& inputs, Tensor* output,
@@ -711,47 +766,149 @@ Status KdaAttentionLayer::ForwardVerify(const KdaVerifyInputs& inputs, Tensor* o
   view.conv_weight_wd_bf16 = &conv_weight_wd_bf16_;
   view.conv_weight_wd_src = &conv_weight_wd_src_;
 
-  // Scratch is compact [batch, steps]; the pool uses its physical group pitch, even for short chains.
-  verify_rows_host_.resize(num_tokens);
-  verify_cu_host_.resize(batch + 1);
-  for (size_t i = 0; i < batch; ++i) {
-    for (size_t t = 0; t < steps; ++t) {
-      verify_rows_host_[i * steps + t] = inputs.state_group_base_rows_host[i] + static_cast<int32_t>(t);
+  // Share the per-step Verify row/cu/commit device upload across all 34 KDA layers on this stream.
+  struct VerifyMetaCache {
+    size_t steps{0};
+    std::vector<int32_t> base_rows;
+    std::vector<int32_t> commits_in;
+    std::vector<int32_t> rows_host;
+    std::vector<int32_t> cu_host;
+    std::vector<int32_t> commit_host;
+    Tensor rows_dev;
+    Tensor cu_dev;
+    Tensor commit_dev;
+  };
+  thread_local VerifyMetaCache vcache;
+  const bool use_cache = !exec_ctx.HasStreamOverride();
+  bool cache_hit = false;
+  if (use_cache && vcache.steps == steps && vcache.base_rows.size() == batch &&
+      std::equal(vcache.base_rows.begin(), vcache.base_rows.end(), inputs.state_group_base_rows_host)) {
+    if (inputs.commit_dst_indices_host == nullptr) {
+      cache_hit = vcache.commits_in.empty();
+    } else if (vcache.commits_in.size() == batch &&
+               std::equal(vcache.commits_in.begin(), vcache.commits_in.end(), inputs.commit_dst_indices_host)) {
+      cache_hit = true;
     }
-    verify_cu_host_[i] = static_cast<int32_t>(i * steps);
   }
-  verify_cu_host_[batch] = static_cast<int32_t>(num_tokens);
-  MemcpyAsync(verify_rows_.GetPtr<void>(), verify_rows_host_.data(), num_tokens * sizeof(int32_t),
-              MEMCPY_HOST_TO_DEVICE, compute_stream);
-  MemcpyAsync(verify_cu_.GetPtr<void>(), verify_cu_host_.data(), (batch + 1) * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
-              compute_stream);
-
-  // Compact [all sources | all destinations], including buckets with only some context commits.
-  verify_commit_host_.clear();
-  if (inputs.commit_dst_indices_host != nullptr) {
+  const int32_t* verify_rows_ptr = nullptr;
+  const int32_t* verify_cu_ptr = nullptr;
+  const int32_t* verify_commit_ptr = nullptr;
+  size_t commit_count = 0;
+  if (cache_hit) {
+    verify_rows_ptr = vcache.rows_dev.GetPtr<int32_t>();
+    verify_cu_ptr = vcache.cu_dev.GetPtr<int32_t>();
+    commit_count = vcache.commit_host.size() / 2;
+    verify_commit_ptr = commit_count > 0 ? vcache.commit_dev.GetPtr<int32_t>() : nullptr;
+  } else if (use_cache) {
+    vcache.steps = steps;
+    vcache.base_rows.assign(inputs.state_group_base_rows_host, inputs.state_group_base_rows_host + batch);
+    if (inputs.commit_dst_indices_host != nullptr) {
+      vcache.commits_in.assign(inputs.commit_dst_indices_host, inputs.commit_dst_indices_host + batch);
+    } else {
+      vcache.commits_in.clear();
+    }
+    vcache.rows_host.resize(num_tokens);
+    vcache.cu_host.resize(batch + 1);
     for (size_t i = 0; i < batch; ++i) {
-      if (inputs.commit_dst_indices_host[i] >= 0) {
-        verify_commit_host_.push_back(inputs.state_group_base_rows_host[i] + static_cast<int32_t>(steps) - 1);
+      for (size_t t = 0; t < steps; ++t) {
+        vcache.rows_host[i * steps + t] = inputs.state_group_base_rows_host[i] + static_cast<int32_t>(t);
+      }
+      vcache.cu_host[i] = static_cast<int32_t>(i * steps);
+    }
+    vcache.cu_host[batch] = static_cast<int32_t>(num_tokens);
+    vcache.commit_host.clear();
+    if (inputs.commit_dst_indices_host != nullptr) {
+      for (size_t i = 0; i < batch; ++i) {
+        if (inputs.commit_dst_indices_host[i] >= 0) {
+          vcache.commit_host.push_back(inputs.state_group_base_rows_host[i] + static_cast<int32_t>(steps) - 1);
+        }
+      }
+      for (size_t i = 0; i < batch; ++i) {
+        if (inputs.commit_dst_indices_host[i] >= 0) vcache.commit_host.push_back(inputs.commit_dst_indices_host[i]);
       }
     }
-    for (size_t i = 0; i < batch; ++i) {
-      if (inputs.commit_dst_indices_host[i] >= 0) verify_commit_host_.push_back(inputs.commit_dst_indices_host[i]);
+    if (vcache.rows_dev.GetElementNumber() < max_step_token_num_) {
+      vcache.rows_dev = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_step_token_num_});
     }
-  }
-  const size_t commit_count = verify_commit_host_.size() / 2;
-  if (commit_count > 0) {
-    MemcpyAsync(verify_commit_.GetPtr<void>(), verify_commit_host_.data(), verify_commit_host_.size() * sizeof(int32_t),
+    if (vcache.cu_dev.GetElementNumber() < max_batch_size_ + 1) {
+      vcache.cu_dev = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ + 1});
+    }
+    if (vcache.commit_dev.GetElementNumber() < 2 * max_batch_size_) {
+      vcache.commit_dev = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2 * max_batch_size_});
+    }
+    MemcpyAsync(vcache.rows_dev.GetPtr<void>(), vcache.rows_host.data(), num_tokens * sizeof(int32_t),
                 MEMCPY_HOST_TO_DEVICE, compute_stream);
+    MemcpyAsync(vcache.cu_dev.GetPtr<void>(), vcache.cu_host.data(), (batch + 1) * sizeof(int32_t),
+                MEMCPY_HOST_TO_DEVICE, compute_stream);
+    commit_count = vcache.commit_host.size() / 2;
+    if (commit_count > 0) {
+      MemcpyAsync(vcache.commit_dev.GetPtr<void>(), vcache.commit_host.data(),
+                  vcache.commit_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, compute_stream);
+    }
+    verify_rows_ptr = vcache.rows_dev.GetPtr<int32_t>();
+    verify_cu_ptr = vcache.cu_dev.GetPtr<int32_t>();
+    verify_commit_ptr = commit_count > 0 ? vcache.commit_dev.GetPtr<int32_t>() : nullptr;
+  } else {
+    // Scratch is compact [batch, steps]; the pool uses its physical group pitch, even for short chains.
+    verify_rows_host_.resize(num_tokens);
+    verify_cu_host_.resize(batch + 1);
+    for (size_t i = 0; i < batch; ++i) {
+      for (size_t t = 0; t < steps; ++t) {
+        verify_rows_host_[i * steps + t] = inputs.state_group_base_rows_host[i] + static_cast<int32_t>(t);
+      }
+      verify_cu_host_[i] = static_cast<int32_t>(i * steps);
+    }
+    verify_cu_host_[batch] = static_cast<int32_t>(num_tokens);
+    MemcpyAsync(verify_rows_.GetPtr<void>(), verify_rows_host_.data(), num_tokens * sizeof(int32_t),
+                MEMCPY_HOST_TO_DEVICE, compute_stream);
+    MemcpyAsync(verify_cu_.GetPtr<void>(), verify_cu_host_.data(), (batch + 1) * sizeof(int32_t),
+                MEMCPY_HOST_TO_DEVICE, compute_stream);
+
+    // Compact [all sources | all destinations], including buckets with only some context commits.
+    verify_commit_host_.clear();
+    if (inputs.commit_dst_indices_host != nullptr) {
+      for (size_t i = 0; i < batch; ++i) {
+        if (inputs.commit_dst_indices_host[i] >= 0) {
+          verify_commit_host_.push_back(inputs.state_group_base_rows_host[i] + static_cast<int32_t>(steps) - 1);
+        }
+      }
+      for (size_t i = 0; i < batch; ++i) {
+        if (inputs.commit_dst_indices_host[i] >= 0) verify_commit_host_.push_back(inputs.commit_dst_indices_host[i]);
+      }
+    }
+    commit_count = verify_commit_host_.size() / 2;
+    if (commit_count > 0) {
+      MemcpyAsync(verify_commit_.GetPtr<void>(), verify_commit_host_.data(),
+                  verify_commit_host_.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, compute_stream);
+    }
+    verify_rows_ptr = verify_rows_.GetPtr<int32_t>();
+    verify_cu_ptr = verify_cu_.GetPtr<int32_t>();
+    verify_commit_ptr = commit_count > 0 ? verify_commit_.GetPtr<int32_t>() : nullptr;
   }
   STATUS_CHECK_RETURN(PrepareVerifyConvWeight(common, view, stream, xpu_ctx, qkv_dim));
 
   const int64_t conv_row_bytes = static_cast<int64_t>(kConvStateLen * qkv_dim * sizeof(bfloat16));
   const int64_t rec_row_bytes = static_cast<int64_t>(channels * head_dim_ * sizeof(float));
+  bool skip_conv_gather = false;
+  if (publish_.prefetch_pending) {
+    publish_.prefetch_pending = false;
+    if (xpu_stream_wait_event(static_cast<XPUStream>(stream), static_cast<XPUEvent>(publish_.prefetch_done)) != 0) {
+      return Status(RET_RUNTIME_FAILED, "Kunlun KDA verify could not join conv_state prefetch");
+    }
+    skip_conv_gather = (publish_.prefetch_epoch == step_epoch_ &&
+                        publish_.prefetch_conv_state == common.conv_state &&
+                        publish_.prefetch_indices == common.state_indices->GetPtr<int32_t>() &&
+                        publish_.prefetch_batch == batch && publish_.prefetch_steps == steps);
+  }
+  last_verify_compute_stream_ = stream;
+  last_verify_used_prefetch_ = skip_conv_gather;
   XpuKdaVerifyScratchView scratch;
-  STATUS_CHECK_RETURN(
-      CheckXpu(XpuKdaPrepareVerifyScratch(batch, steps, conv_row_bytes, num_tokens, rec_row_bytes, stream, &scratch),
-               "verify scratch allocation"));
+  STATUS_CHECK_RETURN(CheckXpu(
+      XpuKdaPrepareVerifyScratch(batch, steps, conv_row_bytes, num_tokens, rec_row_bytes, stream, &scratch,
+                                 publish_.side),
+      "verify scratch allocation"));
   XpuKdaVerifyParams params;
+  params.skip_conv_gather = skip_conv_gather;
   params.ctx = xdnn_ctx;
   params.stream = stream;
   params.qkv = common.qkv->GetPtr<bfloat16>();
@@ -761,9 +918,10 @@ Status KdaAttentionLayer::ForwardVerify(const KdaVerifyInputs& inputs, Tensor* o
   params.output = reinterpret_cast<bfloat16*>(ws.x_fp);
   params.conv_state = common.conv_state;
   params.conv_weight_wd = static_cast<bfloat16*>(conv_weight_wd_bf16_);
-  params.conv_row_stride_bytes = common.conv_state_slot_stride > 0
-                                     ? static_cast<int64_t>(common.conv_state_slot_stride) * sizeof(bfloat16)
-                                     : conv_row_bytes;
+  params.conv_row_stride_bytes =
+      common.conv_state_slot_stride > 0
+          ? static_cast<int64_t>(common.conv_state_slot_stride) * sizeof(bfloat16)
+          : conv_row_bytes;
   params.state_len = kConvStateLen;
   params.conv_dim = qkv_dim;
   params.state = common.ssm_state;
@@ -771,7 +929,7 @@ Status KdaAttentionLayer::ForwardVerify(const KdaVerifyInputs& inputs, Tensor* o
       common.ssm_state_slot_stride > 0 ? common.ssm_state_slot_stride : static_cast<int64_t>(channels * head_dim_);
   params.state_indices = common.state_indices->GetPtr<int32_t>();
   params.compact_group_indices = verify_ids_.GetPtr<int32_t>();
-  params.cu_seqlens = verify_cu_.GetPtr<int32_t>();
+  params.cu_seqlens = verify_cu_ptr;
   params.num_sequences = batch;
   params.tokens_per_sequence = steps;
   params.num_heads = num_heads_;
@@ -783,8 +941,8 @@ Status KdaAttentionLayer::ForwardVerify(const KdaVerifyInputs& inputs, Tensor* o
   params.has_lower_bound = gate_lower_bound_.has_value();
   STATUS_CHECK_RETURN(CheckXpu(
       XpuKdaConvVerify(params, scratch.conv_in, scratch.conv_win, verify_ids_.GetPtr<int32_t>()), "verify conv"));
-  STATUS_CHECK_RETURN(
-      SplitConvQkv(xpu_ctx, const_cast<bfloat16*>(params.qkv), num_tokens, qkv_dim, channels, ws.q, ws.k, ws.v));
+  STATUS_CHECK_RETURN(SplitConvQkv(xpu_ctx, stream, const_cast<bfloat16*>(params.qkv), num_tokens, qkv_dim, channels,
+                                   ws.q, ws.k, ws.v));
   params.q = ws.q;
   params.k = ws.k;
   params.v = ws.v;
@@ -816,13 +974,13 @@ Status KdaAttentionLayer::ForwardVerify(const KdaVerifyInputs& inputs, Tensor* o
                                   rows, row_bytes, src_stride, dst_stride, publish_stream),
                     name);
   };
-  STATUS_CHECK_RETURN(publish_rows(common.conv_state, scratch.conv_win, verify_rows_.GetPtr<int32_t>(), nullptr,
+  STATUS_CHECK_RETURN(publish_rows(common.conv_state, scratch.conv_win, verify_rows_ptr, nullptr,
                                    num_tokens, conv_row_bytes, conv_row_bytes, params.conv_row_stride_bytes,
                                    "verify conv scatter"));
-  STATUS_CHECK_RETURN(publish_rows(common.ssm_state, scratch.rec_cache, verify_rows_.GetPtr<int32_t>(), nullptr,
+  STATUS_CHECK_RETURN(publish_rows(common.ssm_state, scratch.rec_cache, verify_rows_ptr, nullptr,
                                    num_tokens, rec_row_bytes, rec_row_bytes, rec_stride_bytes, "verify state scatter"));
   if (commit_count > 0) {
-    const int32_t* src_rows = verify_commit_.GetPtr<int32_t>();
+    const int32_t* src_rows = verify_commit_ptr;
     const int32_t* dst_rows = src_rows + commit_count;
     STATUS_CHECK_RETURN(publish_rows(common.ssm_state, common.ssm_state, dst_rows, src_rows, commit_count,
                                      rec_row_bytes, rec_stride_bytes, rec_stride_bytes, "verify state commit"));

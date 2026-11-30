@@ -89,11 +89,18 @@ void InstallGlm5Int8AttentionPool(Glm5NextSharedAttentionMeta& shared, const Att
   const size_t token_bytes = Glm5Int8MixedTokenBytes(config.model_config.mla->kv_lora_rank);
   KLLM_CHECK_WITH_INFO(token_bytes == 528, "GLM5 int8 attention row must be 528 bytes");
 
+  const size_t nextn_layers =
+      (config.runtime_config.mtp_step_num > 0) ? config.model_config.num_nextn_predict_layers : 0;
+  const int layer_begin =
+      (shared.is_speculative_draft && nextn_layers > 0 && static_cast<size_t>(layers) > nextn_layers)
+          ? (layers - static_cast<int>(nextn_layers))
+          : 0;
   std::vector<int> dsa_layers;
-  dsa_layers.reserve(static_cast<size_t>(layers));
-  for (int layer = 0; layer < layers; ++layer) {
+  dsa_layers.reserve(static_cast<size_t>(layers - layer_begin));
+  for (int layer = layer_begin; layer < layers; ++layer) {
     // Non-full KDA layers are stored with a zero attention offset. A DSA layer's
     // attention region sits after its indexer, so the offset is nonzero.
+    // The speculative draft slot only executes NextN layers, so omit backbone DSA layers there.
     if (offsets_it->second[static_cast<size_t>(layer)].k_offset != 0) {
       dsa_layers.push_back(layer);
     }
@@ -684,7 +691,7 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolDecodeStep(Glm5NextPagedAtte
                                    "index_topk={} block_token_num={} batch={} max_req={} max_seq={}",
                                    dsa->index_kpool, dsa->index_head_dim, dsa->index_topk, block_tokens, batch, max_req,
                                    max_seq));
-  const size_t max_pools = std::max<size_t>(max_seq / 4, 1);
+  const size_t max_pools = std::max<size_t>(max_seq / static_cast<size_t>(dsa->index_kpool), 1);
   const size_t token_pages = DivRoundUp(max_seq, block_tokens);
   const size_t table_cols = 4 * (token_pages - 1) + 1;
   const size_t page_stride = DivRoundUp(max_seq, static_cast<size_t>(kKpoolPageSize));
@@ -724,6 +731,8 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolDecodeStep(Glm5NextPagedAtte
     b.meta = Tensor(device, TYPE_INT32, {4 * batch + 2});
     b.score_loc_host = Tensor(host, TYPE_INT64, {batch, max_pools});
     b.score_loc = Tensor(device, TYPE_INT64, {batch, max_pools});
+    std::fill(b.score_loc_host.GetPtr<int64_t>(), b.score_loc_host.GetPtr<int64_t>() + batch * max_pools, 0);
+    Memset(b.score_loc.GetPtr<void>(), 0, b.score_loc.GetTotalBytes());
     if (q_len > 1) {
       b.seq_lens_host = Tensor(host, TYPE_INT32, {batch});
       b.seq_lens = Tensor(device, TYPE_INT32, {batch});
@@ -742,6 +751,8 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolDecodeStep(Glm5NextPagedAtte
       for (size_t page = 0; page < page_stride; ++page) pages[row * page_stride + page] = static_cast<int32_t>(page);
     }
     Memcpy(b.pages.GetPtr<void>(), pages.data(), pages.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE);
+    std::fill(b.table_host.GetPtr<int32_t>(), b.table_host.GetPtr<int32_t>() + max_req * table_cols, 0);
+    Memset(b.table.GetPtr<void>(), 0, b.table.GetTotalBytes());
     b.max_seq_len = max_seq;
   }
   KLLM_CHECK_WITH_INFO(b.max_seq_len == max_seq && b.table.shape[0] == max_req && b.table.shape[1] == table_cols,
@@ -753,16 +764,16 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolDecodeStep(Glm5NextPagedAtte
   auto* qlod = pools + 2 * batch;
   auto* score_lod = pools + 3 * batch + 1;
   auto* score_loc = b.score_loc_host.GetPtr<int64_t>();
-  std::fill(table, table + max_req * table_cols, 0);
-  std::fill(score_loc, score_loc + batch * max_pools, 0);
+  Stream& h2d = config_.context->device->GetH2DStream();
   score_lod[0] = 0;
   for (size_t row = 0; row < batch; ++row) {
     const auto* req = meta.dp_reqs[row];
     const int slot = state_indices[row];
     const size_t len = req->forwarding_tokens->size() - q_len + t + 1;
     if (q_len > 1) b.seq_lens_host.GetPtr<int32_t>()[row] = static_cast<int32_t>(len);
+    const size_t pages_used = DivRoundUp(len, block_tokens);
     KLLM_CHECK_WITH_INFO(slot >= 0 && static_cast<size_t>(slot) < max_req && len > 0 && len <= max_seq &&
-                             req->atb_kv_cache_base_blk_ids.size() >= DivRoundUp(len, block_tokens),
+                             req->atb_kv_cache_base_blk_ids.size() >= pages_used,
                          "GLM kpool decode state slot, length or block table is invalid");
     params[row] = slot;
     params[batch + row] = static_cast<int64_t>(len - 1);
@@ -774,24 +785,40 @@ void Glm5NextPagedAttentionMetaBuilder::PrepareKpoolDecodeStep(Glm5NextPagedAtte
     // per visible request, and pack ranked requests after it. Both the batch
     // shape and allocation addresses stay fixed; only this device LoD changes.
     score_lod[row + 1] = score_lod[row] + (pools[row] > 512 ? pools[row] : 1);
-    for (size_t page = 0; page < DivRoundUp(len, block_tokens); ++page) {
+    const size_t row_off = static_cast<size_t>(slot) * table_cols;
+    for (size_t page = 0; page < pages_used; ++page) {
       const int32_t block = req->atb_kv_cache_base_blk_ids[page];
       KLLM_CHECK_WITH_INFO(block >= 0, "GLM kpool decode block id is negative");
-      table[static_cast<size_t>(slot) * table_cols + 4 * page] = block;
+      table[row_off + 4 * page] = block;
+    }
+    // Clear any stale block IDs left behind when a state slot is reused by a shorter request.
+    size_t tail_clear = pages_used;
+    while (tail_clear < token_pages && table[row_off + 4 * tail_clear] != 0) {
+      table[row_off + 4 * tail_clear] = 0;
+      ++tail_clear;
+    }
+    const size_t copy_pages = std::max(pages_used, tail_clear);
+    const size_t copy_elems = (copy_pages > 0) ? (4 * (copy_pages - 1) + 1) : 0;
+    if (copy_elems > 0) {
+      MemcpyAsync(b.table.GetPtr<int32_t>() + row_off, table + row_off, copy_elems * sizeof(int32_t),
+                  MEMCPY_HOST_TO_DEVICE, h2d);
     }
     if (pools[row] > 512) {
       for (int pool = 0; pool < pools[row]; ++pool) {
         const int32_t block = req->atb_kv_cache_base_blk_ids[static_cast<size_t>(pool) / 16];
         score_loc[score_lod[row] + pool] = static_cast<int64_t>(block) * rows_per_block + pool % 16;
       }
+    } else {
+      score_loc[score_lod[row]] = 0;
     }
   }
   qlod[batch] = static_cast<int32_t>(batch);
-  Stream& h2d = config_.context->device->GetH2DStream();
   MemcpyAsync(b.params.GetPtr<void>(), params, b.params_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
-  MemcpyAsync(b.table.GetPtr<void>(), table, b.table_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
   MemcpyAsync(b.meta.GetPtr<void>(), pools, b.meta_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
-  MemcpyAsync(b.score_loc.GetPtr<void>(), score_loc, b.score_loc_host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, h2d);
+  if (score_lod[batch] > 0) {
+    MemcpyAsync(b.score_loc.GetPtr<void>(), score_loc, static_cast<size_t>(score_lod[batch]) * sizeof(int64_t),
+                MEMCPY_HOST_TO_DEVICE, h2d);
+  }
   if (q_len > 1) {
     MemcpyAsync(b.seq_lens.GetPtr<void>(), b.seq_lens_host.GetPtr<void>(), b.seq_lens_host.GetTotalBytes(),
                 MEMCPY_HOST_TO_DEVICE, h2d);

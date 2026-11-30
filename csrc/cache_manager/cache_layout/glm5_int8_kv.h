@@ -41,6 +41,18 @@ inline constexpr size_t Glm5Int8MixedTokenBytes(size_t kv_lora_rank) {
   return kv_lora_rank + (kv_lora_rank / static_cast<size_t>(kGlm5Int8QuantBlock)) * sizeof(float);
 }
 
+// Single source of truth shared between SparseMlaIndexer (producer) and RunInt8MixedPrefill /
+// SparseMlaAttentionLayer (consumers) for pre-folding wide INT8 slot buffers.
+inline bool Glm5Int8ShouldPreFoldSlots(bool int8_kv_enabled, uint32_t index_kpool, size_t row_cols,
+                                       size_t index_topk) {
+  return int8_kv_enabled && index_kpool > 1 && row_cols > index_topk + static_cast<size_t>(index_kpool) - 1 &&
+         (row_cols & 1) == 0;
+}
+
+inline bool Glm5Int8CanSkipFold(bool indices_folded, int index_cols) {
+  return indices_folded && (index_cols & 1) == 0;
+}
+
 // The three helpers below describe the slab layout the mixed cache does NOT use; they exist so
 // cache_layout_test can pin the flat-pool geometry against it. Production code must use Glm5Int8Slot and
 // Glm5Int8NumSlots only.

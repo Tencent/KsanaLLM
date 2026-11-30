@@ -96,8 +96,8 @@ Status BatchedMatMulLayer::ForwardT(const Tensor& a, const Tensor& b, Tensor& ou
     return Status();
   }
 
-  xdnn::Context* xctx = static_cast<xdnn::Context*>(
-      context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
+  void* stream = GetComputeStream(exec_ctx);
+  xdnn::Context* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream));
 
   int ret = 0;
   if (b.dtype == TYPE_INT8) {

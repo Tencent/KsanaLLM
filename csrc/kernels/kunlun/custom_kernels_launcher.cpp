@@ -25,6 +25,11 @@ __attribute__((global)) void sparse_mla_store_chain_kernel(const uint16_t* packe
 __attribute__((global)) void kda_row_copy_kernel(uint8_t* dst, const uint8_t* src, const int32_t* dst_rows,
                                                  const int32_t* src_rows, int64_t num_rows, int64_t row_bytes,
                                                  int64_t src_row_stride, int64_t dst_row_stride);
+__attribute__((global)) void kda_split_fused_a_kernel(const uint16_t* src, uint16_t* qkv, uint16_t* beta, uint16_t* f_a,
+                                                      uint16_t* g_a, int64_t num_tokens, int64_t src_stride,
+                                                      int64_t qkv_cols, int64_t beta_cols, int64_t gate_dim);
+__attribute__((global)) void kda_split_qkv_kernel(const uint16_t* qkv, uint16_t* q, uint16_t* k, uint16_t* v,
+                                                  int64_t num_tokens, int64_t qkv_stride, int64_t channels);
 __attribute__((global)) void replace_last_token_kernel(int32_t* input_ids, const int64_t* cur_pairs,
                                                        const int64_t* prev_ring, int64_t batch_size,
                                                        int64_t input_ids_len);
@@ -207,4 +212,31 @@ extern "C" int launch_kda_row_copy_kernel(uint8_t* dst, const uint8_t* src, cons
   if (row_bytes % 512 != 0) return -1;
   return kda_row_copy_kernel<<<16, 32, (XPUStream)stream>>>(dst, src, dst_rows, src_rows, num_rows, row_bytes,
                                                             src_row_stride, dst_row_stride);
+}
+
+extern "C" int launch_kda_split_fused_a_kernel(const uint16_t* src, uint16_t* qkv, uint16_t* beta, uint16_t* f_a,
+                                               uint16_t* g_a, int64_t num_tokens, int64_t src_stride,
+                                               int64_t qkv_cols, int64_t beta_cols, int64_t gate_dim, void* stream) {
+  if (num_tokens <= 0) return 0;
+  // Scale grid by total tile work (tokens * column chunks) rather than token count alone.
+  const int64_t total_cols = qkv_cols + beta_cols + 2 * gate_dim;
+  const int64_t tiles_per_row = (total_cols + 255) / 256;
+  const int64_t work_units = num_tokens * (tiles_per_row > 1 ? tiles_per_row : 1);
+  if (work_units <= 64) {
+    return kda_split_fused_a_kernel<<<4, 8, (XPUStream)stream>>>(src, qkv, beta, f_a, g_a, num_tokens, src_stride,
+                                                                 qkv_cols, beta_cols, gate_dim);
+  }
+  return kda_split_fused_a_kernel<<<16, 32, (XPUStream)stream>>>(src, qkv, beta, f_a, g_a, num_tokens, src_stride,
+                                                                 qkv_cols, beta_cols, gate_dim);
+}
+
+extern "C" int launch_kda_split_qkv_kernel(const uint16_t* qkv, uint16_t* q, uint16_t* k, uint16_t* v,
+                                           int64_t num_tokens, int64_t qkv_stride, int64_t channels, void* stream) {
+  if (num_tokens <= 0) return 0;
+  const int64_t tiles_per_row = (3 * channels + 255) / 256;
+  const int64_t work_units = num_tokens * (tiles_per_row > 1 ? tiles_per_row : 1);
+  if (work_units <= 64) {
+    return kda_split_qkv_kernel<<<4, 8, (XPUStream)stream>>>(qkv, q, k, v, num_tokens, qkv_stride, channels);
+  }
+  return kda_split_qkv_kernel<<<16, 32, (XPUStream)stream>>>(qkv, q, k, v, num_tokens, qkv_stride, channels);
 }

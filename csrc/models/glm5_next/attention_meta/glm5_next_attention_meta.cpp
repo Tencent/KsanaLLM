@@ -81,6 +81,30 @@ void Glm5NextSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int 
 
   size_t* layer_kpool_ptr = kpool.layer_kpool_state_ptr_tensor.GetPtr<size_t>() + 1;
   const auto tail_cache_layout = block_cache_layout->GetBlockCacheLayout("tail-cache");
+  const size_t slot_pool_capacity = runtime_config.SlotPoolCapacity();
+  const size_t state_block_size = tail_cache_layout->GetBlockCacheSize();
+
+  bool use_layer_major_tail = false;
+  size_t tail_region_bytes = 0;
+#ifdef ENABLE_KUNLUN
+  const size_t tail_token_num = static_cast<size_t>(base_cfg->dsa->index_kpool) - 1 + GetDecodeTokenNumThreshold();
+  // Tail cache rows store bf16 keys/scores (128 * sizeof(bfloat16) == 256B), independent of weight_data_type.
+  tail_region_bytes = tail_token_num * base_cfg->dsa->index_head_dim * sizeof(bfloat16);
+  if (tail_region_bytes > 0 && state_block_size >= 2 * tail_region_bytes &&
+      (state_block_size % tail_region_bytes) == 0) {
+    use_layer_major_tail = true;
+    for (int layer_idx = 0; layer_idx < layer_num_on_node; ++layer_idx) {
+      const auto k_offsets = tail_cache_layout->GetKvCacheLayerOffsets(layer_idx, "k");
+      const auto score_offsets = tail_cache_layout->GetKvCacheLayerOffsets(layer_idx, "score");
+      if (k_offsets.k_offset >= state_block_size || score_offsets.k_offset >= state_block_size ||
+          (k_offsets.k_offset % tail_region_bytes) != 0 || (score_offsets.k_offset % tail_region_bytes) != 0) {
+        use_layer_major_tail = false;
+        break;
+      }
+    }
+  }
+#endif
+
   for (int layer_idx = 0; layer_idx < layer_num_on_node; ++layer_idx) {
     const auto k_offsets = tail_cache_layout->GetKvCacheLayerOffsets(layer_idx, "k");
     KLLM_CHECK_WITH_INFO(k_offsets.k_offset == k_offsets.v_offset,
@@ -88,25 +112,30 @@ void Glm5NextSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int 
     const auto score_offsets = tail_cache_layout->GetKvCacheLayerOffsets(layer_idx, "score");
     KLLM_CHECK_WITH_INFO(score_offsets.k_offset == score_offsets.v_offset,
                          "Glm5NextSharedAttentionMeta requires k_offset == v_offset for score");
-    *layer_kpool_ptr++ = k_offsets.k_offset;
-    *layer_kpool_ptr++ = score_offsets.k_offset;
+    const size_t k_off = use_layer_major_tail ? k_offsets.k_offset * slot_pool_capacity : k_offsets.k_offset;
+    const size_t s_off = use_layer_major_tail ? score_offsets.k_offset * slot_pool_capacity : score_offsets.k_offset;
+    *layer_kpool_ptr++ = k_off;
+    *layer_kpool_ptr++ = s_off;
 
-    KLLM_LOG_DEBUG << fmt::format("Glm5Next kpool layer {} k_offset={} score_offset={}", layer_idx, k_offsets.k_offset,
-                                  score_offsets.k_offset);
+    KLLM_LOG_DEBUG << fmt::format("Glm5Next kpool layer {} k_offset={} score_offset={}", layer_idx, k_off, s_off);
   }
 
-  // Kpool state buffer: per-request contiguous slot pool.
-  const size_t slot_pool_capacity = runtime_config.SlotPoolCapacity();
-  const size_t state_block_size = tail_cache_layout->GetBlockCacheSize();
-
-  kpool.dsa_kpool_state_buffer =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {slot_pool_capacity, state_block_size});
+  // Kpool state buffer: layer-major [slot_pool_capacity, tail_region_bytes, num_regions] on Kunlun
+  // when layout aligns cleanly so stride_req == tail_elems and pack/unpack copies become zero-copy.
+  if (use_layer_major_tail) {
+    kpool.dsa_kpool_state_buffer = Tensor(
+        MemoryLocation::LOCATION_DEVICE, TYPE_BYTES,
+        {slot_pool_capacity, tail_region_bytes, state_block_size / tail_region_bytes});
+  } else {
+    kpool.dsa_kpool_state_buffer =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {slot_pool_capacity, state_block_size});
+  }
 
   KLLM_LOG_INFO << fmt::format(
       "Glm5NextSharedAttentionMeta kpool init: layer_num_on_node={} slot_pool_capacity={} "
-      "(= max_batch_size={} * max_pp_batch_num={}) state_block_size={}",
+      "(= max_batch_size={} * max_pp_batch_num={}) state_block_size={} layer_major_tail={}",
       layer_num_on_node, slot_pool_capacity, runtime_config.max_batch_size, runtime_config.max_pp_batch_num,
-      state_block_size);
+      state_block_size, use_layer_major_tail);
 }
 
 }  // namespace ksana_llm

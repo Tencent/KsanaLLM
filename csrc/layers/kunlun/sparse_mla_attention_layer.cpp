@@ -550,14 +550,18 @@ Status RunInt8MixedPrefill(baidu::xpu::api::Context* ctx, void* stream, const ui
                             uint16_t* out, uint16_t* cache, int tokens, int heads, int kv_lora, int index_cols,
                             float scale, const std::vector<int>& qlod, const int* qlod_device,
                             const std::vector<int>& kvlod, const int* kvlod_device, int batch, int64_t num_blocks,
-                            int block_token_num, bool xbf16, bool causal) {
+                            int block_token_num, bool xbf16, bool causal, bool indices_folded = false) {
   struct Buf {
     void* p = nullptr;
     size_t cap = 0;
   };
   thread_local Buf mapped;
   thread_local Buf xq;
-  const int launch_cols = index_cols + (index_cols & 1);
+  // Contract: `indices_folded` is only valid when the upstream indexer already folded invalid/out-of-range
+  // slots to 0 and `index_cols` is even (matching `launch_cols`). `Glm5Int8CanSkipFold` enforces the parity
+  // check before skipping `XpuGlm5Int8FoldSlots`.
+  const bool skip_fold = Glm5Int8CanSkipFold(indices_folded, index_cols);
+  const int launch_cols = skip_fold ? index_cols : (index_cols + (index_cols & 1));
   const int64_t num_slots = Glm5Int8NumSlots(num_blocks, block_token_num);
   const size_t token_bytes = Glm5Int8MixedTokenBytes(static_cast<size_t>(kv_lora));
   const size_t index_bytes = static_cast<size_t>(tokens) * launch_cols * sizeof(int32_t);
@@ -574,14 +578,14 @@ Status RunInt8MixedPrefill(baidu::xpu::api::Context* ctx, void* stream, const ui
   if (max_kv <= 0) {
     return Status(RET_INVALID_ARGUMENT, "Kunlun sparse MLA int8 kv length is empty");
   }
-  // Row 0 is the dummy page and is never stored. The pool was zeroed at allocation.
-  // Topk already expanded block ids to physical slots, for prefill and decode.
-  // Fold -1 onto the zero row. A second logical-to-slot kernel per layer is what
-  // kept decode behind the mixed-cache kernel.
-  STATUS_CHECK_RETURN(GrowDevice(&mapped.p, &mapped.cap, index_bytes, stream));
-  if (XpuGlm5Int8FoldSlots(stream, indices, static_cast<int32_t*>(mapped.p), tokens, index_cols, launch_cols,
-                           num_slots) != 0) {
-    return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 index fold failed");
+  const int32_t* kernel_indices = indices;
+  if (!skip_fold) {
+    STATUS_CHECK_RETURN(GrowDevice(&mapped.p, &mapped.cap, index_bytes, stream));
+    if (XpuGlm5Int8FoldSlots(stream, indices, static_cast<int32_t*>(mapped.p), tokens, index_cols, launch_cols,
+                             num_slots) != 0) {
+      return Status(RET_RUNTIME_FAILED, "Kunlun sparse MLA int8 index fold failed");
+    }
+    kernel_indices = static_cast<const int32_t*>(mapped.p);
   }
   if (xbf16) {
     STATUS_CHECK_RETURN(GrowDevice(&xq.p, &xq.cap, q_bytes, stream));
@@ -599,7 +603,7 @@ Status RunInt8MixedPrefill(baidu::xpu::api::Context* ctx, void* stream, const ui
   STATUS_CHECK_RETURN(EnsureScratch(&scratch, static_cast<size_t>(tokens) * heads * sizeof(float), 0, stream));
   const void* q_arg = xbf16 ? xq.p : static_cast<const void*>(q);
   const int rc = (xbf16 ? XpuDsaPrefillMixedCache : XpuDsaPrefillMixedCacheBf16)(
-      ctx, q_arg, cache, static_cast<int32_t*>(mapped.p), out, static_cast<float*>(scratch.max_logits),
+      ctx, q_arg, cache, kernel_indices, out, static_cast<float*>(scratch.max_logits),
       static_cast<float*>(scratch.lse), batch, max_q, max_kv, heads, kv_lora, qlod.data(), qlod_device, kvlod.data(),
       kvlod_device, scale, causal, launch_cols, num_slots, side);
   if (rc != 0) {
@@ -706,7 +710,7 @@ Status FlashSparseMlaAttentionLayer::Forward(const FlashSparseMlaAttentionInputs
       return RunInt8MixedPrefill(ctx, stream, q, indices, out, cache, static_cast<int>(tokens), num_heads_,
                                  static_cast<int>(kv_lora_rank_), index_cols, attn_scale_, lod, lod_device, lod,
                                  lod_device, nseq, inputs.layer_kv_cache->GetPtr<int64_t>()[0], block_token_num_,
-                                 /*xbf16=*/true, /*causal=*/true);
+                                 /*xbf16=*/true, /*causal=*/true, inputs.indices_folded);
     }
     return RunDenseSparseMla(ctx, stream, q, kv, indices, out, static_cast<int>(tokens), static_cast<int>(kv_tokens),
                              num_heads_, static_cast<int>(kv_lora_rank_), index_cols, attn_scale_, /*causal=*/true,
@@ -751,7 +755,8 @@ Status FlashSparseMlaAttentionLayer::Forward(const FlashSparseMlaAttentionInputs
   if (Glm5Int8KvEnabled()) {
     return RunInt8MixedPrefill(ctx, stream, q, indices, out, cache, static_cast<int>(tokens), num_heads_,
                                static_cast<int>(kv_lora_rank_), index_cols, attn_scale_, lod, lod_device, kvlod,
-                               kvlod_device, nseq, num_blocks, block_token_num_, /*xbf16=*/true, /*causal=*/true);
+                               kvlod_device, nseq, num_blocks, block_token_num_, /*xbf16=*/true, /*causal=*/true,
+                               inputs.indices_folded);
   }
   auto* dense = static_cast<uint16_t*>(scratch.prefix_kv);
   const int gather_rc = infer_ops::gather_cache_mla<::bfloat16, int32_t>(
@@ -892,7 +897,7 @@ Status PagedSparseMlaAttentionLayer::RunPagedChain(const PagedSparseMlaAttention
                                static_cast<int>(kv_lora_rank_), static_cast<int>(inputs.indices->shape[1]), attn_scale_,
                                up.qlod, static_cast<int32_t*>(up.qlod_dev), up.kvlod,
                                static_cast<int32_t*>(up.kvlod_dev), batch, num_blocks, block_token_num_,
-                               /*xbf16=*/false, /*causal=*/true);
+                               /*xbf16=*/false, /*causal=*/true, inputs.indices_folded);
   }
   if (inputs.block_table == nullptr || inputs.block_table->dtype != TYPE_INT32 ||
       inputs.block_table->shape.size() != 2 || inputs.kv_len_host_count < static_cast<size_t>(batch) ||
@@ -1038,7 +1043,7 @@ Status PagedSparseMlaAttentionLayer::Forward(const PagedSparseMlaAttentionInputs
                                  output->GetPtr<uint16_t>(), cache, batch, num_heads_,
                                  static_cast<int>(kv_lora_rank_), static_cast<int>(inputs.indices->shape[1]),
                                  attn_scale_, qlod, qlod_dev, kvlod, kvlod_dev, batch, num_blocks, block_token_num_,
-                                 /*xbf16=*/false, /*causal=*/false);
+                                 /*xbf16=*/false, /*causal=*/false, inputs.indices_folded);
     }
     auto* dense_kv = meta.dense_kv.GetPtr<::bfloat16>();
     if (xdnn::constant<::bfloat16>(ctx, dense_kv, kv_lora_rank_, ::bfloat16(0.f)) != 0) {
@@ -1181,7 +1186,7 @@ Status PagedSparseMlaAttentionLayer::Forward(const PagedSparseMlaAttentionInputs
         cache, plan.batch, num_heads_, static_cast<int>(kv_lora_rank_),
         static_cast<int>(inputs.indices->shape[1]), attn_scale_, plan.qlod, static_cast<int32_t*>(qlod_dev.p),
         plan.kvlod, static_cast<int32_t*>(plan.kvlod_dev), plan.batch, num_blocks, block_token_num_,
-        /*xbf16=*/false, /*causal=*/false);
+        /*xbf16=*/false, /*causal=*/false, inputs.indices_folded);
   } else if (XpuMlaStorePackedKv(ctx, packed, cache, inputs.block_table->GetPtr<int32_t>(),
                           inputs.kv_seq_len->GetPtr<int32_t>(), plan.batch,
                           inputs.layer_kv_cache->GetPtr<int64_t>()[0], table_cols, block_token_num_, kv_lora_rank_,

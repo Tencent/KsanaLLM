@@ -42,12 +42,22 @@ static const std::vector<EnvVar> kArchDeepSeekV4Envs = {
     {"XINFER_QUANT_SDNN", "1", "", "XInfer: SDNN quantization path"},
 };
 
+// GLM-5.3-Flash (glm5_next): fused KDA A-proj + DSA prefill from token 0 + DSv4 SDNN defaults.
+static const std::vector<EnvVar> kArchGlm5NextEnvs = {
+    {"KSANA_KDA_FUSED_A", "1", "", "KDA: fuse q/k/v/b/f_a/g_a projection"},
+    {"KSANA_KDA_INT8_WEIGHT", "0", "", "KDA: quantize fused_qkvbfg_a_proj and o_proj to W8A8 INT8"},
+    {"CONTEXT_DSA_THRESHOLD", "0", "", "DSA: enable sparse MLA prefill at all lengths"},
+    {"XPUAPI_SDNN_BF16_ROUND_MODE", "3", "", "XPUAPI: BF16 rounding mode"},
+    {"BKCL_TREE_THRESHOLD", "524288", "", "BKCL: tree algorithm threshold"},
+    {"XINFER_QUANT_SDNN", "1", "", "XInfer: SDNN quantization path"},
+};
+
 // Model-specific env overrides/additions, keyed by model_type string.
 // kimi_k2, kimi_k25 and deepseek_v3 all map to ARCH_DEEPSEEK but share the
 // same DeepSeek-V3 tuning list.
 static const std::unordered_map<std::string, std::vector<EnvVar>> kModelSpecificEnvs = {
     {"kimi_k2", kArchDeepSeekMlaEnvs},    {"kimi_k25", kArchDeepSeekMlaEnvs},    {"deepseek_v3", kArchDeepSeekMlaEnvs},
-    {"deepseek_v4", kArchDeepSeekV4Envs}, {"deepseek_v41", kArchDeepSeekV4Envs},
+    {"deepseek_v4", kArchDeepSeekV4Envs}, {"deepseek_v41", kArchDeepSeekV4Envs}, {"glm5_next", kArchGlm5NextEnvs},
 };
 
 void SetupRuntimeEnv(const RuntimeConfig &runtime_config, const BaseModelConfig &model_config,

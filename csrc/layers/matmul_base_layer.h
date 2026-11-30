@@ -25,6 +25,12 @@ class MatMulBaseLayer : public BaseLayer {
   // 返回 true 表示本后端接受该设置；返回 false 时调用方**必须**保留独立的激活算子。
   // 默认不支持（CUDA/ACL 等后端未实现），只有 Kunlun 的 MatMulLayer 覆盖。
   virtual bool SetSwigluEpilogue(bool /*on*/) { return false; }
+
+#ifdef ENABLE_KUNLUN
+  // Allow callers with skinny matrices (e.g. K=128 or N<=288) to bypass fast-bfp16
+  // online activation conversion when native BF16 fc_fusion is faster.
+  virtual void DisableFastBfp16Fc() {}
+#endif
 };
 
 }  // namespace ksana_llm

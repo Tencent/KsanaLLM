@@ -73,20 +73,13 @@ inline int InitHadamardMatrix() {
   return 0;
 }
 
-// q is [rows, 128]. Matches xsglang klx_rotate_activation: one gemm with the
-// scaled Hadamard, then the result is stored back over q. InitHadamardMatrix
-// must have run first. Returns the failing kernel's rc, or 0.
-inline int RotateQueries(xpytorch::xpu::api::Context* xpu_ctx, xdnn::Context* xdnn_ctx, bfloat16* q, bfloat16* scratch,
-                         int64_t rows) {
+// q is [rows, 128]. Computes q * Hadamard -> out directly without writing back to q.
+inline int RotateQueriesOut(xdnn::Context* xdnn_ctx, const bfloat16* q, bfloat16* out, int64_t rows) {
   bfloat16* matrix = HadamardMatrix();
   KLLM_CHECK_WITH_INFO(matrix != nullptr, "Kunlun kpool Hadamard matrix is not initialized");
   constexpr int kDim = 128;
-  int rc = XpuFcFusion<bfloat16, bfloat16, bfloat16>(xdnn_ctx, q, matrix, scratch, rows, kDim, kDim, /*x_trans=*/false,
-                                                     /*w_trans=*/false, nullptr, nullptr, nullptr);
-  if (rc != 0) {
-    return rc;
-  }
-  return XpuCopy<bfloat16>(xpu_ctx, scratch, q, rows * kDim);
+  return XpuFcFusion<bfloat16, bfloat16, bfloat16>(xdnn_ctx, q, matrix, out, rows, kDim, kDim, /*x_trans=*/false,
+                                                   /*w_trans=*/false, nullptr, nullptr, nullptr);
 }
 
 }  // namespace kunlun_kpool

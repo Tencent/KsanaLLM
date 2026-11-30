@@ -15,6 +15,7 @@
 #endif
 #ifdef ENABLE_KUNLUN
 #  include "kernels/kunlun/basic_kernel_wrapper.h"
+#  include "models/communicator/sp_communicator.h"
 #endif
 
 namespace ksana_llm {
@@ -74,6 +75,13 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
       index_share_nextn_steps_ = true;
       KLLM_LOG_INFO << "NextN indexer top-k is computed on draft step 0 and reused afterwards, layer " << layer_idx_;
     }
+#ifdef ENABLE_KUNLUN
+    if (sparse_mla_indexer_ && sparse_mla_indexer_->IndexKpool() > 1) {
+      EventCreateWithFlags(&indexer_proj_event_, EVENT_DISABLE_TIMING);
+      EventCreateWithFlags(&indexer_done_event_, EVENT_DISABLE_TIMING);
+      indexer_events_ready_ = true;
+    }
+#endif
   }
 
   flash_mla_attention_layers_ = std::make_shared<FlashMlaAttention>(layer_idx, is_neox, creation_context, attn_config);
@@ -162,6 +170,16 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
 #ifdef ENABLE_CUDA
   set_torch_stream_layers_ = std::make_shared<SetTorchStreamLayer>();
   set_torch_stream_layers_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
+#endif
+}
+
+MultiHeadLatentAttention::~MultiHeadLatentAttention() {
+#ifdef ENABLE_KUNLUN
+  if (indexer_events_ready_) {
+    EventDestroy(indexer_proj_event_);
+    EventDestroy(indexer_done_event_);
+    indexer_events_ready_ = false;
+  }
 #endif
 }
 
@@ -344,6 +362,43 @@ Status MultiHeadLatentAttention::CaptureNextnIndexShare(const Tensor& indices, F
   }
   KLLM_CHECK_WITH_INFO(indices.shape[0] == packed, "NextN index share row count does not match the packed queries");
   const size_t cols = indices.shape[1];
+#ifdef ENABLE_KUNLUN
+  Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+  auto* xpu_ctx = static_cast<xpytorch::xpu::api::Context*>(
+      forwarding_context.GetContext()->device->ext->GetXpuKernelContext(stream.Get()));
+  if (nextn_saved_topk_dev_.GetElementNumber() < rows.size() * cols) {
+    if (nextn_saved_topk_dev_.GetElementNumber() > 0) {
+      StreamSynchronize(stream);
+    }
+    nextn_saved_topk_dev_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {rows.size(), cols});
+  }
+  nextn_saved_topk_cols_ = cols;
+  nextn_saved_row_idx_.clear();
+  bool contiguous = (packed == rows.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    nextn_saved_row_idx_[rows[i].req_id] = i;
+    if (rows[i].last_row != i) {
+      contiguous = false;
+    }
+  }
+  if (!rows.empty()) {
+    if (contiguous) {
+      const int rc = XpuCopy<int32_t>(xpu_ctx, indices.GetPtr<int32_t>(), nextn_saved_topk_dev_.GetPtr<int32_t>(),
+                                      static_cast<int64_t>(rows.size() * cols));
+      if (rc != 0) {
+        return Status(RET_RUNTIME_FAILED, "Kunlun NextN index share device capture failed");
+      }
+    } else {
+      for (size_t i = 0; i < rows.size(); ++i) {
+        const int rc = XpuCopy<int32_t>(xpu_ctx, indices.GetPtr<int32_t>() + rows[i].last_row * cols,
+                                        nextn_saved_topk_dev_.GetPtr<int32_t>() + i * cols, static_cast<int64_t>(cols));
+        if (rc != 0) {
+          return Status(RET_RUNTIME_FAILED, "Kunlun NextN index share device capture row failed");
+        }
+      }
+    }
+  }
+#else
   StreamSynchronize(forwarding_context.GetContext()->device->GetPrimaryComputeStream());
   // One entry per request of this draft chain: drop the previous chain so the cache cannot grow with the number
   // of requests served (index_topk * 4B each).
@@ -354,6 +409,7 @@ Status MultiHeadLatentAttention::CaptureNextnIndexShare(const Tensor& indices, F
     Memcpy(saved.data(), indices.GetPtr<int32_t>() + row.last_row * cols, cols * sizeof(int32_t),
            MEMCPY_DEVICE_TO_HOST);
   }
+#endif
   return Status();
 }
 
@@ -362,6 +418,41 @@ Status MultiHeadLatentAttention::ReuseNextnIndexShare(Tensor& indices, Forwardin
                        "NextN index share expected an int32 indices buffer");
   const auto rows = NextnQueryRows(*forwarding_context.GetModelInput());
   const size_t cols = indices.shape[1];
+#ifdef ENABLE_KUNLUN
+  bool contiguous = !rows.empty() && nextn_saved_topk_cols_ == cols;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    KLLM_CHECK_WITH_INFO(rows[i].q == 1, "NextN index share reuse expects one query token per request");
+    const auto found = nextn_saved_row_idx_.find(rows[i].req_id);
+    KLLM_CHECK_WITH_INFO(found != nextn_saved_row_idx_.end() && nextn_saved_topk_cols_ == cols,
+                         "NextN index share is missing this request's draft-step-0 top-k");
+    if (found->second != i) {
+      contiguous = false;
+    }
+  }
+  const size_t packed = rows.size();
+  indices.shape = {packed, cols};
+  if (packed > 0) {
+    Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+    auto* xpu_ctx = static_cast<xpytorch::xpu::api::Context*>(
+        forwarding_context.GetContext()->device->ext->GetXpuKernelContext(stream.Get()));
+    if (contiguous) {
+      const int rc = XpuCopy<int32_t>(xpu_ctx, nextn_saved_topk_dev_.GetPtr<int32_t>(), indices.GetPtr<int32_t>(),
+                                      static_cast<int64_t>(packed * cols));
+      if (rc != 0) {
+        return Status(RET_RUNTIME_FAILED, "Kunlun NextN index share device reuse failed");
+      }
+    } else {
+      for (size_t i = 0; i < rows.size(); ++i) {
+        const size_t src_row = nextn_saved_row_idx_.at(rows[i].req_id);
+        const int rc = XpuCopy<int32_t>(xpu_ctx, nextn_saved_topk_dev_.GetPtr<int32_t>() + src_row * cols,
+                                        indices.GetPtr<int32_t>() + i * cols, static_cast<int64_t>(cols));
+        if (rc != 0) {
+          return Status(RET_RUNTIME_FAILED, "Kunlun NextN index share device reuse row failed");
+        }
+      }
+    }
+  }
+#else
   for (const auto& row : rows) {
     KLLM_CHECK_WITH_INFO(row.q == 1, "NextN index share reuse expects one query token per request");
     const auto found = nextn_saved_topk_.find(row.req_id);
@@ -374,6 +465,7 @@ Status MultiHeadLatentAttention::ReuseNextnIndexShare(Tensor& indices, Forwardin
     const auto& saved = nextn_saved_topk_.at(rows[i].req_id);
     Memcpy(indices.GetPtr<int32_t>() + i * cols, saved.data(), cols * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE);
   }
+#endif
   return Status();
 }
 
@@ -381,7 +473,7 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
                                          std::vector<Tensor>& reduce_buffer_tensors,
                                          std::shared_ptr<TpCommunicator> tp_comm,
                                          std::shared_ptr<CpCommunicator> cp_communicator, bool is_multi_token_forward,
-                                         ForwardingContext& forwarding_context) {
+                                         ForwardingContext& forwarding_context, SpCommunicator* sp_communicator) {
   const int rank = forwarding_context.GetCurrentRank();
 
   const size_t total_tokens = hidden_buffer_tensors_0[0].shape[0];
@@ -439,29 +531,93 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
                                                            q_nope_tensors[0].GetElementNumber() + offset);
   }
 
+  Tensor k_rope_view = k_rope_buffer_tensors[0];
+
   if (dp_total_tokens > 0) {
-    std::vector<Tensor>& kv_lora_buffer_tensors = q_nope_rope_buffer_tensors;
     std::vector<Tensor>& q_buffer_tensors = reduce_buffer_tensors;
+    const int share_step = forwarding_context.GetModelInput()->nextn_index_share_step;
+    bool sp_gathered_inputs = false;
+    bool sp_indexer_proj_ready = false;
+    SparseMlaIndexer::PreparedForward sp_indexer_prep;
 #ifdef ENABLE_KUNLUN
-    // ---- Kunlun: fused rmsnorm_split_col replaces split + layernorm ----
-    {
-      PROFILE_EVENT_SCOPE(attn_fused_lora_a_projs, "attn_fused_lora_a_proj", rank);
-      STATUS_CHECK_RETURN(attn_fused_lora_a_projs_->Forward(dp_hidden_input, hidden_buffer_tensors_1));
+    const bool sp_active = sp_communicator != nullptr && sp_communicator->IsActive() &&
+                           !forwarding_context.IsGraphCapturing() && sp_communicator->Rows() == dp_total_tokens;
+    if (sp_active) {
+      const bool run_indexer_proj = sparse_mla_indexer_ && !(index_share_nextn_steps_ && share_step > 0);
+      size_t sp_row_bytes = (q_lora_rank_ + kv_lora_rank_) * GetTypeSize(hidden_buffer_tensors_0[0].dtype);
+      if (run_indexer_proj) {
+        sp_row_bytes += sparse_mla_indexer_->SpInputGatherRowBytes(hidden_buffer_tensors_0[0].dtype);
+      }
+      const bool can_sp_gather =
+          use_fused_lora_a_ && !use_output_gate_ && qk_rope_head_dim_ == 0 &&
+          forwarding_context.GetModelInput()->attn_dp_group_size_ == 1 && !forwarding_context.IsGraphCapturing() &&
+          sp_communicator->Rows() == dp_total_tokens &&
+          sp_row_bytes <= hidden_units * GetTypeSize(hidden_buffer_tensors_0[0].dtype) &&
+          (!run_indexer_proj || sparse_mla_indexer_->SupportsSpInputGather(context_use_dsa, dp_context_tokens));
+      if (!can_sp_gather) {
+        STATUS_CHECK_RETURN(sp_communicator->AllGather(sp_communicator->OutputBuffer(), hidden_buffer_tensors_0[0]));
+      } else {
+        const size_t sp_valid_rows = sp_communicator->ValidRows();
+        Tensor sp_local_input = sp_communicator->OutputBuffer().GetView({sp_valid_rows, hidden_units});
+        Tensor q_local = q_buffer_tensors[0].GetView({sp_valid_rows, q_lora_rank_});
+        Tensor kv_local = kv_buffer_tensors[0].GetView({sp_valid_rows, kv_lora_rank_});
+        if (sp_valid_rows > 0) {
+          {
+            PROFILE_EVENT_SCOPE(attn_fused_lora_a_projs, "attn_fused_lora_a_proj", rank);
+            STATUS_CHECK_RETURN(attn_fused_lora_a_projs_->Forward(sp_local_input, hidden_buffer_tensors_1));
+          }
+          Tensor k_rope_local = k_rope_buffer_tensors[0].GetView({sp_valid_rows, kv_lora_rank_});
+          {
+            PROFILE_EVENT_SCOPE(rmsnorm_split_col, "rmsnorm_split_col", rank);
+            std::vector<Tensor> rsc_output = {q_local, kv_local, k_rope_local};
+            STATUS_CHECK_RETURN(rmsnorm_split_col_layer_->Forward(
+                {hidden_buffer_tensors_1[0], q_a_layernorm_weight_, kv_a_layernorm_weight_}, rsc_output));
+          }
+        }
+        std::vector<Tensor*> gather_fields = {&q_local, &kv_local};
+        if (run_indexer_proj) {
+          STATUS_CHECK_RETURN(sparse_mla_indexer_->ForwardSpInputProjections(
+              sp_local_input, sp_valid_rows, dp_total_tokens, hidden_buffer_tensors_1[0], context_use_dsa,
+              forwarding_context, &sp_indexer_prep));
+          gather_fields.push_back(&sp_indexer_prep.k_indexer);
+          gather_fields.push_back(&sp_indexer_prep.weights);
+          if (sp_indexer_prep.gate_score.GetElementNumber() > 0 || sparse_mla_indexer_->IndexKpool() > 1) {
+            gather_fields.push_back(&sp_indexer_prep.gate_score);
+          }
+          sp_indexer_proj_ready = true;
+        }
+        STATUS_CHECK_RETURN(sp_communicator->GatherInputs(gather_fields));
+        q_buffer_tensors[0].shape = {dp_total_tokens, q_lora_rank_};
+        kv_buffer_tensors[0].shape = {dp_total_tokens, kv_lora_rank_};
+        // can_sp_gather guarantees qk_rope_head_dim_ == 0, so k_rope carries no RoPE slice;
+        // alias via local view instead of mutating the persistent TensorBuffer slot.
+        k_rope_view = kv_buffer_tensors[0].GetView({dp_total_tokens, kv_lora_rank_});
+        sp_gathered_inputs = true;
+      }
     }
+    if (!sp_gathered_inputs) {
+      // ---- Kunlun: fused rmsnorm_split_col replaces split + layernorm ----
+      {
+        PROFILE_EVENT_SCOPE(attn_fused_lora_a_projs, "attn_fused_lora_a_proj", rank);
+        STATUS_CHECK_RETURN(attn_fused_lora_a_projs_->Forward(dp_hidden_input, hidden_buffer_tensors_1));
+      }
 
-    q_buffer_tensors[0].shape = {dp_total_tokens, q_lora_rank_};
-    kv_buffer_tensors[0].shape = {dp_total_tokens, kv_lora_rank_};
-    k_rope_buffer_tensors[0].shape = {dp_total_tokens, kv_lora_rank_ + qk_rope_head_dim_};
+      q_buffer_tensors[0].shape = {dp_total_tokens, q_lora_rank_};
+      kv_buffer_tensors[0].shape = {dp_total_tokens, kv_lora_rank_};
+      k_rope_buffer_tensors[0].shape = {dp_total_tokens, kv_lora_rank_ + qk_rope_head_dim_};
 
-    {
-      PROFILE_EVENT_SCOPE(rmsnorm_split_col, "rmsnorm_split_col", rank);
-      std::vector<Tensor> rsc_output = {q_buffer_tensors[0], kv_buffer_tensors[0], k_rope_buffer_tensors[0]};
-      STATUS_CHECK_RETURN(rmsnorm_split_col_layer_->Forward(
-          {hidden_buffer_tensors_1[0], q_a_layernorm_weight_, kv_a_layernorm_weight_}, rsc_output));
+      {
+        PROFILE_EVENT_SCOPE(rmsnorm_split_col, "rmsnorm_split_col", rank);
+        std::vector<Tensor> rsc_output = {q_buffer_tensors[0], kv_buffer_tensors[0], k_rope_buffer_tensors[0]};
+        STATUS_CHECK_RETURN(rmsnorm_split_col_layer_->Forward(
+            {hidden_buffer_tensors_1[0], q_a_layernorm_weight_, kv_a_layernorm_weight_}, rsc_output));
+      }
+      k_rope_view = k_rope_buffer_tensors[0];
     }
 
     Tensor q_b_input = q_buffer_tensors[0];
 #else
+    std::vector<Tensor>& kv_lora_buffer_tensors = q_nope_rope_buffer_tensors;
     // ---- Other platforms: split + layernorm (original logic) ----
     if (use_fused_lora_a_) {
       PROFILE_EVENT_SCOPE(attn_fused_lora_a_projs, "attn_fused_lora_a_proj", rank);
@@ -516,109 +672,133 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
       }
       q_b_input = hidden_buffer_tensors_1[0];
     }
+    k_rope_view = k_rope_buffer_tensors[0];
 #endif
 
-    const int share_step = forwarding_context.GetModelInput()->nextn_index_share_step;
+    auto run_q_b_and_absorb = [&]() -> Status {
+      PROFILE_EVENT_SCOPE(q_b_nope_rope_proj_weight, "q_b_nope_rope_proj", rank);
+      STATUS_CHECK_RETURN(attn_q_b_projs_->Forward(q_b_input, q_nope_rope_buffer_tensors));
+      if (dp_absorb_tokens > 0) {
+        Tensor q_nope_rope = q_nope_rope_buffer_tensors[0].GetView(
+            {dp_absorb_tokens * head_num_per_atp_, (qk_nope_head_dim_ + qk_rope_head_dim_)},
+            (dp_total_tokens - dp_absorb_tokens) * head_num_per_atp_ * (qk_nope_head_dim_ + qk_rope_head_dim_));
+
+#ifdef ENABLE_KUNLUN
+        {
+          PROFILE_EVENT_SCOPE(attn_w_uk_t_bmm, "attn_w_uk_t_bmm", rank);
+          q_nope_rope.shape = {dp_absorb_tokens, head_num_per_atp_, qk_nope_head_dim_ + qk_rope_head_dim_};
+          q_nope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_, kv_lora_rank_ + qk_rope_head_dim_};
+          if (enable_fast_xbfp16_attn_) {
+            q_nope_rope.dtype = TYPE_BF16;
+            q_nope_tensors[0].dtype = TYPE_FP16;
+          }
+          STATUS_CHECK_RETURN(attn_w_uk_t_bmm_->Forward(q_nope_rope, q_nope_tensors[0]));
+          q_nope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_ * (kv_lora_rank_ + qk_rope_head_dim_)};
+        }
+#else
+        {
+          if (qk_rope_head_dim_ > 0) {
+            q_buffer_tensors[0].shape = {dp_absorb_tokens * head_num_per_atp_, qk_nope_head_dim_};
+            q_rope_tensors[0].shape = {dp_absorb_tokens * head_num_per_atp_, qk_rope_head_dim_};
+            std::vector<Tensor> split_output_tensors = {q_buffer_tensors[0], q_rope_tensors[0]};
+            split_->Forward(q_nope_rope, split_output_tensors);
+          }
+
+          PROFILE_EVENT_SCOPE(attn_w_uk_t_bmm, "attn_w_uk_t_bmm", rank);
+          Tensor& q_nope_bmm_input = (qk_rope_head_dim_ > 0) ? q_buffer_tensors[0] : q_nope_rope;
+          q_nope_bmm_input.shape = {dp_absorb_tokens, head_num_per_atp_, qk_nope_head_dim_};
+          STATUS_CHECK_RETURN(attn_w_uk_t_bmm_->Forward(q_nope_bmm_input, q_nope_tensors[0]));
+
+          q_rope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_ * qk_rope_head_dim_};
+          q_nope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_ * kv_lora_rank_};
+        }
+#endif
+      }
+      return Status();
+    };
+
+#ifdef ENABLE_KUNLUN
+    const bool overlap_indexer_with_q_absorb =
+        indexer_events_ready_ && sparse_mla_indexer_ && !(index_share_nextn_steps_ && share_step > 0) &&
+        q_indexer_tensors[0].GetPtr<void>() != nullptr && !forwarding_context.IsGraphCapturing();
+#else
+    constexpr bool overlap_indexer_with_q_absorb = false;
+#endif
+
     if (index_share_nextn_steps_ && share_step > 0) {
       STATUS_CHECK_RETURN(ReuseNextnIndexShare(indices_tensor, forwarding_context));
+      STATUS_CHECK_RETURN(run_q_b_and_absorb());
+    } else if (overlap_indexer_with_q_absorb) {
+#ifdef ENABLE_KUNLUN
+      Tensor& indexer_workspace = hidden_buffer_tensors_1[0];
+      SparseMlaIndexer::PreparedForward indexer_prep;
+      if (sp_indexer_proj_ready) {
+        indexer_prep = sp_indexer_prep;
+        STATUS_CHECK_RETURN(
+            sparse_mla_indexer_->ForwardSpQueryAndQuant(q_b_input, &q_indexer_tensors[0], &indexer_prep));
+      } else {
+        STATUS_CHECK_RETURN(sparse_mla_indexer_->ForwardProjections(
+            dp_hidden_input, q_b_input, indexer_workspace, context_use_dsa, forwarding_context,
+            /*latent=*/nullptr, &q_indexer_tensors[0], /*projected_input=*/nullptr, &indexer_prep));
+      }
+      auto& device = *forwarding_context.GetContext()->device;
+      Stream& primary = device.GetPrimaryComputeStream();
+      Stream& secondary = device.GetSecondaryComputeStream();
+      struct Join {
+        Stream& primary;
+        Stream& secondary;
+        Event& done;
+        bool joined = false;
+        ~Join() {
+          if (!joined) {
+            EventRecord(done, secondary);
+            StreamWaitEvent(primary, done);
+          }
+        }
+      } join{primary, secondary, indexer_done_event_};
+      EventRecord(indexer_proj_event_, primary);
+      StreamWaitEvent(secondary, indexer_proj_event_);
+      STATUS_CHECK_RETURN(sparse_mla_indexer_->ForwardIndexLayers(
+          indexer_prep, indices_tensor, forwarding_context, /*cp_full_rotary_pos=*/nullptr,
+          LayerExecContext{secondary}));
+      STATUS_CHECK_RETURN(run_q_b_and_absorb());
+      EventRecord(indexer_done_event_, secondary);
+      StreamWaitEvent(primary, indexer_done_event_);
+      join.joined = true;
+      if (index_share_nextn_steps_ && share_step == 0) {
+        STATUS_CHECK_RETURN(CaptureNextnIndexShare(indices_tensor, forwarding_context));
+      }
+#endif
     } else if (sparse_mla_indexer_) {
 #ifdef ENABLE_KUNLUN
-      // Kunlun fused q/kv keeps qa in reduce_buffer. The indexer also needs that
-      // buffer as workspace (quant scratch is larger than q_nope_rope) and used
-      // to overwrite qa before q_b. Copy qa aside first; short prefills still
-      // matched at pos 122, long ones did not.
-      // The copy runs on the compute stream, so it is ordered before the indexer
-      // kernels that reuse the buffer and q_b still reads the saved qa. A
-      // synchronous D2D here drained the stream once per MLA forward.
-      Tensor qa_saved = hidden_buffer_tensors_1[0];
-      qa_saved.shape = {dp_total_tokens, q_lora_rank_};
-      qa_saved.dtype = q_b_input.dtype;
-      auto* copy_ctx = static_cast<xpytorch::xpu::api::Context*>(
-          forwarding_context.GetContext()->device->ext->GetXpuKernelContext(
-              forwarding_context.GetContext()->device->GetPrimaryComputeStream().Get()));
-      const int64_t qa_elements = static_cast<int64_t>(dp_total_tokens) * q_lora_rank_;
-      // In the real MLA replay pipeline DMA saving left qa_saved with the
-      // unnormalized fused projection. A kernel-copy stays ordered with the
-      // rmsnorm producer and indexer/q_b consumers on the kernel queue.
-      int copy_rc = -1;
-      if (q_b_input.dtype == TYPE_BF16) {
-        copy_rc = XpuCopy<bfloat16>(copy_ctx, q_b_input.GetPtr<bfloat16>(), qa_saved.GetPtr<bfloat16>(), qa_elements);
-      } else if (q_b_input.dtype == TYPE_FP16) {
-        copy_rc = XpuCopy<float16>(copy_ctx, q_b_input.GetPtr<float16>(), qa_saved.GetPtr<float16>(), qa_elements);
-      } else if (q_b_input.dtype == TYPE_FP32) {
-        copy_rc = XpuCopy<float>(copy_ctx, q_b_input.GetPtr<float>(), qa_saved.GetPtr<float>(), qa_elements);
+      Tensor& indexer_workspace = hidden_buffer_tensors_1[0];
+      if (sp_indexer_proj_ready) {
+        STATUS_CHECK_RETURN(
+            sparse_mla_indexer_->ForwardSpQueryAndQuant(q_b_input, &q_indexer_tensors[0], &sp_indexer_prep));
+        STATUS_CHECK_RETURN(sparse_mla_indexer_->ForwardIndexLayers(sp_indexer_prep, indices_tensor, forwarding_context,
+                                                                    /*cp_full_rotary_pos=*/nullptr));
+      } else {
+        STATUS_CHECK_RETURN(sparse_mla_indexer_->Forward(
+            dp_hidden_input, q_b_input,
+            /*workspace*/ indexer_workspace, context_use_dsa, indices_tensor, forwarding_context,
+            /*latent=*/nullptr, /*cp_full_rotary_pos=*/nullptr,
+            &q_indexer_tensors[0]));
       }
-      if (copy_rc != 0) {
-        return Status(RET_RUNTIME_FAILED, "Kunlun MLA QA kernel save failed or dtype is unsupported");
-      }
-      q_b_input = qa_saved;
-#endif
+#else
+      Tensor& indexer_workspace = reduce_buffer_tensors[0];
       STATUS_CHECK_RETURN(sparse_mla_indexer_->Forward(
           dp_hidden_input, q_b_input,
-          /*workspace*/ reduce_buffer_tensors[0], context_use_dsa, indices_tensor, forwarding_context,
+          /*workspace*/ indexer_workspace, context_use_dsa, indices_tensor, forwarding_context,
           /*latent=*/nullptr, /*cp_full_rotary_pos=*/nullptr,
           &q_indexer_tensors[0]));
+#endif
       // NextN index share: draft step 0 keeps each request's indexer top-k row for the following steps.
       if (index_share_nextn_steps_ && share_step == 0) {
         STATUS_CHECK_RETURN(CaptureNextnIndexShare(indices_tensor, forwarding_context));
       }
-    }
-
-    PROFILE_EVENT_SCOPE(q_b_nope_rope_proj_weight, "q_b_nope_rope_proj", rank);
-    STATUS_CHECK_RETURN(attn_q_b_projs_->Forward(q_b_input, q_nope_rope_buffer_tensors));
-    if (dp_absorb_tokens > 0) {
-      Tensor q_nope_rope = q_nope_rope_buffer_tensors[0].GetView(
-          {dp_absorb_tokens * head_num_per_atp_, (qk_nope_head_dim_ + qk_rope_head_dim_)},
-          (dp_total_tokens - dp_absorb_tokens) * head_num_per_atp_ * (qk_nope_head_dim_ + qk_rope_head_dim_));
-
-#ifdef ENABLE_KUNLUN
-      {
-        PROFILE_EVENT_SCOPE(attn_w_uk_t_bmm, "attn_w_uk_t_bmm", rank);
-        // Kunlun (both fast and non-fast): SKIP the q split. Feed the RAW q (nope+rope interleaved
-        // per head) straight into the w_uk_t bmm as a strided input -- the bmm contracts only the
-        // nope [.., :qk_nope_head_dim_] against the INT8 weight (K = qk_nope_head_dim_) and skips the
-        // reserved rope tail (in_stride = qk_nope+qk_rope, derived from shape[2] > K). The result is
-        // stride-written into q_nope's nope region [.., :kv_lora_rank_] (out_stride =
-        // kv_lora_rank_+qk_rope_head_dim_ > N), leaving the rope tail to be filled: same-type
-        // (non-fast) via the bmm's copy2d from raw q; mixed (fast, bf16->xbf16) by RoPE v2 in
-        // PagedMlaAttentionLayer. The raw q is carried to the paged layer via q_pe.
-        q_nope_rope.shape = {dp_absorb_tokens, head_num_per_atp_, qk_nope_head_dim_ + qk_rope_head_dim_};
-        q_nope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_, kv_lora_rank_ + qk_rope_head_dim_};
-        if (enable_fast_xbfp16_attn_) {
-          // Mark xbf16 via TYPE_FP16 for the w_uk_t bmm (bf16→xbf16 mixed path). PRODUCER site of the
-          // xbf16 marker — see the centralized convention block in batched_matmul_layer.cpp::ForwardT.
-          // The corresponding CONSUMER reset for reduce_buffer is done after the w_uv bmm below.
-          q_nope_rope.dtype = TYPE_BF16;        // raw q is bf16 (T == bfloat16 guaranteed by upper layer)
-          q_nope_tensors[0].dtype = TYPE_FP16;  // mark xbf16: mixed bmm (bf16->xbf16) + downstream xbf16 attn
-        }
-        // Non-fast leaves both dtypes as weight_type T -> same-type stride bmm with copy2d.
-        STATUS_CHECK_RETURN(attn_w_uk_t_bmm_->Forward(q_nope_rope, q_nope_tensors[0]));
-        // 2-D view the decode loop indexes: whole [nope|rope] rows (rope tail filled by copy2d / RoPE v2).
-        q_nope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_ * (kv_lora_rank_ + qk_rope_head_dim_)};
-      }
-#else
-      {
-        // Split q_nope_rope to q_nope and q_rope (only when RoPE is used)
-        if (qk_rope_head_dim_ > 0) {
-          q_buffer_tensors[0].shape = {dp_absorb_tokens * head_num_per_atp_, qk_nope_head_dim_};
-          q_rope_tensors[0].shape = {dp_absorb_tokens * head_num_per_atp_, qk_rope_head_dim_};
-          std::vector<Tensor> split_output_tensors = {q_buffer_tensors[0], q_rope_tensors[0]};
-          split_->Forward(q_nope_rope, split_output_tensors);
-        }
-
-        PROFILE_EVENT_SCOPE(attn_w_uk_t_bmm, "attn_w_uk_t_bmm", rank);
-        // Without RoPE: q_nope_rope is already q_nope, feed it to the bmm directly
-        Tensor& q_nope_bmm_input = (qk_rope_head_dim_ > 0) ? q_buffer_tensors[0] : q_nope_rope;
-        // Reshape for the following bmm
-        q_nope_bmm_input.shape = {dp_absorb_tokens, head_num_per_atp_, qk_nope_head_dim_};
-        // 融合Wuk到Qnope, 最后一维从qk_nope_dim变为kv_lora_rank
-        STATUS_CHECK_RETURN(attn_w_uk_t_bmm_->Forward(q_nope_bmm_input, q_nope_tensors[0]));
-
-        // Correctly set the shape
-        q_rope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_ * qk_rope_head_dim_};
-        q_nope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_ * kv_lora_rank_};
-      }
-#endif
+      STATUS_CHECK_RETURN(run_q_b_and_absorb());
+    } else {
+      STATUS_CHECK_RETURN(run_q_b_and_absorb());
     }
   }
 
@@ -662,8 +842,7 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
     // overshoot that and abort. Harmless when CP is inactive too: same base pointer at offset 0, and
     // the non-CP chunk loop indexes via its own pointer arithmetic, not this shape.
     Tensor context_kv_buffer = kv_buffer_tensors[0].GetView({dp_context_tokens, kv_buffer_tensors[0].shape[1]}, 0);
-    Tensor context_k_rope_buffer =
-        k_rope_buffer_tensors[0].GetView({dp_context_tokens, k_rope_buffer_tensors[0].shape[1]}, 0);
+    Tensor context_k_rope_buffer = k_rope_view.GetView({dp_context_tokens, k_rope_view.shape[1]}, 0);
 
     STATUS_CHECK_RETURN(flash_mla_attention_layers_->Forward(
         forwarding_context.GetModelInput(), forwarding_context.GetAttentionForwardContext(),
@@ -714,8 +893,8 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
 #endif
       Tensor current_kv_buffer_tensor = kv_buffer_tensors[0].GetView({current_tokens, kv_buffer_tensors[0].shape[1]},
                                                                      skip_tokens * kv_buffer_tensors[0].shape[1]);
-      Tensor current_k_rope_buffer_tensor = k_rope_buffer_tensors[0].GetView(
-          {current_tokens, k_rope_buffer_tensors[0].shape[1]}, skip_tokens * k_rope_buffer_tensors[0].shape[1]);
+      Tensor current_k_rope_buffer_tensor =
+          k_rope_view.GetView({current_tokens, k_rope_view.shape[1]}, skip_tokens * k_rope_view.shape[1]);
       // The physical-slot indices this rank computed (indices_tensor) are what
       // PagedSparseMlaAttentionLayer reads directly.
       Tensor current_indices_tensor =

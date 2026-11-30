@@ -80,6 +80,8 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
     const Tensor* cu_seq_len_blocks = nullptr;
     // Request Q boundaries, not compute chunks (which may contain several requests).
     const std::vector<int32_t>* kpool_query_starts_host = nullptr;
+    // True when wide-row output should fold negative/out-of-range slots to 0 during publish.
+    bool fold_int8_slots = false;
 #ifdef ENABLE_KUNLUN
     const Dsv4IndexerBatchMeta* indexer_meta = nullptr;
 #endif

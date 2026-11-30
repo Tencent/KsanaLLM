@@ -2244,6 +2244,35 @@ void ScheduleConfigParser::InitializeKVCacheConfigs(const BaseModelConfig &model
         block_cache_layout->GetBlockCacheLayout("mamba-state")->GetBlockCacheSize();
     block_manager_config_.mamba_device_allocator_config.device = MemoryDevice::MEMORY_DEVICE;
   }
+
+#ifdef ENABLE_KUNLUN
+  block_manager_config_.int8_sidecar_block_size = 0;
+  if (model_config.type == "glm5_next" && Glm5Int8KvEnabled() && model_config.mla != nullptr &&
+      Glm5Int8MixedApplies(model_config.mla->kv_lora_rank, model_config.mla->qk_rope_head_dim)) {
+    const size_t node_layers = kv_cache_layout->GetLayerNumPerBlock();
+    size_t dsa_layers = 0;
+    for (size_t l = 0; l < node_layers; ++l) {
+      if (kv_cache_layout->GetKvCacheLayerOffsets(static_cast<int32_t>(l), "attention").k_offset != 0) {
+        ++dsa_layers;
+      }
+    }
+    // MTP maintains a second sidecar pool on the speculative draft slot covering NextN layers only.
+    size_t draft_dsa_layers = 0;
+    if (batch_scheduler_config_.mtp_step_num > 0 && model_config.num_nextn_predict_layers > 0 &&
+        pipeline_config_.lower_nextn_layer_idx >= 0 &&
+        node_layers > static_cast<size_t>(model_config.num_nextn_predict_layers)) {
+      const size_t nextn_begin = node_layers - static_cast<size_t>(model_config.num_nextn_predict_layers);
+      for (size_t l = nextn_begin; l < node_layers; ++l) {
+        if (kv_cache_layout->GetKvCacheLayerOffsets(static_cast<int32_t>(l), "attention").k_offset != 0) {
+          ++draft_dsa_layers;
+        }
+      }
+    }
+    block_manager_config_.int8_sidecar_block_size =
+        (dsa_layers + draft_dsa_layers) * runtime_config_.attn_backend_config.block_token_num *
+        Glm5Int8MixedTokenBytes(model_config.mla->kv_lora_rank);
+  }
+#endif
 }
 
 Status ScheduleConfigParser::InitializeBlockManagerConfig(const BaseModelConfig &model_config,
@@ -2450,6 +2479,16 @@ Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t dev
   const size_t mamba_block_size = block_manager_config_.mamba_device_allocator_config.block_size;
   const size_t draft_block_size = block_manager_config_.draft_device_allocator_config.block_size;
   size_t effective_block_size = block_manager_config_.device_allocator_config.block_size;
+#ifdef ENABLE_KUNLUN
+  const size_t sidecar_block_size = block_manager_config_.int8_sidecar_block_size;
+  if (sidecar_block_size > 0) {
+    effective_block_size += sidecar_block_size;
+    KLLM_LOG_INFO << "GLM5 int8 sidecar enabled: main_block_size="
+                  << block_manager_config_.device_allocator_config.block_size
+                  << ", sidecar_block_size=" << sidecar_block_size
+                  << ", effective_block_size=" << effective_block_size;
+  }
+#endif
   if (draft_block_size > 0) {
     // A Draft block is paired one-to-one with every Target block, so capacity
     // is computed once from the byte cost of the pair.
@@ -2467,6 +2506,9 @@ Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t dev
 
   // 保护页由分配器额外申请，每次计算都预留，不取决于比例是否已写回。
   size_t guard_bytes = block_manager_config_.device_allocator_config.block_size + draft_block_size;
+#ifdef ENABLE_KUNLUN
+  guard_bytes += sidecar_block_size;
+#endif
   if (!(linear_attn_model_ && !runtime_config_.linear_attn_snapshot_enabled)) guard_bytes += swa_block_size;
   if (mamba_block_num_ratio > 0.0f) guard_bytes += mamba_block_size;
   KLLM_CHECK_WITH_INFO(guard_bytes < device_block_memory_size, "KV guard pages exceed available device memory");
