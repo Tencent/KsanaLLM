@@ -473,7 +473,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, ShortBatchSkipsTailBeforePreparingBackendMe
 }
 
 TEST_F(DeepSeekV41LateLayerTailTest, TailCapacityCoversMixedRowsAndRespectsStepBudget) {
-  RuntimeConfig runtime;
+  RuntimeConfig runtime{};
   runtime.max_batch_size = 4;
   runtime.max_step_token_num = 8192;
   EXPECT_LE(3 * 128 + GetDecodeTokenNumThreshold(), DeepSeekV41TailAttentionMetadata::TokenCapacity(runtime));
@@ -531,10 +531,11 @@ TEST_F(DeepSeekV41LateLayerTailTest, CpTailBuildMatchesTheNonCpBuildRowForRow) {
   context->global = std::make_shared<GlobalContext>(1, 1, 4, nullptr);
   context->device = std::make_shared<DeviceContext>(1);
 
-  RuntimeConfig runtime;
+  RuntimeConfig runtime{};
   runtime.inter_data_type = TYPE_FP32;
   runtime.max_step_token_num = 512;
   runtime.max_batch_size = 2;
+  runtime.max_seq_len = 100 + kExtend;
   runtime.parallel_basic_config.attn_data_parallel_size = 1;
   runtime.enable_non_contiguous_swa_mode = false;
   runtime.attn_backend_config.block_token_num = kBlockTokens;
@@ -696,7 +697,7 @@ struct GuardModelConfigs {
 };
 
 RuntimeConfig MakeGuardRuntime(size_t cp_size, size_t max_step_tokens) {
-  RuntimeConfig runtime;
+  RuntimeConfig runtime{};
   runtime.inter_data_type = TYPE_FP32;
   runtime.max_step_token_num = max_step_tokens;
   runtime.max_batch_size = 4;
@@ -979,7 +980,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, MixedTailRowsFollowTheGlobalFlashRowSpaceWi
 
 #ifdef ENABLE_CUDA
 TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceRows) {
-  RuntimeConfig runtime;
+  RuntimeConfig runtime{};
   runtime.inter_data_type = TYPE_BF16;
   runtime.max_step_token_num = 512;
   runtime.max_batch_size = 2;
@@ -1137,7 +1138,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, SourceAttentionPostThenTailFfnPrePreservesR
     GTEST_SKIP() << skip_reason;
   }
 #  endif
-  RuntimeConfig runtime;
+  RuntimeConfig runtime{};
   runtime.inter_data_type = TYPE_BF16;
   runtime.max_step_token_num = kRows;
   auto context = MakeContext();
@@ -1206,7 +1207,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, CompactHeadPreservesSampledRowsWithMatching
     GTEST_SKIP() << skip_reason;
   }
 #  endif
-  RuntimeConfig runtime;
+  RuntimeConfig runtime{};
   runtime.inter_data_type = TYPE_BF16;
   runtime.max_step_token_num = kRows;
   auto context = MakeContext();
@@ -1249,7 +1250,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, CompactHeadPreservesSampledRowsWithMatching
 }
 
 TEST_F(DeepSeekV41LateLayerTailTest, UnsupportedReadersSkipTailAcrossPrefillAndDecodeGroups) {
-  RuntimeConfig runtime;
+  RuntimeConfig runtime{};
   BaseModelConfig model;
   DeepSeekV41AttentionMetaCreator creator({model, runtime, 0, 0, 0, GetDecodeTokenNumThreshold(), false, 0});
   DeepSeekV41SharedAttentionMeta shared;
@@ -1317,7 +1318,7 @@ class DeepSeekV41GlobalTailTest : public DeepSeekV41LateLayerTailTest {
 #  endif
   }
 
-  RuntimeConfig runtime;
+  RuntimeConfig runtime{};
   DsaConfig dsa;
   Dsv41AttnConfig attention;
   BaseModelConfig model;
@@ -1580,7 +1581,7 @@ TEST_F(DeepSeekV41GlobalTailTest, CrossDpRejectsMissingAllReqs) {
 
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
 TEST_F(DeepSeekV41LateLayerTailTest, ClampsMmPrefixImageTokensInTailInputIds) {
-  RuntimeConfig runtime;
+  RuntimeConfig runtime{};
   runtime.max_step_token_num = 512;
   runtime.max_batch_size = 4;
   runtime.max_seq_len = 2048;

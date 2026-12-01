@@ -3,6 +3,10 @@
 ==============================================================================*/
 
 #include "models/deepseek_v41/deepseek_v41_model.h"
+#ifdef ENABLE_CUDA
+#  include "device/nvidia/cuda_utils.h"
+#  include "layers/topk_softplus_sqrt_layer.h"
+#endif
 #include "models/deepseek_v41/deepseek_v41_config.h"
 
 #include <memory>
@@ -302,6 +306,121 @@ TEST_F(DeepSeekV41ModelTest, BuildEngramRequestsHistorySizeClamping) {
 class DeepSeekV41Test : public DeepSeekV41TestBase {};
 
 TEST_F(DeepSeekV41Test, ForwardFP8Test) { RunForward(); }
+#endif
+
+TEST_F(DeepSeekV41ModelTest, LayerExecContextResidualAndVlBiasDefaults) {
+  LayerExecContext ctx;
+  EXPECT_FALSE(ctx.skip_vl_correction_bias);
+  EXPECT_FALSE(ctx.preserve_shared_expert_input);
+  EXPECT_EQ(ctx.vl_correction_bias, nullptr);
+  EXPECT_EQ(ctx.residual_input, nullptr);
+  EXPECT_EQ(ctx.fused_output_target, nullptr);
+  EXPECT_EQ(ctx.residual_fused_out, nullptr);
+}
+
+#ifdef ENABLE_CUDA
+TEST_F(DeepSeekV41ModelTest, VlTextOnlyRoutingParityAndCaptureGuard) {
+  int device_count = 0;
+  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+    GTEST_SKIP() << "Requires a visible CUDA device";
+  }
+  SetDevice(0);
+  auto context = std::make_shared<Context>();
+  const auto& env = Singleton<Environment>::GetInstance();
+  context->global.reset(new GlobalContext(1, 1, 1, env));
+  context->global->InitDistributedConfig();
+  context->device = std::make_shared<DeviceContext>(1);
+  RuntimeConfig runtime_config;
+
+  // Verify text-only tokens produce bitwise-identical TopKSoftplusSqrt routing with skip_vl_correction_bias
+  // enabled vs disabled (where vl_correction_bias is bound).
+  constexpr size_t kNumTokens = 8;
+  constexpr size_t kNumExperts = 384;
+  constexpr size_t kTopk = 6;
+  constexpr int64_t kImageTokenId = 129264;
+
+  TopKSoftplusSqrtLayerParameters tp;
+  tp.topk = kTopk;
+  tp.num_experts = kNumExperts;
+  tp.max_token_num = kNumTokens;
+  tp.renormalize = true;
+  tp.routed_scaling_factor = 1.5f;
+  tp.use_hash = false;
+  tp.use_correction_bias = true;
+  tp.topk_ids_dtype = TYPE_INT32;
+
+  TopKSoftplusSqrtLayer layer;
+  ASSERT_TRUE(layer.Init({tp}, runtime_config, context, 0).OK());
+  const size_t ws_bytes = layer.GetWorkspaceSize();
+  Tensor ws(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {std::max<size_t>(ws_bytes, 256)});
+  layer.SetWorkspaceBuffer(std::make_shared<Tensor>(ws));
+
+  auto f32_opts = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32);
+  auto i32_opts = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32);
+  torch::manual_seed(42);
+  torch::Tensor logits_gpu =
+      torch::randn({static_cast<int64_t>(kNumTokens), static_cast<int64_t>(kNumExperts)}, f32_opts);
+  torch::Tensor text_bias_gpu = torch::randn({static_cast<int64_t>(kNumExperts)}, f32_opts) * 0.05f;
+  torch::Tensor vl_bias_gpu = torch::randn({static_cast<int64_t>(kNumExperts)}, f32_opts) * 0.5f;
+  torch::Tensor text_ids_gpu = torch::tensor({10, 20, 30, 40, 50, 60, 70, 80}, i32_opts);
+
+  Tensor logits_t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kNumTokens, kNumExperts}, logits_gpu.data_ptr());
+  Tensor text_bias_t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kNumExperts}, text_bias_gpu.data_ptr());
+  Tensor vl_bias_t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kNumExperts}, vl_bias_gpu.data_ptr());
+  Tensor text_ids_t(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {kNumTokens}, text_ids_gpu.data_ptr());
+
+  torch::Tensor w_ref = torch::empty({static_cast<int64_t>(kNumTokens), static_cast<int64_t>(kTopk)}, f32_opts);
+  torch::Tensor id_ref = torch::empty({static_cast<int64_t>(kNumTokens), static_cast<int64_t>(kTopk)}, i32_opts);
+  torch::Tensor w_skip = torch::empty_like(w_ref);
+  torch::Tensor id_skip = torch::empty_like(id_ref);
+
+  Tensor w_ref_t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kNumTokens, kTopk}, w_ref.data_ptr());
+  Tensor id_ref_t(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {kNumTokens, kTopk}, id_ref.data_ptr());
+  Tensor w_skip_t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kNumTokens, kTopk}, w_skip.data_ptr());
+  Tensor id_skip_t(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {kNumTokens, kTopk}, id_skip.data_ptr());
+
+  LayerExecContext ctx_with_vl;
+  ctx_with_vl.vl_correction_bias = &vl_bias_t;
+  ctx_with_vl.image_token_id = kImageTokenId;
+  ASSERT_TRUE(layer.Forward(&logits_t, &w_ref_t, &id_ref_t, &text_bias_t, &text_ids_t, ctx_with_vl).OK());
+
+  LayerExecContext ctx_skip_vl;
+  ctx_skip_vl.skip_vl_correction_bias = true;
+  ASSERT_TRUE(layer.Forward(&logits_t, &w_skip_t, &id_skip_t, &text_bias_t, nullptr, ctx_skip_vl).OK());
+  StreamSynchronize(context->device->GetPrimaryComputeStream());
+
+  EXPECT_TRUE(torch::equal(id_ref, id_skip));
+  EXPECT_TRUE(torch::equal(w_ref, w_skip));
+
+  // Verify ForwardingContext capture state + real CUDA Graph capture/replay parity for TopK routing.
+  ForwardingContext fwd_ctx;
+  EXPECT_FALSE(fwd_ctx.IsGraphCapturing());
+  fwd_ctx.SetGraphCapturing(true);
+  EXPECT_TRUE(fwd_ctx.IsGraphCapturing());
+  const bool skip_when_capturing = !fwd_ctx.IsGraphCapturing();
+  EXPECT_FALSE(skip_when_capturing);
+  fwd_ctx.SetGraphCapturing(false);
+  EXPECT_FALSE(fwd_ctx.IsGraphCapturing());
+
+  torch::Tensor w_cap = torch::empty_like(w_ref);
+  torch::Tensor id_cap = torch::empty_like(id_ref);
+  Tensor w_cap_t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kNumTokens, kTopk}, w_cap.data_ptr());
+  Tensor id_cap_t(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {kNumTokens, kTopk}, id_cap.data_ptr());
+  cudaStream_t cap_stream = context->device->GetPrimaryComputeStream().Get();
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t graph_exec = nullptr;
+  ASSERT_EQ(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+  ASSERT_TRUE(layer.Forward(&logits_t, &w_cap_t, &id_cap_t, &text_bias_t, &text_ids_t, ctx_with_vl).OK());
+  ASSERT_EQ(cudaStreamEndCapture(cap_stream, &graph), cudaSuccess);
+  ASSERT_EQ(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(graph_exec, cap_stream), cudaSuccess);
+  StreamSynchronize(context->device->GetPrimaryComputeStream());
+  cudaGraphExecDestroy(graph_exec);
+  cudaGraphDestroy(graph);
+
+  EXPECT_TRUE(torch::equal(id_ref, id_cap));
+  EXPECT_TRUE(torch::equal(w_ref, w_cap));
+}
 #endif
 
 }  // namespace

@@ -3,6 +3,9 @@
 ==============================================================================*/
 #pragma once
 
+#ifdef ENABLE_CUDA
+#  include <memory>
+#endif
 #include "layers/matmul_base_layer.h"
 #ifdef ENABLE_ACL
 #  include "3rdparty/LLM_kernels/csrc/utils/ascend/atb_executor.h"
@@ -48,7 +51,15 @@ class MatMulLayer : public MatMulBaseLayer {
   }
 #endif
 
+#ifdef ENABLE_CUDA
+  // Test hook to exercise the !small_n_gemm_semaphores_ capture-guard fallback path in ForwardT.
+  void ResetSmallNSemaphoresForTesting() { small_n_gemm_semaphores_.reset(); }
+#endif
+
  private:
+#ifdef ENABLE_CUDA
+  void EnsureSmallNGemmSemaphores(cudaStream_t stream, bool async_memset);
+#endif
   template <typename T>
   Status ForwardT(const Tensor& input, const Tensor& weight, Tensor& output, const LayerExecContext& exec_ctx);
 
@@ -59,9 +70,12 @@ class MatMulLayer : public MatMulBaseLayer {
   bool untransposed_weight_{false};
 
 #ifdef ENABLE_CUDA
+  bool enable_small_n_bf16_gemm_{false};
+  uint32_t compute_capacity_{0};
   size_t cublas_workspace_size_{0};
   void* cublas_workspace_ptr_{nullptr};
   cublasLtMatmulAlgo_t* cublaslt_algo_ptr_{nullptr};
+  std::shared_ptr<int> small_n_gemm_semaphores_{nullptr};
 #endif
 
 #ifdef ENABLE_ACL

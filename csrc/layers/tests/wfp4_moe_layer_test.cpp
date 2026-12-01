@@ -144,7 +144,6 @@ void RunBenchmarkForConfig(const Fp4MoeTestConfig& cfg, std::shared_ptr<Context>
   torch::Tensor hs_full = torch::randn({static_cast<int64_t>(max_ntok), static_cast<int64_t>(K)}, bf16_opt);
   torch::Tensor gate_full = torch::randn({static_cast<int64_t>(max_ntok), static_cast<int64_t>(E)}, bf16_opt);
 
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
   // V4.1 has correction bias; V4 routes directly from the raw scores.
   torch::Tensor e_score_bias;
   if (cfg.use_e_score_correction_bias()) {
@@ -153,15 +152,6 @@ void RunBenchmarkForConfig(const Fp4MoeTestConfig& cfg, std::shared_ptr<Context>
     auto f32_opt = torch::TensorOptions().device(torch::kCUDA, 0).dtype(torch::kFloat32);
     e_score_bias = torch::randn({static_cast<int64_t>(E)}, f32_opt);
   }
-#else
-  // e_score_correction_bias: 1-D float32 [num_experts], generated with a distinct
-  // seed (999) so it is independent of gate_full (seed 888). All models use
-  // e_score_correction_bias (noaux_tc routing), so always generate it.
-  torch::manual_seed(999);
-  torch::cuda::manual_seed(999);
-  auto f32_opt = torch::TensorOptions().device(torch::kCUDA, 0).dtype(torch::kFloat32);
-  torch::Tensor e_score_bias = torch::randn({static_cast<int64_t>(E)}, f32_opt);
-#endif
 
   const void* hs_ptr = hs_full.data_ptr();
   const void* gate_ptr = gate_full.data_ptr();
@@ -176,11 +166,7 @@ void RunBenchmarkForConfig(const Fp4MoeTestConfig& cfg, std::shared_ptr<Context>
   std::vector<RoutingStats> routing_stats;
   routing_stats.reserve(GetTokenSizes().size());
   for (size_t num_tokens : GetTokenSizes()) {
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
     routing_stats.push_back(ComputeRoutingStats(cfg, num_tokens, gate_full, e_score_bias));
-#else
-    routing_stats.push_back(ComputeRoutingStats(cfg, num_tokens, gate_full));
-#endif
   }
 
   std::vector<std::vector<BenchResult>> all_results;
@@ -761,6 +747,9 @@ TEST_F(LayerTest, W4A16CompleteAlignLayoutAndBlockSwitchCanary) {
 #  endif
 TEST_F(LayerTest, V4Flash_TP4) { RunBenchmarkForConfig(kV4FlashTP4, context_, runtime_config); }
 TEST_F(LayerTest, V4Flash_EP4) { RunBenchmarkForConfig(kV4FlashEP4, context_, runtime_config); }
+TEST_F(LayerTest, V41_TP4) { RunBenchmarkForConfig(kV41TP4, context_, runtime_config); }
+TEST_F(LayerTest, V41_Dspark_TP4) { RunBenchmarkForConfig(kV41DsparkTP4, context_, runtime_config); }
+TEST_F(LayerTest, V41_EP4) { RunBenchmarkForConfig(kV41EP4, context_, runtime_config); }
 TEST_F(LayerTest, V41_EP8) { RunBenchmarkForConfig(kV41EP8, context_, runtime_config); }
 
 }  // namespace ksana_llm

@@ -5638,4 +5638,219 @@ TEST(MoeParallelGeometryTest, BackboneAndDraftTileConstraints) {
   EXPECT_ANY_THROW(ValidateHummingMoeShape(5120, 2304, 384, 6, 8, 4, 0, 128));
 }
 
+TEST_F(ScheduleConfigParserTest, DecodeMoeSwitchesDefaultYamlAndEnv) {
+  EnvGuard g_fast("KSANA_HUMMING_DECODE_MAX_M");
+  EnvGuard g_absorb("KSANA_ENABLE_DECODE_SHARED_ABSORPTION");
+  EnvGuard g_residual("KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION");
+  unsetenv("KSANA_HUMMING_DECODE_MAX_M");
+  unsetenv("KSANA_ENABLE_DECODE_SHARED_ABSORPTION");
+  unsetenv("KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION");
+
+  const std::string yaml_path = CreateTempYamlConfig();
+  ASSERT_FALSE(yaml_path.empty());
+
+  auto parse_with = [&](const char *yaml_fast, const char *env_fast,
+                        const char *yaml_absorb, const char *env_absorb,
+                        const char *yaml_residual, const char *env_residual) {
+    parser_->Reset();
+    YamlReader reader;
+    EXPECT_TRUE(reader.LoadFile(yaml_path).OK());
+    YAML::Node root = reader.GetRootNode();
+    root["setting"].remove("moe");
+    if (yaml_fast != nullptr || yaml_absorb != nullptr || yaml_residual != nullptr) {
+      YAML::Node moe;
+      if (yaml_fast != nullptr) {
+        if (std::string(yaml_fast) == "__bool_false__") {
+          moe["decode_fast_moe"] = false;
+        } else if (std::string(yaml_fast) == "__bool_true__") {
+          moe["decode_fast_moe"] = true;
+        } else if (std::string(yaml_fast) == "__int_256__") {
+          moe["decode_fast_moe"] = 256;
+        } else if (std::string(yaml_fast) == "__int_1024__") {
+          moe["decode_fast_moe"] = 1024;
+        } else {
+          moe["decode_fast_moe"] = yaml_fast;
+        }
+      }
+      if (yaml_absorb != nullptr) {
+        moe["enable_decode_shared_expert_absorption"] = (std::string(yaml_absorb) == "true");
+      }
+      if (yaml_residual != nullptr) {
+        moe["enable_decode_moe_residual_fusion"] = (std::string(yaml_residual) == "true");
+      }
+      root["setting"]["moe"] = moe;
+    }
+    std::ofstream(yaml_path) << root;
+    EXPECT_TRUE(reader.LoadFile(yaml_path).OK());
+    const std::string model_dir = root["model_spec"]["base_model"]["model_dir"].as<std::string>();
+    auto model = LoadModelConfig(model_dir, false);
+    auto set_or_unset = [](const char *name, const char *val) {
+      if (val == nullptr) {
+        unsetenv(name);
+      } else {
+        setenv(name, val, 1);
+      }
+    };
+    set_or_unset("KSANA_HUMMING_DECODE_MAX_M", env_fast);
+    set_or_unset("KSANA_ENABLE_DECODE_SHARED_ABSORPTION", env_absorb);
+    set_or_unset("KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION", env_residual);
+    EXPECT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+    RuntimeConfig rc;
+    EXPECT_TRUE(parser_->GetRuntimeConfig(rc).OK());
+    return rc;
+  };
+
+  // 1. All omitted & env unset -> all three switches default to OFF / false.
+  RuntimeConfig rc = parse_with(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, 0);
+  EXPECT_EQ(ResolveDecodeFastMoeMaxTokens(rc), 0);
+  EXPECT_FALSE(rc.enable_decode_shared_expert_absorption);
+  EXPECT_FALSE(ResolveDecodeSharedExpertAbsorption(rc));
+  EXPECT_FALSE(rc.enable_decode_moe_residual_fusion);
+  EXPECT_FALSE(ResolveDecodeMoeResidualFusion(rc));
+
+  // 2. setting.moe.decode_fast_moe YAML variants & env override.
+  rc = parse_with("auto", nullptr, nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, -1);
+  EXPECT_EQ(ResolveDecodeFastMoeMaxTokens(rc), -1);
+
+  rc = parse_with("__bool_true__", nullptr, nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, -1);
+
+  rc = parse_with("__bool_false__", nullptr, nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, 0);
+
+  rc = parse_with("__int_256__", nullptr, nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, 256);
+
+  rc = parse_with("__int_1024__", nullptr, nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, 512);
+
+  rc = parse_with("bad_val", nullptr, nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, 0);
+
+  rc = parse_with("auto", "bad_env", nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, -1);
+
+  {
+    int32_t out_m = 99;
+    EXPECT_FALSE(ParseDecodeFastMoeValue("", out_m));
+    EXPECT_FALSE(ParseDecodeFastMoeValue("   ", out_m));
+    EXPECT_FALSE(ParseDecodeFastMoeValue("-2", out_m));
+  }
+
+  rc = parse_with("off", "auto", nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, -1);
+  EXPECT_EQ(ResolveDecodeFastMoeMaxTokens(rc), -1);
+
+  rc = parse_with("auto", "128", nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, 128);
+
+  rc = parse_with("off", "1024", nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, 512);
+  EXPECT_EQ(ResolveDecodeFastMoeMaxTokens(rc), 512);
+
+  rc = parse_with("__int_256__", "off", nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, 0);
+
+  rc = parse_with("__int_256__", "invalid_fast", nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, 256);
+
+  rc = parse_with("__int_256__", "99999999999999999999999", nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(rc.decode_fast_moe_max_tokens, 256);
+
+  // 3. setting.moe.enable_decode_shared_expert_absorption YAML & env override + decode_fast_moe precondition.
+  // When decode_fast_moe is off (0), parsed switch stays true but Resolve* returns false with blocked=true.
+  rc = parse_with(nullptr, nullptr, "true", nullptr, nullptr, nullptr);
+  EXPECT_TRUE(rc.enable_decode_shared_expert_absorption);
+  {
+    bool blocked = false;
+    EXPECT_FALSE(ResolveDecodeSharedExpertAbsorption(rc, &blocked));
+    EXPECT_TRUE(blocked);
+  }
+
+  rc = parse_with("auto", nullptr, "true", nullptr, nullptr, nullptr);
+  EXPECT_TRUE(rc.enable_decode_shared_expert_absorption);
+  {
+    bool blocked = true;
+    EXPECT_TRUE(ResolveDecodeSharedExpertAbsorption(rc, &blocked));
+    EXPECT_FALSE(blocked);
+  }
+
+  rc = parse_with("auto", nullptr, "false", "1", nullptr, nullptr);
+  EXPECT_TRUE(rc.enable_decode_shared_expert_absorption);
+  EXPECT_TRUE(ResolveDecodeSharedExpertAbsorption(rc));
+
+  rc = parse_with("auto", nullptr, "true", "0", nullptr, nullptr);
+  EXPECT_FALSE(rc.enable_decode_shared_expert_absorption);
+  EXPECT_FALSE(ResolveDecodeSharedExpertAbsorption(rc));
+
+  rc = parse_with("auto", nullptr, "true", "FALSE", nullptr, nullptr);
+  EXPECT_FALSE(rc.enable_decode_shared_expert_absorption);
+
+  rc = parse_with("auto", nullptr, "true", "not_a_bool", nullptr, nullptr);
+  EXPECT_TRUE(rc.enable_decode_shared_expert_absorption);
+  EXPECT_TRUE(ResolveDecodeSharedExpertAbsorption(rc));
+
+  // 4. setting.moe.enable_decode_moe_residual_fusion YAML & env override + decode_fast_moe precondition.
+  rc = parse_with(nullptr, nullptr, nullptr, nullptr, "true", nullptr);
+  EXPECT_TRUE(rc.enable_decode_moe_residual_fusion);
+  {
+    bool blocked = false;
+    EXPECT_FALSE(ResolveDecodeMoeResidualFusion(rc, &blocked));
+    EXPECT_TRUE(blocked);
+  }
+
+  rc = parse_with("auto", nullptr, nullptr, nullptr, "true", nullptr);
+  EXPECT_TRUE(rc.enable_decode_moe_residual_fusion);
+  {
+    bool blocked = true;
+    EXPECT_TRUE(ResolveDecodeMoeResidualFusion(rc, &blocked));
+    EXPECT_FALSE(blocked);
+  }
+
+  rc = parse_with("auto", nullptr, nullptr, nullptr, "false", "on");
+  EXPECT_TRUE(rc.enable_decode_moe_residual_fusion);
+  EXPECT_TRUE(ResolveDecodeMoeResidualFusion(rc));
+
+  rc = parse_with("auto", nullptr, nullptr, nullptr, "true", "off");
+  EXPECT_FALSE(rc.enable_decode_moe_residual_fusion);
+  EXPECT_FALSE(ResolveDecodeMoeResidualFusion(rc));
+
+  rc = parse_with("auto", nullptr, nullptr, nullptr, "true", "not_a_bool");
+  EXPECT_TRUE(rc.enable_decode_moe_residual_fusion);
+  EXPECT_TRUE(ResolveDecodeMoeResidualFusion(rc));
+}
+
+TEST_F(ScheduleConfigParserTest, SmallNBf16GemmSwitchDefaultAndYaml) {
+  const std::string yaml_path = CreateTempYamlConfig();
+  ASSERT_FALSE(yaml_path.empty());
+
+  auto parse_small_n = [&](const char* yaml_val) {
+    parser_->Reset();
+    YamlReader reader;
+    EXPECT_TRUE(reader.LoadFile(yaml_path).OK());
+    YAML::Node root = reader.GetRootNode();
+    if (yaml_val == nullptr) {
+      if (root["setting"]["global"]) {
+        root["setting"]["global"].remove("enable_small_n_bf16_gemm");
+      }
+    } else {
+      root["setting"]["global"]["enable_small_n_bf16_gemm"] = (std::string(yaml_val) == "true");
+    }
+    std::ofstream(yaml_path) << root;
+    EXPECT_TRUE(reader.LoadFile(yaml_path).OK());
+    const std::string model_dir = root["model_spec"]["base_model"]["model_dir"].as<std::string>();
+    auto model = LoadModelConfig(model_dir, false);
+    EXPECT_TRUE(parser_->ParseScheduleConfig(reader, *model).OK());
+    RuntimeConfig rc;
+    EXPECT_TRUE(parser_->GetRuntimeConfig(rc).OK());
+    return rc;
+  };
+
+  EXPECT_FALSE(parse_small_n(nullptr).enable_small_n_bf16_gemm);
+  EXPECT_TRUE(parse_small_n("true").enable_small_n_bf16_gemm);
+  EXPECT_FALSE(parse_small_n("false").enable_small_n_bf16_gemm);
+}
+
 }  // namespace ksana_llm

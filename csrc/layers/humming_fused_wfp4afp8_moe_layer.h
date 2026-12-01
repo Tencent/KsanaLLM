@@ -42,9 +42,15 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
 
   virtual size_t GetWorkspaceSize() override;
 
+  virtual Status SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspace_buffer) override;
+
   virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
 
+  virtual Status PreprocessWeights(Tensor* w1, Tensor* w2) override;
+
   bool SupportsVlRouting() const override { return true; }
+
+  bool SupportsAbsorbSharedExpert(const Tensor* hidden_states, const Tensor* w1, const Tensor* w2) const override;
 
   // eplb_map/e_score_bias/input_ids are nullptr when unused.
   virtual Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
@@ -230,7 +236,14 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
   // TODO(zezhao): Wire up low-latency dispatch (set low_latency_mode_ in Init like moe_layer.cpp).
   bool SupportsTokenParallelMoe() const override { return true; }
 
-  bool set_workspace_buffer_info_ = true;
+  // Recomputes carved workspace pointers when SetWorkspaceBuffer binds a new tensor or when
+  // LayerWorkspaceManager grows/reallocates workspace_buffer_ in-place. Thread-safe via ws_ptr_mutex_.
+  bool EnsureWorkspacePointers() const;
+
+  mutable std::mutex ws_ptr_mutex_;
+  mutable bool set_workspace_buffer_info_ = true;
+  mutable void* cached_ws_ptr_ = nullptr;
+  mutable size_t cached_ws_size_ = 0;
 
   bool has_swiglu_limit_ = false;
 
@@ -296,6 +309,11 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
     size_t scale_size = 0;
   };
 
+  struct DecodeWorkspace {
+    void* base = nullptr;  // aliases align_gemm1..kernel.tma_descriptors (non-overlapping lifetimes)
+    size_t size = 0;
+  };
+
   struct HummingWorkspace {
     DispatchWorkspace dispatch;
     GatingWorkspace gating;
@@ -304,11 +322,13 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
     ActivationCache cache;
     HummingKernelWorkspace kernel;
     Fp8QuantWorkspace fp8;
+    DecodeWorkspace decode;
+    size_t decode_shared_exec_size = 0;
     size_t softplus_sqrt_size = 0;  // aligned size for tail slice (set in GetWorkspaceSizeT)
     size_t total_size = 0;          // total workspace bytes
   };
 
-  HummingWorkspace ws_;
+  mutable HummingWorkspace ws_;
   size_t softplus_sqrt_workspace_size_ = 0;  // raw size from topk layer (set in InitT)
 
   // W4A8 per-expert global_scale (device memory, allocated during weight loading)
@@ -337,6 +357,35 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
   MoePerfStats* perf_stats_ = nullptr;
 
   bool defer_perf_flush_ = false;
+
+ public:
+  // Decode MoE fast-path threshold control (used for auto-calibration override & testing).
+  void SetDecodeMaxM(int32_t decode_max_m) {
+    decode_max_m_ = decode_max_m;
+    decode_max_m_overridden_ = true;
+  }
+  int32_t GetDecodeMaxM() const { return decode_max_m_; }
+  bool CanUseDecodePathForTesting(size_t total_tokens, size_t hidden_size, bool absorb_shared_expert = false,
+                                  bool check_global_scales = true) const {
+    return CanUseDecodePath(total_tokens, hidden_size, absorb_shared_expert, check_global_scales);
+  }
+  int32_t CalibrateDecodeMaxMForTesting() { return CalibrateDecodeMaxM(); }
+
+ private:
+  bool CanUseDecodePath(size_t total_tokens, size_t hidden_size, bool absorb_shared_expert = false,
+                        bool check_global_scales = true) const;
+
+  template <typename T>
+  int32_t CalibrateDecodeMaxMT(cudaStream_t stream);
+
+  int32_t CalibrateDecodeMaxM();
+
+  int32_t decode_max_m_ = 0;
+  bool decode_max_m_overridden_ = true;
+  bool enable_decode_shared_absorption_ = false;
+  bool enable_decode_moe_residual_fusion_ = false;
+  int32_t sm_count_ = 78;
+  int32_t local_expert_start_ = 0;
 };
 #endif
 

@@ -64,16 +64,20 @@ class DeepSeekV41DecoderLayer {
 
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                  ForwardingContext& forwarding_context, bool apply_prev_post = false, bool defer_post = false,
-                 const std::function<Status()>& before_ffn = {});
+                 const std::function<Status()>& before_ffn = {}, bool skip_vl_correction_bias = false);
+
+  bool VisionEnabled() const { return vision_enabled_; }
+  int32_t ImageTokenId() const { return image_token_id_; }
 
  private:
 #ifdef ENABLE_KUNLUN
   Status ForwardSequenceParallel(bool is_multi_token_forward, ForwardingContext& forwarding_context,
-                                 bool apply_prev_post, bool defer_post);
+                                 bool apply_prev_post, bool defer_post, bool skip_vl_correction_bias);
 #endif
 
   Status CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
-                   const bool is_multi_token_forward, ForwardingContext& forwarding_context);
+                   const bool is_multi_token_forward, ForwardingContext& forwarding_context,
+                   bool skip_vl_correction_bias = false);
 
   Status MergeDecodeOutputs(const Tensor& local, Tensor& full, ForwardingContext& forwarding_context);
 
@@ -85,6 +89,7 @@ class DeepSeekV41DecoderLayer {
   // every other sublayer consumes the coefficients its predecessor published.
   const bool is_first_global_sublayer_;
   const bool enable_full_shared_expert_;
+  const bool enable_decode_moe_residual_fusion_;
   int32_t image_token_id_{-1};
   bool vision_enabled_{false};
 

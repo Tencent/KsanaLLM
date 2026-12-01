@@ -4,6 +4,7 @@
 
 #include "models/deepseek_v4/deepseek_v4_weight_loader.h"
 
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <unordered_map>
@@ -25,6 +26,7 @@
 #include "utils/string_utils.h"
 
 #ifdef ENABLE_CUDA
+#  include "csrc/kernels/nvidia/moe/fp8_to_mxfp4_quant/fp8_to_mxfp4_quant.h"
 #  include "csrc/kernels/nvidia/others/humming/launcher/kernel_meta.h"
 #  include "csrc/kernels/nvidia/others/humming/preprocess/humming_preprocess.h"
 #  include "csrc/kernels/nvidia/others/sglang/main/marlin_moe_wna16/marlin_moe_wna16_preprocess.h"
@@ -227,6 +229,80 @@ void DeepSeekV4WeightLoader::CombineWeightByRow(const std::string& file_weight_n
 //   down scales:    [num_experts, hidden_size, moe_intermediate_size / 32]
 // `num_experts` here is the *layer's own* routed expert count on this rank: DSpark stages may route
 // over fewer experts than the backbone, and sizing them from the backbone would waste device memory.
+bool DeepSeekV4WeightLoader::CanAbsorbSharedExpertWeights(std::string* reject_reason) const {
+  auto reject = [&](std::string reason) -> bool {
+    if (reject_reason != nullptr) {
+      *reject_reason = std::move(reason);
+    }
+    return false;
+  };
+#ifdef ENABLE_CUDA
+  bool blocked_by_fast_moe = false;
+  if (!ResolveDecodeSharedExpertAbsorption(runtime_config_, &blocked_by_fast_moe)) {
+    if (blocked_by_fast_moe) {
+      return reject("setting.moe.decode_fast_moe=off (KSANA_HUMMING_DECODE_MAX_M=0)");
+    }
+    return reject("switch_disabled (setting.moe.enable_decode_shared_expert_absorption=false)");
+  }
+  if (deepseek_v4_config_ == nullptr) {
+    return reject("deepseek_v4_config_ is null");
+  }
+  if (deepseek_v4_config_->activation_function == "situ") {
+    return reject(fmt::format("unsupported activation_function='{}'", deepseek_v4_config_->activation_function));
+  }
+  if (runtime_config_.enable_full_shared_expert || runtime_config_.enable_load_eplb_config) {
+    return reject(fmt::format("incompatible runtime flags (enable_full_shared_expert={}, enable_load_eplb_config={})",
+                              runtime_config_.enable_full_shared_expert, runtime_config_.enable_load_eplb_config));
+  }
+  if (runtime_config_.fp4_moe_backend != FP4_MOE_BACKEND_TYPE::FP4HummingW4A8 ||
+      deepseek_v4_config_->quant_config.expert_dtype != "fp4" ||
+      !deepseek_v4_config_->quant_config.is_fp8_blockwise ||
+      deepseek_v4_config_->quant_config.weight_block_size.size() != 2) {
+    return reject(fmt::format(
+        "incompatible quant/backend (fp4_backend={}, expert_dtype='{}', is_fp8_blockwise={}, block_size_dims={})",
+        static_cast<int>(runtime_config_.fp4_moe_backend), deepseek_v4_config_->quant_config.expert_dtype,
+        deepseek_v4_config_->quant_config.is_fp8_blockwise,
+        deepseek_v4_config_->quant_config.weight_block_size.size()));
+  }
+  if (deepseek_v4_config_->moe_config.moe_inter_size == 0 ||
+      deepseek_v4_config_->moe_config.shared_expert_inter_size != deepseek_v4_config_->moe_config.moe_inter_size) {
+    return reject(fmt::format("inter_size mismatch (moe_inter_size={}, shared_expert_inter_size={})",
+                              deepseek_v4_config_->moe_config.moe_inter_size,
+                              deepseek_v4_config_->moe_config.shared_expert_inter_size));
+  }
+  const ExpertParallelConfig& ep = deepseek_v4_config_->expert_parallel_config;
+  const size_t global_ep = static_cast<size_t>(ep.expert_world_size) * static_cast<size_t>(ep.expert_para_size);
+  if (global_ep != 1) {
+    return reject(fmt::format("EP active (expert_world_size={}, expert_para_size={}, global_ep={})",
+                              ep.expert_world_size, ep.expert_para_size, global_ep));
+  }
+  const size_t shared_tp = GetSharedExpertTensorParallelSize();
+  if (shared_tp != deepseek_v4_config_->moe_tensor_para_size || deepseek_v4_config_->moe_tensor_para_size == 0) {
+    return reject(fmt::format("TP mismatch (shared_tp={}, moe_tp={})",
+                              shared_tp, deepseek_v4_config_->moe_tensor_para_size));
+  }
+  const size_t block_n = deepseek_v4_config_->quant_config.weight_block_size[0];
+  const size_t block_k = deepseek_v4_config_->quant_config.weight_block_size[1];
+  if (block_n == 0 || block_k == 0) {
+    return reject(fmt::format("invalid quant block_size ({}, {})", block_n, block_k));
+  }
+  const size_t inter = deepseek_v4_config_->moe_config.moe_inter_size;
+  const size_t inter_per_rank = DivRoundUp(inter, deepseek_v4_config_->moe_tensor_para_size);
+  const size_t hidden = deepseek_v4_config_->hidden_units;
+  if (inter_per_rank == 0 || hidden == 0 || (inter_per_rank % 32) != 0 || (hidden % 32) != 0) {
+    return reject(fmt::format("shape not 32-aligned (inter_per_rank={}, hidden={})", inter_per_rank, hidden));
+  }
+  if (shared_tp > 1 &&
+      ((inter % shared_tp) != 0 || (inter_per_rank % block_n) != 0 || (inter_per_rank % block_k) != 0)) {
+    return reject(fmt::format("TP>1 block alignment failed (inter={}, shared_tp={}, inter_per_rank={}, block={}x{})",
+                              inter, shared_tp, inter_per_rank, block_n, block_k));
+  }
+  return true;
+#else
+  return reject("ENABLE_CUDA is disabled");
+#endif
+}
+
 bool DeepSeekV4WeightLoader::LoadFp4MoeWeight(const std::string& file_weight_name, const Tensor& host_weight_tensor,
                                               int dev_rank, int layer_idx, int expert_idx_,
                                               std::unordered_map<std::string, Tensor>& device_model_weights) {
@@ -244,6 +320,9 @@ bool DeepSeekV4WeightLoader::LoadFp4MoeWeight(const std::string& file_weight_nam
 #else
   size_t num_experts_per_rank = DivRoundUp(GetLayerNumRoutedExperts(layer_idx), global_expert_para_size);
 #endif
+  const size_t alloc_experts_per_rank =
+      (CanAbsorbSharedExpertWeights() && (num_experts_per_rank + 1 <= 1024)) ? (num_experts_per_rank + 1)
+                                                                           : num_experts_per_rank;
   size_t moe_inter_size = deepseek_v4_config_->moe_config.moe_inter_size;
 #if defined(HAS_SM120) || defined(HAS_SM120A)
   KLLM_CHECK_WITH_INFO(
@@ -285,8 +364,8 @@ bool DeepSeekV4WeightLoader::LoadFp4MoeWeight(const std::string& file_weight_nam
     std::string up_gate_name = fmt::format("model.layers.{}.mlp.experts.up_gate_proj.{}", layer_idx, suffix);
     if (device_model_weights.find(up_gate_name) == device_model_weights.end()) {
       device_model_weights[up_gate_name] = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype,
-                                                  {num_experts_per_rank, moe_inter_size_per_rank * 2, col_dim}, nullptr,
-                                                  &(context_->device->GetMemoryManageStream()));
+                                                  {alloc_experts_per_rank, moe_inter_size_per_rank * 2, col_dim},
+                                                  nullptr, &(context_->device->GetMemoryManageStream()));
     }
 
     Tensor& up_gate_tensor = device_model_weights.at(up_gate_name);
@@ -336,7 +415,7 @@ bool DeepSeekV4WeightLoader::LoadFp4MoeWeight(const std::string& file_weight_nam
     std::string down_name = fmt::format("model.layers.{}.mlp.experts.down_proj.{}", layer_idx, suffix);
     if (device_model_weights.find(down_name) == device_model_weights.end()) {
       device_model_weights[down_name] = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype,
-                                               {num_experts_per_rank, hidden_units, col_dim_per_rank}, nullptr,
+                                               {alloc_experts_per_rank, hidden_units, col_dim_per_rank}, nullptr,
                                                &(context_->device->GetMemoryManageStream()));
     }
 
@@ -1450,6 +1529,218 @@ Status DeepSeekV4WeightLoader::CreateW4A8KlxScales(std::unordered_set<std::strin
 }
 #endif  // ENABLE_KUNLUN
 
+#ifdef ENABLE_CUDA
+// Decode shared-expert absorption: quantize FP8 shared_expert weights into expert slot E
+// (appended after the E routed experts) before Humming repack/preprocess, keeping the
+// original FP8 shared_expert weights intact for prefill and fallback paths.
+Status DeepSeekV4WeightLoader::AbsorbSharedExpertWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
+                                                         int dev_rank) {
+  if (deepseek_v4_config_ == nullptr || deepseek_v4_config_->quant_config.expert_dtype != "fp4" ||
+      runtime_config_.fp4_moe_backend != FP4_MOE_BACKEND_TYPE::FP4HummingW4A8) {
+    return Status();
+  }
+  cudaStream_t stream = context_->device->GetMemoryManageStream().Get();
+  const ExpertParallelConfig& ep = deepseek_v4_config_->expert_parallel_config;
+  const size_t global_ep = static_cast<size_t>(ep.expert_world_size) * static_cast<size_t>(ep.expert_para_size);
+  const size_t moe_inter_size_per_rank =
+      DivRoundUp(deepseek_v4_config_->moe_config.moe_inter_size, deepseek_v4_config_->moe_tensor_para_size);
+  const size_t hidden_units = deepseek_v4_config_->hidden_units;
+  std::string absorb_reject_reason;
+  if (!CanAbsorbSharedExpertWeights(&absorb_reject_reason)) {
+    bool blocked_by_fast_moe = false;
+    const bool switch_on = ResolveDecodeSharedExpertAbsorption(runtime_config_, &blocked_by_fast_moe);
+    if (!switch_on && !blocked_by_fast_moe) {
+      KLLM_LOG_INFO << fmt::format("V4: Dev_rank: {}, [PostProcess] decode shared-expert absorption skipped: {}",
+                                   dev_rank, absorb_reject_reason);
+    } else {
+      KLLM_LOG_WARNING << fmt::format("V4: Dev_rank: {}, [PostProcess] decode shared-expert absorption rejected: {}",
+                                      dev_rank, absorb_reject_reason);
+    }
+    return Status();
+  }
+
+  const int64_t block_n =
+      deepseek_v4_config_->quant_config.weight_block_size.size() == 2
+          ? static_cast<int64_t>(deepseek_v4_config_->quant_config.weight_block_size[0])
+          : 0;
+  const int64_t block_k =
+      deepseek_v4_config_->quant_config.weight_block_size.size() == 2
+          ? static_cast<int64_t>(deepseek_v4_config_->quant_config.weight_block_size[1])
+          : 0;
+  const size_t scale_h_blocks = (block_k > 0) ? DivRoundUp(hidden_units, static_cast<size_t>(block_k)) : 0;
+  const size_t scale_i_blocks = (block_n > 0) ? DivRoundUp(moe_inter_size_per_rank, static_cast<size_t>(block_n)) : 0;
+  const size_t down_scale_h_blocks = (block_n > 0) ? DivRoundUp(hidden_units, static_cast<size_t>(block_n)) : 0;
+  const size_t down_scale_i_blocks =
+      (block_k > 0) ? DivRoundUp(moe_inter_size_per_rank, static_cast<size_t>(block_k)) : 0;
+
+  std::vector<std::pair<int, std::string>> candidate_layers;
+  const std::string kPrefix = "model.layers.";
+  const std::string kSuffix = ".mlp.experts.up_gate_proj.weight";
+  for (const auto& [wname, wt] : dev_weights_map) {
+    if (wt.dtype != DataType::TYPE_FP4_E2M1FN_x2 || wt.shape.size() != 3) continue;
+    if (wname.rfind(kPrefix, 0) != 0) continue;
+    const size_t suf_pos = wname.find(kSuffix, kPrefix.size());
+    if (suf_pos == std::string::npos || suf_pos + kSuffix.size() != wname.size()) continue;
+    const char* num_begin = wname.data() + kPrefix.size();
+    const char* num_end = wname.data() + suf_pos;
+    int layer_idx = -1;
+    const auto [ptr, ec] = std::from_chars(num_begin, num_end, layer_idx);
+    if (ec != std::errc() || ptr != num_end || layer_idx < 0) {
+      KLLM_LOG_WARNING << fmt::format("V4: Dev_rank: {}, [PostProcess] skipping unexpected weight key '{}'",
+                                      dev_rank, wname);
+      continue;
+    }
+    candidate_layers.emplace_back(layer_idx, wname);
+  }
+
+  size_t absorbed_layers = 0;
+  for (const auto& [layer_idx, up_gate_w_name] : candidate_layers) {
+    const size_t routed_per_rank =
+        (global_ep > 0) ? DivRoundUp(GetLayerNumRoutedExperts(layer_idx), global_ep) : 0;
+    const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
+    const std::string up_gate_s_name = layer_prefix + ".mlp.experts.up_gate_proj.weight_scale_inv";
+    const std::string down_w_name = layer_prefix + ".mlp.experts.down_proj.weight";
+    const std::string down_s_name = layer_prefix + ".mlp.experts.down_proj.weight_scale_inv";
+
+    auto up_gate_w_it = dev_weights_map.find(up_gate_w_name);
+    auto up_gate_s_it = dev_weights_map.find(up_gate_s_name);
+    auto down_w_it = dev_weights_map.find(down_w_name);
+    auto down_s_it = dev_weights_map.find(down_s_name);
+    if (up_gate_w_it == dev_weights_map.end() || up_gate_w_it->second.shape[0] != routed_per_rank + 1) {
+      continue;
+    }
+
+    auto shrink_to_routed = [&]() {
+      if (up_gate_w_it != dev_weights_map.end() && !up_gate_w_it->second.shape.empty() &&
+          up_gate_w_it->second.shape[0] == routed_per_rank + 1) {
+        up_gate_w_it->second.shape[0] = routed_per_rank;
+      }
+      if (up_gate_s_it != dev_weights_map.end() && !up_gate_s_it->second.shape.empty() &&
+          up_gate_s_it->second.shape[0] == routed_per_rank + 1) {
+        up_gate_s_it->second.shape[0] = routed_per_rank;
+      }
+      if (down_w_it != dev_weights_map.end() && !down_w_it->second.shape.empty() &&
+          down_w_it->second.shape[0] == routed_per_rank + 1) {
+        down_w_it->second.shape[0] = routed_per_rank;
+      }
+      if (down_s_it != dev_weights_map.end() && !down_s_it->second.shape.empty() &&
+          down_s_it->second.shape[0] == routed_per_rank + 1) {
+        down_s_it->second.shape[0] = routed_per_rank;
+      }
+    };
+
+    const bool expert_shapes_ok =
+        block_n > 0 && block_k > 0 &&
+        up_gate_s_it != dev_weights_map.end() && down_w_it != dev_weights_map.end() &&
+        down_s_it != dev_weights_map.end() &&
+        up_gate_w_it->second.shape ==
+            std::vector<size_t>({routed_per_rank + 1, moe_inter_size_per_rank * 2, hidden_units / 2}) &&
+        up_gate_s_it->second.shape ==
+            std::vector<size_t>({routed_per_rank + 1, moe_inter_size_per_rank * 2, hidden_units / 32}) &&
+        down_w_it->second.shape ==
+            std::vector<size_t>({routed_per_rank + 1, hidden_units, moe_inter_size_per_rank / 2}) &&
+        down_s_it->second.shape ==
+            std::vector<size_t>({routed_per_rank + 1, hidden_units, moe_inter_size_per_rank / 32});
+    if (!expert_shapes_ok) {
+      shrink_to_routed();
+      continue;
+    }
+
+    const std::string sh_gu_w_name = layer_prefix + ".mlp.shared_expert.gate_up_proj.weight";
+    const std::string sh_gu_s_name = layer_prefix + ".mlp.shared_expert.gate_up_proj.weight_scale_inv";
+    const std::string sh_dn_w_name = layer_prefix + ".mlp.shared_expert.down_proj.weight";
+    const std::string sh_dn_s_name = layer_prefix + ".mlp.shared_expert.down_proj.weight_scale_inv";
+
+    auto sh_gu_w_it = dev_weights_map.find(sh_gu_w_name);
+    auto sh_gu_s_it = dev_weights_map.find(sh_gu_s_name);
+    auto sh_dn_w_it = dev_weights_map.find(sh_dn_w_name);
+    auto sh_dn_s_it = dev_weights_map.find(sh_dn_s_name);
+    auto is_fp8 = [](DataType dt) {
+      return dt == DataType::TYPE_FP8_E4M3 || dt == DataType::TYPE_BLOCK_FP8_E4M3;
+    };
+    const bool shared_ok =
+        sh_gu_w_it != dev_weights_map.end() && sh_gu_s_it != dev_weights_map.end() &&
+        sh_dn_w_it != dev_weights_map.end() && sh_dn_s_it != dev_weights_map.end() &&
+        is_fp8(sh_gu_w_it->second.dtype) && is_fp8(sh_dn_w_it->second.dtype) &&
+        sh_gu_s_it->second.dtype == DataType::TYPE_FP32 && sh_dn_s_it->second.dtype == DataType::TYPE_FP32 &&
+        sh_gu_w_it->second.shape == std::vector<size_t>({moe_inter_size_per_rank * 2, hidden_units}) &&
+        sh_gu_s_it->second.shape == std::vector<size_t>({scale_i_blocks * 2, scale_h_blocks}) &&
+        sh_dn_w_it->second.shape == std::vector<size_t>({hidden_units, moe_inter_size_per_rank}) &&
+        sh_dn_s_it->second.shape == std::vector<size_t>({down_scale_h_blocks, down_scale_i_blocks});
+    if (!shared_ok) {
+      KLLM_LOG_INFO << fmt::format(
+          "V4: Dev_rank: {}, [PostProcess] skip shared-expert absorption for layer {} (missing or incompatible "
+          "shared_expert weights), keeping {} routed experts",
+          dev_rank, layer_idx, routed_per_rank);
+      shrink_to_routed();
+      continue;
+    }
+
+    const size_t gu_half_w_bytes = moe_inter_size_per_rank * (hidden_units / 2);
+    const size_t gu_half_s_bytes = moe_inter_size_per_rank * (hidden_units / 32);
+    uint8_t* dst_gu_w = up_gate_w_it->second.GetPtr<uint8_t>() + routed_per_rank * (gu_half_w_bytes * 2);
+    uint8_t* dst_gu_s = up_gate_s_it->second.GetPtr<uint8_t>() + routed_per_rank * (gu_half_s_bytes * 2);
+    const uint8_t* src_gu_w = sh_gu_w_it->second.GetPtr<uint8_t>();
+    const float* src_gu_s = sh_gu_s_it->second.GetPtr<float>();
+    const size_t src_gu_half_w_bytes = moe_inter_size_per_rank * hidden_units;
+    const size_t src_gu_half_s_elems = scale_i_blocks * scale_h_blocks;
+
+    auto check_quant_status = [&](cudaError_t err, const std::string& w_name, int64_t q_rows, int64_t q_cols,
+                                  const std::string& err_detail) -> Status {
+      if (err != cudaSuccess) {
+        return Status(RET_RUNTIME_FAILED,
+                      fmt::format("V4: Dev_rank: {}, [PostProcess] FP8->MXFP4 quant failed for {} "
+                                  "(rows={}, cols={}, block={}x{}): {} ({})",
+                                  dev_rank, w_name, q_rows, q_cols, block_n, block_k,
+                                  cudaGetErrorString(err), err_detail));
+      }
+      return Status();
+    };
+    std::string quant_err;
+    // Gate half [0..inter_per_rank)
+    cudaError_t qerr = llm_kernels::nvidia::moe::LaunchQuantizeFp8BlockwiseToMxfp4(
+        stream, src_gu_w, src_gu_s, dst_gu_w, dst_gu_s, static_cast<int64_t>(moe_inter_size_per_rank),
+        static_cast<int64_t>(hidden_units), block_n, block_k, -1, -1, &quant_err);
+    STATUS_CHECK_RETURN(check_quant_status(qerr, sh_gu_w_name + " [gate_half]",
+                                           static_cast<int64_t>(moe_inter_size_per_rank),
+                                           static_cast<int64_t>(hidden_units), quant_err));
+    // Up half [inter_per_rank..2*inter_per_rank)
+    qerr = llm_kernels::nvidia::moe::LaunchQuantizeFp8BlockwiseToMxfp4(
+        stream, src_gu_w + src_gu_half_w_bytes, src_gu_s + src_gu_half_s_elems, dst_gu_w + gu_half_w_bytes,
+        dst_gu_s + gu_half_s_bytes, static_cast<int64_t>(moe_inter_size_per_rank),
+        static_cast<int64_t>(hidden_units), block_n, block_k, -1, -1, &quant_err);
+    STATUS_CHECK_RETURN(check_quant_status(qerr, sh_gu_w_name + " [up_half]",
+                                           static_cast<int64_t>(moe_inter_size_per_rank),
+                                           static_cast<int64_t>(hidden_units), quant_err));
+
+    const size_t dn_w_bytes = hidden_units * (moe_inter_size_per_rank / 2);
+    const size_t dn_s_bytes = hidden_units * (moe_inter_size_per_rank / 32);
+    uint8_t* dst_dn_w = down_w_it->second.GetPtr<uint8_t>() + routed_per_rank * dn_w_bytes;
+    uint8_t* dst_dn_s = down_s_it->second.GetPtr<uint8_t>() + routed_per_rank * dn_s_bytes;
+    qerr = llm_kernels::nvidia::moe::LaunchQuantizeFp8BlockwiseToMxfp4(
+        stream, sh_dn_w_it->second.GetPtr<uint8_t>(), sh_dn_s_it->second.GetPtr<float>(), dst_dn_w, dst_dn_s,
+        static_cast<int64_t>(hidden_units), static_cast<int64_t>(moe_inter_size_per_rank), block_n, block_k, -1, -1,
+        &quant_err);
+    STATUS_CHECK_RETURN(check_quant_status(qerr, sh_dn_w_name, static_cast<int64_t>(hidden_units),
+                                           static_cast<int64_t>(moe_inter_size_per_rank), quant_err));
+    ++absorbed_layers;
+  }
+  if (absorbed_layers > 0) {
+    const cudaError_t sync_err = cudaStreamSynchronize(stream);
+    if (sync_err != cudaSuccess) {
+      return Status(
+          RET_RUNTIME_FAILED,
+          fmt::format("V4: Dev_rank: {}, [PostProcess] shared-expert quant stream sync failed: {}",
+                      dev_rank, cudaGetErrorString(sync_err)));
+    }
+    KLLM_LOG_INFO << fmt::format(
+        "V4: Dev_rank: {}, [PostProcess] absorbed FP8 shared_expert into MXFP4 slot for {} MoE layers", dev_rank,
+        absorbed_layers);
+  }
+  return Status();
+}
+#endif  // ENABLE_CUDA
+
 Status DeepSeekV4WeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
                                                        int dev_rank) {
   KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [PostProcess] start, total weights: {}", dev_rank,
@@ -1674,6 +1965,10 @@ Status DeepSeekV4WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
     }
     cudaStreamSynchronize(stream);
   }
+#endif  // ENABLE_CUDA
+
+#ifdef ENABLE_CUDA
+  STATUS_CHECK_RETURN(AbsorbSharedExpertWeights(dev_weights_map, dev_rank));
 #endif  // ENABLE_CUDA
 
   // Humming FP4 weight preprocessing: repack weights + process scales

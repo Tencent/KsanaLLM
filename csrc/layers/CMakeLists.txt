@@ -210,8 +210,12 @@ cpp_test(misc_layers_test
        ${layers_test_ascend_SRCS}
   DEPS ${layers_test_common_DEPS})
 
+set(wfp4_moe_layers_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/tests/wfp4_moe_layer_test.cpp)
+if(WITH_CUDA)
+  list(APPEND wfp4_moe_layers_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/tests/humming_wfp4afp8_decode_moe_test.cpp)
+endif()
 cpp_test(wfp4_moe_layers_test
-  SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/tests/wfp4_moe_layer_test.cpp
+  SRCS ${wfp4_moe_layers_test_SRCS}
   DEPS ${layers_test_common_DEPS})
 
 cpp_test(humming_search_cache_test

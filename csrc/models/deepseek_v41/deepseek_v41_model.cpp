@@ -55,6 +55,7 @@ DeepSeekV41DecoderLayer::DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, Lay
       is_moe_(is_moe),
       is_first_global_sublayer_(layer_idx == 0),
       enable_full_shared_expert_(creation_context.runtime_config.enable_full_shared_expert),
+      enable_decode_moe_residual_fusion_(ResolveDecodeMoeResidualFusion(creation_context.runtime_config)),
       cp_communicator_(cp_communicator),
       sp_communicator_(sp_communicator),
       dsv41_attn_buffer_(dsv41_attn_buffer),
@@ -154,7 +155,7 @@ Status DeepSeekV41DecoderLayer::MergeDecodeOutputs(const Tensor& local, Tensor& 
 
 #ifdef ENABLE_KUNLUN
 Status DeepSeekV41DecoderLayer::ForwardSequenceParallel(bool multi_token, ForwardingContext& ctx, bool apply_prev_post,
-                                                        bool defer_post) {
+                                                        bool defer_post, bool skip_vl_correction_bias) {
   auto& sp = *sp_communicator_;
   const size_t rows = sp.Rows();
   const size_t valid_rows = sp.ValidRows();
@@ -199,7 +200,7 @@ Status DeepSeekV41DecoderLayer::ForwardSequenceParallel(bool multi_token, Forwar
     PROFILE_EVENT_SCOPE(ffn_scope, "ffn", ctx.GetCurrentRank());
     MODEL_PERF_OP_BEGIN(ctx.current_forward_metrics, ffn_t);
     STATUS_CHECK_RETURN(sp.AllGather(local_output, full_hidden[0]));
-    STATUS_CHECK_RETURN(CommonMlp(full_hidden, partial, multi_token, ctx));
+    STATUS_CHECK_RETURN(CommonMlp(full_hidden, partial, multi_token, ctx, skip_vl_correction_bias));
     STATUS_CHECK_RETURN(sp.ReduceScatter(partial[0], local_output));
     MODEL_PERF_OP_END(ctx.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
   }
@@ -214,10 +215,11 @@ Status DeepSeekV41DecoderLayer::ForwardSequenceParallel(bool multi_token, Forwar
 
 Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                                         ForwardingContext& forwarding_context, bool apply_prev_post, bool defer_post,
-                                        const std::function<Status()>& before_ffn) {
+                                        const std::function<Status()>& before_ffn, bool skip_vl_correction_bias) {
 #ifdef ENABLE_KUNLUN
   if (sp_communicator_ && sp_communicator_->IsActive()) {
-    return ForwardSequenceParallel(is_multi_token_forward, forwarding_context, apply_prev_post, defer_post);
+    return ForwardSequenceParallel(is_multi_token_forward, forwarding_context, apply_prev_post, defer_post,
+                                   skip_vl_correction_bias);
   }
 #endif
   PROFILE_EVENT_SCOPE(decoder_layer_forward,
@@ -430,8 +432,8 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
   {
     PROFILE_EVENT_SCOPE(ffn, "ffn", forwarding_context.GetCurrentRank());
     MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, ffn_t);
-    STATUS_CHECK_RETURN(
-        CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
+    STATUS_CHECK_RETURN(CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward,
+                                  forwarding_context, skip_vl_correction_bias));
 
     if (ep_dp_memcpy_active) {
       PROFILE_EVENT_SCOPE(Dsv41LayerForward, fmt::format("Dsv41LayerForward_Memcpy_seq{}", residual_buffer[0].shape[0]),
@@ -459,7 +461,7 @@ Status DeepSeekV41DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, co
 
 Status DeepSeekV41DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0,
                                           std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
-                                          ForwardingContext& forwarding_context) {
+                                          ForwardingContext& forwarding_context, bool skip_vl_correction_bias) {
   size_t seq_len = hidden_buffer_tensors_0[0].shape[0];
   size_t hidden_units = hidden_buffer_tensors_0[0].shape[1];
 
@@ -474,7 +476,7 @@ Status DeepSeekV41DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_ten
     CREATE_BUFFER_SCOPE(moe_buffer_tensors, moe_buffer_);
     auto& gated_buffer_ = moe_buffer_tensors;
 
-    auto routed_forward = [&](const Tensor& routed_hidden, const LayerExecContext& exec_ctx,
+    auto routed_forward = [&](const Tensor& routed_hidden, LayerExecContext exec_ctx,
                               std::vector<Tensor>* fused_output = nullptr,
                               const Tensor* shared_output = nullptr) -> Status {
       {
@@ -485,7 +487,7 @@ Status DeepSeekV41DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_ten
         PROFILE_EVENT_SCOPE(moe, "MOE", forwarding_context.GetCurrentRank());
         Tensor routing_input_ids;
         const Tensor* routing_input_ids_ptr = nullptr;
-        if (vision_enabled_) {
+        if (vision_enabled_ && !skip_vl_correction_bias) {
           const Tensor& all_input_ids = forwarding_context.GetModelInput()->input_ids;
           size_t token_offset = 0;
           if (forwarding_context.GetModelCommunicator() && enable_full_shared_expert_) {
@@ -501,13 +503,22 @@ Status DeepSeekV41DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_ten
       }
       return Status();
     };
-    auto shared_forward = [&](const LayerExecContext& exec_ctx) -> Status {
+    auto shared_forward = [&](std::vector<Tensor>& shared_hidden, const LayerExecContext& exec_ctx) -> Status {
       PROFILE_EVENT_SCOPE(CommonShareMlp, "CommonShareMlp", forwarding_context.GetCurrentRank());
-      return shared_expert_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward,
-                                     forwarding_context, exec_ctx);
+      return shared_expert_->Forward(shared_hidden, reduce_buffer_tensors, is_multi_token_forward, forwarding_context,
+                                     exec_ctx);
     };
 
     Tensor shared_output;
+    const bool has_comm = (forwarding_context.GetModelCommunicator() != nullptr);
+    if (shared_expert_ && has_comm && !enable_full_shared_expert_ && shared_expert_->UsesSwiglu() &&
+        moe_->CanAbsorbSharedExpert(hidden_buffer_tensors_0[0])) {
+      LayerExecContext routed_ctx;
+      routed_ctx.skip_vl_correction_bias = skip_vl_correction_bias;
+      routed_ctx.absorb_shared_expert = true;
+      STATUS_CHECK_RETURN(routed_forward(hidden_buffer_tensors_0[0], routed_ctx, &reduce_buffer_tensors));
+      return Status();
+    }
 #ifdef ENABLE_KUNLUN
     if (shared_expert_buffer_ && !forwarding_context.IsGraphCapturing()) {
       PROFILE_EVENT_SCOPE(moe_shared_overlap, "dsv41_moe_shared_overlap", forwarding_context.GetCurrentRank());
@@ -532,29 +543,48 @@ Status DeepSeekV41DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_ten
         }
       } join{primary, secondary, sync_event};
 
-      STATUS_CHECK_RETURN(shared_forward(LayerExecContext(secondary)));
+      STATUS_CHECK_RETURN(shared_forward(hidden_buffer_tensors_0, LayerExecContext(secondary)));
       CREATE_BUFFER_SCOPE(shared_expert_output, shared_expert_buffer_);
       shared_output = shared_expert_output[0];
       // Preserve the GEMM overlap: only finalize waits for shared down projection.
       EventRecord(sync_event, secondary);
-      auto& fused_output = forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_
-                               ? reduce_buffer_tensors
-                               : hidden_buffer_tensors_0;
-      STATUS_CHECK_RETURN(routed_forward(hidden_buffer_tensors_0[0], {}, &fused_output, &shared_output));
+      auto& fused_output = has_comm && !enable_full_shared_expert_ ? reduce_buffer_tensors : hidden_buffer_tensors_0;
+      LayerExecContext overlap_ctx;
+      overlap_ctx.skip_vl_correction_bias = skip_vl_correction_bias;
+      STATUS_CHECK_RETURN(routed_forward(hidden_buffer_tensors_0[0], overlap_ctx, &fused_output, &shared_output));
       join.joined = true;  // The fused finalize already enqueued the primary wait.
       return Status();
     } else {
 #else
+    if (enable_decode_moe_residual_fusion_ && shared_expert_ && shared_expert_->CanPreserveInput(has_comm)) {
+      // Run shared expert first (without mutating hidden_buffer_tensors_0[0] or hidden_buffer_1),
+      // so DecodeMoE's MulSum kernel can fuse the residual add and skip a separate AddResidualKernel launch.
+      LayerExecContext shared_ctx;
+      shared_ctx.preserve_shared_expert_input = true;
+      STATUS_CHECK_RETURN(shared_forward(hidden_buffer_tensors_0, shared_ctx));
+      bool residual_fused = false;
+      LayerExecContext routed_ctx;
+      routed_ctx.skip_vl_correction_bias = skip_vl_correction_bias;
+      routed_ctx.residual_input = &reduce_buffer_tensors[0];
+      routed_ctx.fused_output_target = &reduce_buffer_tensors[0];
+      routed_ctx.residual_fused_out = &residual_fused;
+      STATUS_CHECK_RETURN(routed_forward(hidden_buffer_tensors_0[0], routed_ctx));
+      if (!residual_fused) {
+        PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
+        STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
+      }
+      return Status();
+    }
     {
 #endif
-      STATUS_CHECK_RETURN(routed_forward(hidden_buffer_tensors_0[0], {}));
-      STATUS_CHECK_RETURN(shared_forward({}));
-      shared_output = forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_
-                          ? reduce_buffer_tensors[0]
-                          : hidden_buffer_tensors_0[0];
+      LayerExecContext routed_ctx;
+      routed_ctx.skip_vl_correction_bias = skip_vl_correction_bias;
+      STATUS_CHECK_RETURN(routed_forward(hidden_buffer_tensors_0[0], routed_ctx));
+      STATUS_CHECK_RETURN(shared_forward(hidden_buffer_tensors_0, {}));
+      shared_output = has_comm && !enable_full_shared_expert_ ? reduce_buffer_tensors[0] : hidden_buffer_tensors_0[0];
     }
 
-    if (forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
+    if (has_comm && !enable_full_shared_expert_) {
       PROFILE_EVENT_SCOPE(add_layer, "add_layer_with_comm", forwarding_context.GetCurrentRank());
       STATUS_CHECK_RETURN(add_->Forward(shared_output, moe_buffer_tensors[0], reduce_buffer_tensors));
     } else {
@@ -987,6 +1017,8 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
       v41_config_->vision_enabled && (input.input_ids_cpu.size() != input.input_ids.shape[0] ||
                                       std::find(input.input_ids_cpu.begin(), input.input_ids_cpu.end(),
                                                 v41_config_->image_token_id) != input.input_ids_cpu.end());
+  const bool skip_vl_correction_bias =
+      v41_config_->vision_enabled && !engram_needs_image_mask && !forwarding_context.IsGraphCapturing();
 
   for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
        layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
@@ -1044,7 +1076,8 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
     }
 #endif
     STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context,
-                                                    apply_prev_post, defer_post, before_ffn));
+                                                    apply_prev_post, defer_post, before_ffn,
+                                                    skip_vl_correction_bias));
     apply_prev_post = defer_post;
   }
 

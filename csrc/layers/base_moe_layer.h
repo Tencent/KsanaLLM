@@ -126,6 +126,13 @@ class BaseMoeLayer : public BaseLayer {
 
   // Only backends that consume LayerExecContext::vl_correction_bias may opt in.
   virtual bool SupportsVlRouting() const { return false; }
+
+  // True if this MoE backend supports absorbing one quantized shared expert
+  // (stored at expert slot params_.expert_num_per_node) during Decode for `hidden_states`
+  // using weights `w1`/`w2`.
+  virtual bool SupportsAbsorbSharedExpert(const Tensor* hidden_states, const Tensor* w1, const Tensor* w2) const {
+    return false;
+  }
   // Optional backend hook for treating one shared expert as an extra expert in
   // the routed MoE GEMMs. The router logits still cover routed experts only;
   // shared_expert_gate is the already-activated per-token weight [tokens, 1].

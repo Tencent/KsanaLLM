@@ -8,7 +8,10 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -601,9 +604,26 @@ struct RuntimeConfig {
   // For MoE backend.
   MoeBackendConfig moe_backend_config;
   bool enable_full_shared_expert = false;
+  // Decode 阶段快速 Decode MoE 路径总开关与 token 阈值（对应 YAML setting.moe.decode_fast_moe，默认 "off"）。
+  // 取值语义：0 = 关闭（默认，跳过自动标定并禁用快速 Decode MoE）；
+  // -1 = 开启并使用自动标定阈值（上限 512）；1..512 = 开启并使用固定 token 阈值。
+  // 环境变量 KSANA_HUMMING_DECODE_MAX_M（"off"/"auto"/0/-1/1..512）优先级高于 YAML。
+  int32_t decode_fast_moe_max_tokens = 0;
+  // Decode 阶段将 TP shared_expert 动态量化为 MXFP4 并吸收入 Humming W4A8 MoE 的控制开关。
+  // 配置路径：setting.moe.enable_decode_shared_expert_absorption（默认 false），
+  // 同时支持环境变量 KSANA_ENABLE_DECODE_SHARED_ABSORPTION（0/1/false/true/off/on，优先级高于 YAML）。
+  // 同时控制权重加载期量化分配与 Decode 前向吸收（需开启 decode_fast_moe）；关闭后回退至未吸收 FP8 shared_expert 路径。
+  bool enable_decode_shared_expert_absorption = false;
+  // Decode MoE 残差累加融合开关（对应 YAML setting.moe.enable_decode_moe_residual_fusion，默认 false）。
+  // 同时控制 DeepSeekV41DecoderLayer::CommonMlp 中 shared_expert 前置调度与 Decode MoE MulSum 残差融合，
+  // 关闭时严格维持 routed -> shared -> add_ 原序，支持环境变量 KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION 覆盖。
+  bool enable_decode_moe_residual_fusion = false;
   // Derived execution requirement; keeps target hidden rows in one batch layout.
   bool requires_unified_forward = false;
   bool enable_cuda_graph = false;
+  // CUDA BF16 small-N MMA GEMM fast path (and coupled SM90 cuBLASLt workspace):
+  // yaml setting.global.enable_small_n_bf16_gemm (default false).
+  bool enable_small_n_bf16_gemm = false;
   std::vector<int> cuda_graph_bs;
   // Kunlun yaml setting.global.use_fast_bfp16_fc (default on). False unsets XSGL_INTERTYPE_BFP16.
 #ifdef ENABLE_KUNLUN
@@ -775,6 +795,157 @@ struct RuntimeConfig {
   bool enable_non_contiguous_swa_mode = false;
   bool force_non_contiguous_swa_mode = false;
 };
+
+inline constexpr int32_t kMaxDecodeFastMoeTokens = 512;
+
+namespace detail {
+
+inline std::string TrimAndLowerAscii(const std::string &input) {
+  const size_t first = input.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) {
+    return "";
+  }
+  const size_t last = input.find_last_not_of(" \t\r\n");
+  std::string val = input.substr(first, last - first + 1);
+  std::transform(val.begin(), val.end(), val.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return val;
+}
+
+inline bool ParseBoolSwitchString(const std::string &raw, bool &out_enabled) {
+  const std::string val = TrimAndLowerAscii(raw);
+  if (val == "1" || val == "true" || val == "on" || val == "yes") {
+    out_enabled = true;
+    return true;
+  }
+  if (val == "0" || val == "false" || val == "off" || val == "no") {
+    out_enabled = false;
+    return true;
+  }
+  return false;
+}
+
+inline bool ParseBoolEnvSwitch(const char *env_name, bool &out_enabled) {
+  const char *raw = std::getenv(env_name);
+  if (raw == nullptr || raw[0] == '\0') {
+    return false;
+  }
+  return ParseBoolSwitchString(raw, out_enabled);
+}
+
+}  // namespace detail
+
+// 解析 Decode fast MoE 开关与阈值字符串（支持 YAML 与环境变量）：
+//   "off" / "false" / "no" / "0" -> 0（关闭）
+//   "auto" / "true" / "on" / "yes" / "-1" -> -1（开启且自动标定）
+//   正整数 N -> clamp(N, 1, kMaxDecodeFastMoeTokens)（开启且固定阈值）
+inline bool ParseDecodeFastMoeValue(const std::string &raw, int32_t &out_max_tokens, bool *out_clamped = nullptr) {
+  if (out_clamped != nullptr) {
+    *out_clamped = false;
+  }
+  const std::string val = detail::TrimAndLowerAscii(raw);
+  if (val.empty()) {
+    return false;
+  }
+  if (val == "off" || val == "false" || val == "no" || val == "0") {
+    out_max_tokens = 0;
+    return true;
+  }
+  if (val == "auto" || val == "true" || val == "on" || val == "yes" || val == "-1") {
+    out_max_tokens = -1;
+    return true;
+  }
+  char *end_ptr = nullptr;
+  errno = 0;
+  const int64_t parsed = static_cast<int64_t>(std::strtoll(val.c_str(), &end_ptr, 10));
+  if (errno == ERANGE || end_ptr == val.c_str() || *end_ptr != '\0') {
+    return false;
+  }
+  if (parsed < -1) {
+    return false;
+  }
+  if (parsed > static_cast<int64_t>(kMaxDecodeFastMoeTokens)) {
+    if (out_clamped != nullptr) {
+      *out_clamped = true;
+    }
+    out_max_tokens = kMaxDecodeFastMoeTokens;
+    return true;
+  }
+  out_max_tokens = static_cast<int32_t>(parsed);
+  return true;
+}
+
+inline bool ParseDecodeFastMoeEnv(int32_t &out_max_tokens, bool *out_clamped = nullptr) {
+  const char *raw = std::getenv("KSANA_HUMMING_DECODE_MAX_M");
+  if (raw == nullptr || raw[0] == '\0') {
+    return false;
+  }
+  return ParseDecodeFastMoeValue(raw, out_max_tokens, out_clamped);
+}
+
+inline int32_t ResolveDecodeFastMoeMaxTokens(const RuntimeConfig &runtime_config) {
+  int32_t env_max_tokens = runtime_config.decode_fast_moe_max_tokens;
+  if (ParseDecodeFastMoeEnv(env_max_tokens)) {
+    return env_max_tokens;
+  }
+  return runtime_config.decode_fast_moe_max_tokens;
+}
+
+// 解析 Decode 阶段 shared_expert 吸收入 MoE 的环境变量开关 KSANA_ENABLE_DECODE_SHARED_ABSORPTION。
+// 返回 true 表示环境变量存在且为合法布尔值（结果写入 out_enabled）；未设置或非法时返回 false。
+inline bool ParseDecodeSharedExpertAbsorptionEnv(bool &out_enabled) {
+  return detail::ParseBoolEnvSwitch("KSANA_ENABLE_DECODE_SHARED_ABSORPTION", out_enabled);
+}
+
+// 统一解析 Decode shared_expert 吸收开关：收敛依赖 decode_fast_moe != off，确保加载期与运行期一致。
+// 若开关本身为 true 但被 decode_fast_moe=off 屏蔽，out_blocked_by_fast_moe 置 true。
+inline bool ResolveDecodeSharedExpertAbsorption(const RuntimeConfig &runtime_config,
+                                                bool *out_blocked_by_fast_moe = nullptr) {
+  if (out_blocked_by_fast_moe != nullptr) {
+    *out_blocked_by_fast_moe = false;
+  }
+  bool enabled = runtime_config.enable_decode_shared_expert_absorption;
+  if (ParseDecodeSharedExpertAbsorptionEnv(enabled)) {
+    // env overrides YAML/RuntimeConfig
+  }
+  if (!enabled) {
+    return false;
+  }
+  if (ResolveDecodeFastMoeMaxTokens(runtime_config) == 0) {
+    if (out_blocked_by_fast_moe != nullptr) {
+      *out_blocked_by_fast_moe = true;
+    }
+    return false;
+  }
+  return true;
+}
+
+// 解析 Decode MoE 残差累加融合环境变量开关 KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION。
+inline bool ParseDecodeMoeResidualFusionEnv(bool &out_enabled) {
+  return detail::ParseBoolEnvSwitch("KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION", out_enabled);
+}
+
+// 统一解析 Decode MoE 残差累加融合开关：收敛依赖 decode_fast_moe != off；环境变量优先级高于 YAML。
+inline bool ResolveDecodeMoeResidualFusion(const RuntimeConfig &runtime_config,
+                                           bool *out_blocked_by_fast_moe = nullptr) {
+  if (out_blocked_by_fast_moe != nullptr) {
+    *out_blocked_by_fast_moe = false;
+  }
+  bool enabled = runtime_config.enable_decode_moe_residual_fusion;
+  if (ParseDecodeMoeResidualFusionEnv(enabled)) {
+    // env overrides YAML/RuntimeConfig
+  }
+  if (!enabled) {
+    return false;
+  }
+  if (ResolveDecodeFastMoeMaxTokens(runtime_config) == 0) {
+    if (out_blocked_by_fast_moe != nullptr) {
+      *out_blocked_by_fast_moe = true;
+    }
+    return false;
+  }
+  return true;
+}
 
 class ScheduleConfigParser {
  public:

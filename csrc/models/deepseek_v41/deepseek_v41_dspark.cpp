@@ -6,6 +6,8 @@
 
 #include <fmt/core.h>
 
+#include <algorithm>
+
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
 #include "models/deepseek_v41/deepseek_v41_model.h"
 #include "profiler/profile_event.h"
@@ -67,8 +69,15 @@ Status DeepSeekV41DSparkLayer::Forward(std::vector<Tensor>& residual_buffer, For
                       fmt::format("DeepSeekV41DSparkLayer_Forward_seq{}", residual_buffer[0].shape[0]),
                       forwarding_context.GetCurrentRank());
 
-  const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
-  return decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context);
+  const auto& input = *forwarding_context.GetModelInput();
+  const bool is_multi_token_forward = input.multi_token_request_num > 0;
+  const bool skip_vl_correction_bias =
+      decoder_layer_->VisionEnabled() &&
+      input.input_ids_cpu.size() == input.input_ids.shape[0] &&
+      std::find(input.input_ids_cpu.begin(), input.input_ids_cpu.end(), decoder_layer_->ImageTokenId()) ==
+          input.input_ids_cpu.end();
+  return decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context, false, false, {},
+                                 skip_vl_correction_bias);
 }
 
 Status DeepSeekV41DSparkLayer::InjectKVForward(ForwardingContext& forwarding_context) {

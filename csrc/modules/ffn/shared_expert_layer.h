@@ -59,6 +59,13 @@ class SharedExpertLayer {
                  const bool is_multi_token_forward, ForwardingContext& forwarding_context,
                  const LayerExecContext& exec_ctx = {});
 
+  // True when non-overlap Forward preserves hidden_buffer_tensors_0[0] and writes output to reduce_buffer_tensors[0].
+  bool CanPreserveInput(bool has_comm) const {
+    return fuse_gate_up_proj_ && fuse_silu_mul_ && has_comm && !enable_full_shared_expert_;
+  }
+
+  bool UsesSwiglu() const { return !use_situ_; }
+
  private:
   bool fuse_gate_up_proj_ = false;
   bool fuse_silu_mul_ = false;

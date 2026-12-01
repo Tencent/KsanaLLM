@@ -24,7 +24,7 @@ namespace ksana_llm {
 // Uses standard torch GPU ops (gather, pow, repeat_interleave) — independent
 // code path from Humming/Marlin fused FP4 kernels, so still a valid reference.
 // ===========================================================================
-torch::Tensor DequantFp4WeightGpu(const Tensor& w_gpu, const Tensor& s_gpu, size_t E, size_t N, size_t K) {
+inline torch::Tensor DequantFp4WeightGpu(const Tensor& w_gpu, const Tensor& s_gpu, size_t E, size_t N, size_t K) {
   auto u8_opt = torch::TensorOptions().device(torch::kCUDA, 0).dtype(torch::kUInt8);
   auto f32_opt = torch::TensorOptions().device(torch::kCUDA, 0).dtype(torch::kFloat32);
 
@@ -70,7 +70,7 @@ torch::Tensor DequantFp4WeightGpu(const Tensor& w_gpu, const Tensor& s_gpu, size
 //            x_fp8 = cast_to_fp8_e4m3fn_rne_sat(x / scale)
 //            x_dequant = fp8_to_float(x_fp8) * scale
 // ===========================================================================
-torch::Tensor Fp8QuantDequantGpu(torch::Tensor x) {
+inline torch::Tensor Fp8QuantDequantGpu(torch::Tensor x) {
   auto absmax = std::get<0>(x.abs().max(-1)).clamp_min(1e-30);
   auto scale = absmax / 448.0f;
   auto x_scaled = x / scale.unsqueeze(-1);
@@ -97,7 +97,7 @@ torch::Tensor Fp8QuantDequantGpu(torch::Tensor x) {
 // ties-to-even-code is decided exactly in float64 (the divide by a power of
 // two is exact, so comparisons against the grid midpoints are exact).
 // ===========================================================================
-torch::Tensor Fp4QuantDequantGpu(torch::Tensor x) {
+inline torch::Tensor Fp4QuantDequantGpu(torch::Tensor x) {
   const int64_t K = x.size(-1);
   KLLM_CHECK_WITH_INFO(K % 32 == 0, fmt::format("Fp4QuantDequantGpu: last dim must be a multiple of 32, got {}", K));
 
@@ -146,7 +146,7 @@ torch::Tensor Fp4QuantDequantGpu(torch::Tensor x) {
 // completely independent code path from Humming/Marlin fused FP4 kernels.
 // Accepts pre-dequantized weights to avoid redundant dequant across token sizes.
 // ===========================================================================
-torch::Tensor GpuRefFp4MoeForward(const torch::Tensor& w1_dequant, const torch::Tensor& w2_dequant,
+inline torch::Tensor GpuRefFp4MoeForward(const torch::Tensor& w1_dequant, const torch::Tensor& w2_dequant,
                                   const Fp4MoeTestConfig& cfg, torch::Tensor hs_gpu, torch::Tensor gate_gpu,
                                   Fp4Backend backend, torch::Tensor e_score_bias = {}, size_t expert_begin = 0,
                                   size_t expert_end = std::numeric_limits<size_t>::max(), size_t moe_tp_rank = 0,
@@ -165,14 +165,9 @@ torch::Tensor GpuRefFp4MoeForward(const torch::Tensor& w1_dequant, const torch::
   auto scores = torch::sqrt(torch::nn::functional::softplus(gate_f32));
   torch::Tensor topk_weights;
   torch::Tensor topk_ids;
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
   // When present, correction bias affects expert selection but not weights.
   // Accept either a shared [E] bias or a per-token [M, E] text/VL bias.
   auto scores_with_bias = e_score_bias.defined() ? scores + e_score_bias.to(torch::kFloat32) : scores;
-#else
-  // SGLang/vLLM semantics: selection uses biased scores, weights use unbiased scores
-  auto scores_with_bias = scores + e_score_bias.to(torch::kFloat32).unsqueeze(0);
-#endif
   auto topk_result = torch::topk(scores_with_bias, static_cast<int64_t>(topk), /*dim=*/-1, /*largest=*/true,
                                  /*sorted=*/true);
   topk_ids = std::get<1>(topk_result).to(torch::kInt64);                 // [M, topk]
@@ -300,7 +295,7 @@ struct AccuracyResult {
 // Caller is responsible for the GTest assertion (EXPECT_TRUE on result.passed)
 // so this header stays free of gtest coupling.
 // ===========================================================================
-std::vector<AccuracyResult> VerifyAccuracy(const ProcessedWeights& base, const Fp4MoeTestConfig& cfg,
+inline std::vector<AccuracyResult> VerifyAccuracy(const ProcessedWeights& base, const Fp4MoeTestConfig& cfg,
                                            const std::vector<std::vector<torch::Tensor>>& all_outputs,
                                            const std::vector<BackendSpec>& selected_backends,
                                            const torch::Tensor& hs_full, const torch::Tensor& gate_full,

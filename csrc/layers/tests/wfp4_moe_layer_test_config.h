@@ -112,6 +112,9 @@ struct Fp4MoeTestConfig {
 
 static const Fp4MoeTestConfig kV4FlashTP4 = {"v4flash_TP4", ModelType::kV4Flash, 4, 1};
 static const Fp4MoeTestConfig kV4FlashEP4 = {"v4flash_EP4", ModelType::kV4Flash, 1, 4};
+static const Fp4MoeTestConfig kV41TP4 = {"v41_TP4", ModelType::kV41, 4, 1};
+static const Fp4MoeTestConfig kV41DsparkTP4 = {"v41_dspark_TP4", ModelType::kV41Dspark, 4, 1};
+static const Fp4MoeTestConfig kV41EP4 = {"v41_EP4", ModelType::kV41, 1, 4};
 static const Fp4MoeTestConfig kV41EP8 = {"v41_EP8", ModelType::kV41, 1, 8};
 
 // ===========================================================================
@@ -122,56 +125,67 @@ static const Fp4MoeTestConfig kV41EP8 = {"v41_EP8", ModelType::kV41, 1, 8};
 // (complete coverage).  Select at runtime via TEST_TOKEN_RANGE env var:
 //   unset or "fast" → kTokenSizesFast (default)
 //   "full"          → kTokenSizesFull
-//   "32" / "32,16384" → explicit subset (single-档 ncu calibration runs)
+//   "32" / "32,16384" / "1-64" → explicit subset or inclusive range
 // ===========================================================================
 static const std::vector<size_t> kTokenSizesFast = {1, 4, 16};
 static const std::vector<size_t> kTokenSizesFull = {1,   2,   4,    8,    16,   32,   64,    128,
                                                     256, 512, 1024, 2048, 4096, 8192, 16384, 32768};
 
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// Host-only helper (not SM120-specific): allows TEST_TOKEN_RANGE sweeps on H20/SM90 too;
+// only GetDtypePeakTFLOPS below remains guarded by HAS_SM120/HAS_SM120A.
 namespace test_internal {
-// Parse TEST_TOKEN_RANGE as an explicit comma-separated token list.
-// Returns an empty vector unless the value parses as at least one positive
-// integer ≤ kTokenSizesFull.back() (the pre-generated input bound).
+// Parse TEST_TOKEN_RANGE as a comma-separated list of integers or inclusive
+// start-end ranges (e.g. "1-64" or "32,16384"). Returns an empty vector
+// unless every entry parses cleanly with 1 <= v <= kTokenSizesFull.back().
 inline std::vector<size_t> ParseExplicitTokenRange() {
   std::vector<size_t> sizes;
   const char* env = std::getenv("TEST_TOKEN_RANGE");
   if (env == nullptr) return sizes;
   std::string s(env);
   if (s.empty() || s == "fast" || s == "full") return sizes;
+  auto parse_pos_int = [](const std::string& tok, size_t& out) -> bool {
+    if (tok.empty() || tok.find_first_not_of("0123456789") != std::string::npos) return false;
+    size_t v = static_cast<size_t>(std::strtoull(tok.c_str(), nullptr, 10));
+    if (v == 0 || v > kTokenSizesFull.back()) return false;
+    out = v;
+    return true;
+  };
   size_t pos = 0;
   while (pos < s.size()) {
     size_t comma = s.find(',', pos);
     std::string tok = s.substr(pos, (comma == std::string::npos ? s.size() : comma) - pos);
     pos = (comma == std::string::npos) ? s.size() : comma + 1;
-    if (tok.empty() || tok.find_first_not_of("0123456789") != std::string::npos) return {};
-    size_t v = static_cast<size_t>(std::strtoull(tok.c_str(), nullptr, 10));
-    if (v == 0 || v > kTokenSizesFull.back()) return {};
-    sizes.push_back(v);
+    size_t dash = tok.find('-');
+    if (dash != std::string::npos) {
+      size_t lo = 0, hi = 0;
+      if (!parse_pos_int(tok.substr(0, dash), lo) || !parse_pos_int(tok.substr(dash + 1), hi) || lo > hi) return {};
+      for (size_t v = lo; v <= hi; ++v) sizes.push_back(v);
+    } else {
+      size_t v = 0;
+      if (!parse_pos_int(tok, v)) return {};
+      sizes.push_back(v);
+    }
   }
   return sizes;
 }
 }  // namespace test_internal
 
-#endif
 inline const std::vector<size_t>& GetTokenSizes() {
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
-  // Explicit single-档 list (ncu calibration). Note: inputs are pre-generated
-  // for max_ntok = sizes.back() (seed 888), and gate_full is generated after
-  // hs_full, so its Philox offset — and therefore the exact routing — depends
-  // on max_ntok. Single-档 runs are internally self-consistent (model + layer
-  // see the same gate), but their routing stats are not identical to a
-  // full-range run's.
+  // Explicit subset/range list (dense small-M sweeps or ncu calibration). Note:
+  // inputs are pre-generated for max_ntok = sizes.back() (seed 888), and
+  // gate_full is generated after hs_full, so its Philox offset — and therefore
+  // the exact routing — depends on max_ntok. Explicit runs are internally
+  // self-consistent (model + layer see the same gate), though exact routing
+  // may differ from a full-range run.
   static const std::vector<size_t> kExplicit = test_internal::ParseExplicitTokenRange();
   if (!kExplicit.empty()) return kExplicit;
-#endif
   if (const char* env = std::getenv("TEST_TOKEN_RANGE"); env != nullptr && std::string(env) == "full") {
     return kTokenSizesFull;
   }
   return kTokenSizesFast;
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
 }
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
 // ===========================================================================
 // Peak dense-GEMM TFLOPS per compute dtype on the target device (PRO5000,
 // sm120a, 110 SM). Used by the cost-model sanity checks (Real TFLOPS must not
@@ -184,8 +198,8 @@ inline double GetDtypePeakTFLOPS(Fp4Backend backend) {
   if (backend == Fp4Backend::kHummingW4A8) return 516.0;
   if (backend == Fp4Backend::kHummingW4A4 || backend == Fp4Backend::kHummingFusedW4A4) return 1032.0;
   return 258.0;  // marlin, humming_w4a16 (BF16 HMMA)
-#endif
 }
+#endif
 
 static constexpr int kWarmupIters = 20;
 static constexpr int kBenchIters = 50;

@@ -485,6 +485,77 @@ TEST_F(LlamaNvidiaGemmWrapperTestSuit, CustomGemmTest) {
   CustomGemmTest<__nv_bfloat16, __nv_bfloat16>();
 }
 
+TEST_F(LlamaNvidiaGemmWrapperTestSuit, SmallNMmaBf16GemmTest) {
+  if (llm_kernels::utils::GetSMVersion() < 80) {
+    GTEST_SKIP() << "SmallNMmaBf16Gemm requires SM80+";
+  }
+  int* d_semaphores = nullptr;
+  CHECK_NVIDIA_CUDA_ERROR(cudaMalloc(&d_semaphores, 64 * sizeof(int)));
+  CHECK_NVIDIA_CUDA_ERROR(cudaMemsetAsync(d_semaphores, 0, 64 * sizeof(int), stream));
+  const size_t ws_size = GetCublasWorkspaceSize();
+
+  const std::vector<std::tuple<size_t, size_t, size_t>> cases = {
+      {1, 128, 2048}, {6, 128, 5120}, {12, 384, 5120}, {16, 384, 5120},
+      {17, 384, 5120}, {24, 384, 5120}, {30, 384, 5120}, {32, 384, 5120},
+  };
+  for (const auto& tc : cases) {
+    const size_t m = std::get<0>(tc);
+    const size_t n = std::get<1>(tc);
+    const size_t k = std::get<2>(tc);
+    BufferMeta a_buffer = CreateBuffer<__nv_bfloat16>(MemoryType::MEMORY_GPU, {m, k}, true);
+    BufferMeta b_buffer = CreateBuffer<__nv_bfloat16>(MemoryType::MEMORY_GPU, {k, n}, true);
+    BufferMeta c_buffer = CreateBuffer<__nv_bfloat16>(MemoryType::MEMORY_GPU, {m, n}, false);
+    BufferMeta expected_buffer = CreateBuffer<__nv_bfloat16>(MemoryType::MEMORY_GPU, {m, n}, false);
+
+    ComputeReference<__nv_bfloat16, __nv_bfloat16>(CUBLAS_OP_N, CUBLAS_OP_N, a_buffer.data_ptr, b_buffer.data_ptr,
+                                                   expected_buffer.data_ptr, m, n, k);
+    for (int iter = 0; iter < 2; ++iter) {
+      EXPECT_TRUE(InvokeSmallNMmaBf16Gemm(stream, static_cast<int32_t>(m), static_cast<int32_t>(n),
+                                          static_cast<int32_t>(k), a_buffer.data_ptr, b_buffer.data_ptr,
+                                          c_buffer.data_ptr, cublas_workspace_buffer_ptr, ws_size, d_semaphores));
+      CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+      EXPECT_TRUE(CheckResult<__nv_bfloat16>(
+          "SmallNMmaBf16Gemm_m" + std::to_string(m) + "_n" + std::to_string(n) + "_k" + std::to_string(k),
+          expected_buffer, c_buffer, 1e-3f, 1e-3f, 0.01f, true));
+    }
+
+    DeleteBuffer(expected_buffer);
+    DeleteBuffer(c_buffer);
+    DeleteBuffer(b_buffer);
+    DeleteBuffer(a_buffer);
+  }
+  // Negative tests: unsupported dimensions, unaligned shapes, null pointers, and tiny workspace must fall back.
+  {
+    BufferMeta a_buf = CreateBuffer<__nv_bfloat16>(MemoryType::MEMORY_GPU, {4, 2048}, true);
+    BufferMeta b_buf = CreateBuffer<__nv_bfloat16>(MemoryType::MEMORY_GPU, {2048, 128}, true);
+    BufferMeta c_buf = CreateBuffer<__nv_bfloat16>(MemoryType::MEMORY_GPU, {4, 128}, false);
+    EXPECT_FALSE(InvokeSmallNMmaBf16Gemm(stream, 0, 128, 2048, a_buf.data_ptr, b_buf.data_ptr, c_buf.data_ptr,
+                                         cublas_workspace_buffer_ptr, ws_size, d_semaphores));
+    EXPECT_FALSE(InvokeSmallNMmaBf16Gemm(stream, 33, 128, 2048, a_buf.data_ptr, b_buf.data_ptr, c_buf.data_ptr,
+                                         cublas_workspace_buffer_ptr, ws_size, d_semaphores));
+    EXPECT_FALSE(InvokeSmallNMmaBf16Gemm(stream, 4, 32, 2048, a_buf.data_ptr, b_buf.data_ptr, c_buf.data_ptr,
+                                         cublas_workspace_buffer_ptr, ws_size, d_semaphores));
+    EXPECT_FALSE(InvokeSmallNMmaBf16Gemm(stream, 4, 576, 2048, a_buf.data_ptr, b_buf.data_ptr, c_buf.data_ptr,
+                                         cublas_workspace_buffer_ptr, ws_size, d_semaphores));
+    EXPECT_FALSE(InvokeSmallNMmaBf16Gemm(stream, 4, 96, 2048, a_buf.data_ptr, b_buf.data_ptr, c_buf.data_ptr,
+                                         cublas_workspace_buffer_ptr, ws_size, d_semaphores));
+    EXPECT_FALSE(InvokeSmallNMmaBf16Gemm(stream, 4, 128, 1024, a_buf.data_ptr, b_buf.data_ptr, c_buf.data_ptr,
+                                         cublas_workspace_buffer_ptr, ws_size, d_semaphores));
+    EXPECT_FALSE(InvokeSmallNMmaBf16Gemm(stream, 4, 128, 2080, a_buf.data_ptr, b_buf.data_ptr, c_buf.data_ptr,
+                                         cublas_workspace_buffer_ptr, ws_size, d_semaphores));
+    EXPECT_FALSE(InvokeSmallNMmaBf16Gemm(stream, 4, 128, 2048, a_buf.data_ptr, b_buf.data_ptr, c_buf.data_ptr,
+                                         cublas_workspace_buffer_ptr, 64, d_semaphores));
+    EXPECT_FALSE(InvokeSmallNMmaBf16Gemm(stream, 4, 128, 2048, a_buf.data_ptr, b_buf.data_ptr, c_buf.data_ptr,
+                                         nullptr, ws_size, d_semaphores));
+    EXPECT_FALSE(InvokeSmallNMmaBf16Gemm(stream, 4, 128, 2048, a_buf.data_ptr, b_buf.data_ptr, c_buf.data_ptr,
+                                         cublas_workspace_buffer_ptr, ws_size, nullptr));
+    DeleteBuffer(c_buf);
+    DeleteBuffer(b_buf);
+    DeleteBuffer(a_buf);
+  }
+  CHECK_NVIDIA_CUDA_ERROR(cudaFree(d_semaphores));
+}
+
 }  // namespace test
 }  // namespace nvidia
 }  // namespace llm_kernels

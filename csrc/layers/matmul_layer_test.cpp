@@ -1228,4 +1228,140 @@ TEST_F(LayerTest, MatMulLayerUntransposedWeightTest) {
 #endif
 }
 
+TEST_F(LayerTest, MatMulLayerSmallNBf16FastPathTest) {
+#ifdef ENABLE_CUDA
+  if (context_->device->ext->GetComputeCapacity() < 80) {
+    GTEST_SKIP() << "BF16 MMA fast path requires SM80+";
+  }
+  ScopedEnv ws_env_guard("MATMUL_LAYER_USE_WORKSPACE");
+  unsetenv("MATMUL_LAYER_USE_WORKSPACE");
+
+  constexpr int kDeviceRank = 0;
+  constexpr size_t k = 5120;
+  runtime_config.inter_data_type = TYPE_BF16;
+
+  // Default switch is OFF: SM90 must not enable cuBLASLt workspace by default (unless tuned).
+  EXPECT_FALSE(runtime_config.enable_small_n_bf16_gemm);
+  if (context_->device->ext->GetComputeCapacity() == 90 && !context_->device->ext->GetGPUGemmAlgoHelper().IsInit()) {
+    auto default_layer = std::make_shared<MatMulLayer>();
+    EXPECT_TRUE(default_layer->Init({}, runtime_config, context_, kDeviceRank).OK());
+    EXPECT_EQ(default_layer->GetWorkspaceSize(), 0u);
+  }
+
+  // Enabling the YAML-backed switch opens both InvokeSmallNMmaBf16Gemm and SM90 workspace together.
+  runtime_config.enable_small_n_bf16_gemm = true;
+
+  auto dev = torch::Device(torch::kCUDA, kDeviceRank);
+  auto bf16_opts = torch::TensorOptions().dtype(torch::kBFloat16).device(dev);
+  auto workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
+
+  for (const size_t n : {size_t(128), size_t(384)}) {
+    auto layer = std::make_shared<MatMulLayer>();
+    EXPECT_TRUE(layer->Init({}, runtime_config, context_, kDeviceRank).OK());
+    const size_t ws_size = layer->GetWorkspaceSize();
+    if (context_->device->ext->GetComputeCapacity() == 90) {
+      EXPECT_GT(ws_size, 0u);
+    }
+    layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(ws_size));
+
+    auto weight_kn = torch::randn({static_cast<int64_t>(k), static_cast<int64_t>(n)}, bf16_opts) * 0.1f;
+    Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {k, n});
+    MemcpyAsync(weight.GetPtr<void>(), weight_kn.data_ptr(), weight.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    for (const size_t m : {size_t(1), size_t(6), size_t(12), size_t(16), size_t(17), size_t(24), size_t(30),
+                           size_t(32), size_t(36), size_t(48)}) {
+      auto a = torch::randn({static_cast<int64_t>(m), static_cast<int64_t>(k)}, bf16_opts) * 0.1f;
+      auto ref = torch::matmul(a.to(torch::kFloat32), weight_kn.to(torch::kFloat32));
+      Tensor input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, k});
+      MemcpyAsync(input.GetPtr<void>(), a.data_ptr(), input.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                  context_->device->GetMemoryManageStream());
+      StreamSynchronize(context_->device->GetMemoryManageStream());
+
+      Tensor output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, n});
+      // Run twice consecutively to verify semaphore reset across invocations.
+      for (int iter = 0; iter < 2; ++iter) {
+        EXPECT_TRUE(layer->Forward(&input, &weight, &output).OK());
+        StreamSynchronize(context_->device->GetPrimaryComputeStream());
+        EXPECT_EQ(output.shape[0], m);
+        EXPECT_EQ(output.shape[1], n);
+        auto out = torch::from_blob(output.GetPtr<void>(), {static_cast<int64_t>(m), static_cast<int64_t>(n)},
+                                    bf16_opts)
+                       .to(torch::kFloat32);
+        const float max_err = (out - ref).abs().max().item<float>();
+        const float ref_max = ref.abs().max().item<float>();
+        EXPECT_LE(max_err, 0.02f * ref_max + 0.02f) << "n=" << n << " m=" << m << " iter=" << iter;
+      }
+    }
+
+    // Init() pre-allocates semaphores so small-N fast path captures inside CUDA Graph without lazy cudaMalloc.
+    auto cap_layer = std::make_shared<MatMulLayer>();
+    EXPECT_TRUE(cap_layer->Init({}, runtime_config, context_, kDeviceRank).OK());
+    const size_t cap_ws_size = cap_layer->GetWorkspaceSize();
+    cap_layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(cap_ws_size));
+    constexpr size_t kCapM = 4;
+    auto cap_a = torch::randn({static_cast<int64_t>(kCapM), static_cast<int64_t>(k)}, bf16_opts) * 0.1f;
+    auto cap_ref = torch::matmul(cap_a.to(torch::kFloat32), weight_kn.to(torch::kFloat32));
+    Tensor cap_in = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kCapM, k});
+    Tensor cap_out = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kCapM, n});
+    MemcpyAsync(cap_in.GetPtr<void>(), cap_a.data_ptr(), cap_in.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    cudaStream_t cap_stream = context_->device->GetPrimaryComputeStream().Get();
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    EXPECT_TRUE(cap_layer->Forward(&cap_in, &weight, &cap_out).OK());
+    ASSERT_EQ(cudaStreamEndCapture(cap_stream, &graph), cudaSuccess);
+    ASSERT_EQ(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(graph_exec, cap_stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(cap_stream), cudaSuccess);
+    cudaGraphExecDestroy(graph_exec);
+    cudaGraphDestroy(graph);
+
+    auto cap_out_f32 =
+        torch::from_blob(cap_out.GetPtr<void>(), {static_cast<int64_t>(kCapM), static_cast<int64_t>(n)}, bf16_opts)
+            .to(torch::kFloat32);
+    EXPECT_LE((cap_out_f32 - cap_ref).abs().max().item<float>(), 0.02f * cap_ref.abs().max().item<float>() + 0.02f)
+        << "CUDA Graph capture n=" << n;
+
+    // Exercise non-capturing lazy EnsureSmallNGemmSemaphores(compute_stream, /*async_memset=*/true) path
+    // and MATMUL_LAYER_USE_WORKSPACE=1 branch in Init/GetWorkspaceSize.
+    {
+      cap_layer->ResetSmallNSemaphoresForTesting();
+      EXPECT_TRUE(cap_layer->Forward(&cap_in, &weight, &cap_out).OK());
+      ASSERT_EQ(cudaStreamSynchronize(cap_stream), cudaSuccess);
+
+      setenv("MATMUL_LAYER_USE_WORKSPACE", "1", 1);
+      auto env_layer = std::make_shared<MatMulLayer>();
+      EXPECT_TRUE(env_layer->Init({}, runtime_config, context_, kDeviceRank).OK());
+      EXPECT_GT(env_layer->GetWorkspaceSize(), 0u);
+      unsetenv("MATMUL_LAYER_USE_WORKSPACE");
+    }
+
+    // Exercise the !small_n_gemm_semaphores_ capture-guard branch: Forward must skip lazy cudaMalloc
+    // inside cudaStreamIsCapturing and fall back cleanly to cuBLAS.
+    cap_layer->ResetSmallNSemaphoresForTesting();
+    cudaGraph_t fallback_graph = nullptr;
+    cudaGraphExec_t fallback_exec = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    EXPECT_TRUE(cap_layer->Forward(&cap_in, &weight, &cap_out).OK());
+    ASSERT_EQ(cudaStreamEndCapture(cap_stream, &fallback_graph), cudaSuccess);
+    ASSERT_EQ(cudaGraphInstantiate(&fallback_exec, fallback_graph, nullptr, nullptr, 0), cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(fallback_exec, cap_stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(cap_stream), cudaSuccess);
+    cudaGraphExecDestroy(fallback_exec);
+    cudaGraphDestroy(fallback_graph);
+
+    auto fb_out_f32 =
+        torch::from_blob(cap_out.GetPtr<void>(), {static_cast<int64_t>(kCapM), static_cast<int64_t>(n)}, bf16_opts)
+            .to(torch::kFloat32);
+    EXPECT_LE((fb_out_f32 - cap_ref).abs().max().item<float>(), 0.02f * cap_ref.abs().max().item<float>() + 0.02f)
+        << "CUDA Graph capture fallback n=" << n;
+  }
+#endif
+}
+
 }  // namespace ksana_llm

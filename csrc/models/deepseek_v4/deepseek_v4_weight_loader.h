@@ -128,12 +128,22 @@ class DeepSeekV4WeightLoader : public DeepSeekV3WeightLoader {
                              std::unordered_map<std::string, Tensor>& dev_weights_map, int dev_rank);
 #endif  // ENABLE_KUNLUN
 
+#ifdef ENABLE_CUDA
+  // Quantizes FP8 shared_expert weights into expert slot `routed_per_rank` on `experts.*`
+  // before Humming repack, or shrinks fallback layers cleanly back to `routed_per_rank`.
+  Status AbsorbSharedExpertWeights(std::unordered_map<std::string, Tensor>& dev_weights_map, int dev_rank);
+#endif  // ENABLE_CUDA
+
   // Number of routed experts `layer_idx` routes over. `layer_idx` must be the *absolute* decoder
   // layer index: ProcessModelWeights rewrites MTP stages to `num_layer + stage` before the expert
   // tensors are sized, so a DSpark stage resolves to its own (possibly smaller) expert count instead
   // of the backbone's. Sizing the stage tensors from the backbone would allocate ~3x the memory the
   // stage can ever use (DeepSeek-V4.1: 128 experts filled into 384 slots).
   size_t GetLayerNumRoutedExperts(int layer_idx) const;
+
+  // True when TP-sharded FP8 shared_expert weights can be quantized into an extra
+  // MXFP4 slot (`routed_per_rank`) on `experts.*` for Decode-only absorption.
+  bool CanAbsorbSharedExpertWeights(std::string* reject_reason = nullptr) const;
 
   // Cached V4 config pointer, initialized once in constructor.
   std::shared_ptr<DeepSeekV4Config> deepseek_v4_config_;

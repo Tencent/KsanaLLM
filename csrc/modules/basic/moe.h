@@ -52,6 +52,11 @@ class MoE {
   // + AllGather), so the layer-boundary AllReduce would double-count it.
   bool IsTokenParallelMoeEnabled() const { return moe_layer_->IsTokenParallelMoeEnabled(); }
 
+  bool CanAbsorbSharedExpert(const Tensor& hidden_states) const {
+    return moe_layer_ &&
+           moe_layer_->SupportsAbsorbSharedExpert(&hidden_states, &up_gate_proj_weight_, &down_proj_weight_);
+  }
+
  private:
   void Init(const std::string& up_gate_proj_weight_name, const std::string& down_proj_weight_name,
             const LayerCreationContext& creation_context, MoeScaleNormMode moe_scale_norm_mode);

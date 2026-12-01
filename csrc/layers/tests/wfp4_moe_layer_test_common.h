@@ -44,7 +44,7 @@ static const std::vector<BackendSpec>& MasterBackendSpecs() {
 // Unset/empty → all backends (canonical order). Unknown names → warn + skip.
 // Matching is exact, case-insensitive against env_name or alias.
 // ===========================================================================
-std::vector<BackendSpec> ParseRequestedBackends() {
+inline std::vector<BackendSpec> ParseRequestedBackends() {
   const char* env = std::getenv("FP4_BACKENDS");
   if (env == nullptr || env[0] == '\0') {
     return MasterBackendSpecs();  // default: all backends
@@ -126,12 +126,12 @@ struct ProcessedWeights {
 // ===========================================================================
 // Forward reference for deep-copy helper (see helper below)
 // ===========================================================================
-void DeepCopyTensorInto(const Tensor& src, Tensor& dst, cudaStream_t stream);
+inline void DeepCopyTensorInto(const Tensor& src, Tensor& dst, cudaStream_t stream);
 
 // ===========================================================================
 // Weight generation — base FP4 weights (all backends start from same data)
 // ===========================================================================
-ProcessedWeights GenerateBaseWeights(const Fp4MoeTestConfig& cfg, int scale_lo, int scale_hi) {
+inline ProcessedWeights GenerateBaseWeights(const Fp4MoeTestConfig& cfg, int scale_lo, int scale_hi) {
   ProcessedWeights base;
   size_t E = ComputeExpertsPerRank(cfg);
   size_t N = ComputeInterPerRank(cfg);  // inter_per_rank
@@ -171,7 +171,8 @@ ProcessedWeights GenerateBaseWeights(const Fp4MoeTestConfig& cfg, int scale_lo, 
 // ===========================================================================
 
 // Marlin: transpose + repack + permute_scales + mxfp4_process_scales
-ProcessedWeights ProcessWeightsMarlin(const ProcessedWeights& base, const Fp4MoeTestConfig& cfg, cudaStream_t stream) {
+inline ProcessedWeights ProcessWeightsMarlin(const ProcessedWeights& base, const Fp4MoeTestConfig& cfg,
+                                             cudaStream_t stream) {
   using llm_kernels::nvidia::marlin_moe_wna16::marlin_moe_permute_scales;
   using llm_kernels::nvidia::marlin_moe_wna16::marlin_moe_repack;
   using llm_kernels::nvidia::marlin_moe_wna16::marlin_moe_repack_meta;
@@ -251,7 +252,7 @@ ProcessedWeights ProcessWeightsMarlin(const ProcessedWeights& base, const Fp4Moe
 }
 
 // Humming W4A16: repack_weight_wgmma + process_scales (BF16 compute)
-ProcessedWeights ProcessWeightsHummingW4A16(const ProcessedWeights& base, const Fp4MoeTestConfig& cfg,
+inline ProcessedWeights ProcessWeightsHummingW4A16(const ProcessedWeights& base, const Fp4MoeTestConfig& cfg,
                                             cudaStream_t stream) {
   using llm_kernels::nvidia::humming::ComputeDtype;
   using llm_kernels::nvidia::humming::process_scales;
@@ -290,7 +291,7 @@ ProcessedWeights ProcessWeightsHummingW4A16(const ProcessedWeights& base, const 
 }
 
 // Humming W4A8: process_mxfp4_w4a8_weight + repack + process_scales (FP8 compute)
-ProcessedWeights ProcessWeightsHummingW4A8(const ProcessedWeights& base, const Fp4MoeTestConfig& cfg,
+inline ProcessedWeights ProcessWeightsHummingW4A8(const ProcessedWeights& base, const Fp4MoeTestConfig& cfg,
                                            cudaStream_t stream) {
   using llm_kernels::nvidia::humming::ComputeDtype;
   using llm_kernels::nvidia::humming::process_mxfp4_w4a8_weight;
@@ -365,7 +366,7 @@ ProcessedWeights ProcessWeightsHummingW4A8(const ProcessedWeights& base, const F
 // process_mxfp4_w4a8_weight and no global_scale.
 //   w: [E, N, K/2] uint8 -> [E, K/64, N*8] uint32 (pack_size_k = 256/4 = 64)
 //   scales: [E, N, K/32] uint8 -> [E, K/128, N] uint32 (byte j = group 4w+j)
-ProcessedWeights ProcessWeightsHummingW4A4(const ProcessedWeights& base, const Fp4MoeTestConfig& cfg,
+inline ProcessedWeights ProcessWeightsHummingW4A4(const ProcessedWeights& base, const Fp4MoeTestConfig& cfg,
                                            cudaStream_t stream) {
   using llm_kernels::nvidia::humming::ComputeDtype;
   using llm_kernels::nvidia::humming::process_scales;
@@ -409,7 +410,7 @@ ProcessedWeights ProcessWeightsHummingW4A4(const ProcessedWeights& base, const F
 // ===========================================================================
 // Deep-copy a Tensor (allocates new buffer + cudaMemcpy)
 // ===========================================================================
-void DeepCopyTensorInto(const Tensor& src, Tensor& dst, cudaStream_t stream) {
+inline void DeepCopyTensorInto(const Tensor& src, Tensor& dst, cudaStream_t stream) {
   dst = Tensor(MemoryLocation::LOCATION_DEVICE, src.dtype, src.shape);
   if (stream != nullptr) {
     cudaMemcpyAsync(dst.GetPtr<void>(), src.GetPtr<void>(), src.GetTotalBytes(), cudaMemcpyDeviceToDevice, stream);
@@ -421,7 +422,7 @@ void DeepCopyTensorInto(const Tensor& src, Tensor& dst, cudaStream_t stream) {
 // ===========================================================================
 // Build MoeLayerParameters Init struct
 // ===========================================================================
-std::vector<std::any> BuildMoeParams(const Fp4MoeTestConfig& cfg, size_t max_token_num) {
+inline std::vector<std::any> BuildMoeParams(const Fp4MoeTestConfig& cfg, size_t max_token_num) {
   size_t inter_per_rank = ComputeInterPerRank(cfg);
   size_t experts_per_rank = ComputeExpertsPerRank(cfg);
   size_t moe_tp = ComputeMoeTp(cfg);
@@ -442,12 +443,8 @@ std::vector<std::any> BuildMoeParams(const Fp4MoeTestConfig& cfg, size_t max_tok
   p.topk_method = std::string("noaux_tc");
   p.norm_topk_prob = true;
   p.routed_scaling_factor = cfg.routed_scaling_factor();
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
   // V4.1 uses correction bias; V4 does not.
   p.use_e_score_correction_bias = cfg.use_e_score_correction_bias();
-#else
-  p.use_e_score_correction_bias = true;
-#endif
   p.enable_full_shared_expert = false;
   p.fp8_weight_dtype = DataType::TYPE_INVALID;
   p.int_weight_dtype = DataType::TYPE_FP4_E2M1FN_x2;
@@ -462,7 +459,7 @@ std::vector<std::any> BuildMoeParams(const Fp4MoeTestConfig& cfg, size_t max_tok
 // ===========================================================================
 // Create layer by backend type (Init + SetWorkspaceBuffer + Preprocess)
 // ===========================================================================
-std::unique_ptr<BaseLayer> CreateLayer(Fp4Backend backend, const std::vector<std::any>& params,
+inline std::unique_ptr<BaseLayer> CreateLayer(Fp4Backend backend, const std::vector<std::any>& params,
                                        RuntimeConfig& runtime_config, std::shared_ptr<Context> context, int rank) {
   switch (backend) {
     case Fp4Backend::kMarlin:
@@ -532,7 +529,7 @@ std::unique_ptr<BaseLayer> CreateLayer(Fp4Backend backend, const std::vector<std
 // Returns persistent_inputs with weights in [2] and [3], scale pointers bound.
 // Activation slots [0] and [1] are left empty — caller fills them per iteration.
 // ===========================================================================
-std::vector<Tensor> SetupPersistentInputs(ProcessedWeights& pw, Fp4Backend backend, cudaStream_t stream) {
+inline std::vector<Tensor> SetupPersistentInputs(ProcessedWeights& pw, Fp4Backend backend, cudaStream_t stream) {
   std::vector<Tensor> inputs(4);
 
   // Deep-copy weight tensors into inputs so they have independent ownership

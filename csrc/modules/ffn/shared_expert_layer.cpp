@@ -130,6 +130,15 @@ Status SharedExpertLayer::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   } else {
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
 
+    if (exec_ctx.preserve_shared_expert_input && fuse_gate_up_proj_ && fuse_silu_mul_ &&
+        forwarding_context.GetModelCommunicator() && !enable_full_shared_expert_) {
+      // Preserve both hidden_buffer_tensors_0[0] and hidden_buffer_1's handle so the caller
+      // can reuse mlp_input without aliasing hidden_buffer_1 to hidden_buffer_0.
+      STATUS_CHECK_RETURN(gate_up_proj_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]));
+      STATUS_CHECK_RETURN(down_proj_->Forward(hidden_buffer_tensors_1[0], reduce_buffer_tensors[0]));
+      return Status();
+    }
+
     if (fuse_gate_up_proj_) {
       STATUS_CHECK_RETURN(gate_up_proj_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]));
       std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);

@@ -44,7 +44,8 @@ class LayerTest : public testing::Test {
     SetupDefaultRuntimeEnv();
 
     // Layer defaults (5-20 iterations per shape) make tactic search dominate these tests; 3 picks the same tactics.
-    setenv("QUANT_PROFILE", "3", 1);
+    // overwrite=0 keeps an explicit QUANT_PROFILE override from CI/caller intact.
+    setenv("QUANT_PROFILE", "3", 0);
 
     model_config.path = "/model/llama-hf/7B/";
     model_config.weight_data_type = TYPE_FP16;

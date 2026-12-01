@@ -2,6 +2,8 @@
 
 add_subdirectory(cutlass_moe)
 add_subdirectory(expert_map)
+add_subdirectory(fp8_to_mxfp4_quant)
+add_subdirectory(humming_wfp4afp8_decode_moe)
 if(HAS_SM120 OR HAS_SM120A)
   add_subdirectory(humming_fp4_moe_ops)
 endif()

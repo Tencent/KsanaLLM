@@ -144,28 +144,17 @@ inline ActivationByteConfig GetActivationByteConfig(Fp4Backend backend) {
 // ===========================================================================
 // Compute expert routing stats by replicating the layer's gating logic in torch.
 //
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
-// Gating: scores = sqrt(softplus(gate)), then expert
+// Gating: scores = sqrt(softplus(gate)), topk=6, largest=true.
 // When present, e_score_bias affects top-k selection but not top-k weights.
 // DeepSeek V4 does not provide this bias, so its routing uses the raw scores.
-#else
-// Gating: scores = sqrt(softplus(gate)), topk=6, largest=true.
-// This matches TopKSoftplusSqrt (validated by accuracy verification — cosine
-// similarity passes against the same logic in wfp4_moe_layer_test_ref.h).
-#endif
 //
 // TP: hit_counts[e] = count of all topk_ids == e across all M*topk pairs.
 // EP: only pairs where expert ∈ [0, E_local) are counted (rank 0's local
 //     experts). The layer's ExpertMap remaps non-local to -1; InvokeMoeAlignBlockSize
 //     with EP flag drops -1 entries. total_pairs reflects rank 0's actual work.
 // ===========================================================================
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
 inline RoutingStats ComputeRoutingStats(const Fp4MoeTestConfig& cfg, size_t num_tokens, const torch::Tensor& gate_full,
                                         const torch::Tensor& e_score_bias = {}) {
-#else
-inline RoutingStats ComputeRoutingStats(const Fp4MoeTestConfig& cfg, size_t num_tokens,
-                                        const torch::Tensor& gate_full) {
-#endif
   RoutingStats rs;
   rs.num_tokens = num_tokens;
   rs.topk = cfg.topk();
@@ -180,14 +169,12 @@ inline RoutingStats ComputeRoutingStats(const Fp4MoeTestConfig& cfg, size_t num_
   auto gate_m = gate_full.slice(0, 0, M);
   auto gate_f32 = gate_m.to(torch::kFloat32);
   auto scores = torch::sqrt(torch::nn::functional::softplus(gate_f32));
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
   // Selection uses biased scores (matches layer + reference). Without the
   // bias the hit counts — and everything derived from them (real padded
   // pairs, waste rates, weight bytes) — are wrong.
   if (e_score_bias.defined()) {
     scores = scores + e_score_bias.to(torch::kFloat32).unsqueeze(0);
   }
-#endif
   auto topk_result = torch::topk(scores, topk, /*dim=*/-1, /*largest=*/true, /*sorted=*/true);
   auto topk_ids = std::get<1>(topk_result).to(torch::kInt64);  // [M, topk]
   auto flat_ids = topk_ids.reshape(-1);                        // [M*topk]

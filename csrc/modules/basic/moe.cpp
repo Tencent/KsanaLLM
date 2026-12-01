@@ -63,7 +63,10 @@ Status MoE::Forward(Tensor hidden_states, Tensor gating_output, Tensor workspace
                     LayerExecContext exec_ctx) {
   const Tensor* e_score_bias_ptr = use_e_score_correction_bias_ ? &e_score_correction_bias_weight_ : nullptr;
   Tensor output = output_tensors[0];
-  if (use_vl_correction_bias_) {
+  if (exec_ctx.residual_fused_out != nullptr) {
+    *exec_ctx.residual_fused_out = false;
+  }
+  if (use_vl_correction_bias_ && !exec_ctx.skip_vl_correction_bias) {
     KLLM_CHECK_WITH_INFO(moe_layer_->SupportsVlRouting(),
                          "DeepSeek-V4.1 VL routing requires a MoE backend with VL correction-bias support");
     KLLM_CHECK_WITH_INFO(input_ids != nullptr, "DeepSeek-V4.1 VL routing requires input_ids");
@@ -79,7 +82,9 @@ Status MoE::Forward(Tensor hidden_states, Tensor gating_output, Tensor workspace
 #endif
   STATUS_CHECK_RETURN(moe_layer_->Forward(&hidden_states, &gating_output, &up_gate_proj_weight_, &down_proj_weight_,
                                           eplb_map, &output, &workspace_tensor, e_score_bias_ptr, input_ids, exec_ctx));
-  output_tensors[0].shape = output.shape;
+  if (exec_ctx.residual_fused_out == nullptr || !(*exec_ctx.residual_fused_out)) {
+    output_tensors[0].shape = output.shape;
+  }
   return Status();
 }
 
