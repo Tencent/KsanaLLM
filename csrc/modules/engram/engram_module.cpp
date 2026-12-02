@@ -487,10 +487,13 @@ Status EngramModule::Init(const EngramModuleConfig& config, LayerCreationContext
 
   // A single prefetch worker: it gathers the layers back to back, and each gather already fans
   // out across the shared gather pool, so extra workers would only contend with them.
-  impl_->workers = std::make_unique<ThreadPool>(1);
+  // 前向热路径小池子显式使用 20ms 超时重检，兼顾空载零开销与 glibc 丢唤醒自愈毛刺上限。
+  constexpr int64_t kEngramHotPathWaitTimeoutMs = 20;
+  impl_->workers = std::make_unique<ThreadPool>(1, kEngramHotPathWaitTimeoutMs);
   impl_->workers->Start();
   if (!config.embed_on_device) {
-    impl_->gather_pool = std::make_unique<ThreadPool>(std::max(1, config.gather_thread_num));
+    impl_->gather_pool =
+        std::make_unique<ThreadPool>(std::max(1, config.gather_thread_num), kEngramHotPathWaitTimeoutMs);
     impl_->gather_pool->Start();
   }
   impl_->tp_size_ = static_cast<int>(creation_context.context->global->GetTensorParallelSize());

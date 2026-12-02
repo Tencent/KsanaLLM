@@ -21,8 +21,8 @@
 namespace ksana_llm {
 namespace {
 
-// Below this many rows the thread pool overhead outweighs the copy itself.
-constexpr size_t kMinParallelRows = 64;
+// Below this many rows the thread pool wakeup overhead outweighs parallel gather speedup.
+constexpr size_t kMinParallelRows = 128;
 
 }  // namespace
 
@@ -189,14 +189,17 @@ Status EngramEmbeddingTable::GatherHost(const uint8_t* table, size_t row_bytes, 
   }
 
   const size_t chunk = (count + thread_num - 1) / thread_num;
+  const size_t task_count = (count + chunk - 1) / chunk;
+  // 只向线程池提交前 task_count - 1 份 chunk，最后 1 份由当前预取线程直接执行，减少 1 次唤醒与 future 分配。
   std::vector<std::future<void>> futures;
-  futures.reserve(thread_num);
-  for (size_t t = 0; t < thread_num; ++t) {
+  futures.reserve(task_count > 0 ? task_count - 1 : 0);
+  for (size_t t = 0; t + 1 < task_count; ++t) {
     const size_t begin = t * chunk;
-    if (begin >= count) {
-      break;
-    }
     futures.push_back(gather_threads_->Submit(copy_range, begin, std::min(count, begin + chunk)));
+  }
+  if (task_count > 0) {
+    const size_t last_begin = (task_count - 1) * chunk;
+    copy_range(last_begin, count);
   }
   for (auto& future : futures) {
     future.get();

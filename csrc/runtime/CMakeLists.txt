@@ -73,3 +73,5 @@ cpp_test(fast_path_controller_test
   DEPS ${MODELS_TEST_DEPS} ipc LIBS ${MODELS_TEST_LIBS})
 
 cpp_test(prompt_score_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/prompt_score_test.cpp DEPS utils kernels)
+
+cpp_test(threadpool_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/threadpool_test.cpp DEPS utils)

@@ -342,6 +342,21 @@ TEST_F(EngramEmbeddingTableTest, ThreadedGatherMatchesSingleThreaded) {
   ASSERT_TRUE(serial.GatherWeight(local.data(), count, from_single.data()).OK());
   EXPECT_EQ(from_threads, from_single);
 
+  // 覆盖线程数不能整除 count、以及跨越 kMinParallelRows 阈值边界时的并行与串行切分一致性。
+  for (const size_t boundary_count : {static_cast<size_t>(127), static_cast<size_t>(128), static_cast<size_t>(259)}) {
+    std::vector<int64_t> boundary_ids(boundary_count);
+    for (size_t i = 0; i < boundary_count; ++i) {
+      boundary_ids[i] = static_cast<int64_t>((i * 43 + 7) % kTestRows);
+    }
+    std::vector<int32_t> boundary_local;
+    threaded.BuildLocalIndices(boundary_ids.data(), boundary_count, boundary_local);
+    std::vector<uint8_t> boundary_threaded(boundary_count * kTestHeadDim);
+    std::vector<uint8_t> boundary_serial(boundary_count * kTestHeadDim);
+    ASSERT_TRUE(threaded.GatherWeight(boundary_local.data(), boundary_count, boundary_threaded.data()).OK());
+    ASSERT_TRUE(serial.GatherWeight(boundary_local.data(), boundary_count, boundary_serial.data()).OK());
+    EXPECT_EQ(boundary_threaded, boundary_serial) << "count=" << boundary_count;
+  }
+
   pool.Stop();
 }
 
