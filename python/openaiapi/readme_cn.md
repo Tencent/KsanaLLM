@@ -62,7 +62,7 @@ setting:
 Kunlun 通过 `infer_ops::apply_token_bitmask_inplace` 在设备上应用 bitmask。
 `enable_xgrammar=false` 时不注册约束。公共 compiler/matcher 不检查设备平台；尚未实现的设备 mask 算子在调用处报错，不降级为无约束生成。generator 创建失败的现有错误语义见第 7.2 节。
 
-采样参数当前默认 `do_sample=False`、`top_k=1`。需要随机采样时应显式设置 `do_sample=true` 和有效采样参数。转换器对部分数值用 truthy fallback；例如 `temperature=0` 当前不会按 0 原样保留，Reviewer 不应以请求 JSON 单独证明实际 sampling config。
+采样参数当前默认 `do_sample=False`、`top_k=1`。需要随机采样时应显式设置 `do_sample=true` 和有效采样参数。`temperature` 在 [0, 1e-6) 时按贪心处理（`do_sample=False`、`top_k=1`）；其余数值仍走 truthy fallback（如 `top_p`、`top_k` 传 0 会回退默认值），Reviewer 不应仅凭请求 JSON 判断实际 sampling config。
 
 ### 1.4 注册名入口
 

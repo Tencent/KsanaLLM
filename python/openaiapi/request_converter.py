@@ -211,10 +211,15 @@ class RequestConverter:
         config = {}
 
         do_sample = getattr(request, 'do_sample', None)
+        temperature = getattr(request, 'temperature', None)
         config["do_sample"] = do_sample if do_sample is not None else self.config.default_do_sample
-        config["temperature"] = getattr(request, 'temperature', None) or self.config.default_temperature
+        config["temperature"] = temperature if temperature is not None else self.config.default_temperature
         config["topp"] = getattr(request, 'top_p', None) or self.config.default_top_p
         config["topk"] = getattr(request, 'top_k', None) or self.config.default_top_k
+
+        if 0 <= config["temperature"] < 1e-6:
+            config["do_sample"] = False
+            config["topk"] = 1
 
         config["repetition_penalty"] = getattr(request, 'repetition_penalty', None) \
             or self.config.default_repetition_penalty
