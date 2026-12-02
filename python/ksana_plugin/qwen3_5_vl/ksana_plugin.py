@@ -11,12 +11,15 @@ the architecture to ViT -> PatchMerger -> LLM.
 Adapted from python/ksana_plugin/qwen3_vl/ksana_plugin.py.
 """
 
+import base64
 import os
 import sys
+from io import BytesIO
 from typing import Dict, List, Optional
 
 import cv2
 import numpy as np
+import requests
 import torch
 from PIL import Image
 from qwen_vl_utils import process_vision_info
@@ -92,6 +95,14 @@ class KsanaPlugin:
             self.tokenizer = self.processor.tokenizer
             self.image_processor = self.processor.image_processor
             self.video_processor = self.processor.video_processor
+            # Default resize bounds from preprocessor config, aligned with HF min_pixels/max_pixels.
+            size = getattr(self.image_processor, "size", None)
+            if isinstance(size, dict):
+                self._min_pixels = size.get("shortest_edge")
+                self._max_pixels = size.get("longest_edge")
+            else:
+                self._min_pixels = getattr(self.image_processor, "min_pixels", None)
+                self._max_pixels = getattr(self.image_processor, "max_pixels", None)
             self.image_resize_factor = (
                 self.image_processor.patch_size * self.image_processor.merge_size
             )
@@ -121,39 +132,107 @@ class KsanaPlugin:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _fetch_image_cv(ele, size_factor, return_numpy=False):
-        def _fallback():
-            pil_img = fetch_image(ele, size_factor=size_factor)
+    def _load_image(image):
+        if isinstance(image, Image.Image):
+            return image
+        if image.startswith("http://") or image.startswith("https://"):
+            return Image.open(requests.get(image, stream=True).raw)
+        if image.startswith("file://"):
+            return Image.open(image[7:])
+        if image.startswith("data:image"):
+            _, base64_data = image.split("base64,", 1)
+            return Image.open(BytesIO(base64.b64decode(base64_data)))
+        return Image.open(image)
+
+    @staticmethod
+    def _convert_to_rgb(image):
+        # Match vLLM: RGBA is composited on white before the alpha channel is dropped.
+        if image.mode == "RGBA":
+            rgb = Image.new("RGB", image.size, (255, 255, 255))
+            rgb.paste(image, mask=image.split()[3])
+            return rgb
+        if image.mode == "RGB":
+            return image
+        return image.convert("RGB")
+
+    @staticmethod
+    def _fetch_image_cv(ele, size_factor, min_pixels=None, max_pixels=None,
+                        return_numpy=False):
+        """OpenCV-accelerated image loading (~2x speedup over PIL) for local files.
+
+        HTTP URLs, base64 and PIL inputs fall back to fetch_image after RGBA images
+        are composited on white, matching vLLM preprocessing.
+        If return_numpy=True, returns (H, W, 3) uint8 array to avoid PIL round-trip.
+        """
+
+        def _fetch_pil(fetch_ele):
+            fetch_ele = dict(fetch_ele)
+            if min_pixels is not None and fetch_ele.get("min_pixels") is None:
+                fetch_ele["min_pixels"] = min_pixels
+            if max_pixels is not None and fetch_ele.get("max_pixels") is None:
+                fetch_ele["max_pixels"] = max_pixels
+            pil_img = fetch_image(fetch_ele, size_factor=size_factor)
             return np.array(pil_img) if return_numpy else pil_img
 
         image = ele.get("image") or ele.get("image_url")
+        if image is None:
+            return _fetch_pil(ele)
+
+        # Only accelerate local file paths; other input types are normalized to RGB first.
         is_local_path = isinstance(image, str) and not image.startswith(
             ("http://", "https://", "data:image"))
-        if image is None or not is_local_path:
-            return _fallback()
+        if not is_local_path:
+            try:
+                pil_ele = dict(ele)
+                pil_ele["image"] = KsanaPlugin._convert_to_rgb(
+                    KsanaPlugin._load_image(image))
+                pil_ele.pop("image_url", None)
+            except Exception:
+                return _fetch_pil(ele)
+            return _fetch_pil(pil_ele)
 
         path = image[7:] if image.startswith("file://") else image
-        img_bgr = cv2.imread(path)
-        if img_bgr is None:
-            return _fallback()
 
-        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+        img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+        if img is not None and img.dtype == np.uint8:
+            if img.ndim == 2:
+                img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+            elif img.shape[2] == 4:
+                alpha = img[:, :, 3].astype(np.float32) / 255.0
+                img = (
+                    img[:, :, :3].astype(np.float32) * alpha[:, :, None]
+                    + 255.0 * (1.0 - alpha[:, :, None])
+                ).round().astype(np.uint8)
+            elif img.shape[2] == 2:
+                img = cv2.cvtColor(img[:, :, 0], cv2.COLOR_GRAY2BGR)
+            elif img.shape[2] != 3:
+                img = None
+        else:
+            img = None
+        if img is None:
+            img = cv2.imread(path)
+            if img is None:
+                return _fetch_pil(ele)
+
+        img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         h_orig, w_orig = img_rgb.shape[:2]
 
+        # Compute target size (same logic as qwen_vl_utils.fetch_image)
         if "resized_height" in ele and "resized_width" in ele:
             rh, rw = smart_resize(
                 ele["resized_height"], ele["resized_width"], factor=size_factor)
         else:
             # 未配置时不要传入 None，否则会盖掉 smart_resize 的默认上下限并在比较时失败。
-            min_pixels = ele.get("min_pixels", None)
-            max_pixels = ele.get("max_pixels", None)
+            resize_min = ele.get("min_pixels", min_pixels)
+            resize_max = ele.get("max_pixels", max_pixels)
             resize_kwargs = {"factor": size_factor}
-            if min_pixels is not None:
-                resize_kwargs["min_pixels"] = min_pixels
-            if max_pixels is not None:
-                resize_kwargs["max_pixels"] = max_pixels
+            if resize_min is not None:
+                resize_kwargs["min_pixels"] = resize_min
+            if resize_max is not None:
+                resize_kwargs["max_pixels"] = resize_max
             rh, rw = smart_resize(h_orig, w_orig, **resize_kwargs)
 
+        # INTER_CUBIC ≈ PIL BICUBIC
         if (h_orig, w_orig) != (rh, rw):
             img_rgb = cv2.resize(img_rgb, (rw, rh), interpolation=cv2.INTER_CUBIC)
 
@@ -369,7 +448,12 @@ class KsanaPlugin:
             image_inputs = None
             if image_vision_infos:
                 image_inputs = [
-                    self._fetch_image_cv(vi, size_factor=self.image_resize_factor)
+                    self._fetch_image_cv(
+                        vi,
+                        size_factor=self.image_resize_factor,
+                        min_pixels=self._min_pixels,
+                        max_pixels=self._max_pixels,
+                    )
                     for vi in image_vision_infos
                 ] or None
 
@@ -385,7 +469,9 @@ class KsanaPlugin:
             if image_vision_infos:
                 image_np_inputs = [
                     self._fetch_image_cv(
-                        vi, size_factor=self.image_resize_factor, return_numpy=True)
+                        vi, size_factor=self.image_resize_factor,
+                        min_pixels=self._min_pixels,
+                        max_pixels=self._max_pixels, return_numpy=True)
                     for vi in image_vision_infos
                 ]
                 image_data = self._process_images_torch(image_np_inputs)
