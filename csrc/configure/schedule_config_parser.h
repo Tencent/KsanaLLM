@@ -1095,6 +1095,11 @@ class ScheduleConfigParser {
 
   void SetLongTaskThreadNum(int long_task_thread_num) { long_task_thread_num_ = long_task_thread_num; }
 
+  // IPC 写通道等待可写槽位的超时（ms，setting.ipc.write_timeout_ms），<= 0 表示保持无限等待语义。
+  int64_t GetIpcWriteTimeoutMs() const { return ipc_write_timeout_ms_; }
+
+  void SetIpcWriteTimeoutMs(int64_t ipc_write_timeout_ms) { ipc_write_timeout_ms_ = ipc_write_timeout_ms; }
+
   // Calculate block size via model configs.
   Status InitializeBlockManagerConfig(const BaseModelConfig &model_config,
                                       std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
@@ -1149,6 +1154,9 @@ class ScheduleConfigParser {
 
   // IPC heavy long-task 线程数（与 global_cache_connector 解耦；启动时与 fetch_thread_num 对齐）。
   int long_task_thread_num_ = 4;
+
+  // IPC 写通道等待超时（ms，setting.ipc.write_timeout_ms），<= 0 表示无限等待。
+  int64_t ipc_write_timeout_ms_ = 30 * 60 * 1000;
 
   void ParseEplbEnvConfig();
   void ParseKunlunFastBfp16Fc(YamlReader &yaml_reader);

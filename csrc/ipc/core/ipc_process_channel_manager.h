@@ -10,7 +10,9 @@ namespace ksana_llm {
 // Manage ipc invocations between processes.
 class IpcProcessChannelManager {
  public:
-  IpcProcessChannelManager(size_t executor_num, int executor_id, bool is_engine);
+  // write_timeout_ms: 写通道等待可写槽位的超时（ms，setting.ipc.write_timeout_ms），<= 0 表示无限等待。
+  IpcProcessChannelManager(size_t executor_num, int executor_id, bool is_engine,
+                           int64_t write_timeout_ms = kDefaultIpcWriteTimeoutMs);
   ~IpcProcessChannelManager();
 
   // Initialize ipc resource.
@@ -51,6 +53,9 @@ class IpcProcessChannelManager {
 
   // we should create or just attach ipc resource.
   bool is_engine_ = false;
+
+  // 写通道等待可写槽位的超时（ms），透传给各 IpcProcessChannel。
+  int64_t write_timeout_ms_ = kDefaultIpcWriteTimeoutMs;
 
  private:
   // engine to executor, the index is executor id.

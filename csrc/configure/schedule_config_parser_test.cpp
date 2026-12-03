@@ -2831,6 +2831,189 @@ TEST_F(ScheduleConfigParserTest, LongTaskThreadNumParsedWithoutGlobalCache) {
   EXPECT_FALSE(parser_->GetGlobalCacheConnectorConfig(unused_config).OK());
 }
 
+// ==================== ipc write_timeout_ms 配置解析测试 ====================
+
+namespace {
+
+// 生成只含最小必填项的 schedule yaml，可选写入 setting.ipc.write_timeout_ms。
+std::string MakeIpcWriteTimeoutYaml(const std::string& filename, const std::string& model_dir, bool with_timeout,
+                                    int write_timeout_ms) {
+  std::filesystem::path temp_file_path = std::filesystem::path(filename);
+  std::ofstream file(temp_file_path);
+  if (!file.is_open()) {
+    return "";
+  }
+
+  file << "setting:\n";
+  file << "  global:\n";
+  file << "    tensor_para_size: 1\n";
+  file << "  batch_scheduler:\n";
+  file << "    max_token_len: 4096\n";
+  file << "    max_step_tokens: 4096\n";
+  file << "    max_batch_size: 32\n";
+  file << "  block_manager:\n";
+  file << "    block_token_num: 16\n";
+  file << "    reserved_device_memory_ratio: 0.01\n";
+  file << "  ipc:\n";
+  if (with_timeout) {
+    file << "    write_timeout_ms: " << write_timeout_ms << "\n";
+  } else {
+    file << "    long_task_thread_num: 4\n";
+  }
+  file << "model_spec:\n";
+  file << "  base_model:\n";
+  file << "    model_dir: \"" << model_dir << "\"\n";
+  file.close();
+  return temp_file_path.string();
+}
+
+}  // namespace
+
+// 未配置 write_timeout_ms 时使用 30 分钟（1800000ms）默认值。
+TEST_F(ScheduleConfigParserTest, IpcWriteTimeoutMsDefaultsTo30Minutes) {
+  std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+  std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
+  std::filesystem::path temp_file_path = temp_dir / filename;
+  temp_files_.push_back(temp_file_path.string());
+
+  std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+  temp_dirs_.push_back(model_dir.string());
+  if (std::filesystem::exists(model_dir)) std::filesystem::remove_all(model_dir);
+  std::filesystem::create_directory(model_dir);
+
+  std::string yaml_path = MakeIpcWriteTimeoutYaml(temp_file_path.string(), model_dir.string(), false, 0);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+
+  EXPECT_EQ(parser_->GetIpcWriteTimeoutMs(), 30 * 60 * 1000);
+}
+
+// 配置 write_timeout_ms 时应原样解析，线上通过 yaml 而非环境变量传参。
+TEST_F(ScheduleConfigParserTest, IpcWriteTimeoutMsParsedFromYaml) {
+  std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+  std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
+  std::filesystem::path temp_file_path = temp_dir / filename;
+  temp_files_.push_back(temp_file_path.string());
+
+  std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+  temp_dirs_.push_back(model_dir.string());
+  if (std::filesystem::exists(model_dir)) std::filesystem::remove_all(model_dir);
+  std::filesystem::create_directory(model_dir);
+
+  std::string yaml_path = MakeIpcWriteTimeoutYaml(temp_file_path.string(), model_dir.string(), true, 5000);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+
+  EXPECT_EQ(parser_->GetIpcWriteTimeoutMs(), 5000);
+}
+
+// write_timeout_ms <= 0 表示保留无限等待语义，解析后原样保留。
+TEST_F(ScheduleConfigParserTest, IpcWriteTimeoutMsNonPositiveKeepsUnlimited) {
+  std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+  std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
+  std::filesystem::path temp_file_path = temp_dir / filename;
+  temp_files_.push_back(temp_file_path.string());
+
+  std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+  temp_dirs_.push_back(model_dir.string());
+  if (std::filesystem::exists(model_dir)) std::filesystem::remove_all(model_dir);
+  std::filesystem::create_directory(model_dir);
+
+  std::string yaml_path = MakeIpcWriteTimeoutYaml(temp_file_path.string(), model_dir.string(), true, 0);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+
+  EXPECT_EQ(parser_->GetIpcWriteTimeoutMs(), 0);
+}
+
+// 非法 write_timeout_ms（非整数 / 超出 int 范围）应降级为默认值而不是让整个配置解析抛异常。
+namespace {
+
+// 生成带原始 write_timeout_ms 文本的 schedule yaml（用于非法值用例）。
+std::string MakeIpcWriteTimeoutRawYaml(const std::string& filename, const std::string& model_dir,
+                                       const std::string& raw_value) {
+  std::filesystem::path temp_file_path = std::filesystem::path(filename);
+  std::ofstream file(temp_file_path);
+  if (!file.is_open()) {
+    return "";
+  }
+  file << "setting:\n";
+  file << "  global:\n";
+  file << "    tensor_para_size: 1\n";
+  file << "  batch_scheduler:\n";
+  file << "    max_token_len: 4096\n";
+  file << "    max_step_tokens: 4096\n";
+  file << "    max_batch_size: 32\n";
+  file << "  block_manager:\n";
+  file << "    block_token_num: 16\n";
+  file << "    reserved_device_memory_ratio: 0.01\n";
+  file << "  ipc:\n";
+  file << "    write_timeout_ms: " << raw_value << "\n";
+  file << "model_spec:\n";
+  file << "  base_model:\n";
+  file << "    model_dir: \"" << model_dir << "\"\n";
+  file.close();
+  return temp_file_path.string();
+}
+
+}  // namespace
+
+TEST_F(ScheduleConfigParserTest, IpcWriteTimeoutMsInvalidTextFallsBackToDefault) {
+  std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+  std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
+  std::filesystem::path temp_file_path = temp_dir / filename;
+  temp_files_.push_back(temp_file_path.string());
+
+  std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+  temp_dirs_.push_back(model_dir.string());
+  if (std::filesystem::exists(model_dir)) std::filesystem::remove_all(model_dir);
+  std::filesystem::create_directory(model_dir);
+
+  std::string yaml_path = MakeIpcWriteTimeoutRawYaml(temp_file_path.string(), model_dir.string(), "30s");
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  // 关键点：非法值不得抛出异常，整体解析仍成功。
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  EXPECT_EQ(parser_->GetIpcWriteTimeoutMs(), 30 * 60 * 1000);
+}
+
+TEST_F(ScheduleConfigParserTest, IpcWriteTimeoutMsOverflowFallsBackToDefault) {
+  std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+  std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
+  std::filesystem::path temp_file_path = temp_dir / filename;
+  temp_files_.push_back(temp_file_path.string());
+
+  std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+  temp_dirs_.push_back(model_dir.string());
+  if (std::filesystem::exists(model_dir)) std::filesystem::remove_all(model_dir);
+  std::filesystem::create_directory(model_dir);
+
+  std::string yaml_path =
+      MakeIpcWriteTimeoutRawYaml(temp_file_path.string(), model_dir.string(), "99999999999999");
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  auto model_config = MakeDenseModelConfig();
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  EXPECT_EQ(parser_->GetIpcWriteTimeoutMs(), 30 * 60 * 1000);
+}
+
 // ==================== swa_block_num_ratio 配置解析与自动调整测试 ====================
 
 // 未配置比例时使用 0.1，不依赖模型是否启用 SWA。

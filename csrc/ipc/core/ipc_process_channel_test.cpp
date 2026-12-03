@@ -6,6 +6,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -13,9 +14,11 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "ipc/core/ipc_process_watchdog.h"
 #include "tests/test.h"
 #include "utils/logger.h"
 
@@ -659,6 +662,151 @@ TEST_F(IpcProcessChannelStressTest, RandomStopRestart) {
   test_running = false;
 
   worker.join();
+}
+
+TEST_F(IpcProcessChannelBasicTest, WaitWritableTimeoutReleasesLocks) {
+  // 写超时通过构造参数注入（线上来自 setting.ipc.write_timeout_ms），不再依赖环境变量。
+  // 注入值放大到 500ms：CI 满载/慢机器上 50ms 级别的调度抖动会造成 flaky。
+  IpcProcessChannel channel(shm_helper_->GetMetaPtr(), shm_helper_->GetDataPtr(), 1, 0, false, true, 500);
+
+  for (int i = 0; i < CHANNEL_SLOT_NUM; ++i) {
+    ASSERT_TRUE(channel.WaitWritableAndLock());
+    ASSERT_TRUE(channel.WriteAndUnlock());
+  }
+
+  // 槽位满时超时返回 false，且成对释放 local_write_mutex_ 与共享 mutex。
+  EXPECT_FALSE(channel.WaitWritableAndLock());
+  EXPECT_FALSE(channel.IsStopped());
+
+  // 后续线程能继续进入 WaitWritableAndLock 并正常读写，不会死锁在 local_write_mutex_。
+  std::atomic<bool> second_writer_acquired{false};
+  std::thread writer([&]() {
+    if (channel.WaitWritableAndLock()) {
+      second_writer_acquired.store(true);
+      channel.WriteAndUnlock();
+    }
+  });
+
+  // 轮询等待而不是固定 sleep，避免调度抖动导致断言翻转。
+  ASSERT_TRUE(channel.WaitReadableAndLock());
+  ASSERT_TRUE(channel.ReadAndUnlock());
+  for (int i = 0; i < 200 && !second_writer_acquired.load(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  writer.join();
+  EXPECT_TRUE(second_writer_acquired.load());
+}
+
+// write_timeout_ms <= 0 表示保持无限等待：槽位满时应阻塞，只有 Stop() 能唤醒，且失败原因不是超时。
+TEST_F(IpcProcessChannelBasicTest, WaitWritableUnlimitedWaitsUntilStopped) {
+  IpcProcessChannel channel(shm_helper_->GetMetaPtr(), shm_helper_->GetDataPtr(), 1, 0, false, true, 0);
+  for (int i = 0; i < CHANNEL_SLOT_NUM; ++i) {
+    ASSERT_TRUE(channel.WaitWritableAndLock());
+    ASSERT_TRUE(channel.WriteAndUnlock());
+  }
+
+  std::atomic<bool> acquired{false};
+  std::thread writer([&]() {
+    if (channel.WaitWritableAndLock()) {
+      acquired.store(true);
+      channel.WriteAndUnlock();
+    }
+  });
+
+  // 槽位已满且无限等待，100ms 内不应返回。
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_FALSE(acquired.load());
+
+  channel.Stop();
+  writer.join();
+  EXPECT_FALSE(acquired.load());
+  EXPECT_FALSE(channel.LastWriteFailureIsTimeout());
+  EXPECT_TRUE(channel.IsStopped());
+}
+
+TEST_F(IpcProcessChannelBasicTest, WatchdogDetectsZombieAndMissingChild) {
+  const pid_t pid = fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    _exit(0);
+  }
+
+  // 等待子进程进入 Z 态，验证不收割时能从 /proc/<pid>/stat 识别出 Z 态。
+  bool detected_zombie = false;
+  char state = '?';
+  for (int i = 0; i < 100; ++i) {
+    if (IsChildProcessDeadOrZombie(pid, &state) && state == 'Z') {
+      detected_zombie = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_TRUE(detected_zombie);
+
+  int status = 0;
+  ASSERT_EQ(waitpid(pid, &status, 0), pid);
+
+  // 收割后进程号已消失，仍应判定为 dead。
+  char gone_state = '?';
+  EXPECT_TRUE(IsChildProcessDeadOrZombie(pid, &gone_state));
+}
+
+TEST_F(IpcProcessChannelBasicTest, WatchdogExitsServiceWhenMonitoredChildDies) {
+  EXPECT_EXIT(
+      {
+        MonitorChildren();
+        int pipe_fd[2];
+        if (pipe(pipe_fd) != 0) {
+          _exit(2);
+        }
+        const pid_t child = fork();
+        if (child < 0) {
+          _exit(2);
+        }
+        if (child == 0) {
+          close(pipe_fd[1]);
+          char b = 0;
+          if (read(pipe_fd[0], &b, 1) < 0) {
+            _exit(3);
+          }
+          _exit(0);
+        }
+        close(pipe_fd[0]);
+        SetMonitoredChildPids({static_cast<int64_t>(child)});
+        const char go = 1;
+        if (write(pipe_fd[1], &go, 1) != 1) {
+          _exit(2);
+        }
+        close(pipe_fd[1]);
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        _exit(0);
+      },
+      ::testing::ExitedWithCode(128 + SIGCHLD), "");
+}
+
+TEST_F(IpcProcessChannelBasicTest, WatchdogExitsServiceWhenChildIsZombieWithoutSigchld) {
+  EXPECT_EXIT(
+      {
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGCHLD);
+        if (sigprocmask(SIG_BLOCK, &mask, nullptr) != 0) {
+          _exit(2);
+        }
+
+        MonitorChildren();
+        const pid_t child = fork();
+        if (child < 0) {
+          _exit(2);
+        }
+        if (child == 0) {
+          _exit(0);
+        }
+        SetMonitoredChildPids({static_cast<int64_t>(child)});
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        _exit(0);
+      },
+      ::testing::ExitedWithCode(EXIT_FAILURE), "");
 }
 
 }  // namespace ksana_llm

@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <vector>
 
@@ -88,8 +89,10 @@ class IpcFuncWrapper {
  public:
   // 收包线程是否 SetDevice；fork 后无 GPU 的路径应传 false。
   // long_task_thread_num: heavy IPC 出队并行度，默认 4（应由 yaml 对齐后的值传入）。
+  // ipc_write_timeout_ms: 写通道等待超时（ms，setting.ipc.write_timeout_ms），<= 0 表示无限等待。
   IpcFuncWrapper(size_t executor_num, bool is_engine, int executor_id, bool initialize_device = true,
-                 size_t long_task_thread_num = 4, bool initialize_ipc = true);
+                 size_t long_task_thread_num = 4, bool initialize_ipc = true,
+                 int64_t ipc_write_timeout_ms = kDefaultIpcWriteTimeoutMs);
   ~IpcFuncWrapper();
 
   // Engine to executors.

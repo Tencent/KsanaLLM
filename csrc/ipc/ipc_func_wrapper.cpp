@@ -49,12 +49,13 @@
 namespace ksana_llm {
 
 IpcFuncWrapper::IpcFuncWrapper(size_t executor_num, bool is_engine, int executor_id, bool initialize_device,
-                               size_t long_task_thread_num, bool initialize_ipc) {
+                               size_t long_task_thread_num, bool initialize_ipc, int64_t ipc_write_timeout_ms) {
   executor_id_ = executor_id;
   executor_num_ = executor_num;
   // 先注册 func info 再启动 ipc 收包线程，避免收包线程取到尚未注册的 func id。
   ipc_func_proxy_ = std::make_shared<IpcFuncProxy>(executor_num, is_engine, executor_id, initialize_device,
-                                                   long_task_thread_num, /*initialize_ipc=*/false);
+                                                   long_task_thread_num, /*initialize_ipc=*/false,
+                                                   ipc_write_timeout_ms);
   SetIpcFunctions();
   if (initialize_ipc) {
     ipc_func_proxy_->Initialize();

@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #pragma once
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -200,6 +201,9 @@ class Environment {
   }
 
   int GetLongTaskThreadNum() const { return schedule_config_parser_.GetLongTaskThreadNum(); }
+
+  // IPC 写通道等待超时（ms，setting.ipc.write_timeout_ms），<= 0 表示无限等待。
+  int64_t GetIpcWriteTimeoutMs() const { return schedule_config_parser_.GetIpcWriteTimeoutMs(); }
 
   // pd_v2 runtime config (process-internal). Returns RET_CONFIG_NOT_FOUND
   // unless setting.connector.backend == "v2". See

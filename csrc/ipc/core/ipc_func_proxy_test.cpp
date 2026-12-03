@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include <gtest/gtest.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,6 +18,7 @@
 
 #include "ipc/core/ipc_func_proxy.h"
 #include "ipc/core/ipc_func_types.h"
+#include "ipc/core/ipc_process_watchdog.h"
 #include "tests/test.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
@@ -1638,6 +1640,95 @@ TEST_F(IpcFuncProxyTest, ParallelExecutionOfNormalAndHeavyTasks) {
     engine_proxy.Destroy();
     EXPECT_TRUE(WaitForChild(pid));
   }
+}
+
+TEST_F(IpcFuncProxyTest, SendTimeoutReturnsErrorWithoutMonitoringAndExitsWhenWorkerIsDead) {
+  {
+    // 写超时通过构造参数注入（线上来自 setting.ipc.write_timeout_ms），不再依赖环境变量。
+    IpcFuncProxy engine_proxy(1, true, -1, false, 4, true, 50);
+    engine_proxy.UnlinkIpcResource();
+
+    Status last_status;
+    for (int i = 0; i < CHANNEL_SLOT_NUM + 1; ++i) {
+      SimpleTestRequest req;
+      req.value = i;
+      IpcContext ctx;
+      ctx.func_id = TEST_FUNC_SIMPLE;
+      ctx.from_rank = 0;
+      ctx.to_rank = 0;
+      ctx.is_async = true;
+      ctx.is_oneway = true;
+      last_status = engine_proxy.Invoke(&req, nullptr, &ctx);
+    }
+    EXPECT_FALSE(last_status.OK());
+    engine_proxy.Destroy();
+  }
+
+  EXPECT_EXIT(
+      {
+        IpcFuncProxy engine_proxy(1, true, -1, false, 4, true, 50);
+        engine_proxy.UnlinkIpcResource();
+
+        // 只有确认目标 worker 真的失联才退出。这里先 fork 并收割一个子进程拿到已消失的 pid，
+        // 再开启监控并登记它：既避免 SIGCHLD 抢先退出（退出码会变成 128+SIGCHLD），
+        // 又保证判定时该 pid 确实已不存在。
+        const pid_t dead_child = fork();
+        if (dead_child < 0) {
+          _exit(2);
+        }
+        if (dead_child == 0) {
+          _exit(0);
+        }
+        int child_status = 0;
+        if (waitpid(dead_child, &child_status, 0) != dead_child) {
+          _exit(2);
+        }
+
+        MonitorChildren();
+        SetMonitoredChildPids({static_cast<int64_t>(dead_child)});
+
+        for (int i = 0; i < CHANNEL_SLOT_NUM + 2; ++i) {
+          SimpleTestRequest req;
+          req.value = i;
+          IpcContext ctx;
+          ctx.func_id = TEST_FUNC_SIMPLE;
+          ctx.from_rank = 0;
+          ctx.to_rank = 0;
+          ctx.is_async = true;
+          ctx.is_oneway = true;
+          engine_proxy.Invoke(&req, nullptr, &ctx);
+        }
+        _exit(0);
+      },
+      ::testing::ExitedWithCode(EXIT_FAILURE), "");
+}
+
+// worker 进程仍然存活（只是处理慢/槽位被占满）时，写超时不得退出服务：必须返回错误并继续服务。
+TEST_F(IpcFuncProxyTest, SendTimeoutKeepsServingWhenWorkerStillAlive) {
+  EXPECT_EXIT(
+      {
+        IpcFuncProxy engine_proxy(1, true, -1, false, 4, true, 50);
+        engine_proxy.UnlinkIpcResource();
+        MonitorChildren();
+        // 用当前活跃进程冒充受控 worker：rank 0 仍存活，因此不允许以"失联"为由退出。
+        SetMonitoredChildPids({static_cast<int64_t>(getpid())});
+
+        Status last_status;
+        for (int i = 0; i < CHANNEL_SLOT_NUM + 2; ++i) {
+          SimpleTestRequest req;
+          req.value = i;
+          IpcContext ctx;
+          ctx.func_id = TEST_FUNC_SIMPLE;
+          ctx.from_rank = 0;
+          ctx.to_rank = 0;
+          ctx.is_async = true;
+          ctx.is_oneway = true;
+          last_status = engine_proxy.Invoke(&req, nullptr, &ctx);
+        }
+        // 退出码 3 表示"未退出且返回了错误"，正是期望的契约。
+        _exit(last_status.OK() ? 4 : 3);
+      },
+      ::testing::ExitedWithCode(3), "");
 }
 
 }  // namespace ksana_llm

@@ -209,8 +209,15 @@ setting:
 
   # IPC heavy long-task 出队并行度（与 global_cache_connector 解耦）。
   # 启动时若与 fetch_thread_num 不一致，两侧都会抬到 max，避免 H2D stream 1:1 绑定失败。
+  # write_timeout_ms: 写通道等待可写槽位的超时（ms）。worker 僵死时 engine 不再永久阻塞。
+  #   取值约束：应 >= 单次最长 IPC 耗时的 3 倍（长 prefill / LoadModel / GlobalCache 首次建连都可能远超 30s），
+  #     取值过小会把"worker 健康但处理慢"误判为失联；误判时服务只会打 ERROR 日志、不会退出。
+  #   生效范围：engine 与 executor 两侧的写通道都受该超时约束；只有 engine 侧在确认目标 worker 进程
+  #     真的失联（死亡/僵尸/消失）时才退出服务（_exit），executor 侧超时会把自身退出交由 engine 统一收敛。
+  #   <= 0 表示保持无限等待的旧语义（默认 1800000，即 30 分钟）。
   # ipc:
   #   long_task_thread_num: 4
+  #   write_timeout_ms: 1800000
 
   # 选择attention计算中的backend
   attn_backend:

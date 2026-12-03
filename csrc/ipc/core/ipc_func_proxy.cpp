@@ -4,10 +4,11 @@
 
 #include "ipc/core/ipc_func_proxy.h"
 
-#include <cstdlib>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <sstream>
@@ -15,6 +16,7 @@
 #include "device/device_utils.h"
 #include "distributed/packet_type.h"
 #include "ipc/core/ipc_func_types.h"
+#include "ipc/core/ipc_process_watchdog.h"
 #include "profiler/profile_event.h"
 #include "utils/logger.h"
 
@@ -23,12 +25,39 @@ namespace ksana_llm {
 // 收包线程等待 func 注册完成的上限，超时才判定 func id 真的不存在。
 constexpr int64_t kFuncInfoWaitMs = 10000;
 
+// Engine 侧写通道超时后，只有确认"目标 worker 进程真的失联"才退出服务。
+// 仅凭"写超时 + 监控开启"就退出会把"worker 健康但单次处理超过超时阈值"误杀，因此这里要求：
+// 1) 失败原因必须是真超时（EINVAL 等编程错误不退出）；
+// 2) 目标 rank 的受控子进程确实已死/僵尸/消失（广播时任一受控 worker 失联）。
+static void ExitIfEngineWorkerUnreachable(const std::shared_ptr<IpcProcessChannel>& ipc_channel,
+                                          const std::atomic<bool>& stopped, IpcRole ipc_role,
+                                          const IpcContext* context) {
+  if (stopped.load() || ipc_channel->IsStopped() || ipc_role != IpcRole::IPC_ROLE_ENGINE ||
+      !IsChildrenMonitoringActive() || !ipc_channel->LastWriteFailureIsTimeout()) {
+    return;
+  }
+
+  char state = '?';
+  if (!IsMonitoredWorkerLost(context->to_rank, &state)) {
+    KLLM_LOG_ERROR << "ipc write timed out but target worker is still alive, keep serving. to_rank="
+                   << context->to_rank << ", from_rank=" << context->from_rank
+                   << ", func_id=" << context->func_id;
+    return;
+  }
+
+  KLLM_LOG_ERROR << "worker unreachable (state=" << state << "), to_rank=" << context->to_rank
+                 << ", from_rank=" << context->from_rank << ", func_id=" << context->func_id
+                 << ", exiting service." << std::endl;
+  _exit(EXIT_FAILURE);
+}
+
 IpcFuncProxy::IpcFuncProxy(size_t executor_num, bool is_engine, int executor_id, bool initialize_device,
-                           size_t long_task_thread_num, bool initialize_ipc) {
+                           size_t long_task_thread_num, bool initialize_ipc, int64_t ipc_write_timeout_ms) {
   executor_num_ = executor_num;
   initialize_device_ = initialize_device;
   long_task_thread_num_ = std::max<size_t>(1, long_task_thread_num);
-  ipc_channel_manager_ = std::make_shared<IpcProcessChannelManager>(executor_num_, executor_id, is_engine);
+  ipc_channel_manager_ =
+      std::make_shared<IpcProcessChannelManager>(executor_num_, executor_id, is_engine, ipc_write_timeout_ms);
 
   if (is_engine) {
     SetProcessRole(IpcRole::IPC_ROLE_ENGINE, executor_num_, executor_id);
@@ -242,7 +271,10 @@ bool IpcFuncProxy::SendIpcRequest(const IpcRequest* request, IpcContext* context
   {
     PROFILE_EVENT_SCOPE(ipc_send_request_wait, "Ipc.SendIpcRequest.WaitWritable");
     if (!ipc_channel->WaitWritableAndLock()) {
-      KLLM_LOG_WARNING << "SendIpcRequest error, channel stopped, break..";
+      ExitIfEngineWorkerUnreachable(ipc_channel, stopped_, ipc_role_, context);
+      KLLM_LOG_WARNING << "SendIpcRequest error, writable wait failed (timeout="
+                       << ipc_channel->LastWriteFailureIsTimeout() << "), to_rank=" << context->to_rank
+                       << ", func_id=" << context->func_id << ", break..";
       return false;
     }
   }
@@ -284,7 +316,18 @@ void IpcFuncProxy::SendIpcResponse(const IpcResponse* response, IpcContext* cont
   {
     PROFILE_EVENT_SCOPE(ipc_send_response_wait, "Ipc.SendIpcResponse.WaitWritable");
     if (!ipc_channel->WaitWritableAndLock()) {
-      KLLM_LOG_WARNING << "SendIpcResponse error, channel stopped, break..";
+      ExitIfEngineWorkerUnreachable(ipc_channel, stopped_, ipc_role_, context);
+      if (ipc_role_ == IpcRole::IPC_ROLE_EXECUTOR && !stopped_ && !ipc_channel->IsStopped() &&
+          ipc_channel->LastWriteFailureIsTimeout()) {
+        // 响应发不出去（engine 侧长时间不消费），engine 的 sync Invoke 会永久挂起；
+        // 这里直接退出，由 engine 的 SIGCHLD 路径统一收敛为服务退出，避免静默丢弃响应。
+        KLLM_LOG_ERROR << "failed to deliver ipc response after timeout, exec_seq=" << context->exec_seq
+                       << ", func_id=" << context->func_id << ", to_rank=" << to_rank << ", exiting." << std::endl;
+        _exit(EXIT_FAILURE);
+      }
+      KLLM_LOG_WARNING << "SendIpcResponse error, writable wait failed (timeout="
+                       << ipc_channel->LastWriteFailureIsTimeout() << "), exec_seq=" << context->exec_seq
+                       << ", func_id=" << context->func_id << ", break..";
       return;
     }
   }

@@ -72,8 +72,11 @@ InferenceSupervisor::~InferenceSupervisor() { Destroy(); }
 Status InferenceSupervisor::InitIpc() {
   // Create ipc func wrapper；long-task 并行度来自 yaml（已与 fetch_thread_num 取 max 对齐）。
   const size_t long_task_thread_num = static_cast<size_t>(std::max(1, env_->GetLongTaskThreadNum()));
+  // 写通道等待超时来自 yaml（setting.ipc.write_timeout_ms），<= 0 表示无限等待。
+  const int64_t ipc_write_timeout_ms = env_->GetIpcWriteTimeoutMs();
   ipc_func_wrapper_ = std::make_shared<IpcFuncWrapper>(context_->global->GetTensorParallelSize(), is_engine_,
-                                                       executor_id_, /*initialize_device=*/true, long_task_thread_num);
+                                                       executor_id_, /*initialize_device=*/true, long_task_thread_num,
+                                                       /*initialize_ipc=*/true, ipc_write_timeout_ms);
   return Status();
 }
 

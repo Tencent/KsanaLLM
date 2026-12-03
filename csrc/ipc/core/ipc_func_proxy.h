@@ -6,6 +6,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -25,8 +26,10 @@ namespace ksana_llm {
 class IpcFuncProxy {
  public:
   // long_task_thread_num: heavy IPC（如 GlobalCacheQuery）出队并行度，默认 4。
+  // ipc_write_timeout_ms: 写通道等待超时（ms，setting.ipc.write_timeout_ms），<= 0 表示无限等待。
   IpcFuncProxy(size_t executor_num, bool is_engine, int executor_id, bool initialize_device = true,
-               size_t long_task_thread_num = 4, bool initialize_ipc = true);
+               size_t long_task_thread_num = 4, bool initialize_ipc = true,
+               int64_t ipc_write_timeout_ms = kDefaultIpcWriteTimeoutMs);
   ~IpcFuncProxy();
 
   // Unlink shared memory after all executors attached.

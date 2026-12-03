@@ -2887,6 +2887,24 @@ void ScheduleConfigParser::InitIpcConfig(YamlReader &yaml_reader) {
     KLLM_LOG_WARNING << "long_task_thread_num=" << long_task_thread_num_ << " < 1, clamp to 1";
     long_task_thread_num_ = 1;
   }
+
+  // 写通道等待可写槽位的超时：worker 僵死时 engine 不再永久阻塞；<= 0 保留无限等待语义。
+  // 非法值（非整数/超出 int 范围）不应让整个配置解析抛异常，这里降级为默认值并告警。
+  // 默认 30 分钟：远大于长 prefill / LoadModel 等单步耗时，避免误判 worker 失联。
+  constexpr int kDefaultWriteTimeoutMs = 30 * 60 * 1000;
+  try {
+    ipc_write_timeout_ms_ = static_cast<int64_t>(yaml_reader.GetScalar<int>(
+        yaml_reader.GetRootNode(), "setting.ipc.write_timeout_ms", kDefaultWriteTimeoutMs));
+  } catch (const std::exception &e) {
+    ipc_write_timeout_ms_ = kDefaultWriteTimeoutMs;
+    KLLM_LOG_WARNING << "invalid setting.ipc.write_timeout_ms (" << e.what() << "), fallback to "
+                     << kDefaultWriteTimeoutMs;
+  }
+  if (ipc_write_timeout_ms_ <= 0) {
+    KLLM_LOG_WARNING << "ipc write_timeout_ms=" << ipc_write_timeout_ms_ << " <= 0, keep unlimited write waiting";
+  } else {
+    KLLM_LOG_INFO << "ipc write_timeout_ms=" << ipc_write_timeout_ms_;
+  }
 }
 
 void ScheduleConfigParser::AlignLongTaskAndFetchThreadNum() {
