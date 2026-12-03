@@ -73,10 +73,13 @@ if os.path.isfile(_engram_meta_generator):
 _old_flags = sys.getdlopenflags()
 sys.setdlopenflags(_old_flags | os.RTLD_GLOBAL)
 try:
-    from ksana_llm import libtorch_serving
-    sys.modules['libtorch_serving'] = libtorch_serving
-except ImportError:
-    import libtorch_serving  # fallback: find via PYTHONPATH / sys.path
+    try:
+        from ksana_llm import libtorch_serving
+        sys.modules['libtorch_serving'] = libtorch_serving
+    except ImportError:
+        import libtorch_serving  # fallback: find via PYTHONPATH / sys.path
+finally:
+    sys.setdlopenflags(_old_flags)
 
 # Optional submodules (may not be present in all deployments)
 try:
@@ -91,8 +94,6 @@ except ImportError:
         import ksana_encoder
     except ImportError:
         print(f"Warning: Failed to import optional modules, please check")
-finally:
-    sys.setdlopenflags(_old_flags)
 
 # Expose request_id as a top-level module so bare `from request_id import ...`
 # works both in dev mode (python/request_id.py on sys.path) and after wheel
