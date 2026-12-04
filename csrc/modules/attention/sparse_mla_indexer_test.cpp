@@ -248,9 +248,9 @@ class SparseMlaIndexerTestModel : public CommonModel {
     // indexer Q row is index_n_heads * index_head_dim == 4096, so the "write Q over x" fallback
     // would overrun x by 2x. Production callers (Dsv41Mqa) pass their own q_indexer_buffer for the
     // same reason; do the same here rather than relying on slack behind the hidden buffer.
-    Tensor q_indexer_scratch(MemoryLocation::LOCATION_DEVICE, base_model_config_->weight_data_type,
-                             {total_tokens, base_model_config_->dsa->index_n_heads,
-                              base_model_config_->dsa->index_head_dim});
+    Tensor q_indexer_scratch(
+        MemoryLocation::LOCATION_DEVICE, base_model_config_->weight_data_type,
+        {total_tokens, base_model_config_->dsa->index_n_heads, base_model_config_->dsa->index_head_dim});
     Status status;
     try {
       status = indexer_->Forward(x, qr, reduce_buffer_tensors[0], context_use_dsa, topk_indices, *forwarding_context_,
@@ -796,20 +796,21 @@ class SparseMlaIndexerV41TestModel : public CommonModel {
     }
     const Status status =
         indexer.Forward(x, qr, reduce_buffer_tensors[0], /*context_use_dsa=*/true, topk_indices, *forwarding_context_,
-                        /*latent=*/nullptr, rotary_override, reuse_input ? nullptr : &q_indexer_scratch);
+                        /*latent=*/nullptr, rotary_override, reuse_input ? nullptr : &q_indexer_scratch,
+                        /*projected_input=*/nullptr);
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
     EXPECT_TRUE(status.OK()) << status.GetMessage();
     if (!status.OK()) return status;
     if (capture_projected_q_) {
-      const size_t q_elements = total_tokens * base_model_config_->dsa->index_n_heads *
-                                base_model_config_->dsa->index_head_dim;
+      const size_t q_elements =
+          total_tokens * base_model_config_->dsa->index_n_heads * base_model_config_->dsa->index_head_dim;
       last_projected_q_.resize(q_elements * GetTypeSize(TYPE_BF16));
-      Memcpy(last_projected_q_.data(), (reuse_input ? x : q_indexer_scratch).GetPtr<void>(),
-             last_projected_q_.size(), MEMCPY_DEVICE_TO_HOST);
+      Memcpy(last_projected_q_.data(), (reuse_input ? x : q_indexer_scratch).GetPtr<void>(), last_projected_q_.size(),
+             MEMCPY_DEVICE_TO_HOST);
       if (reuse_input) {
         std::vector<bfloat16> remaining(x_host.size() - q_elements);
-        Memcpy(remaining.data(), x.GetPtr<bfloat16>() + q_elements,
-               remaining.size() * sizeof(bfloat16), MEMCPY_DEVICE_TO_HOST);
+        Memcpy(remaining.data(), x.GetPtr<bfloat16>() + q_elements, remaining.size() * sizeof(bfloat16),
+               MEMCPY_DEVICE_TO_HOST);
         EXPECT_TRUE(std::equal(remaining.begin(), remaining.end(), x_host.begin() + q_elements));
       }
     }
@@ -852,11 +853,10 @@ class SparseMlaIndexerV41TestModel : public CommonModel {
     size_t first_row = 0;
     for (const auto* request : ordered_reqs) {
       const size_t rows = request->GetInputIdsLength();
-      ExpectOrderedTopkRows(std::vector<int32_t>(out.begin() + first_row * kIndexTopk,
-                                                out.begin() + (first_row + rows) * kIndexTopk),
-                             kIndexTopk, std::vector<int32_t>(seq_lens.begin() + first_row,
-                                                              seq_lens.begin() + first_row + rows),
-                             request->atb_kv_cache_base_blk_ids[0]);
+      ExpectOrderedTopkRows(
+          std::vector<int32_t>(out.begin() + first_row * kIndexTopk, out.begin() + (first_row + rows) * kIndexTopk),
+          kIndexTopk, std::vector<int32_t>(seq_lens.begin() + first_row, seq_lens.begin() + first_row + rows),
+          request->atb_kv_cache_base_blk_ids[0]);
       first_row += rows;
     }
     if (verify_candidates) {
@@ -1062,8 +1062,10 @@ class SparseMlaIndexerInputReuseTest : public SparseMlaIndexerV41Test {
     model->SetInflightResourceManager(resources.get());
     std::vector<void*> block_ptrs;
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs({0}, block_ptrs);
-    ASSERT_TRUE(model->forwarding_context_->GetModelInput()->shared_attention_meta->GetMqaV41()
-                    ->ResolveSwaBasePointers(block_ptrs[0], 16).OK());
+    ASSERT_TRUE(model->forwarding_context_->GetModelInput()
+                    ->shared_attention_meta->GetMqaV41()
+                    ->ResolveSwaBasePointers(block_ptrs[0], 16)
+                    .OK());
     std::vector<int> tokens(17, 233);
     std::vector<FlexibleCachedCopyTask> flex;
     EmbeddingSlice embedding;
@@ -1571,8 +1573,7 @@ TEST_F(SparseMlaIndexerTest, MixedFlashAndPagedUseOnlyFlashGateRows) {
   // The case is named for the gate rows, so assert them: the flash stage must be fed the 16 context rows, not the
   // whole 17-token batch. Token counts alone would still pass if the view covered every row.
   EXPECT_EQ(model->indexer_->LastGateRows(), static_cast<int64_t>(input->dp_context_tokens));
-  EXPECT_LT(model->indexer_->LastGateRows(),
-            static_cast<int64_t>(input->dp_context_tokens + input->dp_decode_tokens));
+  EXPECT_LT(model->indexer_->LastGateRows(), static_cast<int64_t>(input->dp_context_tokens + input->dp_decode_tokens));
 }
 
 TEST_F(SparseMlaIndexerTest, NextNMixedExtendBucketsKeepRelativeSourceRowsAndKdaUnchanged) {
@@ -2075,8 +2076,7 @@ TEST(IndexerGatherPrefixTest, MetadataLoanIsBoundedByTheConsumedQSlice) {
   EXPECT_THROW(IndexerConsumedQMetadataOffset(15, 2, 16, 4096, 4), std::runtime_error);
   EXPECT_THROW(IndexerConsumedQMetadataOffset(0, 1, 1, 16, 4), std::runtime_error);
   EXPECT_THROW(IndexerConsumedQMetadataOffset(1, 1, 2, 18, 4), std::runtime_error);
-  EXPECT_THROW(IndexerConsumedQMetadataOffset(0, 1, std::numeric_limits<size_t>::max(), 4096, 4),
-               std::runtime_error);
+  EXPECT_THROW(IndexerConsumedQMetadataOffset(0, 1, std::numeric_limits<size_t>::max(), 4096, 4), std::runtime_error);
 }
 #endif
 

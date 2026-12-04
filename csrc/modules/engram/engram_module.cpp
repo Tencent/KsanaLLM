@@ -22,6 +22,10 @@
 #include "utils/memory_utils.h"
 #include "utils/string_utils.h"
 
+#ifdef ENABLE_KUNLUN
+#  include "models/communicator/sp_communicator.h"
+#endif
+
 namespace ksana_llm {
 namespace {
 
@@ -773,7 +777,8 @@ Status EngramModule::SubmitStep(const std::vector<EngramStepRequest>& requests, 
 }
 
 Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, ForwardingContext& forwarding_context,
-                                const Tensor* input_ids, int32_t image_token_id, size_t token_offset) {
+                                const Tensor* input_ids, int32_t image_token_id, size_t token_offset,
+                                SpCommunicator* sp_communicator) {
   if (impl_->kv_workspace_failed) {
     return Status(RET_RUNTIME_FAILED, "Engram workspace cannot be reused after an incomplete collective or gate");
   }
@@ -805,6 +810,13 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
                               "same tokens in the same order",
                               gate_tokens, token_offset, impl_->step_tokens));
   }
+#ifdef ENABLE_KUNLUN
+  // Check the SP layout before the full-batch constraint so shard errors report the actual incompatibility.
+  if (sp_communicator != nullptr && impl_->kv_layout.type != EngramKvLayoutType::kTokenMajor) {
+    impl_->step_error = true;
+    return Status(RET_INVALID_ARGUMENT, "Engram SP KV exchange requires the token-major layout");
+  }
+#endif
   // Rank-major gate addressing uses the full live batch as its per-rank stride.
   if (impl_->kv_layout.type == EngramKvLayoutType::kRankMajor &&
       (token_offset != 0 || gate_tokens != impl_->step_tokens)) {
@@ -832,6 +844,18 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
   if (tokens == 0) {
     return Status();
   }
+
+  bool exchange_local_kv = false;
+#ifdef ENABLE_KUNLUN
+  if (sp_communicator != nullptr) {
+    if (!sp_communicator->IsActive() || sp_communicator->Rows() != tokens ||
+        sp_communicator->ValidRows() != gate_tokens || std::min(sp_communicator->RowOffset(), tokens) != token_offset) {
+      impl_->step_error = true;
+      return Status(RET_INVALID_ARGUMENT, "Engram SP gate range must match the active token shard");
+    }
+    exchange_local_kv = true;
+  }
+#endif
 
   ForwardingBuffers* buffers = forwarding_context.GetForwardingBuffers();
   if (buffers == nullptr || buffers->hidden_buffer_1 == nullptr) {
@@ -941,7 +965,18 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
   if (impl_->tp_size_ > 1) {
     // Keep failure sticky across EndStep, including exceptions before the comm-to-compute join.
     impl_->kv_workspace_failed = impl_->reuse_kv_workspace;
-    Status status = impl_->AllGatherKvSlice(kv_slice_view, forwarding_context);
+    Status status;
+#ifdef ENABLE_KUNLUN
+    if (exchange_local_kv) {
+      Tensor local_kv = impl_->dev_kv.GetView({sp_communicator->ShardRows(), kv_width});
+      Tensor receive_workspace = impl_->dev_kv_permute.GetView({sp_communicator->ShardRows(), kv_width});
+      status = sp_communicator->AllToAllColumns(kv_slice_view, local_kv, receive_workspace);
+    } else {
+#endif
+      status = impl_->AllGatherKvSlice(kv_slice_view, forwarding_context);
+#ifdef ENABLE_KUNLUN
+    }
+#endif
     if (!status.OK()) {
       failure_log.RecordFailure(status);
       impl_->step_error = true;
@@ -955,14 +990,14 @@ Status EngramModule::ApplyLayer(int layer_idx, std::vector<Tensor>& residual, Fo
                        fmt::format("Engram VL input_ids must be full-batch int32 covering [{}, {}), got shape[0]={}",
                                    token_offset, token_offset + gate_tokens,
                                    input_ids != nullptr && !input_ids->shape.empty() ? input_ids->shape[0] : 0));
-  // All ranks have already finished the full-batch collectives (AllReduceInPlace and
-  // AllGatherKvSlice) above; GateWithLayout only launches rank-local kernels with no
+  // All ranks have already submitted both collectives above, including empty SP
+  // shards. GateWithLayout only launches rank-local kernels with no
   // cross-rank communication, so empty-shard ranks can safely skip the local gate.
   if (gate_tokens == 0) {
     impl_->kv_workspace_failed = false;
     return Status();
   }
-  Tensor kv = impl_->dev_kv.GetView({gate_tokens, kv_width}, token_offset * kv_width);
+  Tensor kv = impl_->dev_kv.GetView({gate_tokens, kv_width}, exchange_local_kv ? 0 : token_offset * kv_width);
   Status gate_status = impl_->compute_layer->GateWithLayout(
       residual[0].GetPtr<void>(), kv.GetPtr<void>(), layer.q_weight.GetPtr<void>(), layer.k_weight.GetPtr<void>(),
       residual[0].GetPtr<void>(), static_cast<int>(gate_tokens), impl_->hc_mult, static_cast<int>(impl_->hidden_units),

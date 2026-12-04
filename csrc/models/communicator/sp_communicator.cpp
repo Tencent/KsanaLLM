@@ -10,6 +10,7 @@
 #  include "device/kunlun/bkcl_utils.h"
 #  include "device/kunlun/kunlun_device_context_impl.h"
 #  include "kernels/kunlun/basic_kernel_wrapper.h"
+#  include "kernels/permute.h"
 #  include "utils/logger.h"
 #  include "utils/memory_utils.h"
 #  include "utils/status.h"
@@ -122,6 +123,29 @@ Status SpCommunicator::ReduceScatter(const Tensor& full, Tensor& local) {
       bkcl_reduce_scatter(context_->device->ext->GetBKCLParam().bkcl_comm, full.GetPtr<void>(), local.GetPtr<void>(),
                           local.GetElementNumber(), GetBkclDataType(local.dtype), BKCL_ADD, stream.Get()),
       "bkcl_reduce_scatter");
+}
+
+Status SpCommunicator::AllToAllColumns(const Tensor& columns, Tensor& local, Tensor& workspace) {
+  KLLM_CHECK_WITH_INFO(active_, "SP column exchange called without an active shard layout");
+  KLLM_CHECK_WITH_INFO(columns.shape.size() == 2 && columns.shape[0] == rows_ && columns.shape[1] > 0,
+                       "SP column exchange input must contain all token rows");
+  const size_t slice_width = columns.shape[1];
+  KLLM_CHECK_WITH_INFO(
+      local.shape == std::vector<size_t>({shard_rows_, slice_width * tp_size_}) && workspace.shape == local.shape,
+      "SP column exchange output/workspace shape mismatch");
+
+  // The caller reserves max_step_token rows, a TP multiple, so the padded send
+  // (shard_rows_ * tp_size_) fits even on uneven steps. Gates ignore trailing padding.
+  auto& stream = context_->device->GetPrimaryComputeStream();
+  STATUS_CHECK_RETURN(SdkStatus(bkcl_all_to_all(context_->device->ext->GetBKCLParam().bkcl_comm, columns.GetPtr<void>(),
+                                                shard_rows_ * slice_width, workspace.GetPtr<void>(),
+                                                GetBkclDataType(columns.dtype), stream.Get()),
+                                "bkcl_all_to_all"));
+
+  // Convert [source_rank, local_row, column] to token-major gate input.
+  Tensor received = workspace.GetView({tp_size_, shard_rows_, slice_width});
+  Tensor output = local.GetView({shard_rows_, tp_size_, slice_width});
+  return Permute(received, output, {1, 0, 2}, stream, context_->device->ext->GetXdnnContext(stream.Get()));
 }
 
 Status SpCommunicator::GatherInputs(const std::vector<Tensor*>& inputs) {

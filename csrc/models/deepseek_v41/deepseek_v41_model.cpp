@@ -1011,14 +1011,16 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
            (use_dspark && base_model_config_->dspark->dspark_target_layer_ids.count(layer_idx) > 0);
   };
 #endif
-  // A VL checkpoint also serves text-only batches: avoid the gate's mask/broadcast/select work when no image
-  // row needs restoring. An unfamiliar layout retains the device mask as a conservative fallback.
-  const bool engram_needs_image_mask =
-      v41_config_->vision_enabled && (input.input_ids_cpu.size() != input.input_ids.shape[0] ||
-                                      std::find(input.input_ids_cpu.begin(), input.input_ids_cpu.end(),
-                                                v41_config_->image_token_id) != input.input_ids_cpu.end());
-  const bool skip_vl_correction_bias =
-      v41_config_->vision_enabled && !engram_needs_image_mask && !forwarding_context.IsGraphCapturing();
+  // Scan once for the whole layer loop. Tail/DP/SP views only remove rows from this batch,
+  // so a batch without image tokens also needs no VL mask in those views.
+  // Capture retains masking so the same graph can replay a later image batch.
+  // A host/device row-count mismatch also retains masking for unknown layouts.
+  const bool needs_image_mask =
+      v41_config_->vision_enabled &&
+      (forwarding_context.IsGraphCapturing() || input.input_ids_cpu.size() != input.input_ids.shape[0] ||
+       std::find(input.input_ids_cpu.begin(), input.input_ids_cpu.end(), v41_config_->image_token_id) !=
+           input.input_ids_cpu.end());
+  const bool skip_vl_correction_bias = v41_config_->vision_enabled && !needs_image_mask;
 
   for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
        layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
@@ -1032,7 +1034,7 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
     // anything reads that residual. The gather itself was kicked off by SubmitStep at the top
     // of LayerForward.
     if (engram_module_.HasLayer(layer_idx)) {
-      const Tensor* input_ids = engram_needs_image_mask ? &input.input_ids : nullptr;
+      const Tensor* input_ids = needs_image_mask ? &input.input_ids : nullptr;
 #ifdef ENABLE_KUNLUN
       KLLM_CHECK_WITH_INFO(!apply_prev_post, "Engram requires completed FFN post");
       auto& sp = *sp_communicator_;
@@ -1040,7 +1042,7 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
         std::vector<Tensor> local_residual{sp.InputBuffer().GetView({sp.ValidRows(), residual_buffer[0].shape[1]})};
         STATUS_CHECK_RETURN(engram_module_.ApplyLayer(layer_idx, local_residual, forwarding_context, input_ids,
                                                       v41_config_->image_token_id,
-                                                      std::min(sp.RowOffset(), sp.Rows())));
+                                                      std::min(sp.RowOffset(), sp.Rows()), &sp));
       } else {
 #endif
         STATUS_CHECK_RETURN(engram_module_.ApplyLayer(layer_idx, residual_buffer, forwarding_context, input_ids,

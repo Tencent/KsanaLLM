@@ -21,7 +21,8 @@
 namespace ksana_llm {
 
 SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation_context,
-                                   ModelCreationConfig& model_creation_config)
+                                   ModelCreationConfig& model_creation_config,
+                                   std::shared_ptr<LayerWorkspaceManager> query_workspace_mgr)
     : layer_idx_(layer_idx) {
   auto& attn_config = model_creation_config.attn_config;
   const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
@@ -79,7 +80,12 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   const auto& linear_compute_backend = model_creation_config.attn_config.layer_info.quant_backend;
 
   // Initialize linear layers
-  wq_b_ = std::make_shared<Linear>(layer_prefix + ".indexer.wq_b.weight", creation_context, linear_compute_backend);
+  // Only Q uses the optional dedicated workspace; K and weights keep the ordinary shared one.
+  LayerCreationContext query_creation_context = creation_context;
+  if (query_workspace_mgr) query_creation_context.workspace_mgr = query_workspace_mgr;
+  wq_b_ =
+      std::make_shared<Linear>(layer_prefix + ".indexer.wq_b.weight", query_creation_context, linear_compute_backend,
+                               /*skip_quant=*/query_workspace_mgr != nullptr);
 
   wk_ = std::make_shared<Linear>(layer_prefix + ".indexer.wk.weight", creation_context, linear_compute_backend);
 
@@ -198,6 +204,9 @@ Status SparseMlaIndexer::ForwardProjections(const Tensor& x, const Tensor& qr, c
                                             const bool context_use_dsa, ForwardingContext& forwarding_context,
                                             const Tensor* latent, Tensor* q_indexer_out,
                                             const Tensor* projected_input, PreparedForward* out) {
+#ifdef ENABLE_KUNLUN
+  KLLM_CHECK_WITH_INFO(qr.dtype != TYPE_INT8 || context_use_dsa, "Pre-quantized indexer Q requires context_use_dsa");
+#endif
   if (projected_input) {
     KLLM_CHECK(context_use_dsa && projected_input->dtype == TYPE_FP32);
     KLLM_CHECK_WITH_INFO(index_kpool_ <= 1, "projected_input path assumes x is not readable");

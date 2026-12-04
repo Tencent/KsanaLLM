@@ -6,6 +6,7 @@
 #include "device/kunlun/kunlun_device_context_impl.h"
 
 #include "kernels/kunlun/basic_kernel_wrapper.h"
+#include "kernels/kunlun/rms_norm_quant_launcher.h"
 
 namespace ksana_llm {
 
@@ -125,6 +126,18 @@ Status LayernormLayer::Forward(const Tensor* input1, const Tensor* weight1, cons
                                const LayerExecContext& exec_ctx) {
   DISPATCH_BY_3_DTYPE(inter_data_type_, ForwardParallelT, *input1, *weight1, *input2, *weight2, *output1, *output2,
                       stride1, stride2);
+}
+
+Status LayernormLayer::ForwardQuantized(const Tensor* input, const Tensor* weight, Tensor* quantized, Tensor* scales,
+                                        const LayerExecContext& exec_ctx) {
+  if (norm_type_ != NormType::RMSNORM) {
+    return Status(RET_RUNTIME_FAILED, "Quantized fusion requires RMSNorm in LayernormLayer on Kunlun.");
+  }
+  auto* ctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(GetComputeStream(exec_ctx)));
+  const int ret = launch_rms_norm_quant(input->GetPtr<bfloat16>(), weight->GetPtr<bfloat16>(),
+                                        quantized->GetPtr<int8_t>(), scales->GetPtr<float>(), input->shape[0],
+                                        input->shape[1], rms_norm_eps_, ctx->ncluster(), ctx->xpu_stream);
+  return ret == 0 ? Status() : Status(RET_RUNTIME_FAILED, fmt::format("launch_rms_norm_quant failed: {}", ret));
 }
 
 }  // namespace ksana_llm

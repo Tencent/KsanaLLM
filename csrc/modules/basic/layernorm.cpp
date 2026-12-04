@@ -74,4 +74,14 @@ Status Layernorm::ForwardParallel(const Tensor& in1, const Tensor& in2, Tensor& 
   return typed->Forward(&t1, &weight_, &t2, &weight2_, &out1, &out2, s1, s2);
 }
 
+#ifdef ENABLE_KUNLUN
+Status Layernorm::ForwardQuantized(const Tensor& input, Tensor& quantized, Tensor& scales,
+                                   const LayerExecContext& exec_ctx) {
+  if (!with_weight_ || with_bias_)
+    return Status(RET_INVALID_ARGUMENT, "Quantized RMSNorm requires an affine weight without bias");
+  auto* typed = static_cast<LayernormLayer*>(layernorm_layer_.get());
+  return typed->ForwardQuantized(&input, &weight_, &quantized, &scales, exec_ctx);
+}
+#endif
+
 }  // namespace ksana_llm

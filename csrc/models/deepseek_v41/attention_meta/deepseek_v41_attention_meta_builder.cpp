@@ -111,8 +111,10 @@ void DeepSeekV41FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Share
   // Standard preparation binds the compressed cache pointers before this first
   // nonempty bucket prepares the unified compressor and MQA metadata for all layer calls.
   auto& stream = config_.context->device->GetH2DStream();
-  dsv41_shared.shared_compressor_v41.Prepare(dsv41_shared.compressor_v41, dsv41_shared.compressor_v41.slot_resource_,
-                                             stream);
+  if (config_.run_mode != RunMode::kDSpark) {
+    dsv41_shared.shared_compressor_v41.Prepare(dsv41_shared.compressor_v41, dsv41_shared.compressor_v41.slot_resource_,
+                                               stream);
+  }
   dsv41_shared.shared_mqa_v41.Prepare(dsv41_shared.mqa_v41, dsv41_shared.layer_kv_cache_ptr, stream);
   if (config_.runtime_config.parallel_basic_config.attn_cp_size > 1) {
     // PCP: this rank's zigzag rows plus the decode rows of the step, against the merged batch meta (context first).
@@ -158,8 +160,10 @@ void DeepSeekV41PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, Share
   auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(shared_meta);
 #ifdef ENABLE_KUNLUN
   auto& stream = config_.context->device->GetH2DStream();
-  dsv41_shared.shared_compressor_v41.Prepare(dsv41_shared.compressor_v41, dsv41_shared.compressor_v41.slot_resource_,
-                                             stream);
+  if (config_.run_mode != RunMode::kDSpark) {
+    dsv41_shared.shared_compressor_v41.Prepare(dsv41_shared.compressor_v41, dsv41_shared.compressor_v41.slot_resource_,
+                                               stream);
+  }
   dsv41_shared.shared_mqa_v41.Prepare(dsv41_shared.mqa_v41, dsv41_shared.layer_kv_cache_ptr, stream);
 #elif defined(ENABLE_CUDA)
   auto& standard_meta = static_cast<StandardAttentionMeta&>(meta);

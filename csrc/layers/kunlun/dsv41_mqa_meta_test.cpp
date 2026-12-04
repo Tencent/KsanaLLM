@@ -7,6 +7,8 @@
 #include <cmath>
 #include <memory>
 #include <numeric>
+#include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -18,6 +20,8 @@
 #include "layers/flash_dsv4_attention_layer.h"
 #include "layers/paged_dsv4_attention_layer.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
+#include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
+#include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.h"
 #include "test.h"
 
 namespace ksana_llm {
@@ -336,6 +340,110 @@ TEST_F(Dsv41MqaMetaTest, DSparkKeepsPrefixWindowAndEntireDraftBlock) {
   for (int t = 0; t < 3; ++t) {
     EXPECT_EQ(windows[t * 192], 3 * kPoolStride + 2);
     EXPECT_EQ(windows[t * 192 + 130], 4 * kPoolStride + 4);
+  }
+}
+
+TEST_F(Dsv41MqaMetaTest, DSparkBuildersSkipCompressorAndIndexerAndKeepSwaAcrossModeChanges) {
+  runtime_.max_seq_len = kMaxPosition;
+  runtime_.max_batch_size = 8;
+  runtime_.parallel_basic_config.attn_cp_size = 1;
+  class DraftCacheLayout : public MqaCacheLayout {
+   public:
+    DraftCacheLayout(const BaseModelConfig& model, const RuntimeConfig& runtime) : MqaCacheLayout(model, runtime) {
+      PipelineConfig pipeline;
+      pipeline.lower_layer_idx = 0;
+      pipeline.upper_layer_idx = 1;
+      RegisterBlockCacheLayout("C2-state",
+                               std::make_shared<DeepSeekV41CompressorStateLayout>(model, pipeline, runtime));
+    }
+  };
+  AttentionMetaCreator::Config creator_config{model_, runtime_, 2, 16, 256, 4, false, 0};
+  creator_config.block_cache_layout = std::make_shared<DraftCacheLayout>(model_, runtime_);
+  DeepSeekV41AttentionMetaCreator creator(creator_config);
+  auto owner = creator.CreateSharedAttentionMeta();
+  auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(*owner);
+  shared.layer_kv_cache_ptr_initialized = true;
+  shared.dp_dst_flexible_kv_cache_tensor.shape = {0};
+
+  const std::vector<std::string> cache_types;
+  const std::unordered_map<std::string, std::vector<KvCacheLayerOffsets>> cache_offsets;
+  struct ScopedEvent {
+    Event event;
+    ScopedEvent() { EventCreate(&event); }
+    ~ScopedEvent() { EventDestroy(event); }
+  } cache_event, rotary_event;
+  AttentionBuilderConfig builder_config{model_,
+                                        runtime_,
+                                        true,
+                                        false,
+                                        0,
+                                        2,
+                                        0,
+                                        cache_types,
+                                        cache_offsets,
+                                        0,
+                                        0,
+                                        context_,
+                                        cache_event.event,
+                                        rotary_event.event,
+                                        RunMode::kDSpark};
+  DeepSeekV41FlashAttentionMetaBuilder flash_builder(builder_config);
+  DeepSeekV41PagedAttentionMetaBuilder paged_builder(builder_config);
+
+  // Exercise flash-only, paged-only and mixed batches, with an excluded DP request.
+  for (int kind = 0; kind < 3; ++kind) {
+    std::vector<ForwardRequest> requests;
+    if (kind != 1) requests.push_back(Request(0, 2, {3}));
+    if (kind != 0) {
+      requests.push_back(Request(8, 3, {1}));
+      requests.back().kv_from_remote = true;
+    }
+    requests.push_back(Request(0, 1, {4}));
+    requests.back().attn_dp_group_id = 1;
+    const size_t tokens = kind == 0 ? 2 : kind == 1 ? 3 : 5;
+    // Both DSpark -> main and main -> DSpark must reset the cursors and routing.
+    for (RunMode mode : {RunMode::kDSpark, RunMode::kMain, RunMode::kDSpark}) {
+      shared.SetRunMode(mode);
+      auto metas = creator.BuildAttentionMetas(requests, 0, shared);
+      // First DSpark binds the cache table without partitioning indexer queries.
+      ASSERT_NE(shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>(), nullptr);
+      auto& flash = static_cast<DeepSeekV41FlashAttentionMeta&>(*metas.flash_meta);
+      ASSERT_EQ(shared.mqa_v41.token_num, tokens);
+      if (mode == RunMode::kMain) {
+        EXPECT_EQ(shared.compressor_v41.token_num, tokens);
+        EXPECT_EQ(flash.indexer.token_num, kind == 1 ? 0u : 2u);
+        EXPECT_EQ(flash.indexer.layer_kv_cache_ptr_tensor.GetPtr<void>(),
+                  shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>());
+        if (!metas.page_metas.empty()) {
+          const auto& indexer = static_cast<DeepSeekV41PagedAttentionMeta&>(*metas.page_metas.front()).indexer;
+          EXPECT_EQ(indexer.token_num, 3u);
+          EXPECT_EQ(indexer.layer_kv_cache_ptr_tensor.GetPtr<void>(),
+                    shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>());
+        }
+        continue;
+      }
+      EXPECT_TRUE(flash.indexer.requests.empty());
+      shared.rotary_embedding_pos.shape = {0};
+      shared.rotary_embedding_mask.shape = {0};
+      shared.input_length.shape = {0};
+      shared.block_table.shape = {0};
+      flash_builder.Build(flash, shared, 0);
+      for (auto& page : metas.page_metas) {
+        EXPECT_TRUE(static_cast<DeepSeekV41PagedAttentionMeta&>(*page).indexer.requests.empty());
+        paged_builder.Build(*page, shared);
+      }
+      StreamSynchronize(context_->device->GetH2DStream());
+      EXPECT_FALSE(shared.compressor_v41.prepared);
+      EXPECT_TRUE(shared.mqa_v41.prepared);
+      EXPECT_TRUE(shared.mqa_v41.noncausal);
+      std::vector<int64_t> positions(tokens);
+      Memcpy(positions.data(), shared.mqa_v41.positions_tensor.GetPtr<void>(), tokens * sizeof(int64_t),
+             MEMCPY_DEVICE_TO_HOST);
+      EXPECT_EQ(positions, kind == 0   ? (std::vector<int64_t>{0, 1})
+                           : kind == 1 ? (std::vector<int64_t>{8, 9, 10})
+                                       : (std::vector<int64_t>{0, 1, 8, 9, 10}));
+      EXPECT_EQ(shared.mqa_v41.raw_out_loc_host.size(), tokens);
+    }
   }
 }
 

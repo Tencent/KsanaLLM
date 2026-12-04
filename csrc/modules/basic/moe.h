@@ -30,8 +30,8 @@ class MoE {
 
   ~MoE();
 
-  // input_ids is optional and used only for DSv4 MoE layers with hash-based
-  // routing (TopKSoftplusSqrtLayer in hash mode). Pass nullptr otherwise.
+  // input_ids is required by hash routing and by VL routing when VL bias is loaded.
+  // For text-only VL batches, set exec_ctx.skip_vl_correction_bias to skip VL bias selection.
   Status Forward(Tensor hidden_states, Tensor gating_output, Tensor workspace_tensor,
                  std::vector<Tensor>& output_tensors, const Tensor* input_ids = nullptr,
                  const Tensor* shared_output = nullptr, LayerExecContext exec_ctx = {});

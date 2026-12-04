@@ -57,6 +57,9 @@ class DeepSeekV41DSparkLayer {
   std::unique_ptr<Linear> main_proj_;
   std::unique_ptr<Layernorm> main_norm_;
 
+  // Fuse main_norm and quantization in the Kunlun embed stage; later stages reuse its INT8 output.
+  bool fuse_main_norm_quant_ = false;
+
   std::unique_ptr<Linear> wkv_proj_;  // [hidden_dim -> head_dim]
   Tensor kv_norm_weight_;             // [head_dim]
 

@@ -122,6 +122,12 @@ if(WITH_STANDALONE_TEST)
     cpp_test(fake_weight_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/fake_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(cp_communicator_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/communicator/cp_communicator_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
+  if(WITH_CUDA OR WITH_KUNLUN)
+    cpp_test(deepseek_v41_dspark_test
+      SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/deepseek_v41_dspark_test.cpp ${MODEL_TEST_MAIN}
+      DEPS ${MODELS_TEST_DEPS}
+      LIBS ${MODELS_TEST_LIBS})
+  endif()
   if(WITH_KUNLUN)
     cpp_test(glm5_next_attention_meta_builder_test
       SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/attention_meta/glm5_next_attention_meta_builder_test.cpp ${MODEL_TEST_MAIN}

@@ -10,9 +10,9 @@
 #include "layers/flash_dsv4_attention_layer.h"
 #include "layers/paged_dsv4_attention_layer.h"
 #include "models/base/buffer_manager.h"
-#include "models/communicator/cp_communicator.h"
 #include "models/base/forwarding_context.h"
 #include "models/base/layer_creation_context.h"
+#include "models/communicator/cp_communicator.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
 #include "modules/attention/compressor_v41.h"
 #include "modules/attention/sparse_mla_indexer.h"
@@ -48,6 +48,9 @@ struct Dsv41AttnBuffer {
   // call (they are mutually exclusive within a Forward, same as kv_compressed_output_buffer).
   // Without it the indexer scratch-writes Q over its `x` input, which only fits by luck.
   TensorBuffer* q_indexer_buffer = nullptr;  // [max(max_token_num, cp_full_tokens), idx_heads, idx_head_dim]
+  // Only indexer/main wq_b use this workspace. Q is quantized once before both projections;
+  // SP gathers local rows/scales in place. Shared across layers, which run serially on one stream.
+  std::shared_ptr<LayerWorkspaceManager> q_quant_workspace_mgr;
 
   // ── PCP (cp_size > 1) full-sequence scratch, mirroring Dsv4AttnBuffer's cp_* fields (see that
   // struct's comments for the sizing rationale; same formulas, V4.1 shapes) ──
@@ -61,15 +64,15 @@ struct Dsv41AttnBuffer {
   // This rank's own rows after ScatterToLocal. cp_local_expanded_q_buffer is its own allocation
   // (ScatterToLocal reads cp_full_expanded_q_buffer in the same call); the two buffers below alias
   // into cp_full_expanded_q_buffer's capacity (different source tensors, no read/write hazard).
-  TensorBuffer* cp_local_expanded_q_buffer = nullptr;  // [cp_local_tokens, 64 * head_dim]
+  TensorBuffer* cp_local_expanded_q_buffer = nullptr;    // [cp_local_tokens, 64 * head_dim]
   TensorBuffer* cp_local_topk_indices_buffer = nullptr;  // [cp_local_tokens, index_topk] int32
   TensorBuffer* cp_local_rotary_pos_buffer = nullptr;    // [cp_local_tokens] int64
   // SWA block indices for this rank's own rows (ScatterToLocal of mqa_meta.swa_block_indices_tensor).
   TensorBuffer* cp_local_swa_block_indices_buffer = nullptr;  // [cp_local_tokens, kSwaSize] int32
   // DecoderLayer's scatter/gather dance scratch. Trunk-sized when CP is on; zero-sized when
   // cp_size <= 1 (never touched -- the consumer sits under cp_active_this_step).
-  TensorBuffer* cp_local_hidden_buffer = nullptr;       // [cp_trunk_tokens, hidden]
-  TensorBuffer* cp_full_attn_output_buffer = nullptr;   // [cp_full_tokens(+decode), hidden]
+  TensorBuffer* cp_local_hidden_buffer = nullptr;      // [cp_trunk_tokens, hidden]
+  TensorBuffer* cp_full_attn_output_buffer = nullptr;  // [cp_full_tokens(+decode), hidden]
 };
 
 /*
@@ -110,9 +113,8 @@ class Dsv41Mqa {
   // new-token set, ScatterToLocal this rank's zigzag rows, attend with the host geometry the mqa meta carries.
   Status RunDsv4AttentionCPKunlun(std::shared_ptr<CpCommunicator> cp_communicator, FlashAttentionMeta& flash_meta,
                                   Dsv41MqaBatchMeta& mqa_meta, Tensor& full_q, Tensor& full_kv,
-                                  Tensor& full_topk_indices, Tensor& attn_output,
-                                  ForwardingContext& forwarding_context, size_t full_token_count,
-                                  size_t local_token_count, size_t decode_token_count);
+                                  Tensor& full_topk_indices, Tensor& attn_output, ForwardingContext& forwarding_context,
+                                  size_t full_token_count, size_t local_token_count, size_t decode_token_count);
 #else
   // PCP two-phase (mirrors Dsv4Mqa::RunDsv4AttentionCP): write over the CP group's full gathered
   // new-token set, ScatterToLocal this rank's zigzag rows, attend. It takes the per-axis metas
@@ -121,8 +123,8 @@ class Dsv41Mqa {
   Status RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicator, FlashAttentionMeta& flash_meta,
                             MqaV41AttentionMeta& mqa_meta, Tensor& full_q, Tensor& full_kv, Tensor& full_rotary_pos,
                             Tensor& full_topk_indices, Tensor& attn_output, Tensor& layer_kv_cache_ptr,
-                            Tensor& layer_swa_kv_cache_ptr_tensor, size_t full_token_count,
-                            size_t local_token_count, ForwardingContext& forwarding_context);
+                            Tensor& layer_swa_kv_cache_ptr_tensor, size_t full_token_count, size_t local_token_count,
+                            ForwardingContext& forwarding_context);
 #endif
 
  private:
@@ -133,6 +135,9 @@ class Dsv41Mqa {
   std::unique_ptr<Layernorm> qkv_a_norm_;
   // wq_b: [q_lora_rank → n_heads * head_dim], TP column-parallel
   std::unique_ptr<Linear> wq_b_proj_;
+
+  // Kunlun INT8: main and indexer wq_b reuse the same quantized q_a and scales.
+  bool reuse_q_quant_ = false;
 
   // ── Attention ────────────────────────────────────────────────────────────────
   // Flash DSV4 attention (prefill/context phase)

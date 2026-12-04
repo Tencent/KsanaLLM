@@ -26,6 +26,13 @@ class Linear {
   // Convenience overload for callers holding output in a vector; delegates to the typed Forward above.
   Status Forward(Tensor input_tensor, std::vector<Tensor>& output_tensors, const LayerExecContext& exec_ctx = {});
 
+#ifdef ENABLE_KUNLUN
+  // Fused producers write these workspace views before a Linear constructed with skip_quant=true.
+  // Producer and consumer must use the same exec_ctx and run before any workspace overwrite.
+  Status GetQuantizedInput(size_t rows, Tensor& quantized, Tensor& scales, const LayerExecContext& exec_ctx = {});
+  Status QuantizeInput(const Tensor& input, Tensor& quantized, Tensor& scales, const LayerExecContext& exec_ctx = {});
+#endif
+
   // 让底层 GEMM 的 epilogue 顺带做 SwiGLU（y = silu(gate) * up，gate/up 为输出前后两半）。
   // 只有 Kunlun 的 MatMulLayer 支持；返回 true 表示已生效 —— 此时调用方**必须**跳过独立
   // 激活算子，且 GEMM 输出宽度从 [m, n] 变为 [m, n/2]。返回 false 表示本后端不支持。

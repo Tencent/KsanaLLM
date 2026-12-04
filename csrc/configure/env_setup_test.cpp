@@ -57,6 +57,8 @@ class EnvSetupTest : public ::testing::Test {
       "XMLIR_FORCE_USE_XPU_GRAPH", "XMLIR_DIST_SINGLETON_STREAM", "DIST_MULTI_STREAM", "XPU_USE_DEFAULT_CTX",
       // Kunlun unconditional platform defaults.
       "CUDART_DUMMY_REGISTER", "BKCL_INFERENCE",
+      // Kunlun model-specific communication defaults.
+      "XCCL_MESH_ALGO",
       // Test-specific vars used by InjectEnvVars direct-call tests.
       "TEST_VAR_A", "TEST_VAR_B", "TEST_VAR_C", "TEST_VAR_D", "TEST_YAML_ONLY"};
 
@@ -351,6 +353,66 @@ TEST_F(EnvSetupTest, InjectEmptyEverythingIsNoOp) {
 // ===========================================================================
 
 #if defined(ENABLE_KUNLUN)
+
+TEST_F(EnvSetupTest, KunlunMeshDefaultIsLimitedToDeepseekV41Tp4) {
+  struct Case {
+    const char *model_type;
+    size_t tp;
+    const char *expected;
+  };
+  const std::vector<Case> cases = {
+      {"deepseek_v41", 4, "1"},      {"deepseek_v41", 2, "<unset>"}, {"deepseek_v41", 8, "<unset>"},
+      {"deepseek_v4", 4, "<unset>"}, {"kimi_k2", 4, "<unset>"},
+  };
+  YamlReader yaml_reader;
+  for (const auto &test_case : cases) {
+    SCOPED_TRACE(std::string(test_case.model_type) + " TP" + std::to_string(test_case.tp));
+    unsetenv("XCCL_MESH_ALGO");
+    RuntimeConfig runtime_config;
+    runtime_config.parallel_basic_config.tensor_parallel_size = test_case.tp;
+    BaseModelConfig model_config;
+    model_config.type = test_case.model_type;
+
+    SetupRuntimeEnv(runtime_config, model_config, yaml_reader);
+
+    EXPECT_EQ(GetEnvOr("XCCL_MESH_ALGO", "<unset>"), test_case.expected);
+  }
+}
+
+TEST_F(EnvSetupTest, KunlunDeepseekV41Tp4MeshRespectsShellOverride) {
+  setenv("XCCL_MESH_ALGO", "0", 1);
+  YamlReader yaml_reader;
+  RuntimeConfig runtime_config;
+  runtime_config.parallel_basic_config.tensor_parallel_size = 4;
+  BaseModelConfig model_config;
+  model_config.type = "deepseek_v41";
+
+  SetupRuntimeEnv(runtime_config, model_config, yaml_reader);
+
+  EXPECT_EQ(GetEnvOr("XCCL_MESH_ALGO", ""), "0");
+}
+
+TEST_F(EnvSetupTest, KunlunDeepseekV41Tp4MeshRespectsYamlAndShellPriority) {
+  const std::string yaml_path = WriteTempYaml(
+      "setting:\n"
+      "  environment_variable_config:\n"
+      "    kunlun:\n"
+      "      XCCL_MESH_ALGO: '0'\n");
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  RuntimeConfig runtime_config;
+  runtime_config.parallel_basic_config.tensor_parallel_size = 4;
+  BaseModelConfig model_config;
+  model_config.type = "deepseek_v41";
+
+  SetupRuntimeEnv(runtime_config, model_config, yaml_reader);
+  EXPECT_EQ(GetEnvOr("XCCL_MESH_ALGO", ""), "0");
+
+  setenv("XCCL_MESH_ALGO", "1", 1);
+  SetupRuntimeEnv(runtime_config, model_config, yaml_reader);
+  EXPECT_EQ(GetEnvOr("XCCL_MESH_ALGO", ""), "1");
+}
 
 // On Kunlun, SetupRuntimeEnv injects model-specific defaults for kimi_k25.
 TEST_F(EnvSetupTest, KunlunInjectsKimiK25DefaultsWhenUnset) {

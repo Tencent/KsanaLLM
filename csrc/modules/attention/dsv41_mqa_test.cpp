@@ -20,6 +20,8 @@
 
 #ifdef ENABLE_KUNLUN
 #  include "device/kunlun/kunlun_device_context_impl.h"
+#  include "models/communicator/sp_communicator.h"
+#  include "models/quant/kunlun_int8_weight_quant.h"
 #else
 #  include "device/nvidia/nvidia_device_context_impl.h"
 #endif
@@ -49,7 +51,7 @@ constexpr DataType kCompressorStateType = TYPE_BF16;
 
 // Re-exec each rank so neither backend inherits an initialized device runtime from
 // the parent. Keep the parent alive: BKCL's UID bootstrap server lives here.
-void RunCpTestRanks() {
+void RunCpTestRanks(int world = 2) {
 #ifdef ENABLE_KUNLUN
   const std::array<BKCLUniqueId, 4> ids = {GenerateBKCLUniqueID(), GenerateBKCLUniqueID(), GenerateBKCLUniqueID(),
                                            GenerateBKCLUniqueID()};
@@ -66,14 +68,15 @@ void RunCpTestRanks() {
     ASSERT_TRUE(file.good());
   }
   std::vector<pid_t> children;
-  for (int rank = 0; rank < 2; ++rank) {
+  for (int rank = 0; rank < world; ++rank) {
     const std::string rank_text = std::to_string(rank);
     const pid_t pid = fork();
     if (pid == 0) {
       setenv("KLLM_DSV41_TEST_CP_RANK", rank_text.c_str(), 1);
       setenv("KLLM_DSV41_TEST_CP_UIDS", uid_path, 1);
-      execl("/proc/self/exe", "module_dsv41_mqa_test", "--gtest_filter=Dsv41MqaTest.ForwardCpSwaMatchesCpuReference",
-            static_cast<char*>(nullptr));
+      const std::string filter =
+          std::string("--gtest_filter=Dsv41MqaTest.") + testing::UnitTest::GetInstance()->current_test_info()->name();
+      execl("/proc/self/exe", "module_dsv41_mqa_test", filter.c_str(), static_cast<char*>(nullptr));
       _exit(127);
     }
     EXPECT_GT(pid, 0);
@@ -115,24 +118,31 @@ class Dsv41MqaTestWeight : public BaseWeight {
     return weights_map_.count(name) ? weights_map_.at(name) : Tensor();
   }
 
-  void Init(uint32_t ratio, bool zero_query = false) {
+  void Init(uint32_t ratio, bool zero_query = false, bool int8_queries = false, size_t tp_size = 1) {
     const std::string p = "model.layers.0.self_attn";
+    const size_t heads = std::max(size_t{8}, 4 * tp_size);
     // Sparse projections give the single-token SWA case an independent CPU reference.
     AddLinear(p + ".wqkv_a.weight", 512, 640,
               [](size_t k, size_t n) { return k == (n < 128 ? n : n - 128) ? 1.0f : 0.0f; });
     Add(p + ".q_norm.weight", {128}, [](size_t) { return 1.0f; });
     Add(p + ".kv_norm.weight", {512}, [](size_t) { return 1.0f; });
-    AddLinear(p + ".wq_b.weight", 128, 8 * 512,
+    AddLinear(p + ".wq_b.weight", 128, heads * 512 / tp_size,
               [zero_query](size_t k, size_t n) { return !zero_query && k == n % 128 ? 0.03125f : 0.0f; });
     // wo_a picks the first 64 non-RoPE channels from each output group.
 #ifdef ENABLE_KUNLUN
-    Add(p + ".wo_a.weight", {2, 64, 2048}, [](size_t i) { return i % 2048 == (i / 2048) % 64 ? 1.0f : 0.0f; });
+    const size_t groups = std::max(size_t{2}, tp_size);
+    const size_t group_width = heads * 512 / groups;
+    Add(p + ".wo_a.weight", {groups / tp_size, 64, group_width},
+        [group_width](size_t i) { return i % group_width == (i / group_width) % 64 ? 1.0f : 0.0f; });
+    const size_t out_rank = groups / tp_size * 64;
+    AddLinear(p + ".wo_b.weight", out_rank, 512,
+              [out_rank](size_t k, size_t n) { return k == n % out_rank ? 1.0f : 0.0f; });
 #else
     Add(p + ".wo_a.weight", {2, 2048, 64}, [](size_t i) { return (i / 64) % 2048 == i % 64 ? 1.0f : 0.0f; });
-#endif
     AddLinear(p + ".wo_b.weight", 128, 512, [](size_t k, size_t n) { return k == n % 128 ? 1.0f : 0.0f; });
-    Tensor sink(LOCATION_DEVICE, TYPE_FP32, {8});
-    const std::vector<float> sink_host(8, 0.0f);
+#endif
+    Tensor sink(LOCATION_DEVICE, TYPE_FP32, {heads / tp_size});
+    const std::vector<float> sink_host(heads / tp_size, 0.0f);
     Memcpy(sink.GetPtr<void>(), sink_host.data(), sink.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
     weights_map_[p + ".attn_sink"] = sink;
 
@@ -149,6 +159,13 @@ class Dsv41MqaTestWeight : public BaseWeight {
     AddLinear(p + ".indexer.weights_proj.weight", 512, 32, pseudo);
     Add(p + ".indexer.k_norm.weight", {128}, [](size_t) { return 1.0f; });
     Add(p + ".indexer.k_norm.bias", {128}, [](size_t) { return 0.0f; });
+#ifdef ENABLE_KUNLUN
+    if (int8_queries) {
+      STATUS_CHECK_FAILURE(QuantizeWeightToInt8(context_, weights_map_, p + ".wq_b.weight"));
+      STATUS_CHECK_FAILURE(QuantizeWeightToInt8(context_, weights_map_, p + ".indexer.wq_b.weight"));
+      StreamSynchronize(context_->device->GetMemoryManageStream());
+    }
+#endif
   }
 
  private:
@@ -175,6 +192,8 @@ class Dsv41MqaTestModel : public CommonModel {
  public:
   using CommonModel::forwarding_context_;
   Dsv41AttnBuffer attn_buffers_{};
+  LayerCreationContext query_creation_;
+  ModelCreationConfig query_config_;
 
   Dsv41MqaTestModel(const RuntimeConfig& runtime, std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> weights,
                     std::shared_ptr<BaseModelCacheLayout> layout)
@@ -190,6 +209,8 @@ class Dsv41MqaTestModel : public CommonModel {
   }
 
   Status CreateLayers(LayerCreationContext& creation, ModelCreationConfig& config) override {
+    query_creation_ = creation;
+    query_config_ = config;
     STATUS_CHECK_RETURN(
         Dsv41Mqa::CreateBuffers(GetBufferManager(), config.attn_config, creation.runtime_config, attn_buffers_));
     mqa_ = std::make_unique<Dsv41Mqa>(0, false, creation, config, attn_buffers_);
@@ -200,7 +221,7 @@ class Dsv41MqaTestModel : public CommonModel {
 
   Status Run(const std::vector<ForwardRequest>& requests, std::vector<float>& output,
              std::shared_ptr<CpCommunicator> cp = nullptr, bool cp_collective_active = false,
-             const std::function<void(ModelInput&)>& tweak = nullptr) {
+             const std::function<void(ModelInput&)>& tweak = nullptr, SpCommunicator* sp = nullptr) {
     auto& input = *forwarding_context_->GetModelInput();
     // Parsing filters by the member group id; restore this rank-0 fixture's default so a
     // previous attention-DP test tweak cannot leak into the next parse.
@@ -268,7 +289,15 @@ class Dsv41MqaTestModel : public CommonModel {
     }
     EXPECT_EQ(host.size(), hidden[0].GetElementNumber());
     if (!host.empty()) Memcpy(hidden[0].GetPtr<void>(), host.data(), hidden[0].GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
-    STATUS_CHECK_RETURN(mqa_->Forward(hidden, reduce, *forwarding_context_, cp, cp_collective_active));
+#ifdef ENABLE_KUNLUN
+    SpCommunicator::StepScope sp_scope(sp);
+    if (sp) {
+      KLLM_CHECK(sp->Active(output_rows));
+      Tensor local = sp->OutputBuffer(512);
+      STATUS_CHECK_RETURN(sp->ScatterToLocal(hidden[0], local));
+    }
+#endif
+    STATUS_CHECK_RETURN(mqa_->Forward(hidden, reduce, *forwarding_context_, cp, cp_collective_active, sp));
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
     const Tensor& result = forwarding_context_->GetModelCommunicator() ? reduce[0] : hidden[0];
     EXPECT_EQ(result.shape, (std::vector<size_t>{output_rows, 512}));
@@ -300,7 +329,8 @@ class Dsv41MqaTest : public testing::Test {
   // Initialise environment / block manager / cache for a specific compress_ratio (0, 1 or 2).
   // Replaces the usual SetUp() since cache layout depends on compress_ratios.
   void InitWithRatio(uint32_t compress_ratio, DataType state_dtype = kCompressorStateType, size_t cp_size = 1,
-                     bool bounded_replay = false, size_t max_tokens = 32) {
+                     bool bounded_replay = false, size_t max_tokens = 32, size_t tp_size = 0) {
+    if (tp_size == 0) tp_size = cp_size;
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../examples/ksana_llm_deepseekv2.yaml";
@@ -310,10 +340,10 @@ class Dsv41MqaTest : public testing::Test {
     EnsureAttentionBackendInitialized();
     const auto& env = Singleton<Environment>::GetInstance();
     context = std::make_shared<Context>();
-    context->global.reset(new GlobalContext(cp_size, 1, 1, env, cp_size));
+    context->global.reset(new GlobalContext(tp_size, 1, 1, env, cp_size));
     context->global->InitDistributedConfig();
 
-    context->device = std::make_shared<DeviceContext>(cp_size);
+    context->device = std::make_shared<DeviceContext>(tp_size);
 #ifdef ENABLE_CUDA
     if (cp_size == 1) context->device->ext->InitNcclParam(GenerateNCCLUniqueID());
 #endif
@@ -391,8 +421,8 @@ class Dsv41MqaTest : public testing::Test {
     runtime_config.max_seq_len = max_tokens;
     runtime_config.max_step_token_num = max_tokens;
     runtime_config.enable_prefix_caching = true;
-    runtime_config.parallel_basic_config.tensor_parallel_size = cp_size;
-    runtime_config.parallel_basic_config.attn_tensor_parallel_size = cp_size;
+    runtime_config.parallel_basic_config.tensor_parallel_size = tp_size;
+    runtime_config.parallel_basic_config.attn_tensor_parallel_size = tp_size;
     runtime_config.parallel_basic_config.attn_data_parallel_size = 1;
     runtime_config.parallel_basic_config.attn_cp_size = cp_size;
 #ifdef ENABLE_KUNLUN
@@ -422,7 +452,7 @@ class Dsv41MqaTest : public testing::Test {
     env->GetPipelineConfig(pipeline_config);
 
     BlockAllocatorGroupConfig group_0_config;
-    for (size_t rank = 0; rank < cp_size; ++rank) group_0_config.devices.push_back(rank);
+    for (size_t rank = 0; rank < tp_size; ++rank) group_0_config.devices.push_back(rank);
     group_0_config.device_block_num = block_manager_config.device_allocator_config.blocks_num;
     group_0_config.host_block_num = block_manager_config.host_allocator_config.blocks_num;
     group_0_config.block_size = block_manager_config.device_allocator_config.block_size;
@@ -482,7 +512,11 @@ class Dsv41MqaTest : public testing::Test {
   Tensor swa_pool_;
   int64_t next_request_id_ = 1;
 
-  void CheckPrefillDecode(uint32_t ratio, DataType state_dtype = kCompressorStateType);
+  void CheckPrefillDecode(uint32_t ratio, DataType state_dtype = kCompressorStateType, bool int8_queries = false);
+#ifdef ENABLE_KUNLUN
+  void CheckCpQueryQuantization(uint32_t ratio);
+  void CheckSpQueryQuantization(uint32_t ratio, size_t tp_size);
+#endif
 };
 
 TEST(TensorBufferScopeTest, PreservesExclusiveOwnershipAndUnwindRelease) {
@@ -540,8 +574,7 @@ TEST(Dsv41IndexerScratchTest, AllocatesDedicatedQForLocalAndCpProfiles) {
     ASSERT_TRUE(Dsv41Mqa::CreateBuffers(&manager, attention, runtime, buffers).OK());
     ASSERT_NE(buffers.q_indexer_buffer, nullptr);
     const Tensor& q = buffers.q_indexer_buffer->PeekTensor();
-    const size_t rows =
-        cp_size == 1 ? runtime.max_step_token_num : buffers.topk_indices_buffer->PeekTensor().shape[0];
+    const size_t rows = cp_size == 1 ? runtime.max_step_token_num : buffers.topk_indices_buffer->PeekTensor().shape[0];
     ASSERT_GE(rows, runtime.max_step_token_num);
     EXPECT_EQ(q.dtype, TYPE_BF16);
     EXPECT_EQ(q.GetElementNumber(), rows * base.dsa_config.index_n_heads * base.dsa_config.index_head_dim);
@@ -553,12 +586,20 @@ TEST(Dsv41IndexerScratchTest, AllocatesDedicatedQForLocalAndCpProfiles) {
   }
 }
 
-void Dsv41MqaTest::CheckPrefillDecode(uint32_t ratio, DataType state_dtype) {
+void Dsv41MqaTest::CheckPrefillDecode(uint32_t ratio, DataType state_dtype, bool int8_queries) {
   InitWithRatio(ratio, state_dtype);
   ASSERT_FALSE(HasFatalFailure());
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
-  weight->Init(ratio);
+  weight->Init(ratio, /*zero_query=*/false, int8_queries);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  if (int8_queries) {
+    ASSERT_NE(model->attn_buffers_.q_quant_workspace_mgr, nullptr);
+    const auto& workspace = model->attn_buffers_.q_quant_workspace_mgr->GetWorkspace(0);
+    ASSERT_NE(workspace, nullptr);
+    EXPECT_EQ(workspace->GetTotalBytes(), RoundUp(runtime_config.max_step_token_num * size_t{128}, size_t{64}) +
+                                              runtime_config.max_step_token_num * sizeof(float));
+    EXPECT_NE(workspace->GetPtr<void>(), model->query_creation_.workspace_mgr->GetWorkspace(0)->GetPtr<void>());
+  }
   auto inflight = std::make_shared<InflightResourceManager>();
   auto slots = std::make_shared<CompressorSlotResource>();
   slots->Init(runtime_config);
@@ -606,6 +647,16 @@ void Dsv41MqaTest::CheckPrefillDecode(uint32_t ratio, DataType state_dtype) {
   for (size_t i = 0; i < actual.size(); ++i)
     EXPECT_NEAR(actual[i], expected[3 * 512 + i], 0.03f + 0.03f * std::fabs(expected[3 * 512 + i]))
         << "decode element " << i << " ratio " << ratio;
+  if (int8_queries) {
+    // A different GEMM row count with prefill and decode in one packed batch must reuse the
+    // matching per-token scales after the indexer has used the ordinary shared workspace.
+    ASSERT_TRUE(model->Run({full, incremental}, actual).OK());
+    ASSERT_EQ(actual.size(), 5 * 512u);
+    for (size_t i = 0; i < actual.size(); ++i) {
+      const float reference = expected[i < expected.size() ? i : 3 * 512 + i - expected.size()];
+      EXPECT_NEAR(actual[i], reference, 0.03f + 0.03f * std::fabs(reference)) << "mixed element " << i;
+    }
+  }
   slots->Free(full.req_id);
   slots->Free(incremental.req_id);
 }
@@ -613,6 +664,206 @@ void Dsv41MqaTest::CheckPrefillDecode(uint32_t ratio, DataType state_dtype) {
 TEST_F(Dsv41MqaTest, ForwardSwa) { CheckPrefillDecode(0); }
 TEST_F(Dsv41MqaTest, ForwardC1) { CheckPrefillDecode(1); }
 TEST_F(Dsv41MqaTest, ForwardC2) { CheckPrefillDecode(2); }
+#ifdef ENABLE_KUNLUN
+TEST_F(Dsv41MqaTest, ForwardC1WithSharedQueryQuantization) { CheckPrefillDecode(1, kCompressorStateType, true); }
+TEST_F(Dsv41MqaTest, ForwardC2WithSharedQueryQuantization) { CheckPrefillDecode(2, kCompressorStateType, true); }
+
+TEST_F(Dsv41MqaTest, SharedQueryQuantizationSurvivesOtherWorkspaceWriters) {
+  InitWithRatio(1);
+  ASSERT_FALSE(HasFatalFailure());
+  auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
+  weight->Init(1, /*zero_query=*/false, /*int8_queries=*/true);
+  auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  const std::string prefix = "model.layers.0.self_attn";
+  Linear reference_query(prefix + ".wq_b.weight", model->query_creation_, DEFAULT_LINEAR_BACKEND);
+  Linear workspace_writer(prefix + ".indexer.wq_b.weight", model->query_creation_, DEFAULT_LINEAR_BACKEND);
+  LayerCreationContext query_creation = model->query_creation_;
+  query_creation.workspace_mgr = model->attn_buffers_.q_quant_workspace_mgr;
+  Linear index_query(prefix + ".indexer.wq_b.weight", query_creation, DEFAULT_LINEAR_BACKEND, /*skip_quant=*/true);
+  Linear main_query(prefix + ".wq_b.weight", query_creation, DEFAULT_LINEAR_BACKEND, /*skip_quant=*/true);
+  for (size_t rows : {size_t{0}, size_t{1}, size_t{7}, size_t{32}}) {
+    SCOPED_TRACE(rows);
+    Tensor input(LOCATION_DEVICE, TYPE_BF16, {rows, 128});
+    std::vector<c10::BFloat16> host(rows * 128);
+    for (size_t t = 0; t < rows; ++t)
+      for (size_t d = 0; d < 128; ++d)
+        host[t * 128 + d] = static_cast<c10::BFloat16>(static_cast<float>(HiddenValue(t, d)) * (t + 1));
+    if (rows) Memcpy(input.GetPtr<void>(), host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    Tensor reference(LOCATION_DEVICE, TYPE_BF16, {rows, 8 * 512});
+    Tensor actual(LOCATION_DEVICE, TYPE_BF16, {rows, 8 * 512});
+    Tensor index_output(LOCATION_DEVICE, TYPE_BF16, {rows, 32 * 128});
+    ASSERT_TRUE(reference_query.Forward(input, reference).OK());
+    Tensor quantized, scales;
+    ASSERT_TRUE(main_query.QuantizeInput(input, quantized, scales).OK());
+    ASSERT_TRUE(index_query.Forward(quantized, index_output).OK());
+    if (rows) MemsetAsync(input.GetPtr<void>(), 0, input.GetTotalBytes(), context->device->GetPrimaryComputeStream());
+    // Overwrite the global quantization workspace with different rows/scales. Main Q must still
+    // consume the original quantization, even though the BF16 input has also changed.
+    ASSERT_TRUE(workspace_writer.Forward(input, index_output).OK());
+    ASSERT_TRUE(main_query.Forward(quantized, actual).OK());
+    StreamSynchronize(context->device->GetPrimaryComputeStream());
+    EXPECT_EQ(actual.shape, (std::vector<size_t>{rows, 8 * 512}));
+    if (rows) {
+      std::vector<uint8_t> expected(reference.GetTotalBytes()), result(actual.GetTotalBytes());
+      Memcpy(expected.data(), reference.GetPtr<void>(), expected.size(), MEMCPY_DEVICE_TO_HOST);
+      Memcpy(result.data(), actual.GetPtr<void>(), result.size(), MEMCPY_DEVICE_TO_HOST);
+      EXPECT_EQ(result, expected);
+    }
+  }
+}
+
+TEST_F(Dsv41MqaTest, ForwardCpC1WithSharedQueryQuantization) { CheckCpQueryQuantization(1); }
+TEST_F(Dsv41MqaTest, ForwardCpC2WithSharedQueryQuantization) { CheckCpQueryQuantization(2); }
+
+TEST_F(Dsv41MqaTest, ForwardSpTp2C1WithSharedQueryQuantization) { CheckSpQueryQuantization(1, 2); }
+TEST_F(Dsv41MqaTest, ForwardSpTp2C2WithSharedQueryQuantization) { CheckSpQueryQuantization(2, 2); }
+TEST_F(Dsv41MqaTest, ForwardSpTp4C1WithSharedQueryQuantization) { CheckSpQueryQuantization(1, 4); }
+TEST_F(Dsv41MqaTest, ForwardSpTp4C2WithSharedQueryQuantization) { CheckSpQueryQuantization(2, 4); }
+
+void Dsv41MqaTest::CheckSpQueryQuantization(uint32_t ratio, size_t tp_size) {
+  const char* rank_env = std::getenv("KLLM_DSV41_TEST_CP_RANK");
+  if (rank_env == nullptr) {
+    int device_count = 0;
+    GetDeviceCount(&device_count);
+    if (device_count < tp_size) GTEST_SKIP() << "SP test requires " << tp_size << " visible devices";
+    RunCpTestRanks(tp_size);
+    return;
+  }
+  const int rank = std::stoi(rank_env);
+  SetDevice(rank);
+  const char* uid_path = std::getenv("KLLM_DSV41_TEST_CP_UIDS");
+  ASSERT_NE(uid_path, nullptr);
+  std::array<BKCLUniqueId, 4> ids;
+  std::ifstream file(uid_path, std::ios::binary);
+  ASSERT_TRUE(file.read(reinterpret_cast<char*>(ids.data()), sizeof(ids)));
+  InitWithRatio(ratio, kCompressorStateType, /*cp_size=*/1, /*bounded_replay=*/false, /*max_tokens=*/32, tp_size);
+  ASSERT_FALSE(HasFatalFailure());
+  context->device->ext->InitBkclParam(ids[0], {}, {}, tp_size, /*cp_size=*/1);
+  // The fused SWA RoPE kernel rejects two local heads; use four for TP4.
+  model_config->head_num = std::max(size_t{8}, 4 * tp_size);
+  model_config->dsv4_attn_config.o_groups = std::max(size_t{2}, tp_size);
+  model_config->mhc_config.hc_use_shift = true;
+  runtime_config.enable_full_shared_expert = false;
+  SpCommunicator sp(runtime_config, model_config->mhc_config, context, /*min_tokens=*/1);
+  // The tiny fixture's packed projections are wider than its 512-wide hidden state.
+  ASSERT_TRUE(sp.Reserve(runtime_config.max_step_token_num, 2048, 2048).OK());
+  auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
+  weight->Init(ratio, /*zero_query=*/false, /*int8_queries=*/true, tp_size);
+  auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  auto independent_main_query =
+      std::make_unique<Linear>("model.layers.0.self_attn.wq_b.weight", model->query_creation_, DEFAULT_LINEAR_BACKEND);
+  auto independent_index_query = std::make_shared<Linear>("model.layers.0.self_attn.indexer.wq_b.weight",
+                                                          model->query_creation_, DEFAULT_LINEAR_BACKEND);
+  auto inflight = std::make_shared<InflightResourceManager>();
+  auto slots = std::make_shared<CompressorSlotResource>();
+  slots->Init(runtime_config);
+  inflight->RegisterResource("compressor_slot", slots);
+  model->SetInflightResourceManager(inflight.get());
+  std::vector<FlexibleCachedCopyTask> tasks;
+  EmbeddingSlice slice;
+  std::vector<int> tokens{233, 1681, 321, 42, 17};
+  auto request = MakeRequest(tokens, tasks, slice);
+  slots->Alloc(request.req_id);
+  auto compare = [&] {
+    std::vector<float> expected, actual;
+    // Replay the same rows in one model: BF16 gather followed by independent quantization,
+    // then local quantization followed by INT8/scale gather and both pre-quantized GEMMs.
+    model->mqa_->reuse_q_quant_ = false;
+    std::swap(model->mqa_->wq_b_proj_, independent_main_query);
+    std::swap(model->mqa_->sparse_mla_indexer_->wq_b_, independent_index_query);
+    const Status reference_status = model->Run({request}, expected, nullptr, false, nullptr, &sp);
+    std::swap(model->mqa_->sparse_mla_indexer_->wq_b_, independent_index_query);
+    std::swap(model->mqa_->wq_b_proj_, independent_main_query);
+    model->mqa_->reuse_q_quant_ = true;
+    ASSERT_TRUE(reference_status.OK());
+    ASSERT_TRUE(model->Run({request}, actual, nullptr, false, nullptr, &sp).OK());
+    EXPECT_EQ(actual, expected) << "rank " << rank;
+  };
+  for (size_t rows : {size_t{1}, size_t{3}, size_t{5}, size_t{32}, size_t{3}}) {
+    SCOPED_TRACE(rows);
+    request.forwarding_tokens->resize(rows, 42);
+    compare();
+  }
+  request.kv_cached_token_num = request.forwarding_tokens->size();
+  request.forwarding_tokens->push_back(99);
+  compare();
+  slots->Free(request.req_id);
+}
+
+void Dsv41MqaTest::CheckCpQueryQuantization(uint32_t ratio) {
+  const char* rank_env = std::getenv("KLLM_DSV41_TEST_CP_RANK");
+  if (rank_env == nullptr) {
+    int device_count = 0;
+    GetDeviceCount(&device_count);
+    if (device_count < 2) GTEST_SKIP() << "CP test requires two visible devices";
+    RunCpTestRanks();
+    return;
+  }
+  const int rank = std::stoi(rank_env);
+  ASSERT_GE(rank, 0);
+  ASSERT_LT(rank, 2);
+  SetDevice(rank);
+  const char* uid_path = std::getenv("KLLM_DSV41_TEST_CP_UIDS");
+  ASSERT_NE(uid_path, nullptr);
+  std::array<BKCLUniqueId, 4> ids;
+  std::ifstream file(uid_path, std::ios::binary);
+  ASSERT_TRUE(file.read(reinterpret_cast<char*>(ids.data()), sizeof(ids)));
+  SCOPED_TRACE(ratio);
+  InitWithRatio(ratio, kCompressorStateType, /*cp_size=*/2);
+  ASSERT_FALSE(HasFatalFailure());
+  context->device->ext->InitBkclParam(ids[0], {ids[1]}, {ids[2], ids[3]}, /*attn_tp_size=*/1, /*cp_size=*/2);
+  auto cp = std::make_shared<CpCommunicator>(runtime_config, context);
+  cp->Reserve(2, runtime_config.max_step_token_num, 8 * 512);
+  auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
+  weight->Init(ratio, /*zero_query=*/false, /*int8_queries=*/true);
+  auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  auto independent_main_query =
+      std::make_unique<Linear>("model.layers.0.self_attn.wq_b.weight", model->query_creation_, DEFAULT_LINEAR_BACKEND);
+  auto independent_index_query = std::make_shared<Linear>("model.layers.0.self_attn.indexer.wq_b.weight",
+                                                          model->query_creation_, DEFAULT_LINEAR_BACKEND);
+  auto inflight = std::make_shared<InflightResourceManager>();
+  auto slots = std::make_shared<CompressorSlotResource>();
+  slots->Init(runtime_config);
+  inflight->RegisterResource("compressor_slot", slots);
+  model->SetInflightResourceManager(inflight.get());
+  std::vector<FlexibleCachedCopyTask> tasks;
+  EmbeddingSlice slice;
+  std::vector<int> tokens{233, 1681, 321, 42, 17};
+  auto request = MakeRequest(tokens, tasks, slice);
+  std::vector<int> fresh_tokens{233, 1681, 321};
+  auto fresh = MakeRequest(fresh_tokens, tasks, slice);
+  for (const auto* req : {&request, &fresh}) {
+    slots->Alloc(req->req_id);
+  }
+  auto compare = [&](const std::vector<ForwardRequest>& requests, bool cp_active) {
+    std::vector<float> expected, actual;
+    // Compare both projection modes in the same model and replay the same input positions.
+    model->mqa_->reuse_q_quant_ = false;
+    std::swap(model->mqa_->wq_b_proj_, independent_main_query);
+    std::swap(model->mqa_->sparse_mla_indexer_->wq_b_, independent_index_query);
+    const Status reference_status = model->Run(requests, expected, cp, cp_active);
+    std::swap(model->mqa_->sparse_mla_indexer_->wq_b_, independent_index_query);
+    std::swap(model->mqa_->wq_b_proj_, independent_main_query);
+    model->mqa_->reuse_q_quant_ = true;
+    ASSERT_TRUE(reference_status.OK());
+    ASSERT_TRUE(model->Run(requests, actual, cp, cp_active).OK());
+    EXPECT_EQ(actual, expected) << "rank " << rank;
+  };
+  // Uneven CP prefill, then decode with CP configured but inactive.
+  compare({request}, true);
+  request.kv_cached_token_num = tokens.size();
+  request.forwarding_tokens->push_back(99);
+  compare({request}, false);
+  // Full gathered prefill plus this rank's local decode rows must share matching scales.
+  request.kv_cached_token_num = request.forwarding_tokens->size();
+  request.forwarding_tokens->push_back(100);
+  compare({fresh, request}, true);
+  for (const auto* req : {&request, &fresh}) {
+    slots->Free(req->req_id);
+  }
+}
+
+#endif
 #ifdef ENABLE_CUDA
 TEST_F(Dsv41MqaTest, ForwardC2Fp32State) { CheckPrefillDecode(2, TYPE_FP32); }
 #endif

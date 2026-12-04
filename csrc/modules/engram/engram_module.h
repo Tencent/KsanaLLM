@@ -16,6 +16,8 @@
 
 namespace ksana_llm {
 
+class SpCommunicator;
+
 // Configuration for the engram module.
 struct EngramModuleConfig {
   // Engram parameters read out of config.json. Use ParseEngramMetaSpec to fill this in;
@@ -187,7 +189,8 @@ class EngramModule {
   // Fails if `layer_idx` was not added, if SubmitStep was not called, or if the residual's
   // token range exceeds the staged batch.
   Status ApplyLayer(int layer_idx, std::vector<Tensor>& residual, ForwardingContext& forwarding_context,
-                    const Tensor* input_ids = nullptr, int32_t image_token_id = -1, size_t token_offset = 0);
+                    const Tensor* input_ids = nullptr, int32_t image_token_id = -1, size_t token_offset = 0,
+                    SpCommunicator* sp_communicator = nullptr);
 
   // Wait for every outstanding gather to finish, then release the step's staging and buffers.
   //

@@ -27,6 +27,12 @@ class LayernormLayer : public BaseLayer {
                  Tensor* output1, Tensor* output2, int stride1 = 0, int stride2 = 0,
                  const LayerExecContext& exec_ctx = {});
 
+#ifdef ENABLE_KUNLUN
+  // Weighted RMSNorm with per-token INT8 quantization. Outputs are caller-owned views.
+  Status ForwardQuantized(const Tensor* input, const Tensor* weight, Tensor* quantized, Tensor* scales,
+                          const LayerExecContext& exec_ctx = {});
+#endif
+
  private:
   template <typename T>
   Status ForwardNoWeightT(const Tensor& input, Tensor& output);

@@ -4,7 +4,26 @@
 
 #include "modules/basic/linear.h"
 
+#ifdef ENABLE_KUNLUN
+#  include "layers/kunlun_int8_matmul_layer.h"
+#endif
+
 namespace ksana_llm {
+
+#ifdef ENABLE_KUNLUN
+Status Linear::GetQuantizedInput(size_t rows, Tensor& quantized, Tensor& scales, const LayerExecContext& exec_ctx) {
+  auto* layer = dynamic_cast<KunlunInt8MatMulLayer*>(proj_layer_.get());
+  KLLM_CHECK_WITH_INFO(layer != nullptr, "Linear backend does not support INT8 input quantization");
+  return layer->GetQuantizedInput(rows, quantized, scales, exec_ctx);
+}
+
+Status Linear::QuantizeInput(const Tensor& input, Tensor& quantized, Tensor& scales, const LayerExecContext& exec_ctx) {
+  auto* layer = dynamic_cast<KunlunInt8MatMulLayer*>(proj_layer_.get());
+  KLLM_CHECK_WITH_INFO(layer != nullptr, "Linear backend does not support INT8 input quantization");
+  return layer->QuantizeInput(input, quantized, scales, exec_ctx);
+}
+
+#endif
 
 Linear::Linear(const std::string& weight_name, const LayerCreationContext& creation_context,
                const LinearComputeBackend& linear_compute_backend, const bool skip_quant) {

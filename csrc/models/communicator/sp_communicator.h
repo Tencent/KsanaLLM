@@ -74,6 +74,12 @@ class SpCommunicator {
   Status AllGather(const Tensor& local, Tensor& full);
   Status ReduceScatter(const Tensor& full, Tensor& local);
 
+  // Exchange [Rows(), width/TP] column shards into this rank's padded
+  // [ShardRows(), width] token shard. columns must have capacity for RoundUp(Rows(), TP)
+  // rows despite its logical shape. All buffers must be disjoint; workspace and local
+  // must be equally sized. Padding is transported but never consumed by compute.
+  Status AllToAllColumns(const Tensor& columns, Tensor& local, Tensor& workspace);
+
   // Requires an active layout. Gathers valid-row fields in place. Each caller-owned field must reserve
   // Rows() rows. Pack padded local shards, then unpack only the valid full rows.
   Status GatherInputs(const std::vector<Tensor*>& inputs);

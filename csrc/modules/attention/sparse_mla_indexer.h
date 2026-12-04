@@ -21,7 +21,8 @@ namespace ksana_llm {
 // Implements the indexer logic for sparse multi-head latent attention
 class SparseMlaIndexer {
  public:
-  SparseMlaIndexer(int layer_idx, LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config);
+  SparseMlaIndexer(int layer_idx, LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config,
+                   std::shared_ptr<LayerWorkspaceManager> query_workspace_mgr = nullptr);
 
   ~SparseMlaIndexer() = default;
 
@@ -56,6 +57,8 @@ class SparseMlaIndexer {
   //   - projected_input: optional precomputed FP32 weights_proj output. When non-null, x is only
   //     used for shape[0]; its storage may already hold workspace intermediates. Requires
   //     context_use_dsa, index_kpool <= 1, dedicated q_indexer_out, and latent on KV-source layers.
+  // When query_workspace_mgr is supplied, qr contains pre-quantized INT8 rows in that workspace,
+  // with per-token FP32 scales at the Q projection's fixed offset. Requires context_use_dsa.
   Status Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, const bool context_use_dsa,
                  Tensor& topk_indices, ForwardingContext& forwarding_context, const Tensor* latent,
                  const Tensor* cp_full_rotary_pos = nullptr, Tensor* q_indexer_out = nullptr,

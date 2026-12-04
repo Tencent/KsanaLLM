@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include "kernels/kunlun/moe_kernel_wrapper.h"
+#include "kernels/kunlun/moe_topk_softplus_sqrt_fused_launcher.h"
 
 #include <infer_ops.h>         // infer_ops::moe_softmax_topk, moe_ffn_pre_sorted, etc.
 #include <xblas_legacy_api.h>  // xblas::moe_fc_fusion
@@ -235,6 +236,15 @@ int XpuMoeTopkSoftplusSqrt(xdnn::Context* ctx, const TI* x, const TBIAS* correct
                            TID* topk_index, int32_t* block_statistic, int64_t num_rows, int64_t expert_num,
                            int64_t topk, bool renormalize, float routed_scaling_factor, int64_t block_num,
                            int64_t shared_num, int64_t vocab_size, const TBIAS* bias_vl, const int32_t* image_mask) {
+  if constexpr (std::is_same_v<TO, float> && std::is_same_v<TID, int32_t> && std::is_same_v<TBIAS, float>) {
+    if (ctx && ctx->dev().type() == xdnn::kXPU3 && shared_num == 0) {
+      constexpr int dtype = std::is_same_v<TI, float> ? 0 : (std::is_same_v<TI, float16> ? 1 : 2);
+      int ret = launch_moe_topk_softplus_sqrt_fused(
+          x, dtype, correction_bias, bias_vl, image_mask, topk_score, topk_index, block_statistic, num_rows,
+          expert_num, topk, renormalize, routed_scaling_factor, ctx->ncluster(), block_num, ctx->xpu_stream);
+      if (ret == 0) return ret;
+    }
+  }
   return infer_ops::moe_topk_softplus_sqrt<xdnn_t<TI>, xdnn_t<TO>, TID, TBIAS>(
       ctx, xcast(x), xcast(correction_bias), /*input_ids=*/nullptr, /*tid2eid=*/nullptr, xcast_m(topk_score),
       topk_index, block_statistic, num_rows, expert_num, topk, renormalize, routed_scaling_factor, block_num,

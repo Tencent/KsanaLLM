@@ -9,14 +9,15 @@
 #include "device/kunlun/kunlun_device_context_impl.h"
 #include "kernels/kunlun/moe_kernel_wrapper.h"
 #include "kernels/kunlun/quant_gemm_wrapper.h"
+#include "layers/layer_workspace_manager.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
 namespace {
 
 template <typename T>
-int QuantizeInput(xdnn::Context* ctx, const Tensor& input, int8_t* output, float* scales, int64_t m, int64_t k,
-                  float swiglu_limit) {
+int QuantizeActivation(xdnn::Context* ctx, const Tensor& input, int8_t* output, float* scales, int64_t m, int64_t k,
+                       float swiglu_limit) {
   return input.shape[1] == 2 * static_cast<size_t>(k)
              ? XpuSiluAndMulQuantUnt<T>(ctx, input.GetPtr<T>(), output, scales, m, 2 * k, m,
                                         /*recv_counts=*/nullptr, swiglu_limit)
@@ -44,10 +45,48 @@ Status KunlunInt8MatMulLayer::Init(const std::vector<std::any>& parameters, cons
 
 size_t KunlunInt8MatMulLayer::GetWorkspaceSize() { return scale_offset_ + max_m_ * sizeof(float); }
 
+std::shared_ptr<Tensor> KunlunInt8MatMulLayer::GetQuantWorkspace(const LayerExecContext& exec_ctx) {
+  return exec_ctx.HasWorkspaceOverride() ? exec_ctx.workspace_mgr->GetWorkspace(GetWorkspaceSize()) : workspace_buffer_;
+}
+
+Status KunlunInt8MatMulLayer::GetQuantizedInput(size_t rows, Tensor& quantized, Tensor& scales,
+                                                const LayerExecContext& exec_ctx) {
+  if (rows > max_m_) return Status(RET_INVALID_ARGUMENT, "Quantized input exceeds the configured token capacity");
+  auto workspace = GetQuantWorkspace(exec_ctx);
+  if (!workspace || workspace->GetTotalBytes() < GetWorkspaceSize()) {
+    return Status(RET_INVALID_ARGUMENT, "Quantized input workspace is not bound or is too small");
+  }
+  quantized = workspace->GetView({rows, k_});
+  quantized.dtype = TYPE_INT8;
+  scales = workspace->GetView({rows, 1}, scale_offset_);
+  scales.dtype = TYPE_FP32;
+  return Status();
+}
+
+Status KunlunInt8MatMulLayer::QuantizeInput(const Tensor& input, Tensor& quantized, Tensor& scales,
+                                            const LayerExecContext& exec_ctx) {
+  if (input.dtype != TYPE_BF16 && input.dtype != TYPE_FP16) {
+    return Status(RET_INVALID_ARGUMENT, "KunlunInt8MatMulLayer: input must be bf16 or fp16");
+  }
+  KLLM_CHECK_WITH_INFO(
+      input.shape.size() == 2 && (input.shape[1] == k_ || input.shape[1] == 2 * k_) && input.shape[0] <= max_m_,
+      "KunlunInt8MatMulLayer: quantization input exceeds the configured workspace");
+  const size_t m = input.shape[0];
+  STATUS_CHECK_RETURN(GetQuantizedInput(m, quantized, scales, exec_ctx));
+  if (m == 0) return Status();
+  auto* ctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(GetComputeStream(exec_ctx)));
+  const int ret = input.dtype == TYPE_FP16 ? QuantizeActivation<float16>(ctx, input, quantized.GetPtr<int8_t>(),
+                                                                         scales.GetPtr<float>(), m, k_, swiglu_limit_)
+                                           : QuantizeActivation<bfloat16>(ctx, input, quantized.GetPtr<int8_t>(),
+                                                                          scales.GetPtr<float>(), m, k_, swiglu_limit_);
+  return ret != 0 ? Status(RET_RUNTIME_FAILED, fmt::format("Activation quantization failed: {}", ret)) : Status();
+}
+
 Status KunlunInt8MatMulLayer::Forward(const Tensor* input, const Tensor* weight, Tensor* output,
                                       const LayerExecContext& exec_ctx) {
-  if (input->dtype != TYPE_BF16 && input->dtype != TYPE_FP16) {
-    return Status(RET_INVALID_ARGUMENT, "KunlunInt8MatMulLayer: input must be bf16 or fp16");
+  if (input->dtype != TYPE_BF16 && input->dtype != TYPE_FP16 && !(skip_quant_ && input->dtype == TYPE_INT8)) {
+    return Status(RET_INVALID_ARGUMENT,
+                  "KunlunInt8MatMulLayer: input must be bf16 or fp16, or int8 when skip_quant is enabled");
   }
   // The model dtype selects the GEMM output; quantization reads the actual input dtype.
   DISPATCH_BY_2_DTYPE(inter_data_type_, ForwardT, *input, *weight, *output, exec_ctx);
@@ -91,12 +130,16 @@ Status KunlunInt8MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight
     return Status();
   }
 
-  int8_t* x_int8 = workspace_buffer_->GetPtr<int8_t>();
-  float* scale_x = reinterpret_cast<float*>(workspace_buffer_->GetPtr<uint8_t>() + scale_offset_);
+  auto workspace = GetQuantWorkspace(exec_ctx);
+  if (!workspace || workspace->GetTotalBytes() < GetWorkspaceSize()) {
+    return Status(RET_INVALID_ARGUMENT, "Quantized input workspace is not bound or is too small");
+  }
+  int8_t* x_int8 = workspace->GetPtr<int8_t>();
+  float* scale_x = reinterpret_cast<float*>(workspace->GetPtr<uint8_t>() + scale_offset_);
   if (!skip_quant_) {
     const int ret = input.dtype == TYPE_FP16
-                        ? QuantizeInput<float16>(xctx, input, x_int8, scale_x, m, k, swiglu_limit_)
-                        : QuantizeInput<bfloat16>(xctx, input, x_int8, scale_x, m, k, swiglu_limit_);
+                        ? QuantizeActivation<float16>(xctx, input, x_int8, scale_x, m, k, swiglu_limit_)
+                        : QuantizeActivation<bfloat16>(xctx, input, x_int8, scale_x, m, k, swiglu_limit_);
     if (ret != 0) {
       return Status(RET_RUNTIME_FAILED,
                     fmt::format("KunlunInt8MatMulLayer: activation quantization failed, ret={}", ret));

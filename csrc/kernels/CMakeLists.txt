@@ -123,15 +123,20 @@ if(WITH_KUNLUN)
     set(XPU_CLANG "$ENV{XTDK_DIR}/bin/clang")
     message(STATUS "Kunlun: XPU_CLANG = ${XPU_CLANG}")
 
-    file(GLOB kunlun_xpu_SRCS ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*.xpu)
+    file(GLOB kunlun_xpu_SRCS CONFIGURE_DEPENDS
+      ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*.xpu)
+    file(GLOB_RECURSE kunlun_xpu_HDRS CONFIGURE_DEPENDS
+      ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*.h)
+    # All device kernels use XPU3 SDK branches, including newly added .xpu files.
+    set(_xpu_device_flags -D__XPU3__ "-I${XMLIR_DIR}/include")
     foreach(xpu_src ${kunlun_xpu_SRCS})
       get_filename_component(kernel_name ${xpu_src} NAME_WE)
       set(_obj ${CMAKE_CURRENT_BINARY_DIR}/kunlun_${kernel_name}.device.o)
       add_custom_command(OUTPUT ${_obj}
         COMMAND ${XPU_CLANG} -std=c++17 -O2
           --target=x86_64-baidu-linux-gnu --xpu-arch=xpu3 --xpu-builtin-lib -fPIC
-          -c ${xpu_src} -o ${_obj}
-        DEPENDS ${xpu_src}
+          ${_xpu_device_flags} -c ${xpu_src} -o ${_obj}
+        DEPENDS ${xpu_src} ${kunlun_xpu_HDRS}
         COMMENT "XPU-CLANG: ${kernel_name}.xpu")
       list(APPEND kunlun_xpu_OBJS ${_obj})
     endforeach()
@@ -181,7 +186,7 @@ if(WITH_KUNLUN)
       list(APPEND kunlun_kernels_LIBS kunlun_xpu_kernels)
     endif()
   else()
-    message(STATUS "Kunlun: XTDK_DIR not set or xpu-clang not found, skipping .xpu kernel compilation")
+    message(FATAL_ERROR "Kunlun kernels require XTDK_DIR pointing to an XTDK installation with bin/clang")
   endif()
 endif()
 

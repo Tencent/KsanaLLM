@@ -87,17 +87,23 @@ AttentionMetaCreator::MetaArrays DeepSeekV41AttentionMetaCreator::BuildAttention
   MetaArrays result = AttentionMetaCreator::BuildAttentionMetas(forward_reqs, attn_dp_group_id, shared_meta);
 
 #ifdef ENABLE_KUNLUN
-  compressor_v41.Partition(forward_reqs, attn_dp_group_id, dsv41_shared.compressor_v41);
   mqa_v41.Partition(forward_reqs, attn_dp_group_id, dsv41_shared.mqa_v41.noncausal, dsv41_shared.mqa_v41);
   auto& dsv41_flash = static_cast<DeepSeekV41FlashAttentionMeta&>(*result.flash_meta);
+  if (dsv41_shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>() == nullptr) {
+    // An empty batch exposes the cache table without preparing indexer queries,
+    // including when the first step is SWA-only DSpark.
+    indexer.BindBatchViews({}, Dsv4IndexerBatchMeta::Type::kPrefill, dsv41_flash.indexer);
+    dsv41_shared.dsa.layer_indexer_kv_cache_ptr = dsv41_flash.indexer.layer_kv_cache_ptr_tensor;
+  }
+  // SetRunMode marks only kDSpark as noncausal. Its draft layers use pure SWA;
+  // retain MQA geometry but skip compressor slots and indexer query/chunk views.
+  if (dsv41_shared.mqa_v41.noncausal) return result;
+  compressor_v41.Partition(forward_reqs, attn_dp_group_id, dsv41_shared.compressor_v41);
   std::vector<Dsv4IndexerBatchMeta> paged_indexers;
   indexer.Partition(forward_reqs, attn_dp_group_id, dsv41_flash.indexer, paged_indexers);
   KLLM_CHECK(dsv41_flash.indexer.requests.size() == dsv41_flash.dp_reqs.size() &&
              dsv41_flash.indexer.token_num == dsv41_flash.total_dp_input_ids_len &&
              paged_indexers.size() == result.page_metas.size());
-  if (dsv41_shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>() == nullptr) {
-    dsv41_shared.dsa.layer_indexer_kv_cache_ptr = dsv41_flash.indexer.layer_kv_cache_ptr_tensor;
-  }
   for (size_t i = 0; i < result.page_metas.size(); ++i) {
     auto& page = result.page_metas[i];
     auto& dsv41_page = static_cast<DeepSeekV41PagedAttentionMeta&>(*page);

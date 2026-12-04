@@ -1,0 +1,157 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "moe_topk_softplus_sqrt_vmath.h"
+#include "xpu/kernel/cluster.h"
+#include "xpu/kernel/cluster_partition.h"
+#include "xpu/kernel/cluster_primitive.h"
+#include "xpu/kernel/cluster_primitive_template.h"
+
+namespace {
+constexpr int kExperts = 384;
+
+// One vector argmax pass; stable ties select the smallest expert id.
+static __device__ inline int argmax(const float* keys, int experts, const int32_t* selected, int count) {
+  int32x16_t lanes = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  float32x16_t best = vload_lm_float32x16(keys);
+  int32x16_t ids = lanes;
+  for (int j = 16; j < experts; j += 16) {
+    float32x16_t v = vload_lm_float32x16(keys + j);
+    int gt = vvlt_float32x16(best, v);
+    int32x16_t next = svadd_int32x16(j, lanes);
+    ids = vvor_int32x16_mh(next, next, ids, gt);
+    best = vvmax_float32x16(best, v);
+  }
+  float maximum = vrmax_float32x16(best);
+  // Masked and unselected -inf keys tie; exclude previously selected IDs.
+  if (maximum == -__builtin_inff()) {
+    for (int id = 0; id < experts; ++id) {
+      bool used = false;
+      for (int k = 0; k < count; ++k) used |= selected[k] == id;
+      if (!used) return id;
+    }
+  }
+  int eq = svle_float32x16(maximum, best);
+  constexpr int kBig = 1 << 20;
+  int32x16_t reversed = svadd_int32x16(kBig, svmul_int32x16(-1, ids));
+  int32x16_t zero = svand_int32x16(0, ids);
+  return kBig - vrmax_int32x16(vvadd_int32x16_mz(reversed, zero, eq));
+}
+}  // namespace
+
+__global__ void moe_topk_softplus_sqrt_fused(const void* x, int dtype, const float* bias, const float* vl_bias,
+                                             const int32_t* image_mask, float* weights, int32_t* indices,
+                                             int32_t* statistics, int64_t rows, int experts, int topk, bool renormalize,
+                                             float routed_scale, int block_num) {
+  const int cid = core_id();
+  const int cores = core_num();
+  const int cluster = cluster_id();
+  int64_t start, end;
+  partition<int64_t>(cluster, cluster_num(), rows, 1, &start, &end);
+
+  __shared__ __simd__ float sm_bias[kExperts];
+  __shared__ __simd__ float sm_vl_bias[kExperts];
+  __shared__ __simd__ int32_t sm_histogram[kExperts];
+  __shared__ __simd__ int32_t sm_indices[64 * 8];
+  __simd__ float raw[kExperts];
+  __simd__ float act[kExperts];
+  __simd__ float key[kExperts];
+  __simd__ int32_t out_ids[8];
+  __simd__ float out_weights[8];
+
+  if (cid == 0) {
+    if (bias) GM2SM(bias, sm_bias, experts * sizeof(float));
+    if (vl_bias && image_mask) GM2SM(vl_bias, sm_vl_bias, experts * sizeof(float));
+  }
+  if (block_num) {
+    for (int j = cid; j < experts; j += cores) sm_histogram[j] = 0;
+  }
+  mfence_sm();
+  sync_all();
+  for (int64_t base = start; base < end; base += cores) {
+    int64_t row = base + cid;
+    if (row < end) {
+      if (dtype == 0) {
+        GM2LM((_global_ptr_ const float*)x + row * experts, raw, experts * sizeof(float));
+        mfence_lm();
+      } else {
+        GM2LM((_global_ptr_ const uint16_t*)x + row * experts, raw, experts * sizeof(uint16_t));
+        mfence_lm();
+        // Widen backwards in the same LM buffer, preserving its packed source.
+        int aligned = experts & ~31;
+        if (dtype == 2) {
+          for (int j = experts - 1; j >= aligned; --j) raw[j] = static_cast<float>(reinterpret_cast<bfloat16*>(raw)[j]);
+          for (int j = aligned - 32; j >= 0; j -= 32) {
+            float32x16_t low, high;
+            vload2_lm(reinterpret_cast<const bfloat16*>(raw) + j, low, high);
+            vstore_lm_float32x16(raw + j, low);
+            vstore_lm_float32x16(raw + j + 16, high);
+          }
+        } else {
+          for (int j = experts - 1; j >= aligned; --j) raw[j] = static_cast<float>(reinterpret_cast<float16*>(raw)[j]);
+          for (int j = aligned - 32; j >= 0; j -= 32) {
+            float32x16_t low, high;
+            vload2_lm(reinterpret_cast<const float16*>(raw) + j, low, high);
+            vstore_lm_float32x16(raw + j, low);
+            vstore_lm_float32x16(raw + j + 16, high);
+          }
+        }
+        mfence_lm();
+      }
+      const bool image = vl_bias && image_mask && image_mask[row] != 0;
+      auto selected_bias = image ? sm_vl_bias : sm_bias;
+      const bool has_bias = image || bias != nullptr;
+      for (int j = 0; j < experts; j += 16) {
+        // vmath computes the activation. Bias is added from SM below
+        // so one shared bias copy serves all row cores.
+        custom_op::vsoftplus_sqrt_16(raw + j, nullptr, false, act + j, key + j);
+        if (has_bias) {
+          float32x16_t b = vload_sm_float32x16(selected_bias + j);
+          float32x16_t biased = vvadd_float32x16(vload_lm_float32x16(act + j), b);
+          int valid = vveq_float32x16(biased, biased);
+          vstore_lm_float32x16(key + j, svmul_float32x16_mh(1.f, biased, float32x16_t(-__builtin_inff()), valid));
+        }
+      }
+      mfence_lm();
+      for (int k = 0; k < topk; ++k) {
+        int id = argmax(key, experts, out_ids, k);
+        out_ids[k] = id;
+        out_weights[k] = act[id];
+        // Drain vector reads before masking, then expose the mask to the next pass.
+        mfence_lm();
+        key[id] = -__builtin_inff();
+        mfence_lm();
+      }
+      float sum = 0.f;
+      for (int k = 0; k < topk; ++k) sum += out_weights[k];
+      float scale = routed_scale;
+      if (renormalize) scale /= sum > 0.0f ? sum : 1.0f;
+      for (int k = 0; k < topk; ++k) out_weights[k] *= scale;
+      mfence_lm();
+      LM2GM(out_ids, indices + row * topk, topk * sizeof(int32_t));
+      LM2GM(out_weights, weights + row * topk, topk * sizeof(float));
+      if (block_num) {
+        for (int k = 0; k < topk; ++k) sm_indices[cid * 8 + k] = out_ids[k];
+      }
+    }  // live row
+    if (block_num) {
+      mfence_sm();
+      sync_all();
+      if (cid == 0) {
+        int active = static_cast<int>(min(end - base, static_cast<int64_t>(cores)));
+        for (int c = 0; c < active; ++c) {
+          for (int k = 0; k < topk; ++k) ++sm_histogram[sm_indices[c * 8 + k]];
+        }
+      }
+      mfence_sm();
+      sync_all();
+    }
+  }
+  if (block_num) {
+    mfence_sm();
+    sync_all();
+    if (cid == 0) SM2GM(sm_histogram, statistics + cluster * experts, experts * sizeof(int32_t));
+  }
+  mfence();
+}

@@ -76,9 +76,6 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
       std::make_unique<Layernorm>(attn_prefix + ".q_norm.weight", attn_prefix + ".kv_norm.weight", layernorm_eps,
                                   creation_context, static_cast<int32_t>(q_lora_rank_ + head_dim_));
 
-  // wq_b: [q_lora_rank → n_heads * head_dim], TP column-parallel
-  wq_b_proj_ = std::make_unique<Linear>(attn_prefix + ".wq_b.weight", creation_context, linear_backend);
-
   // ── DSV4 Attention layers (reused for V4.1; Init accepts compress_ratio 0/1/2) ─
   std::vector<std::any> attention_param;
   attention_param.push_back(attn_config.layer_info.quant_method);                       // quant method
@@ -186,9 +183,32 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
         attn_config.layer_info.dsa->index_share_for_mtp_iteration, attn_config.layer_info.dsv4_compress_ratios_ptr);
     if (base_cfg->dsv41_attn->IsIndexSourceLayer(static_cast<uint32_t>(layer_idx)) &&
         !indexer_skip_layers.count(layer_idx)) {
-      sparse_mla_indexer_ = std::make_unique<SparseMlaIndexer>(layer_idx, creation_context, model_creation_config);
+#ifdef ENABLE_KUNLUN
+      // Both Q projections consume q_a; native/mixed checkpoints keep independent projections.
+      const Tensor main_q_weight = creation_context.base_weight->GetModelWeights(attn_prefix + ".wq_b.weight");
+      const Tensor index_q_weight = creation_context.base_weight->GetModelWeights(attn_prefix + ".indexer.wq_b.weight");
+      reuse_q_quant_ = main_q_weight.dtype == TYPE_INT8 && index_q_weight.dtype == TYPE_INT8;
+      if (reuse_q_quant_) {
+        KLLM_CHECK_WITH_INFO(main_q_weight.shape.at(1) == q_lora_rank_ && index_q_weight.shape.at(1) == q_lora_rank_,
+                             "DSV4.1 Q projections must both consume q_lora_rank columns");
+        if (!dsv41_attn_buffer_.q_quant_workspace_mgr) {
+          dsv41_attn_buffer_.q_quant_workspace_mgr = std::make_shared<LayerWorkspaceManager>(creation_context.rank);
+        }
+      }
+#endif
+      sparse_mla_indexer_ =
+          std::make_unique<SparseMlaIndexer>(layer_idx, creation_context, model_creation_config,
+                                             reuse_q_quant_ ? dsv41_attn_buffer_.q_quant_workspace_mgr : nullptr);
     }
   }
+
+  // Forward quantizes Q once before either projection. Only these two Q projections share this
+  // workspace, so the indexer's intervening K/top-k kernels cannot overwrite the INT8 rows or scales.
+  // Kunlun passes the same Q rows to both GEMMs, including full prefill + local decode under CP.
+  LayerCreationContext query_creation_context = creation_context;
+  if (reuse_q_quant_) query_creation_context.workspace_mgr = dsv41_attn_buffer_.q_quant_workspace_mgr;
+  wq_b_proj_ = std::make_unique<Linear>(attn_prefix + ".wq_b.weight", query_creation_context, linear_backend,
+                                        /*skip_quant=*/reuse_q_quant_);
 }
 
 Status Dsv41Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
@@ -453,29 +473,40 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
     }
     projected.qkv = full_qkv.GetView({projection_x.shape[0], width});
   }
+  const size_t input_rows = projected.qkv.shape[0];
+  size_t q_storage_rows = input_rows;
 #ifdef ENABLE_KUNLUN
+  if (sp_active) q_storage_rows = sp_communicator->Rows();
+#endif
+  Tensor q_a_tensor = cp_active ? cp_full_q_a_tensors[0].GetView({input_rows, static_cast<size_t>(q_lora_rank_)})
+                                : reduce_buffer_tensors[0].GetView({input_rows, static_cast<size_t>(q_lora_rank_)});
+  // SP gathers both normalized fields in place. Reserve the full Q row range
+  // before KV, so expanding Q cannot overwrite the gathered KV output.
+  Tensor kv_a_tensor = cp_active ? cp_full_kv_a_tensors[0].GetView({input_rows, static_cast<size_t>(head_dim_)})
+                                 : reduce_buffer_tensors[0].GetView({input_rows, static_cast<size_t>(head_dim_)},
+                                                                    q_storage_rows * q_lora_rank_);
+  if (input_rows > 0) {
+    STATUS_CHECK_RETURN(qkv_a_norm_->ForwardParallel(
+        projected.qkv.GetView({input_rows, static_cast<size_t>(q_lora_rank_)}),
+        projected.qkv.GetView({input_rows, static_cast<size_t>(head_dim_)}, q_lora_rank_), q_a_tensor, kv_a_tensor));
+  }
+#ifdef ENABLE_KUNLUN
+  Tensor q_a_scales;
+  if (reuse_q_quant_) {
+    Tensor quantized_q;
+    STATUS_CHECK_RETURN(wq_b_proj_->QuantizeInput(q_a_tensor, quantized_q, q_a_scales));
+    q_a_tensor = quantized_q;
+  }
   if (sp_active) {
-    // Projections have consumed local hidden; GatherInputs can reuse its storage for communication.
-    std::vector<Tensor*> fields{&projected.qkv};
+    // Gather local Q and its scales back into the shared quantization workspace.
+    std::vector<Tensor*> fields{&q_a_tensor};
+    if (reuse_q_quant_) fields.push_back(&q_a_scales);
+    fields.push_back(&kv_a_tensor);
     if (compressor_v41_) fields.push_back(&projected.compressor);
     if (sparse_mla_indexer_) fields.push_back(&projected.index_weights);
-    // Gather narrower projections to reduce communication compared with full hidden states.
     STATUS_CHECK_RETURN(sp_communicator->GatherInputs(fields));
   }
 #endif
-
-  const size_t norm_rows = projected.qkv.shape[0];
-  Tensor q_a_tensor = cp_active ? cp_full_q_a_tensors[0].GetView({norm_rows, static_cast<size_t>(q_lora_rank_)})
-                                : reduce_buffer_tensors[0].GetView({norm_rows, static_cast<size_t>(q_lora_rank_)});
-  Tensor kv_a_tensor = cp_active ? cp_full_kv_a_tensors[0].GetView({norm_rows, static_cast<size_t>(head_dim_)})
-                                 : reduce_buffer_tensors[0].GetView({norm_rows, static_cast<size_t>(head_dim_)},
-                                                                    q_a_tensor.GetElementNumber());
-  if (norm_rows > 0) {
-    STATUS_CHECK_RETURN(qkv_a_norm_->ForwardParallel(
-        projected.qkv.GetView({norm_rows, static_cast<size_t>(q_lora_rank_)}),
-        projected.qkv.GetView({norm_rows, static_cast<size_t>(head_dim_)}, q_lora_rank_), q_a_tensor, kv_a_tensor));
-  }
-
   Tensor indexer_x_input = cp_active ? projection_x : dp_x;
   Tensor indexer_q_a_input = q_a_tensor;
   Tensor full_q_a = q_a_tensor;

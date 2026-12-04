@@ -62,7 +62,12 @@ static const std::unordered_map<std::string, std::vector<EnvVar>> kModelSpecific
 
 void SetupRuntimeEnv(const RuntimeConfig &runtime_config, const BaseModelConfig &model_config,
                      const YamlReader &yaml_reader) {
-  InjectEnvVars(runtime_config, model_config, yaml_reader, "kunlun", kPlatformGenericEnvs, kModelSpecificEnvs);
+  auto model_specific_envs = kModelSpecificEnvs;
+  if (model_config.type == "deepseek_v41" && runtime_config.parallel_basic_config.tensor_parallel_size == 4) {
+    // P800 TP4 BF16: mesh speeds up AG/A2A and RS chunks up to 256 KiB per rank.
+    model_specific_envs.at("deepseek_v41").push_back({"XCCL_MESH_ALGO", "1", "", "BKCL: TP4 mesh collectives"});
+  }
+  InjectEnvVars(runtime_config, model_config, yaml_reader, "kunlun", kPlatformGenericEnvs, model_specific_envs);
 }
 
 void SetupDefaultRuntimeEnv() {

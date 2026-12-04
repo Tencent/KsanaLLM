@@ -87,6 +87,26 @@ TEST_P(KunlunInt8InputDtypeTest, QuantizesActualInputAndKeepsModelOutputDtype) {
   if (m != 0) {
     EXPECT_LT(std::sqrt(squared_error / squared_reference), 0.03);
   }
+
+  // Explicit quantization followed by ordinary Forward must reuse the workspace even if the
+  // original floating-point input changes, and preserve the model dtype and output guard.
+  KunlunInt8MatMulLayer reuse_layer;
+  ASSERT_TRUE(reuse_layer.Init({k, true}, config, context, 0).OK());
+  ASSERT_TRUE(reuse_layer.SetWorkspaceBuffer(workspace).OK());
+  Tensor quantized, input_scales;
+  ASSERT_TRUE(layer.QuantizeInput(input, quantized, input_scales).OK());
+  EXPECT_EQ(quantized.dtype, TYPE_INT8);
+  EXPECT_EQ(quantized.shape, (std::vector<size_t>{m, k}));
+  EXPECT_EQ(input_scales.dtype, TYPE_FP32);
+  if (m != 0) MemsetAsync(input.GetPtr<void>(), 0, input.GetTotalBytes(), context->device->GetPrimaryComputeStream());
+  EXPECT_FALSE(layer.Forward(&quantized, &weight, &output).OK());
+  ASSERT_TRUE(reuse_layer.Forward(&quantized, &weight, &output).OK());
+  StreamSynchronize(context->device->GetPrimaryComputeStream());
+  EXPECT_EQ(output.dtype, model_dtype);
+  EXPECT_EQ(output.shape, (std::vector<size_t>{m, n}));
+  std::vector<uint16_t> reused(result.size());
+  Memcpy(reused.data(), output.GetPtr<void>(), reused.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(reused, result);
 }
 
 INSTANTIATE_TEST_SUITE_P(Fp16AndBf16, KunlunInt8InputDtypeTest,

@@ -41,11 +41,12 @@ DeepSeekV41DSparkLayer::DeepSeekV41DSparkLayer(const int layer_idx, LayerCreatio
   }
 
   const std::string attn_prefix = fmt::format("model.layers.{}.self_attn", layer_idx);
-  // Every stage's wkv_proj reads the same post-main_norm dspark_hidden, and all Linears share the
-  // single LayerWorkspaceManager buffer. The embed stage's wkv_proj quantizes that input into the
-  // workspace; the later stages skip the redundant activation quant and reuse the result.
+#ifdef ENABLE_KUNLUN
+  fuse_main_norm_quant_ = num_target_layers_ > 0;
+#endif
+  // The embed stage produces INT8 rows/scales once for every wkv GEMM.
   wkv_proj_ = std::make_unique<Linear>(attn_prefix + ".wkv.weight", creation_context, quant_backend,
-                                       /*skip_quant=*/!is_embed_layer);
+                                       /*skip_quant=*/!is_embed_layer || fuse_main_norm_quant_);
   kv_norm_weight_ = creation_context.base_weight->GetModelWeights(attn_prefix + ".kv_norm.weight");
 
   // Inject-KV parameters setup.
@@ -72,7 +73,7 @@ Status DeepSeekV41DSparkLayer::Forward(std::vector<Tensor>& residual_buffer, For
   const auto& input = *forwarding_context.GetModelInput();
   const bool is_multi_token_forward = input.multi_token_request_num > 0;
   const bool skip_vl_correction_bias =
-      decoder_layer_->VisionEnabled() &&
+      decoder_layer_->VisionEnabled() && !forwarding_context.IsGraphCapturing() &&
       input.input_ids_cpu.size() == input.input_ids.shape[0] &&
       std::find(input.input_ids_cpu.begin(), input.input_ids_cpu.end(), decoder_layer_->ImageTokenId()) ==
           input.input_ids_cpu.end();
@@ -92,13 +93,24 @@ Status DeepSeekV41DSparkLayer::InjectKVForward(ForwardingContext& forwarding_con
     KLLM_CHECK(dspark_hidden.shape[1] == num_target_layers_ * hidden_dim_);
     // main_proj into hidden_buffer_0: [T, num_target*hidden] -> [T, hidden].
     STATUS_CHECK_RETURN(main_proj_->Forward(dspark_hidden, hidden_buffer_tensors_0[0]));
-    // main_norm back into dspark_hidden: [T, hidden] -> [T, hidden].
-    STATUS_CHECK_RETURN(main_norm_->Forward(hidden_buffer_tensors_0[0], dspark_hidden));
+    if (!fuse_main_norm_quant_) {
+      // main_norm back into dspark_hidden: [T, hidden] -> [T, hidden].
+      STATUS_CHECK_RETURN(main_norm_->Forward(hidden_buffer_tensors_0[0], dspark_hidden));
+    }
   }
-  KLLM_CHECK(dspark_hidden.shape[1] == hidden_dim_);
+
+  Tensor wkv_input = dspark_hidden;
+#ifdef ENABLE_KUNLUN
+  Tensor scales;
+  STATUS_CHECK_RETURN(wkv_proj_->GetQuantizedInput(dspark_hidden.shape[0], wkv_input, scales));
+  if (fuse_main_norm_quant_) {
+    STATUS_CHECK_RETURN(main_norm_->ForwardQuantized(hidden_buffer_tensors_0[0], wkv_input, scales));
+  }
+#endif
+  KLLM_CHECK(wkv_input.shape[1] == hidden_dim_);
 
   // wkv_proj into hidden_buffer_tensors_0: [T, hidden] -> [T, head_dim]
-  STATUS_CHECK_RETURN(wkv_proj_->Forward(dspark_hidden, hidden_buffer_tensors_0));
+  STATUS_CHECK_RETURN(wkv_proj_->Forward(wkv_input, hidden_buffer_tensors_0[0]));
   // Fused RMSNorm + RoPE + cache store.
   return InjectKV(hidden_buffer_tensors_0[0], forwarding_context);
 }
