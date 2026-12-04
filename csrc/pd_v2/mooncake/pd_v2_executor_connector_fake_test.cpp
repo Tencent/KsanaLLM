@@ -53,6 +53,29 @@ TEST_F(ExecutorConnectorFakeTest, InitializeRejectsEngineRole) {
   EXPECT_FALSE(conn.Initialize(c).OK());
 }
 
+// The connector exposes one c4-state pool. A different second registration used to overwrite
+// the first silently -- the C2 double-registration bug: the draft ModelInput's never-written
+// ring replaced the main ring and Prefill shipped zeros to Decode while logs looked healthy.
+TEST_F(ExecutorConnectorFakeTest, RegisterC4StatePoolRefusesConflictingBase) {
+  MooncakeExecutorConnector conn;
+  ASSERT_TRUE(conn.Initialize(ExecConfig("decode0", /*rank=*/0, 21000)).OK());
+  std::vector<uint8_t> main_ring(256, 0x11);
+  std::vector<uint8_t> draft_ring(256, 0x00);
+
+  ASSERT_TRUE(conn.RegisterC4StatePool(main_ring.data(), main_ring.size(), 32, 8).OK());
+  // Identical re-registration is idempotent (callers may wire twice).
+  EXPECT_TRUE(conn.RegisterC4StatePool(main_ring.data(), main_ring.size(), 32, 8).OK());
+  // A different base must be refused, not silently stored.
+  EXPECT_FALSE(conn.RegisterC4StatePool(draft_ring.data(), draft_ring.size(), 32, 8).OK());
+
+  uint64_t base = 0, total = 0, stride = 0, slots = 0;
+  ASSERT_TRUE(conn.GetLocalC4StateShape(&base, &total, &stride, &slots));
+  EXPECT_EQ(base, reinterpret_cast<uint64_t>(main_ring.data())) << "main ring must stay published";
+  EXPECT_EQ(total, 256u);
+  EXPECT_EQ(stride, 32u);
+  EXPECT_EQ(slots, 8u);
+}
+
 TEST_F(ExecutorConnectorFakeTest, RegisterBeforeInitializeRejected) {
   MooncakeExecutorConnector conn;
   std::vector<uint8_t> buf(64, 0);

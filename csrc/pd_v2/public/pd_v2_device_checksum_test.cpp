@@ -92,6 +92,19 @@ TEST_F(PdV2DeviceChecksumTest, NullOrEmptyBufferIsZero) {
   EXPECT_EQ(DeviceChecksumFNV(nullptr, 0), 0u);
 }
 
+// DeviceScanNonZero answers a different question than the digest: not "what are
+// these bytes" but "was this allocation ever written at all". A null/empty
+// buffer must read as "could not scan" (false), never as "zero non-zero bytes"
+// -- the latter is the exact symptom of the C2 double-registration bug the probe
+// was written for, so a false positive would hide it.
+TEST_F(PdV2DeviceChecksumTest, ScanNullOrEmptyIsFalse) {
+  size_t nz = 123, first = 456;
+  EXPECT_FALSE(DeviceScanNonZero(nullptr, 4096, &nz, &first));
+  int dummy = 0;
+  EXPECT_FALSE(DeviceScanNonZero(&dummy, 0, &nz, &first));
+  EXPECT_FALSE(DeviceScanNonZero(nullptr, 0, &nz, &first));
+}
+
 #ifdef ENABLE_CUDA
 // cuda_runtime.h already pulled in by the header under this same guard.
 
@@ -221,7 +234,58 @@ TEST_F(PdV2DeviceChecksumTest, CopyFailureReturnsSentinel) {
   cudaGetLastError();
 }
 
+// An allocation that was never written must report exactly zero non-zero bytes
+// and a "first" offset past the end, so a caller can tell it apart from a scan
+// that failed (which returns false).
+TEST_F(PdV2DeviceChecksumTest, ScanAllZeroReportsNoNonZeroByte) {
+  if (!HasCuda()) {
+    GTEST_SKIP() << "no CUDA device visible";
+  }
+  const std::vector<uint8_t> zeros(4096, 0);
+  DeviceBuffer buf(zeros);
+  ASSERT_NE(buf.ptr(), nullptr);
+  size_t nz = 123, first = 0;
+  ASSERT_TRUE(DeviceScanNonZero(buf.ptr(), zeros.size(), &nz, &first));
+  EXPECT_EQ(nz, 0u);
+  EXPECT_EQ(first, zeros.size());
+}
+
+// A partially written allocation must report the exact byte count and the first
+// non-zero offset: that offset divided by the slot stride is what identified the
+// wrong ring in the C2 investigation, so an off-by-one here misplaces the slot.
+TEST_F(PdV2DeviceChecksumTest, ScanCountsNonZeroBytesAndFirstOffset) {
+  if (!HasCuda()) {
+    GTEST_SKIP() << "no CUDA device visible";
+  }
+  std::vector<uint8_t> bytes(1024, 0);
+  bytes[10] = 0x01;
+  bytes[11] = 0xFF;
+  bytes[900] = 0x7F;
+  DeviceBuffer buf(bytes);
+  ASSERT_NE(buf.ptr(), nullptr);
+  size_t nz = 0, first = 0;
+  ASSERT_TRUE(DeviceScanNonZero(buf.ptr(), bytes.size(), &nz, &first));
+  EXPECT_EQ(nz, 3u);
+  EXPECT_EQ(first, 10u);
+
+  // A short scan must not look past its length.
+  ASSERT_TRUE(DeviceScanNonZero(buf.ptr(), 10, &nz, &first));
+  EXPECT_EQ(nz, 0u);
+  EXPECT_EQ(first, 10u);
+
+  // Optional outputs are optional.
+  EXPECT_TRUE(DeviceScanNonZero(buf.ptr(), bytes.size(), nullptr, nullptr));
+}
+
 #else
+
+// Non-CUDA backends cannot scan: the stub must report failure so a caller never
+// mistakes it for a genuinely empty ring.
+TEST_F(PdV2DeviceChecksumTest, NonCudaScanReportsFailure) {
+  const std::vector<uint8_t> bytes = Pattern(64, /*seed=*/1);
+  size_t nz = 7, first = 9;
+  EXPECT_FALSE(DeviceScanNonZero(bytes.data(), bytes.size(), &nz, &first));
+}
 
 // Non-CUDA backends compile the probe out to a no-op returning 0; the call sites
 // must still link and see "nothing to compare".

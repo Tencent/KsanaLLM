@@ -40,13 +40,14 @@ Status MooncakeEngineConnector::SendPrefillComplete(const std::string& decode_en
   msg.pf_queue_us = prefill_metrics.queue_us;
   msg.pf_compute_us = prefill_metrics.compute_us;
   msg.pf_send_us = prefill_metrics.send_us;
+  msg.draft_tokens = prefill_metrics.draft_tokens;
   std::vector<uint8_t> body;
   SerializePrefillRequestComplete(msg, &body);
   Notification notify{kChPrefillComplete, std::string(body.begin(), body.end())};
   // PD 链路关键点[4/4]: Prefill 处理完请求, 回发 PrefillComplete 通知给 decode (保留 INFO 便于阻塞定位)。
   KLLM_LOG_DEBUG << "MooncakeEngineConnector::SendPrefillComplete req_id=" << req_id
-                << " decode_addr=" << decode_engine_inference_addr << " status=" << static_cast<int>(status)
-                << " tokens=" << generated_tokens.size();
+                 << " decode_addr=" << decode_engine_inference_addr << " status=" << static_cast<int>(status)
+                 << " tokens=" << generated_tokens.size() << " draft_tokens=" << msg.draft_tokens.size();
   return tent_->SendNotification(decode_engine_inference_addr, notify);
 }
 

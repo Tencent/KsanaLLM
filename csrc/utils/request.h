@@ -377,6 +377,12 @@ class Request {
   // pd_v2 Prefill admission (PdV2PrefillEndpoint → ModelDriver::Enqueue).
   bool is_pd_v2_prefill = false;
   pd_v2::DecodeTopologyLite pd_v2_decode_topology;
+  // pd_v2 Prefill: MTP / DSpark draft tokens of the finishing step, shipped to Decode with the
+  // completion (PdPrefillMetrics::draft_tokens). Guarded by output_mutex: every access must hold
+  // it. Today there are exactly two, the write in InferRequest::UpdateAfterInflightTaskFinished
+  // and the copy in PdV2PrefillCompletion::DoSendPrefillComplete; the completion sends the copy,
+  // never this member.
+  std::vector<int> pd_v2_prefill_draft_tokens;
   std::function<void()> pd_v2_on_destroy;
 
   // Whether the request contains stop strings

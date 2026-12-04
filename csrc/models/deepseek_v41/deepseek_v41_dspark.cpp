@@ -10,8 +10,10 @@
 
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
 #include "models/deepseek_v41/deepseek_v41_model.h"
+#include "pd_v2/prefill/pd_v2_layer_event_tracker.h"
 #include "profiler/profile_event.h"
 #include "utils/logger.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -126,7 +128,30 @@ Status DeepSeekV41DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& fo
                                      ? static_cast<size_t>(model_input->attn_dp_group_offsets_[attn_dp_group_id])
                                      : 0;
   const size_t dp_total_tokens = model_input->dp_context_tokens + model_input->dp_decode_tokens;
+
+  // pd_v2 Prefill: report each DSpark stage after its SWA rows are written, so the completion
+  // event is recorded on the same compute stream that produced them (stream-ordered). These
+  // layers have compress_ratio == 0, so their SWA rows are the only state they contribute to
+  // the transfer -- there is no compressor state for them.
+  //
+  // RecordLayerProgress does not start a transfer by itself: it records a cudaEvent for the
+  // layer in the current batch's tracker slot and bumps that slot's max_recorded layer. The
+  // tracker's monitor thread waits on the event and fires the dispatcher callback when it
+  // completes; the dispatcher is what gates the transfer on every node-local layer.
+  //
+  // A CP rank with no local rows still takes part in the transfer — KV is replicated across CP
+  // ranks and the dispatcher waits for every node-local layer — so the empty-shard return below
+  // must report too, exactly like Dsv41Mqa.
+  auto report_layer_progress = [&] {
+    auto pd_v2_tracker = Singleton<pd_v2::PdV2LayerEventTracker>::GetInstance();
+    if (pd_v2_tracker->IsActive()) {
+      pd_v2_tracker->RecordLayerProgress(forwarding_context.GetCurrentRank(), local_layer_idx_,
+                                         forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+    }
+  };
+
   if (dp_total_tokens == 0) {
+    report_layer_progress();
     return Status();
   }
 
@@ -145,6 +170,9 @@ Status DeepSeekV41DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& fo
   const Tensor& positions_tensor = meta.positions_tensor;
 #else
   // Per-layer SWA cache base ptr lives at slots [2 + local_layer_idx_].
+  KLLM_CHECK_WITH_INFO(local_layer_idx_ >= 0 && meta.layer_swa_kv_cache_ptr_tensor.shape.size() == 1 &&
+                           2 + static_cast<size_t>(local_layer_idx_) < meta.layer_swa_kv_cache_ptr_tensor.shape[0],
+                       fmt::format("DSpark layer {} is outside the SWA pointer table", local_layer_idx_));
   void* kcache_ptr = meta.layer_swa_kv_cache_ptr_tensor.GetPtr<void*>()[2 + local_layer_idx_];
   const int64_t swa_block_size = meta.layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[1];
   const int64_t num_blocks = meta.layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[0];
@@ -153,9 +181,25 @@ Status DeepSeekV41DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& fo
   const int32_t* raw_out_loc_ptr = meta.raw_out_loc_tensor.GetPtr<int32_t>();
   const int64_t* positions_ptr = positions_tensor.GetPtr<int64_t>();
 
-  return dspark_layer_->ForwardInjectKV(kv_local.GetPtr<void>(), kv_norm_weight_.GetPtr<void>(), kcache_ptr,
-                                        positions_ptr, cos_sin_cache_ptr_, raw_out_loc_ptr, layernorm_eps_,
-                                        dp_total_tokens, swa_block_size, page_bits_, kv_cache_dtype_, num_blocks);
+  STATUS_CHECK_RETURN(dspark_layer_->ForwardInjectKV(kv_local.GetPtr<void>(), kv_norm_weight_.GetPtr<void>(),
+                                                     kcache_ptr, positions_ptr, cos_sin_cache_ptr_, raw_out_loc_ptr,
+                                                     layernorm_eps_, dp_total_tokens, swa_block_size, page_bits_,
+                                                     kv_cache_dtype_, num_blocks));
+
+  // pd_v2 Prefill: report the layer after ForwardInjectKV wrote its prompt SWA rows. Those
+  // rows are all a DSpark stage contributes to what Decode reads (compress_ratio == 0 means no
+  // compressor state), and the report happens inside the epoch opened for this batch's main
+  // forward. Dsv41Mqa skips these layers (pd_v2_progress_from_inject_), so this is their only
+  // report -- without it the dispatcher never sees the node's last layer complete.
+  //
+  // This call only records an event; it does not check transfer readiness or start the send.
+  // The tracker's monitor thread does that and fires the dispatcher callback.
+  auto pd_v2_tracker = Singleton<pd_v2::PdV2LayerEventTracker>::GetInstance();
+  if (pd_v2_tracker->IsActive()) {
+    pd_v2_tracker->RecordLayerProgress(forwarding_context.GetCurrentRank(), local_layer_idx_,
+                                       forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+  }
+  return Status();
 }
 
 }  // namespace ksana_llm

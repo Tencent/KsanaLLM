@@ -1043,6 +1043,7 @@ void MooncakeEngineConnector::OnPrefillComplete(const Notification& n) {
     prefill_metrics.queue_us = msg.pf_queue_us;
     prefill_metrics.compute_us = msg.pf_compute_us;
     prefill_metrics.send_us = msg.pf_send_us;
+    prefill_metrics.draft_tokens = msg.draft_tokens;
     // DeepSeek-V4 PP cross-stage: relay the chief-reserved compressor slot so the hook can
     // stamp it onto the request's topology and the remote PP worker adopts the same slot.
     prefill_metrics.decode_compressor_slot = reserved_compressor_slot;

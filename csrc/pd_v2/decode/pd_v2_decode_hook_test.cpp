@@ -322,14 +322,67 @@ namespace {
 // call (GetReqById reads schedule_state_->req_id_to_req_ptr).
 void SubmitAndComplete(PdV2DecodeHook& hook, std::shared_ptr<MockDecodeConnector> conn, ScheduleContext& ctx,
                        ScheduleState& state, const std::shared_ptr<InferRequest>& req, PdCompleteStatus status,
-                       const std::vector<int>& tokens, const std::string& peer = "peer:1") {
+                       const std::vector<int>& tokens, const std::string& peer = "peer:1",
+                       const std::vector<int>& draft_tokens = {}) {
   ctx.SetScheduleState(&state);
   state.req_id_to_req_ptr[req->req_id] = req;
   hook.Process({req}, ctx);
   ASSERT_NE(conn->captured_cb, nullptr);
   PdPrefillMetrics metrics;
+  metrics.draft_tokens = draft_tokens;
   conn->captured_cb(static_cast<uint64_t>(req->req_id), status, tokens, metrics, peer, conn->captured_ctx);
 }
+
+// RAII: set this node's speculative step count (mtp_step_num) and restore the previous
+// BatchSchedulerConfig on scope exit (other tests share the Environment singleton).
+class ScopedMtpStepNum {
+ public:
+  explicit ScopedMtpStepNum(size_t mtp_step_num) {
+    auto env = Singleton<Environment>::GetInstance();
+    env->GetBatchSchedulerConfig(prev_);
+    BatchSchedulerConfig cfg = prev_;
+    cfg.mtp_step_num = mtp_step_num;
+    cfg.eagle3_step_num = 0;
+    env->SetBatchSchedulerConfig(cfg);
+  }
+  ~ScopedMtpStepNum() { Singleton<Environment>::GetInstance()->SetBatchSchedulerConfig(prev_); }
+
+ private:
+  BatchSchedulerConfig prev_;
+};
+
+// RAII: set both speculative step counts (an EAGLE3 node runs eagle3_step_num with mtp at 0).
+class ScopedSpecStepNum {
+ public:
+  ScopedSpecStepNum(size_t mtp_step_num, size_t eagle3_step_num) {
+    auto env = Singleton<Environment>::GetInstance();
+    env->GetBatchSchedulerConfig(prev_);
+    BatchSchedulerConfig cfg = prev_;
+    cfg.mtp_step_num = mtp_step_num;
+    cfg.eagle3_step_num = eagle3_step_num;
+    env->SetBatchSchedulerConfig(cfg);
+  }
+  ~ScopedSpecStepNum() { Singleton<Environment>::GetInstance()->SetBatchSchedulerConfig(prev_); }
+
+ private:
+  BatchSchedulerConfig prev_;
+};
+
+// RAII: set the global output-length limit the hook enforces on the Prefill-returned token(s).
+class ScopedMaxTokenLen {
+ public:
+  explicit ScopedMaxTokenLen(size_t max_token_len) {
+    auto env = Singleton<Environment>::GetInstance();
+    env->GetBatchSchedulerConfig(prev_);
+    BatchSchedulerConfig cfg = prev_;
+    cfg.max_token_len = max_token_len;
+    env->SetBatchSchedulerConfig(cfg);
+  }
+  ~ScopedMaxTokenLen() { Singleton<Environment>::GetInstance()->SetBatchSchedulerConfig(prev_); }
+
+ private:
+  BatchSchedulerConfig prev_;
+};
 }  // namespace
 
 TEST(PdV2DecodeHookTest, UpdateAsyncResultSplicesSingleToken) {
@@ -351,17 +404,190 @@ TEST(PdV2DecodeHookTest, UpdateAsyncResultSplicesSingleToken) {
   EXPECT_EQ(result[50].action, NextStepAction::kContinue);
 }
 
-TEST(PdV2DecodeHookTest, UpdateAsyncResultSplicesMtpDrafts) {
+TEST(PdV2DecodeHookTest, UpdateAsyncResultSplicesPrefillDrafts) {
+  ScopedMtpStepNum mtp(2);
   auto conn = MakeConnector();
   auto hook = MakeHook(conn);
   ScheduleContext ctx;
   ScheduleState state;
   auto req = MakeReq(51, 10);
-  SubmitAndComplete(hook, conn, ctx, state, req, PdCompleteStatus::kOk, {999, 1001, 1002});
+  SubmitAndComplete(hook, conn, ctx, state, req, PdCompleteStatus::kOk, {999}, "peer:1", {1001, 1002});
 
   hook.UpdateAsyncResult({}, ctx);
-  EXPECT_EQ(req->output_tokens.back(), 999);  // only the main token is appended to output
+  EXPECT_EQ(req->output_tokens.back(), 999);  // drafts are not output
+  EXPECT_EQ(req->generated_tokens, (std::vector<int>{999}));
   EXPECT_EQ(req->draft_tokens.mtp, (std::vector<int>{1001, 1002}));
+  // The first decode step verifies the drafts, so they are part of its workload.
+  EXPECT_EQ(req->GetRemainingWorkload().generated_token_num, 1u);
+  EXPECT_EQ(req->GetRemainingWorkload().draft_token_num, 2u);
+}
+
+TEST(PdV2DecodeHookTest, UpdateAsyncResultTruncatesDraftsToLocalStepNum) {
+  ScopedMtpStepNum mtp(1);
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  ScheduleState state;
+  auto req = MakeReq(53, 10);
+  SubmitAndComplete(hook, conn, ctx, state, req, PdCompleteStatus::kOk, {999}, "peer:1", {1001, 1002});
+
+  hook.UpdateAsyncResult({}, ctx);
+  EXPECT_EQ(req->draft_tokens.mtp, (std::vector<int>{1001}));
+  EXPECT_EQ(req->GetRemainingWorkload().draft_token_num, 1u);
+}
+
+TEST(PdV2DecodeHookTest, UpdateAsyncResultDropsDraftsWithoutLocalSpeculation) {
+  ScopedMtpStepNum mtp(0);
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  ScheduleState state;
+  auto req = MakeReq(54, 10);
+  SubmitAndComplete(hook, conn, ctx, state, req, PdCompleteStatus::kOk, {999}, "peer:1", {1001, 1002});
+
+  hook.UpdateAsyncResult({}, ctx);
+  EXPECT_TRUE(req->draft_tokens.mtp.empty());
+  EXPECT_EQ(req->GetRemainingWorkload().draft_token_num, 0u);
+}
+
+// The token Prefill sampled never goes through a local sampling step, so the hook must apply
+// the stop-token check itself; otherwise a request whose first token is EOS decodes past it.
+TEST(PdV2DecodeHookTest, UpdateAsyncResultStopsWhenFirstTokenIsStopToken) {
+  ScopedMtpStepNum mtp(2);
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  ScheduleState state;
+  auto req = MakeReq(56, 10);
+  req->sampling_config.stop_token_ids = {1};
+  SubmitAndComplete(hook, conn, ctx, state, req, PdCompleteStatus::kOk, {1}, "peer:1", {1001, 1002});
+
+  auto result = hook.UpdateAsyncResult({}, ctx);
+  EXPECT_EQ(req->output_tokens.back(), 1);
+  // The flag the scheduler reads to keep an OK status must be the dedicated one: a local
+  // stop-token step also sets is_eos_generated_, so that one cannot distinguish this case.
+  EXPECT_TRUE(req->IsCompletedBeforeDecode());
+  // is_eos_generated_ means "a sampling step produced a stop token" and drives the local
+  // stop-vs-length wording; this path has no sampling step and writes finish_reason itself.
+  EXPECT_FALSE(req->IsEosGenerated());
+  EXPECT_EQ(req->finish_reason, "stop") << "a completed request must not report an empty reason";
+  EXPECT_TRUE(req->draft_tokens.mtp.empty()) << "no drafts after a stop token";
+  // The request is complete at the handoff: it must end instead of running a decode step.
+  ASSERT_EQ(result.count(56), 1u);
+  EXPECT_EQ(result[56].action, NextStepAction::kFailAndEnd);
+}
+
+// max_new_tokens is the other finish condition the local path checks after a sampling step.
+TEST(PdV2DecodeHookTest, UpdateAsyncResultEndsWhenPrefillTokenReachesMaxNewTokens) {
+  ScopedMtpStepNum mtp(2);
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  ScheduleState state;
+  auto req = MakeReq(58, 10);
+  req->sampling_config.max_new_tokens = 1;
+  SubmitAndComplete(hook, conn, ctx, state, req, PdCompleteStatus::kOk, {999}, "peer:1", {1001, 1002});
+
+  auto result = hook.UpdateAsyncResult({}, ctx);
+  EXPECT_EQ(req->output_tokens.back(), 999);
+  EXPECT_TRUE(req->draft_tokens.mtp.empty());
+  EXPECT_TRUE(req->IsCompletedBeforeDecode());
+  EXPECT_EQ(req->finish_reason, "length") << "ending on the token budget reports length, not stop";
+  ASSERT_EQ(result.count(58), 1u);
+  EXPECT_EQ(result[58].action, NextStepAction::kFailAndEnd);
+}
+
+// The third finish condition request_finish_checker.h applies after a sampling step is the
+// global max_token_len. Without it here a request already at the limit decodes one more token.
+TEST(PdV2DecodeHookTest, UpdateAsyncResultEndsWhenPrefillTokenReachesMaxTokenLen) {
+  ScopedMtpStepNum mtp(2);
+  ScopedMaxTokenLen max_len(11);  // MakeReq seeds 10 prompt tokens; the Prefill token makes 11
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  ScheduleState state;
+  auto req = MakeReq(61, 10);
+  req->sampling_config.max_new_tokens = 0;  // only the global limit applies
+  SubmitAndComplete(hook, conn, ctx, state, req, PdCompleteStatus::kOk, {999}, "peer:1", {1001, 1002});
+
+  auto result = hook.UpdateAsyncResult({}, ctx);
+  EXPECT_TRUE(req->IsCompletedBeforeDecode());
+  EXPECT_EQ(req->finish_reason, "length");
+  EXPECT_TRUE(req->draft_tokens.mtp.empty());
+  ASSERT_EQ(result.count(61), 1u);
+  EXPECT_EQ(result[61].action, NextStepAction::kFailAndEnd);
+}
+
+// EAGLE3 verifies draft_tokens.spec, but Prefill ships its drafts in the .mtp slot, so an
+// EAGLE3-only node must keep none of them: counting eagle3_step_num would make the request
+// claim a draft workload its decoder never verifies.
+TEST(PdV2DecodeHookTest, UpdateAsyncResultDropsDraftsOnEagle3OnlyNode) {
+  ScopedSpecStepNum spec(/*mtp_step_num=*/0, /*eagle3_step_num=*/3);
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  ScheduleState state;
+  auto req = MakeReq(62, 10);
+  SubmitAndComplete(hook, conn, ctx, state, req, PdCompleteStatus::kOk, {999}, "peer:1", {1001, 1002});
+
+  hook.UpdateAsyncResult({}, ctx);
+  EXPECT_TRUE(req->draft_tokens.mtp.empty());
+  EXPECT_EQ(req->GetRemainingWorkload().draft_token_num, 0u);
+}
+
+// A genuine Prefill failure must stay a failure even when the request already stopped locally:
+// is_eos_generated_ alone cannot tell the two apart, which is why the dedicated flag exists.
+TEST(PdV2DecodeHookTest, PrefillFailureOnEosRequestIsNotMarkedCompleted) {
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  ScheduleState state;
+  auto req = MakeReq(59, 10);
+  req->is_eos_generated_ = true;  // as a local stop-token step would leave it (-fno-access-control)
+  SubmitAndComplete(hook, conn, ctx, state, req, PdCompleteStatus::kFailed, {});
+
+  auto result = hook.UpdateAsyncResult({}, ctx);
+  EXPECT_FALSE(req->IsCompletedBeforeDecode());
+  ASSERT_EQ(result.count(59), 1u);
+  EXPECT_EQ(result[59].action, NextStepAction::kFailAndEnd);
+}
+
+TEST(PdV2DecodeHookTest, UpdateAsyncResultKeepsDecodingAfterNonStopToken) {
+  ScopedMtpStepNum mtp(2);
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  ScheduleState state;
+  auto req = MakeReq(57, 10);
+  req->sampling_config.stop_token_ids = {1};
+  SubmitAndComplete(hook, conn, ctx, state, req, PdCompleteStatus::kOk, {999}, "peer:1", {1001, 1002});
+
+  auto result = hook.UpdateAsyncResult({}, ctx);
+  EXPECT_FALSE(req->IsEosGenerated());
+  EXPECT_FALSE(req->IsCompletedBeforeDecode());
+  EXPECT_EQ(req->draft_tokens.mtp, (std::vector<int>{1001, 1002}));
+  ASSERT_EQ(result.count(57), 1u);
+  EXPECT_EQ(result[57].action, NextStepAction::kContinue);
+}
+
+// A peer that still samples several tokens returns real output tokens, not drafts:
+// all of them must reach output_tokens, or the model context (forwarding_tokens) and
+// the user-visible output diverge.
+TEST(PdV2DecodeHookTest, UpdateAsyncResultKeepsEveryGeneratedTokenAsOutput) {
+  ScopedMtpStepNum mtp(2);
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  ScheduleState state;
+  auto req = MakeReq(55, 10);
+  SubmitAndComplete(hook, conn, ctx, state, req, PdCompleteStatus::kOk, {999, 1001, 1002}, "peer:1", {7, 8});
+
+  hook.UpdateAsyncResult({}, ctx);
+  ASSERT_GE(req->output_tokens.size(), 3u);
+  EXPECT_EQ(std::vector<int>(req->output_tokens.end() - 3, req->output_tokens.end()),
+            (std::vector<int>{999, 1001, 1002}));
+  EXPECT_EQ(req->generated_tokens, (std::vector<int>{999, 1001, 1002}));
+  EXPECT_TRUE(req->draft_tokens.mtp.empty()) << "drafts only follow a single sampled token";
 }
 
 TEST(PdV2DecodeHookTest, UpdateAsyncResultRecordsPeerInReqCtx) {
@@ -442,7 +668,7 @@ TEST(PdV2DecodeHookTest, OnPrefillCompleteWithoutCallbackStillStashes) {
 
 // ---- MakeWireSamplingConfig (private static; reached via -fno-access-control) ----
 
-TEST(PdV2DecodeHookTest, MakeWireSamplingConfigPtpDrafts) {
+TEST(PdV2DecodeHookTest, MakeWireSamplingConfigPinsOneTokenWithPtp) {
   SamplingConfig sc;
   sc.topk = 5;
   sc.topp = 0.9f;
@@ -452,7 +678,8 @@ TEST(PdV2DecodeHookTest, MakeWireSamplingConfigPtpDrafts) {
   sc.stop_token_ids = {2, 3};
   sc.structural_tag = R"({"type":"structural_tag","format":{"type":"const_string","value":""}})";
   auto w = PdV2DecodeHook::MakeWireSamplingConfig(sc);
-  EXPECT_EQ(w.max_new_tokens, 4);  // 1 main + 3 drafts
+  // PTP placeholders are not sampled tokens: Prefill samples exactly one.
+  EXPECT_EQ(w.max_new_tokens, 1);
   EXPECT_EQ(w.topk, 5);
   EXPECT_FLOAT_EQ(w.topp, 0.9f);
   EXPECT_EQ(w.ptp_token_num, 3);
@@ -460,11 +687,11 @@ TEST(PdV2DecodeHookTest, MakeWireSamplingConfigPtpDrafts) {
   EXPECT_EQ(w.structural_tag, sc.structural_tag);
 }
 
-TEST(PdV2DecodeHookTest, MakeWireSamplingConfigPtpUnsetCollapsesToOne) {
+TEST(PdV2DecodeHookTest, MakeWireSamplingConfigPtpUnsetPinsOneToken) {
   SamplingConfig sc;
-  sc.ptp_token_num = -1;  // "use global default" -> collapse to 0 drafts on the wire
+  sc.ptp_token_num = -1;  // "use global default" is passed through untouched
   auto w = PdV2DecodeHook::MakeWireSamplingConfig(sc);
-  EXPECT_EQ(w.max_new_tokens, 1);  // 1 + max(0, -1)
+  EXPECT_EQ(w.max_new_tokens, 1);
   EXPECT_EQ(w.ptp_token_num, -1);
 }
 

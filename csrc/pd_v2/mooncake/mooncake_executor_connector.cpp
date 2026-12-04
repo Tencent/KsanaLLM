@@ -376,11 +376,32 @@ Status MooncakeExecutorConnector::RegisterC4StatePool(void* c4_state_base, size_
   if (c4_state_base == nullptr || total_bytes == 0) {
     return Status(RET_INVALID_ARGUMENT, "RegisterC4StatePool: invalid args");
   }
+  const uint64_t new_base_va = reinterpret_cast<uint64_t>(c4_state_base);
+  {
+    // The connector exposes a single c4-state pool. A second, different registration used to
+    // overwrite the first silently, which shipped the wrong (often never-written) ring to the
+    // peer while every log line still looked healthy. Refuse the conflict loudly; an identical
+    // re-registration is a no-op so callers may be idempotent.
+    std::lock_guard<std::mutex> lk(kv_state_mu_);
+    if (c4_state_registered_) {
+      const bool same = new_base_va == c4_state_base_va_ && total_bytes == c4_state_total_bytes_ &&
+                        slot_stride_bytes == c4_slot_stride_bytes_ && slot_num == c4_slot_num_;
+      if (same) {
+        return Status();
+      }
+      return Status(RET_INVALID_ARGUMENT,
+                    fmt::format("RegisterC4StatePool: a different pool is already registered "
+                                "(base=0x{:x} bytes={} stride={} slots={}); refusing to overwrite it with "
+                                "base=0x{:x} bytes={} stride={} slots={}",
+                                c4_state_base_va_, c4_state_total_bytes_, c4_slot_stride_bytes_, c4_slot_num_,
+                                new_base_va, total_bytes, slot_stride_bytes, slot_num));
+    }
+  }
   const std::string location = "cuda:" + std::to_string(config_.executor.executor_rank);
   STATUS_CHECK_RETURN(tent_->RegisterKvPool(c4_state_base, total_bytes, location));
 
   std::lock_guard<std::mutex> lk(kv_state_mu_);
-  c4_state_base_va_ = reinterpret_cast<uint64_t>(c4_state_base);
+  c4_state_base_va_ = new_base_va;
   c4_state_total_bytes_ = total_bytes;
   c4_slot_stride_bytes_ = slot_stride_bytes;
   c4_slot_num_ = slot_num;

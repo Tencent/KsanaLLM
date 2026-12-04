@@ -158,6 +158,10 @@ class PdV2KvDispatcher {
     // DeepSeek-V4 c4 / c4-indexer_state sources: same structure as c128
     // (base + prefill_slot_id * slot_stride) and per-slot byte length.
     // nullptr when no transfer for this req/rank.
+    // Prefill-local compressor slot id (the source of the state pools). The
+    // peer's slot (decode_compressor_slot_id) is usually a DIFFERENT index, so
+    // diagnostics must print both to compare a write-side and a read-side digest.
+    int prefill_slot = -1;
     void* c4_src = nullptr;
     size_t c4_len = 0;
     void* c4_indexer_src = nullptr;

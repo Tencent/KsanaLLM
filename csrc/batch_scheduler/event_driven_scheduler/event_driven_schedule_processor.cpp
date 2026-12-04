@@ -295,8 +295,11 @@ void EventDrivenScheduleProcessor::HandleHookFailAndEnd(const std::shared_ptr<In
   // Preserve a more specific terminal status if a deferred-stop set-point
   // already recorded one (RET_REQUEST_TIMEOUT on waiting-timeout,
   // RET_REQUEST_TERMINATED on client abort); only fall back to the generic
-  // hook-failure reason for genuine hook failures.
-  if (req->finish_status.OK()) {
+  // hook-failure reason for genuine hook failures. A request the pd_v2 Decode hook ended because
+  // the token(s) the peer Prefill sampled already complete it is not a failure, so it keeps its
+  // OK status.
+  const bool completed_by_hook = req->finish_status.OK() && req->IsCompletedBeforeDecode();
+  if (req->finish_status.OK() && !completed_by_hook) {
     req->finish_status = Status(RET_RUNTIME_FAILED, reason);
   }
   StampOnce(req->finish_time_us);
@@ -332,7 +335,11 @@ void EventDrivenScheduleProcessor::HandleHookFailAndEnd(const std::shared_ptr<In
   }
   schedule_state_.req_id_to_req_ptr.erase(req_id);
   schedule_state_.req_to_batch_idx.erase(req_id);
-  KLLM_LOG_WARNING << "Hook fail-and-end req_id=" << req_id << ", reason=" << reason;
+  if (completed_by_hook) {
+    KLLM_LOG_SCHEDULER << "Hook end req_id=" << req_id << ": completed before decoding (stop token / max_new_tokens)";
+  } else {
+    KLLM_LOG_WARNING << "Hook fail-and-end req_id=" << req_id << ", reason=" << reason;
+  }
 }
 
 bool EventDrivenScheduleProcessor::HandleRecomputeRequest(const std::shared_ptr<InferRequest>& req, Status ret_status,

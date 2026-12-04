@@ -37,11 +37,44 @@ inline uint64_t DeviceChecksumFNV(const void* dev_ptr, size_t len) {
   if (dev_ptr == nullptr || len == 0) {
     return 0;
   }
+  // The caller need not be the thread that owns this allocation: the pd_v2
+  // write-side probe runs on the dispatcher thread, while a per-rank executor
+  // buffer on cuda:R is otherwise touched only from cuda:R's executor thread.
+  // A plain cudaMemcpy of a cuda:R VA from a cuda:0 context fails (and on some
+  // drivers faults the device MMU: Xid 31 on a copy engine). Resolve the owning
+  // device, copy under it, then restore the caller's device -- the same
+  // contract the vendored Mooncake cross-device patch relies on (see
+  // mooncake/k8a_cross_device_copy_test.cpp).
+  int prev_dev = -1;
+  const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  cudaPointerAttributes attr{};
+  bool switched = false;
+  if (cudaPointerGetAttributes(&attr, dev_ptr) == cudaSuccess && attr.type == cudaMemoryTypeDevice &&
+      attr.device >= 0 && attr.device != prev_dev) {
+    if (cudaSetDevice(attr.device) == cudaSuccess) {
+      switched = true;
+    }
+  }
   thread_local std::vector<uint8_t> host_buf;
   if (host_buf.size() < len) {
     host_buf.resize(len);
   }
+  // A synchronous D2H copy is ordered only against the calling thread's stream.
+  // The bytes this probe verifies are produced by other threads' kernels (the
+  // compressor write happens on the executor stream; prefill reads the slot from
+  // the dispatcher thread), so without a device-wide fence the copy can return the
+  // pre-kernel contents (all zeros). Debug-only probe, so the stall is acceptable.
+  if (cudaDeviceSynchronize() != cudaSuccess) {
+    if (switched && have_prev) {
+      cudaSetDevice(prev_dev);
+    }
+    cudaGetLastError();
+    return 0xFFFFFFFFFFFFFFFFULL;
+  }
   cudaError_t err = cudaMemcpy(host_buf.data(), dev_ptr, len, cudaMemcpyDeviceToHost);
+  if (switched && have_prev) {
+    cudaSetDevice(prev_dev);
+  }
   if (err != cudaSuccess) {
     // Signal the copy failure with a sentinel rather than a plausible digest.
     return 0xFFFFFFFFFFFFFFFFULL;
@@ -62,6 +95,56 @@ inline uint64_t DeviceChecksumFNV(const void* dev_ptr, size_t len) {
 // a fabricated digest. 0 is not reserved, though: a real non-empty buffer can in
 // principle hash to 0, so callers must not treat 0 alone as "skip comparison".
 inline uint64_t DeviceChecksumFNV(const void* /*dev_ptr*/, size_t /*len*/) { return 0; }
+#endif
+
+// pd_v2 C2-ring placement probe (DEBUG only). Copies the whole ring to host and
+// reports how many bytes are non-zero plus the offset of the first one. A ring
+// that reads all-zero at the slot the kernel was told to write means the write
+// never landed in THIS allocation -- either a second model instance registered
+// its own ring with the connector (RegisterC4StatePool keeps only the last), or
+// the kernel addressed a different region. Distinguishes those from a genuine
+// all-zero state.
+#ifdef ENABLE_CUDA
+inline bool DeviceScanNonZero(const void* dev_ptr, size_t len, size_t* out_nz, size_t* out_first) {
+  if (dev_ptr == nullptr || len == 0) return false;
+  int prev_dev = -1;
+  const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  cudaPointerAttributes attr{};
+  bool switched = false;
+  if (cudaPointerGetAttributes(&attr, dev_ptr) == cudaSuccess && attr.type == cudaMemoryTypeDevice &&
+      attr.device >= 0 && attr.device != prev_dev) {
+    if (cudaSetDevice(attr.device) == cudaSuccess) switched = true;
+  }
+  thread_local std::vector<uint8_t> host_buf;
+  if (host_buf.size() < len) host_buf.resize(len);
+  bool ok = true;
+  if (cudaDeviceSynchronize() != cudaSuccess) {
+    ok = false;
+    cudaGetLastError();
+  } else if (cudaMemcpy(host_buf.data(), dev_ptr, len, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    ok = false;
+  }
+  if (switched && have_prev) cudaSetDevice(prev_dev);
+  if (!ok) return false;
+  size_t nz = 0, first = len;
+  for (size_t i = 0; i < len; ++i) {
+    if (host_buf[i] != 0) {
+      ++nz;
+      if (first == len) first = i;
+    }
+  }
+  if (out_nz) *out_nz = nz;
+  if (out_first) *out_first = first;
+  return true;
+}
+#else
+// Non-CUDA backends (Kunlun / Ascend): no device buffer to scan, so report
+// "could not scan" through the bool. This mirrors DeviceChecksumFNV's stub above
+// -- loud (false) rather than a fabricated "zero bytes" result, which would look
+// exactly like the bug the probe is meant to find.
+inline bool DeviceScanNonZero(const void* /*dev_ptr*/, size_t /*len*/, size_t* /*out_nz*/, size_t* /*out_first*/) {
+  return false;
+}
 #endif
 
 // True only when the operator opted into the KV-migration checksum probe via

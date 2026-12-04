@@ -423,6 +423,11 @@ bool InferRequest::UpdateAfterInflightTaskFinished() {
 
     // append new tokens to output_tokens
     output_tokens.insert(output_tokens.end(), generated_tokens.begin(), generated_tokens.end());
+    // pd_v2 Prefill finishes after this step; keep the drafts it proposed so the completion
+    // can hand them to Decode (PdV2PrefillCompletion reads them under output_mutex).
+    if (request_ptr != nullptr && request_ptr->is_pd_v2_prefill) {
+      request_ptr->pd_v2_prefill_draft_tokens = draft_tokens.mtp;
+    }
     // GenerationController makes sure eos only appears at the end of accepted_tokens + generated_tokens
     if (std::find(sampling_config.stop_token_ids.begin(), sampling_config.stop_token_ids.end(), output_tokens.back()) !=
         sampling_config.stop_token_ids.end()) {

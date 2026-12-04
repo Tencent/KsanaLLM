@@ -380,6 +380,7 @@ std::vector<PdV2KvDispatcher::ReqDispatchPlan> PdV2KvDispatcher::BuildDispatchPl
       // inside Forward for this batch, so no concurrent Free can run. The
       // three state pools share this same prefill_slot.
       const int prefill_slot = slot_ready ? slot_res->Get(static_cast<int64_t>(req->req_id)) : -1;
+      plan.prefill_slot = prefill_slot;
 
       uint64_t c128_base = 0, c128_total = 0;
       size_t c128_stride = 0, c128_slots = 0;
@@ -432,6 +433,7 @@ std::vector<PdV2KvDispatcher::ReqDispatchPlan> PdV2KvDispatcher::BuildDispatchPl
                    << Vector2Str(topo.swa_kv_block_ids) << ") swa_cached_block_count=" << topo.swa_cached_block_count
                    << " swa_kv_pool_base_va=" << Hex(dbg_state ? dbg_state->swa_kv_pool_base_va : 0)
                    << " | STATE: decode_compressor_slot_id=" << (dbg_state ? dbg_state->decode_compressor_slot_id : -1)
+                   << " prefill_slot=" << plan.prefill_slot
                    << " c128_src=" << (plan.c128_src ? "Y" : "N") << " c128_len=" << plan.c128_len
                    << " c4_src=" << (plan.c4_src ? "Y" : "N") << " c4_len=" << plan.c4_len
                    << " c4i_src=" << (plan.c4_indexer_src ? "Y" : "N") << " c4i_len=" << plan.c4_indexer_len;
@@ -951,7 +953,8 @@ bool PdV2KvDispatcher::EmitCompressorStates(const ReqDispatchPlan& p, const Deco
                    << " stride=" << dst_stride;
     if (PdKvChecksumEnabled()) {
       KLLM_LOG_DEBUG << "[PD-CHK][P-" << name << "] req=" << rid << " peer=" << peer << " slot=" << slot
-                     << " len=" << src_len << " chk=" << Hex(DeviceChecksumFNV(src, src_len));
+                     << " prefill_slot=" << p.prefill_slot << " len=" << src_len
+                     << " chk=" << Hex(DeviceChecksumFNV(src, src_len));
     }
   };
 

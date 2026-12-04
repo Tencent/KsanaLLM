@@ -284,6 +284,57 @@ TEST_F(PdV2PrefillCompletionTest, DoSendFallbackPullsOutputTokens) {
   EXPECT_TRUE(conn_->last_health.healthy);
 }
 
+// DoSendPrefillComplete on kOk ships the drafts Prefill proposed, so Decode can
+// verify them on its first step instead of starting speculation a step late.
+TEST_F(PdV2PrefillCompletionTest, DoSendForwardsDraftTokensOnOk) {
+  auto req = MakeRequest(31, {1, 2});
+  req->output_tokens.push_back(3);
+  req->pd_v2_prefill_draft_tokens = {41, 42};
+  req->prefix_cache_hit_tokens = 7;
+  PdV2PrefillCompletion::DoSendPrefillComplete(conn_, /*snapshot_fn=*/{}, req, "decode:31", PdCompleteStatus::kOk,
+                                               /*tokens=*/{}, 31);
+  ASSERT_EQ(conn_->send_calls, 1);
+  EXPECT_EQ(conn_->last_metrics.draft_tokens, (std::vector<int>{41, 42}));
+  EXPECT_EQ(conn_->last_metrics.prefix_cache_hit_tokens, 7);
+}
+
+// A failed request carries no tokens and no drafts (Decode drops both), but its
+// timing still travels so Decode's access log can show where the time went.
+TEST_F(PdV2PrefillCompletionTest, DoSendFailedStatusKeepsTimingDropsDrafts) {
+  auto req = MakeRequest(32, {1, 2});
+  req->output_tokens.push_back(3);
+  req->pd_v2_prefill_draft_tokens = {41, 42};
+  req->prefix_cache_hit_tokens = 5;
+  req->timestamp_in_us = 1000;
+  req->scheduled_time_us.store(1500);
+  req->finish_time_us.store(2200);
+  PdV2PrefillCompletion::DoSendPrefillComplete(conn_, /*snapshot_fn=*/{}, req, "decode:32", PdCompleteStatus::kFailed,
+                                               /*tokens=*/{}, 32);
+  ASSERT_EQ(conn_->send_calls, 1);
+  // Not kOk: neither the output-token fallback nor the drafts run.
+  EXPECT_TRUE(conn_->last_tokens.empty());
+  EXPECT_TRUE(conn_->last_metrics.draft_tokens.empty());
+  // Timing and prefix-cache numbers are still reported.
+  EXPECT_EQ(conn_->last_metrics.prefix_cache_hit_tokens, 5);
+  EXPECT_EQ(conn_->last_metrics.queue_us, 500u);   // scheduled - arrive
+  EXPECT_EQ(conn_->last_metrics.compute_us, 700u);  // finish - scheduled
+  EXPECT_FALSE(conn_->last_health.healthy);
+}
+
+// An unfinished stage reports 0 rather than a wrapped-around duration.
+TEST_F(PdV2PrefillCompletionTest, DoSendZeroTimestampsYieldZeroDurations) {
+  auto req = MakeRequest(33, {1});
+  req->output_tokens.push_back(2);
+  req->timestamp_in_us = 1000;
+  // scheduled_time_us / finish_time_us left at 0: the request never got that far.
+  PdV2PrefillCompletion::DoSendPrefillComplete(conn_, /*snapshot_fn=*/{}, req, "decode:33", PdCompleteStatus::kOk,
+                                               /*tokens=*/{}, 33);
+  ASSERT_EQ(conn_->send_calls, 1);
+  EXPECT_EQ(conn_->last_metrics.queue_us, 0u);
+  EXPECT_EQ(conn_->last_metrics.compute_us, 0u);
+  EXPECT_EQ(conn_->last_metrics.send_us, 0u);
+}
+
 // DoSendPrefillComplete with a null connector must not crash and not send.
 TEST_F(PdV2PrefillCompletionTest, DoSendNullConnectorIsSafe) {
   auto req = MakeRequest(13, {1});

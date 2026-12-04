@@ -40,19 +40,40 @@ size_t PdV2DecodeHook::PendingCountForTest() const {
   return completion_results_.size();
 }
 
+size_t PdV2DecodeHook::LocalDraftStepNum() const {
+  // Draft tokens this node verifies per decode step. Only mtp_step_num counts: Prefill reads its
+  // drafts from draft_tokens.mtp (InferRequest::UpdateAfterInflightTaskFinished) and the hook
+  // writes them back into draft_tokens.mtp, which is the MTP / DSpark slot. EAGLE3 consumes
+  // draft_tokens.spec instead, so counting eagle3_step_num here could only inflate
+  // remaining.draft_token_num past what EAGLE3 actually verifies. Carrying EAGLE3 drafts across
+  // the PD boundary needs the .spec slot on both sides and is not part of this feature.
+  return SchedulerConfig().mtp_step_num;
+}
+
+const BatchSchedulerConfig& PdV2DecodeHook::SchedulerConfig() const {
+  std::call_once(batch_scheduler_config_once_, [this] {
+    // The engine reads this same config at startup (inference_engine.cpp) and the getter only
+    // copies a parsed member, so a failure here is a broken process, not a recoverable state.
+    // Fail instead of degrading: silently dropping max_token_len and the drafts would let the
+    // hook keep serving with limits that no longer match the deployment.
+    const Status status = Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config_);
+    KLLM_CHECK_WITH_INFO(status.OK(), "PdV2DecodeHook: failed to read BatchSchedulerConfig: " + status.GetMessage());
+  });
+  return batch_scheduler_config_;
+}
+
 SamplingConfigWire PdV2DecodeHook::MakeWireSamplingConfig(const SamplingConfig& sc) {
   SamplingConfigWire wire;
   wire.topk = sc.topk;
   wire.topp = sc.topp;
   wire.temperature = sc.temperature;
   wire.repetition_penalty = sc.repetition_penalty;
-  // Prefill must produce exactly the tokens Decode needs to bootstrap:
-  // 1 main token + max(0, ptp_token_num) MTP/PTP drafts. ptp_token_num
-  // == -1 means "use global default" in ksana_llm semantics; for the
-  // wire we collapse that to 0 drafts so Prefill doesn't have to know
-  // the Decode-side global.
-  const int drafts = std::max(0, sc.ptp_token_num);
-  wire.max_new_tokens = 1 + drafts;
+  // Prefill produces exactly one sampled token. MTP / DSpark drafts are not
+  // sampled tokens: they come back separately (PdPrefillMetrics::draft_tokens)
+  // and Decode verifies them. ptp_token_num only sizes PTP placeholders, so it
+  // must not raise max_new_tokens either: extra tokens sampled on Prefill would
+  // be real output, and placeholders carry nothing Decode cannot regenerate.
+  wire.max_new_tokens = 1;
   wire.stop_token_ids.assign(sc.stop_token_ids.begin(), sc.stop_token_ids.end());
   wire.stop_strings = sc.stop_strings;
   wire.ignore_eos = sc.ignore_eos;
@@ -356,7 +377,8 @@ void PdV2DecodeHook::OnPrefillComplete(uint64_t req_id, PdCompleteStatus status,
                  << " prefill_peer=" << prefill_peer << " generated_tokens(" << Vector2Str(generated_tokens) << ")"
                  << " | pf_metrics: prefix_hit=" << prefill_metrics.prefix_cache_hit_tokens
                  << " queue_us=" << prefill_metrics.queue_us << " compute_us=" << prefill_metrics.compute_us
-                 << " send_us=" << prefill_metrics.send_us;
+                 << " send_us=" << prefill_metrics.send_us << " draft_tokens("
+                 << Vector2Str(prefill_metrics.draft_tokens) << ")";
 
   {
     std::lock_guard<std::mutex> lk(self->mu_);
@@ -470,13 +492,58 @@ ReqIdToNextStep PdV2DecodeHook::UpdateAsyncResult(const std::vector<AsyncTaskRes
     // Splice generated tokens into req. Order matters: append output
     // first so streaming sees the new token before we flip infer_stage
     // (which makes EDS route to decoding_reqs on the next sweep).
+    // Every generated token is a sampled token, so all of them are output
+    // (a peer that predates max_new_tokens = 1 may still return several).
+    size_t out_token_num = 0;
     {
       std::lock_guard<std::mutex> ol(req->output_mutex);
-      req->output_tokens.push_back(pr.generated_tokens[0]);
+      req->output_tokens.insert(req->output_tokens.end(), pr.generated_tokens.begin(), pr.generated_tokens.end());
+      // Read the size inside the lock: output_tokens is guarded by output_mutex for its whole
+      // lifetime (the abort path and the streaming snapshot both touch it concurrently).
+      out_token_num = req->output_tokens.size();
     }
-    if (pr.generated_tokens.size() > 1) {
-      // MTP drafts produced by Prefill's first-step + MTP forward.
-      req->draft_tokens.mtp.assign(pr.generated_tokens.begin() + 1, pr.generated_tokens.end());
+    // These tokens never pass through a local sampling step, so the finish checks that run after
+    // one (stop token in UpdateAfterInflightTaskFinished, max_new_tokens / max_token_len in
+    // IsRequestFinished) do not see them, and a request already complete here would decode at
+    // least one extra token. Same three conditions as request_finish_checker.h; stop_token_ids
+    // already excludes EOS under ignore_eos.
+    const auto& stop_ids = req->sampling_config.stop_token_ids;
+    const bool first_token_stops =
+        std::find(stop_ids.begin(), stop_ids.end(), pr.generated_tokens.back()) != stop_ids.end();
+    const bool reached_max_new_tokens =
+        req->sampling_config.max_new_tokens > 0 &&
+        out_token_num >= req->input_tokens.size() + req->sampling_config.max_new_tokens;
+    const bool reached_max_token_len =
+        SchedulerConfig().max_token_len > 0 && out_token_num >= SchedulerConfig().max_token_len;
+    if (first_token_stops || reached_max_new_tokens || reached_max_token_len) {
+      // Ends through HandleHookFailAndEnd, which keeps an OK status for a request the hook
+      // completed and releases the KV blocks Prefill wrote; nothing is left to decode.
+      req->MarkCompletedBeforeDecode();
+      req->draft_tokens.clear();
+      // HandleHookFailAndEnd does not run IsRequestFinished, the only other writer of
+      // finish_reason, so write it here or the client sees an empty reason — which
+      // Request::finish_reasons defines as "still generating". Same stop/length wording
+      // and the same EOS-wins-over-length precedence as request_finish_checker.h.
+      {
+        std::lock_guard<std::mutex> ol(req->output_mutex);
+        req->finish_reason = first_token_stops ? "stop" : "length";
+      }
+      KLLM_LOG_SCHEDULER << "PdV2DecodeHook: req_id=" << req_id << " finished by the Prefill token(s) ("
+                         << (first_token_stops        ? "stop token"
+                             : reached_max_new_tokens ? "max_new_tokens"
+                                                      : "max_token_len")
+                         << ")";
+      result[req->req_id] = NextStep{NextStepAction::kFailAndEnd, 0};
+      continue;
+    }
+    // MTP / DSpark drafts Prefill proposed after its last token. They are only
+    // valid right after a single sampled token, and only as many as this node's
+    // speculative decoder verifies per step (decode buffers are sized for that).
+    req->draft_tokens.clear();
+    if (pr.generated_tokens.size() == 1 && !pr.prefill_metrics.draft_tokens.empty()) {
+      const size_t max_drafts = LocalDraftStepNum();
+      const auto& drafts = pr.prefill_metrics.draft_tokens;
+      req->draft_tokens.mtp.assign(drafts.begin(), drafts.begin() + std::min(drafts.size(), max_drafts));
     }
     // pd_v2 cache contract: peer Prefill RDMA-wrote K/V for the prompt
     // (positions 0..N-1). The first token Prefill sampled (= Paris) is
@@ -535,7 +602,7 @@ ReqIdToNextStep PdV2DecodeHook::UpdateAsyncResult(const std::vector<AsyncTaskRes
     remaining.prefill_token_num = 0;
     remaining.prefill_start_offset = prefill_tokens.size();
     remaining.generated_token_num = req->generated_tokens.size();
-    remaining.draft_token_num = 0;
+    remaining.draft_token_num = req->draft_tokens.size();
     req->SetRemainingWorkload(remaining);
 
     // TTFT critical: wake the streaming iterator immediately, do NOT
@@ -544,7 +611,7 @@ ReqIdToNextStep PdV2DecodeHook::UpdateAsyncResult(const std::vector<AsyncTaskRes
     req->NotifyStep();
 
     KLLM_LOG_SCHEDULER << "PdV2DecodeHook: req_id=" << req_id << " completed with " << pr.generated_tokens.size()
-                       << " tokens, flipped to kDecode";
+                       << " tokens and " << req->draft_tokens.size() << " draft tokens, flipped to kDecode";
     result[req->req_id] = NextStep{NextStepAction::kContinue, 0};
   }
   return result;

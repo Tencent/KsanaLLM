@@ -386,19 +386,25 @@ void PdV2PrefillCompletion::DoSendPrefillComplete(std::shared_ptr<PdV2ConnectorI
                                                   const std::function<PeerHealth()>& snapshot_fn,
                                                   const std::shared_ptr<Request>& request, const std::string& peer_addr,
                                                   PdCompleteStatus status, std::vector<int> tokens, uint64_t req_id) {
-  if (request != nullptr && tokens.empty() && status == PdCompleteStatus::kOk) {
-    std::lock_guard<std::mutex> ol(request->output_mutex);
-    // TODO(winminkong): 如开启 MTP 要再额外传输 draft tokens
-    tokens = request->output_tokens;
-  }
-
-  // Prefill-side metrics shipped back to Decode so its access log can attribute the
-  // disaggregation cost end-to-end (the Prefill node itself prints no access log). This is the
-  // single completion chokepoint — OnRequestFinished and OnBarrierDone both funnel here once
-  // per request. Durations are Prefill-clock deltas (no cross-node comparison): the three
-  // consecutive segments of Prefill residency, arrive → scheduled → finish → send.
+  // Prefill-side data shipped back to Decode with the completion. This is the single completion
+  // chokepoint — OnRequestFinished and OnBarrierDone both funnel here once per request — so
+  // everything read from the request is gathered in this one block.
+  //
+  // Failure policy: tokens and draft tokens only travel on kOk (Decode drops both otherwise).
+  // Timing and prefix-cache numbers are sent for every status so Decode's access log can show
+  // where a failed request spent its Prefill time; a stage that never started reports 0.
+  // Durations are Prefill-clock deltas (no cross-node comparison): the three consecutive
+  // segments of Prefill residency, arrive → scheduled → finish → send.
   PdPrefillMetrics prefill_metrics;
   if (request != nullptr) {
+    if (status == PdCompleteStatus::kOk) {
+      std::lock_guard<std::mutex> ol(request->output_mutex);
+      if (tokens.empty()) {
+        tokens = request->output_tokens;
+      }
+      prefill_metrics.draft_tokens = request->pd_v2_prefill_draft_tokens;
+    }
+
     prefill_metrics.prefix_cache_hit_tokens = request->prefix_cache_hit_tokens;
     const uint64_t arrive = request->timestamp_in_us;
     const uint64_t scheduled = request->scheduled_time_us.load();

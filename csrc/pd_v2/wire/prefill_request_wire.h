@@ -192,7 +192,7 @@ struct DecodeTopology {
 // HostStagePool slot range referenced by stage_*, builds a minimal
 // Prefill-side InferRequest (with sampling_config translated from
 // sampling_config_wire and max_new_tokens already pinned to
-// 1 + ptp_token_num by Decode), and submits it to EDS.
+// 1 by Decode), and submits it to EDS.
 //
 // v5.2 (control-stage): input_tokens are NOT carried inline — they live
 // in the stage payload (PrefillStagePayload, msgpack), which Decode RDMA
@@ -224,8 +224,8 @@ struct PrefillRequest {
   uint32_t stage_payload_bytes = 0;
 
   // Sampling intent (mirror of ksana_llm::SamplingConfig essential
-  // fields). Decode hook overrides max_new_tokens to 1 + ptp_token_num
-  // before sending so Prefill produces exactly the tokens Decode needs.
+  // fields). Decode hook pins max_new_tokens to 1 before sending; drafts
+  // come back on PrefillRequestComplete::draft_tokens.
   SamplingConfigWire sampling_config;
 
   DecodeTopology decode_topology;
@@ -288,9 +288,9 @@ struct PrefillRequestComplete {
   PdCompleteStatus status = PdCompleteStatus::kOk;
   PeerHealth snapshot;
 
-  // 1 main token + (max_new_tokens - 1) draft tokens, produced by
-  // Prefill's first-step LM_head + sampler. Decode hook splices into
-  // req->output_tokens and req->draft_tokens. Empty iff status != kOk.
+  // Token(s) sampled by Prefill's first-step LM_head + sampler (max_new_tokens,
+  // pinned to 1 by Decode). Decode hook splices them into req->output_tokens.
+  // Empty iff status != kOk.
   std::vector<int> generated_tokens;
 
   // Prefill-side metrics for the Decode access log (see PdPrefillMetrics). Durations are
@@ -300,8 +300,13 @@ struct PrefillRequestComplete {
   uint64_t pf_compute_us = 0;
   uint64_t pf_send_us = 0;
 
+  // MTP / DSpark draft tokens proposed by Prefill after generated_tokens (see
+  // PdPrefillMetrics::draft_tokens). A map key: a peer that predates the field
+  // leaves it empty and Decode simply starts speculation one step later.
+  std::vector<int> draft_tokens;
+
   MSGPACK_DEFINE_MAP(req_id, status, snapshot, generated_tokens, pf_prefix_cache_hit_tokens, pf_queue_us, pf_compute_us,
-                     pf_send_us);
+                     pf_send_us, draft_tokens);
 };
 
 // Per-recipient HostStagePool partition assignment carried inside

@@ -11,10 +11,12 @@
 #include "device/device_utils.h"
 #include "models/communicator/sp_communicator.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
+#include "pd_v2/prefill/pd_v2_layer_event_tracker.h"
 #include "profiler/profile_event.h"
 #include "utils/indexer_skip_config.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -44,6 +46,9 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
   // attn_config.idx must be set first
   attn_config.idx = creation_context.pipeline_config.ComputeLocalLayerIdx(
       layer_idx, static_cast<int>(model_creation_config.attn_config.layer_info.base_cfg->num_layer));
+  local_layer_idx_ = attn_config.idx;
+  pd_v2_progress_from_inject_ = layer_idx >= static_cast<int>(base_cfg->num_layer) && base_cfg->dspark != nullptr &&
+                                base_cfg->dspark->dspark_block_size > 0;
 
   // ── Dimension fields ────────────────────────────────────────────────────────
   // head_dim = qk_nope_head_dim + qk_rope_head_dim (== v_head_dim for MQA)
@@ -706,6 +711,26 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
     }
   }
 #endif
+
+  // pd_v2 Prefill: per-layer KV-write hook, same contract as Dsv4Mqa. V4.1 attention runs
+  // through this module instead of flash_mla_attention_layer, so without it the dispatcher
+  // never sees a layer complete and no KV / SWA / compressor state is sent to Decode.
+  // Reports the node-local index (the dispatcher gates on the node-local layer count).
+  //
+  // DSpark stages are skipped here: this module only runs for them in the draft forward,
+  // which starts after the next batch may already have opened its tracker epoch, so the
+  // event could land in the wrong epoch. Their prompt rows are written by the main
+  // forward's InjectKVForward, which reports them instead.
+  //
+  // Reported BEFORE the empty-shard early return below: a CP rank with no local output rows
+  // still ran the attention above (KV is replicated on every CP rank), and the dispatcher
+  // waits for every node-local layer, so a rank that skipped the report would stall the
+  // whole batch's transfer.
+  auto pd_v2_tracker = Singleton<pd_v2::PdV2LayerEventTracker>::GetInstance();
+  if (!pd_v2_progress_from_inject_ && pd_v2_tracker->IsActive()) {
+    pd_v2_tracker->RecordLayerProgress(rank, local_layer_idx_,
+                                       forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+  }
 
   if (dp_total_tokens == 0) {
     KLLM_CHECK_WITH_INFO(total_tokens == 0, "Empty CP attention shards must have no local output rows");

@@ -587,6 +587,17 @@ class InferRequest {
 
   bool IsEosGenerated() const { return is_eos_generated_; }
 
+  // pd_v2 Decode: the token(s) arrive from the peer Prefill instead of a local sampling step, so
+  // when they already complete the request the hook ends it through kFailAndEnd without decoding.
+  // A dedicated flag, not is_eos_generated_: that one is also set by a local stop-token step, so
+  // reusing it would make a genuine hook failure on an already-stopped request report success.
+  // It is also NOT set here: IsEosGenerated() means "a sampling step produced a stop token", and
+  // request_finish_checker.h derives stop-vs-length from it, so setting it would label a
+  // max_new_tokens end as "stop". The hook writes finish_reason itself; nothing between the hook
+  // and HandleHookFailAndEnd runs a sampling step, so no consumer needs the EOS flag here.
+  void MarkCompletedBeforeDecode() { completed_before_decode_ = true; }
+  bool IsCompletedBeforeDecode() const { return completed_before_decode_; }
+
   // 把当前 planning_task_ launch 为 inflight；按 inflight_count_ 写入对应 slot。
   // use_placeholder_for_last_token=true（build-ahead 深度 2 的第二次 launch）：末位 generated_token 用占位符，
   // 位置记入 pending_placeholder_positions_，oldest retire 时回填真实值。慢路径不传第二参数即可。
@@ -646,6 +657,8 @@ class InferRequest {
   ScheduleTaskWorkload planning_workload_;
   ScheduleTaskWorkload remaining_workload_;
   bool is_eos_generated_ = false;
+  // Set only by MarkCompletedBeforeDecode (pd_v2 Decode hook); see there.
+  bool completed_before_decode_ = false;
 
   // admission 阶段注册的 teardown 回调，析构时统一触发，不依赖请求是完成、abort 还是 cancel。
   std::vector<std::function<void()>> on_destroy_callbacks_;

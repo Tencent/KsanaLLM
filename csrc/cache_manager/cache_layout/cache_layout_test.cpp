@@ -1735,6 +1735,95 @@ TEST_F(DeepSeekV41CacheLayoutTest, Bf16IndexerRequiresAlignedBlocksAndPreservesS
 }
 #endif
 
+// pd_v2 addresses a V4.1 block through this table: kv-source layers own bytes, while
+// non-source and ratio-0 layers must report a zero-size entry so they are skipped
+// instead of being copied with a uniform stride into a neighbour's region.
+TEST_F(DeepSeekV41CacheLayoutTest, GetLayerBaseOffsetsGivesZeroSizeToNonSourceLayers) {
+  const uint32_t num_layer = 5;
+  const uint32_t nextn_layers = 1;
+  // L0 ratio 0, L1 ratio 2 source, L2 ratio 2 non-source, L3 ratio 1 source,
+  // L4 ratio 1 non-source, L5 ratio 0 MTP.
+  std::vector<uint32_t> ratios = {0u, 2u, 2u, 1u, 1u, 0u};
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{1u, 3u}, /*index_source=*/{1u, 3u});
+  model_cfg->num_nextn_predict_layers = nextn_layers;
+  auto pipeline_cfg = MakePipelineConfigWithMtp(num_layer, nextn_layers);
+  auto runtime_cfg = MakeMlaRuntimeConfig(64, TYPE_FP16);
+
+  DeepSeekV41CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
+  const std::vector<uint64_t> table = layout.GetLayerBaseOffsets();
+
+  ASSERT_EQ(table.size(), num_layer + nextn_layers + 1u);
+  EXPECT_EQ(table.front(), 0u);
+  EXPECT_EQ(table.back(), layout.GetBlockCacheSize());
+  for (size_t i = 1; i < table.size(); ++i) {
+    EXPECT_GE(table[i], table[i - 1]) << "table must be monotonic at " << i;
+  }
+  const uint64_t ratio2_size = table[2] - table[1];
+  const uint64_t ratio1_size = table[4] - table[3];
+  EXPECT_EQ(table[1] - table[0], 0u) << "ratio 0 layer caches nothing";
+  EXPECT_GT(ratio2_size, 0u) << "ratio 2 source layer owns indexer + attention";
+  EXPECT_EQ(table[3] - table[2], 0u) << "non-source layer aliases the source layer";
+  EXPECT_EQ(ratio1_size, 2 * ratio2_size) << "ratio 1 keeps twice the entries of ratio 2";
+  EXPECT_EQ(table[5] - table[4], 0u) << "non-source layer aliases the source layer";
+  EXPECT_EQ(table[6] - table[5], 0u) << "ratio 0 MTP layer caches nothing";
+  EXPECT_EQ(layout.GetBlockCacheSize(), ratio2_size + ratio1_size);
+  // The source layers' own regions start at their table entries.
+  EXPECT_EQ(table[1], layout.GetKvCacheLayerOffsets(1, "indexer").k_offset);
+  EXPECT_EQ(table[3], layout.GetKvCacheLayerOffsets(3, "indexer").k_offset);
+}
+
+// pd_v2 registers one table per PP stage, and create_block_manager rejects a table whose size
+// is not this NODE's layer count + 1. A stage that holds only part of the model must therefore
+// describe only its own layers, starting at 0 — not the whole model's.
+TEST_F(DeepSeekV41CacheLayoutTest, GetLayerBaseOffsetsCoversOnlyThisPpStage) {
+  const uint32_t num_layer = 8;
+  const uint32_t nextn_layers = 1;
+  // ratio 0 at the ends; kv-source layers 1 and 5 put one source in each stage.
+  std::vector<uint32_t> ratios = {0u, 2u, 2u, 2u, 1u, 1u, 1u, 1u, 0u};
+  auto model_cfg = MakeDsv41ModelConfig(num_layer, ratios, /*kv_source=*/{1u, 5u}, /*index_source=*/{1u, 5u});
+  model_cfg->num_nextn_predict_layers = nextn_layers;
+  auto runtime_cfg = MakeMlaRuntimeConfig(64, TYPE_FP16);
+
+  // stage 0: main layers [0,3], no MTP.
+  PipelineConfig stage0_cfg;
+  stage0_cfg.lower_layer_idx = 0;
+  stage0_cfg.upper_layer_idx = 3;
+  stage0_cfg.lower_nextn_layer_idx = -1;
+  stage0_cfg.upper_nextn_layer_idx = -1;
+  // stage 1: main layers [4,7] plus the MTP layer 8.
+  PipelineConfig stage1_cfg;
+  stage1_cfg.lower_layer_idx = 4;
+  stage1_cfg.upper_layer_idx = 7;
+  stage1_cfg.lower_nextn_layer_idx = 8;
+  stage1_cfg.upper_nextn_layer_idx = 8;
+
+  DeepSeekV41CacheLayout stage0(*model_cfg, stage0_cfg, runtime_cfg);
+  DeepSeekV41CacheLayout stage1(*model_cfg, stage1_cfg, runtime_cfg);
+  const std::vector<uint64_t> t0 = stage0.GetLayerBaseOffsets();
+  const std::vector<uint64_t> t1 = stage1.GetLayerBaseOffsets();
+
+  // Node-local layer counts: stage 0 holds 4 layers, stage 1 holds 4 + 1 MTP.
+  ASSERT_EQ(t0.size(), 4u + 1u);
+  ASSERT_EQ(t1.size(), 5u + 1u);
+  EXPECT_EQ(t0.front(), 0u) << "each stage's table is relative to its own block";
+  EXPECT_EQ(t1.front(), 0u);
+  EXPECT_EQ(t0.back(), stage0.GetBlockCacheSize());
+  EXPECT_EQ(t1.back(), stage1.GetBlockCacheSize());
+  // Each stage owns exactly one kv-source layer, and only that layer takes bytes.
+  EXPECT_EQ(t0[1] - t0[0], 0u) << "L0 ratio 0 caches nothing";
+  EXPECT_GT(t0[2] - t0[1], 0u) << "L1 is this stage's kv-source layer";
+  EXPECT_GT(t1[2] - t1[1], 0u) << "L5 is this stage's kv-source layer";
+  EXPECT_EQ(t1.back() - t1[t1.size() - 2], 0u) << "the MTP layer caches nothing";
+}
+
+// The contract makes an EMPTY vector the "no table, fall back to the uniform stride" sentinel.
+// A not-yet-initialized layout has no per-layer information, so it must return exactly that --
+// a one-element table would read as a real (but wrong-sized) table to a caller checking empty().
+TEST_F(DeepSeekV41CacheLayoutTest, GetLayerBaseOffsetsIsEmptyBeforeInitialize) {
+  DeepSeekV41CacheLayout layout;
+  EXPECT_TRUE(layout.GetLayerBaseOffsets().empty());
+}
+
 TEST_F(DeepSeekV41CacheLayoutTest, GetActiveKvCacheTypesReturnsIndexerAndAttention) {
   const uint32_t num_layer = 2;
   auto model_cfg = MakeDsv41ModelConfig(num_layer, {1u, 1u}, {0u}, {0u});

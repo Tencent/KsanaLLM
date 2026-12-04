@@ -101,6 +101,29 @@ class DeepSeekV41CacheLayout : public BaseBlockCacheLayout {
   // matching the layout creation order in InitializeKVCacheConfigs.
   virtual std::vector<std::string> GetActiveKvCacheTypes() override { return {"indexer", "attention"}; }
 
+  // Per-layer prefix sum over this node's local layers; back() == block_cache_size_.
+  // Initialize() advances layer_base_offset by each layer's cache_size, so entry i is
+  // local layer i's base offset and the deltas are its sizes.
+  //
+  // pd_v2 needs this because a V4.1 block has no uniform per-layer stride: only kv-source
+  // layers own bytes (ratio 2 and ratio 1 differ in size), while non-source and ratio-0
+  // layers contribute 0. A zero-size layer makes the dispatcher skip it.
+  virtual std::vector<uint64_t> GetLayerBaseOffsets() override {
+    // Before Initialize there is no table. The contract makes EMPTY the "no table, fall back"
+    // sentinel, so return that instead of a one-element {block_cache_size_}: a degenerate table
+    // is not empty, and a caller that only checks empty() would take it for a real table.
+    if (layer_cache_layouts_.empty()) {
+      return {};
+    }
+    std::vector<uint64_t> offsets;
+    offsets.reserve(layer_cache_layouts_.size() + 1);
+    for (const auto& layer : layer_cache_layouts_) {
+      offsets.push_back(static_cast<uint64_t>(layer->base_offset));
+    }
+    offsets.push_back(static_cast<uint64_t>(block_cache_size_));
+    return offsets;
+  }
+
   // Calculate the block cache layout; invoked only once.
   void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {

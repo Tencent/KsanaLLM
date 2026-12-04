@@ -4,9 +4,12 @@
 
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.h"
 
+#include <fmt/core.h>
+
 #include "executor/inflight_resource.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
+#include "pd_v2/public/pd_v2_connector.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 
@@ -179,6 +182,77 @@ void DeepSeekV41AttentionMetaCreator::WireInflightResources(InflightResourceMana
   // V4.1 reuses the V4 "compressor_slot" pool for the ratio-2 ring state.
   auto* dsv41 = static_cast<DeepSeekV41SharedAttentionMeta*>(shared_meta);
   dsv41->compressor_v41.slot_resource_ = mgr->GetTypedResource<CompressorSlotResource>("compressor_slot");
+
+#ifdef ENABLE_KUNLUN
+  // pd_v2 has no Kunlun data plane (the Mooncake backend is CUDA-only), so the C2 ring
+  // (kept in CompressorBatchMeta here) is never registered. Refuse rather than run pd_v2 and
+  // silently ship no C2 state: Decode would then continue from an empty ring and produce wrong
+  // tokens for every request whose prompt ends on an unpaired ratio-2 row. Without pd_v2 the
+  // connector is null and this is a no-op, so plain Kunlun serving is unaffected.
+  KLLM_CHECK_WITH_INFO(pd_v2::GetLocalExecutorPdV2Connector() == nullptr,
+                       "pd_v2 DeepSeek-V4.1 is not supported on the Kunlun build");
+#else
+  // pd_v2: register the C2 pair-ring state with this process's executor connector so Prefill
+  // can hand a request's pending (unpaired) ratio-2 state to Decode. Like the V4 compressor
+  // pools, the buffer lives on the shared meta and is not allocated yet at create_block_manager
+  // time, so it is registered here. No-op without pd_v2 or without a ratio-2 kv-source layer.
+  //
+  // V4.1 has no c128 / c4 / c4-indexer pools, so the ring is published through the c4 state
+  // pool slot: the pd_v2 path treats each pool as an opaque slot-addressed buffer
+  // (base + decode_compressor_slot_id * slot_stride_bytes, whole-slot copy), and both sides
+  // derive the stride from the same model config, so the existing wire / dispatcher /
+  // slot-reservation path carries it unchanged. The ring is declared
+  // [slot_pool_capacity, c2_slot_num, block_cache_size] (deepseek_v41_attention_meta.cpp): the
+  // middle dim is the ratio-2 PAIR slot (c2_slot_num == 2), not the layer — every layer of a
+  // ring row lives inside block_cache_size at the offset layer_c2_state_ptr_tensor gives. One
+  // slot (both pair rows, all layers) is contiguous and copied whole, so
+  // slot_stride_bytes = total_bytes / slot_pool_capacity.
+  // Only the main model publishes the ratio-2 ring. The MTP/DSpark draft ModelInput slot
+  // allocates a state_ring_buffer of its own, but draft layers have compress_ratio == 0 and
+  // never write it. The executor connector holds a single c4-state base VA, so publishing the
+  // draft ring here would overwrite the main ring's registration (last writer wins), and
+  // Prefill would then ship an all-zero ring to Decode. Skip the draft slot outright.
+  if (config_.is_speculative_draft) {
+    KLLM_LOG_INFO << "pd_v2: skip C2 state pool registration for the speculative-draft ModelInput slot "
+                     "(the main slot owns the ratio-2 ring)";
+    return;
+  }
+  if (auto* connector = pd_v2::GetLocalExecutorPdV2Connector(); connector != nullptr) {
+    Tensor& ring = dsv41->compressor_v41.state_ring_buffer;
+    const size_t total_bytes = ring.GetTotalBytes();
+    const size_t slot_pool_capacity = ring.shape.empty() ? 0 : ring.shape[0];
+    // An unallocated ring here means either that this model has no ratio-2 kv-source layer
+    // (nothing to transfer, and CompressorV41SharedAttentionMeta::Init allocates nothing) or
+    // that the wiring ran before Init — which would leave pd_v2 shipping no C2 state and Decode
+    // continuing from an empty ring. The two are told apart by c2_layer_num_on_node, which Init
+    // sets: non-zero means Init ran, so a missing ring at that point is a real ordering bug and
+    // must fail loudly, exactly like a rejected registration below.
+    KLLM_CHECK_WITH_INFO(
+        dsv41->compressor_v41.c2_layer_num_on_node == 0 || (total_bytes > 0 && slot_pool_capacity > 0),
+        fmt::format("pd_v2 DeepSeek-V4.1 C2 state ring is not allocated while the node holds {} ratio-2 layer(s): "
+                    "WireInflightResources ran before CompressorV41SharedAttentionMeta::Init",
+                    dsv41->compressor_v41.c2_layer_num_on_node));
+    if (total_bytes > 0 && slot_pool_capacity > 0) {
+      void* base = ring.GetPtr<void>();
+      // The stride is derived, not read from the tensor, so refuse a ring whose size is not a
+      // whole number of slots: a truncated stride would address every slot after the first at
+      // the wrong offset and copy past the slot boundary.
+      KLLM_CHECK_WITH_INFO(total_bytes % slot_pool_capacity == 0,
+                           fmt::format("pd_v2 DeepSeek-V4.1 C2 state ring: total_bytes={} is not a multiple of "
+                                       "slot_pool_capacity={}",
+                                       total_bytes, slot_pool_capacity));
+      const size_t slot_stride_bytes = total_bytes / slot_pool_capacity;
+      // Fail at startup rather than log: with pd_v2 active and the pool unregistered, Prefill
+      // would ship no C2 state and Decode would continue from an empty ring, silently producing
+      // wrong tokens for every request whose prompt ends on an unpaired ratio-2 row.
+      Status s = connector->RegisterC4StatePool(base, total_bytes, slot_stride_bytes, slot_pool_capacity);
+      KLLM_CHECK_WITH_INFO(s.OK(), "pd_v2 register DeepSeek-V4.1 C2 state pool failed: " + s.GetMessage());
+      KLLM_LOG_INFO << "pd_v2 register DeepSeek-V4.1 C2 state pool (c4 state slot): base=" << base
+                    << " total_bytes=" << total_bytes << " slot_stride_bytes=" << slot_stride_bytes
+                    << " slot_pool_capacity=" << slot_pool_capacity;
+    }
+  }
+#endif  // ENABLE_KUNLUN
 }
 
 }  // namespace ksana_llm

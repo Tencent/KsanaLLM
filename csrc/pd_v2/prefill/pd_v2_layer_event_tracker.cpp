@@ -138,6 +138,17 @@ void PdV2LayerEventTracker::RecordLayerProgress(int rank, int layer_index, Strea
   }
   EpochSlot* slot = current_write_epoch_slot_;
   if (layer_index < 0 || layer_index >= static_cast<int>(slot->events.size())) {
+    // Dropping the event silently costs a whole transfer: if the dropped layer is the node's
+    // last one, the dispatcher never sees the batch complete and the kv-done barrier never
+    // fires. The sizing formula (InferenceExecutor: base_num_layer + max(mtp, nextn)) has to
+    // cover every layer that reports, so a drop is a sizing bug — say so, once per process.
+    static std::once_flag warn_once;
+    std::call_once(warn_once, [&] {
+      KLLM_LOG_WARNING << "PdV2LayerEventTracker: layer_index out of range, event dropped (rank=" << rank
+                       << " layer_index=" << layer_index << " events=" << slot->events.size()
+                       << "). The tracker size does not cover every reporting layer; the KV transfer for this "
+                          "batch may never be triggered.";
+    });
     return;
   }
   EventRecord(slot->events[layer_index].event, stream);

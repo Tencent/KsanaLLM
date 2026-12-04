@@ -622,9 +622,13 @@ void InferenceExecutor::SetupPdV2PrefillKvWrite(const PdV2RuntimeConfig &pd_v2_r
 
   // Attention layers report a node-local index. The PP slice is not known yet,
   // so size the event vector to the whole model; oversizing is harmless because
-  // the monitor stops at max_recorded.
+  // the monitor stops at max_recorded. The nextn range holds every MTP/DSpark
+  // layer of the checkpoint (DeepSeek-V4.1 has 3) regardless of mtp_step_num, so
+  // size by the larger of the two: an index past the vector is dropped silently and
+  // the final-layer transfer would then never fire.
   const uint32_t mtp = static_cast<uint32_t>(context_->global->GetMtpStepNum());
-  const int tracker_size = static_cast<int>(base_num_layer + mtp);
+  const uint32_t nextn = base_cfg ? static_cast<uint32_t>(base_cfg->num_nextn_predict_layers) : 0;
+  const int tracker_size = static_cast<int>(base_num_layer + std::max(mtp, nextn));
   pd_v2_layer_tracker_ = Singleton<pd_v2::PdV2LayerEventTracker>::GetInstance();
   pd_v2_layer_tracker_->Initialize(executor_id_, tracker_size);
 

@@ -31,8 +31,8 @@ namespace pd_v2 {
 //   1. PeerSelector pick via connector->CanAccept(req_id, input_len).
 //      No healthy peer ⇒ NextStep{kFailAndEnd}.
 //   2. Translate req->sampling_config → SamplingConfigWire with
-//      max_new_tokens = 1 + max(0, ptp_token_num) so Prefill produces
-//      exactly the tokens Decode needs to bootstrap its loop.
+//      max_new_tokens = 1: Prefill samples the first token and returns the
+//      MTP / DSpark drafts it proposed after it on the side.
 //   3. connector->SubmitPrefillRequest(...). Returns immediately; the
 //      on_complete callback (OnPrefillComplete trampoline) fires later
 //      on the connector dispatch thread.
@@ -90,11 +90,21 @@ class PdV2DecodeHook : public ScheduleHookInterface {
                                 const PdPrefillMetrics& prefill_metrics, const std::string& prefill_peer, void* ctx);
 
   // Build SamplingConfigWire from ksana_llm::SamplingConfig. Pins
-  // max_new_tokens = 1 + max(0, ptp_token_num).
+  // max_new_tokens = 1.
   static SamplingConfigWire MakeWireSamplingConfig(const SamplingConfig& sc);
+
+  // Draft tokens this node's speculative decoder verifies per step (0 = speculation off).
+  size_t LocalDraftStepNum() const;
+
+  // Scheduler limits this hook enforces on the Prefill-returned token(s). Read once (the values
+  // are fixed for the process) instead of querying Environment inside every completion callback.
+  const BatchSchedulerConfig& SchedulerConfig() const;
 
   std::shared_ptr<PdV2ConnectorInterface> connector_;
   int hook_idx_;
+  // Cache for SchedulerConfig(); resolved on first use (Environment is populated by then).
+  mutable BatchSchedulerConfig batch_scheduler_config_;
+  mutable std::once_flag batch_scheduler_config_once_;
   // Threshold (token count) for the "remaining prefill < N stays local"
   // fast-path. See ctor doc.
   int local_complete_threshold_ = 0;

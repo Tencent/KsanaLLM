@@ -594,6 +594,39 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, HandleHookFailAndEndPreservesStatus
   EXPECT_EQ(req->finish_status.GetCode(), RET_REQUEST_TIMEOUT);
 }
 
+// pd_v2 Decode: the hook ends a request when the token(s) the peer Prefill sampled already
+// complete it. That is a normal completion, so it must keep its OK status — the client sees a
+// successful response — even though it leaves through the hook's fail-and-end path.
+TEST_F(EventDrivenScheduleProcessorWhiteBox, HandleHookFailAndEndKeepsOkForHookCompletedRequest) {
+  auto req = MakeReq(1);
+  RegisterReq(req);
+  DpState().prefilling_reqs.push_back(req);
+  DpState().preprocessing_reqs[1] = req;
+  ASSERT_TRUE(req->finish_status.OK());
+  req->MarkCompletedBeforeDecode();
+
+  HandleFail(req, 0, "completed before decode");
+
+  EXPECT_TRUE(req->finished);
+  EXPECT_TRUE(req->finish_status.OK()) << "a request the hook completed is not a failure";
+  EXPECT_TRUE(req->IsCompletedBeforeDecode());
+  EXPECT_TRUE(DpState().prefilling_reqs.empty());
+  EXPECT_EQ(hook_->exited.size(), 1u);
+}
+
+// The contrast case: a genuinely failed hook keeps behaving as a failure. Without the dedicated
+// flag this and the case above are indistinguishable, which is why they are asserted together.
+TEST_F(EventDrivenScheduleProcessorWhiteBox, HandleHookFailAndEndMarksRuntimeFailedWithoutTheFlag) {
+  auto req = MakeReq(1);
+  RegisterReq(req);
+  DpState().prefilling_reqs.push_back(req);
+  ASSERT_FALSE(req->IsCompletedBeforeDecode());
+
+  HandleFail(req, 0, "prefill refused the route");
+
+  EXPECT_EQ(req->finish_status.GetCode(), RET_RUNTIME_FAILED);
+}
+
 // ========================= HandleRecomputeRequest =========================
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, HandleRecomputeNullAndStopped) {

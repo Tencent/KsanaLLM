@@ -393,7 +393,7 @@ TEST(PrefillRequestWireTest, RoundTripCompleteWithTokens) {
   msg.req_id = 1234;
   msg.status = PdCompleteStatus::kOk;
   msg.snapshot = MakeSnapshot();
-  msg.generated_tokens = {2024, 7, 8, 9};  // 1 main + 3 drafts
+  msg.generated_tokens = {2024, 7, 8, 9};  // several sampled tokens (peer without max_new_tokens = 1)
 
   std::vector<uint8_t> buf;
   SerializePrefillRequestComplete(msg, &buf);
@@ -404,6 +404,59 @@ TEST(PrefillRequestWireTest, RoundTripCompleteWithTokens) {
   EXPECT_EQ(out.status, PdCompleteStatus::kOk);
   ExpectPeerHealthEq(out.snapshot, msg.snapshot);
   EXPECT_EQ(out.generated_tokens, msg.generated_tokens);
+}
+
+TEST(PrefillRequestWireTest, RoundTripCompleteWithDraftTokens) {
+  PrefillRequestComplete msg;
+  msg.req_id = 4321;
+  msg.status = PdCompleteStatus::kOk;
+  msg.snapshot = MakeSnapshot();
+  msg.generated_tokens = {2024};
+  msg.draft_tokens = {7, 8, 9};
+
+  std::vector<uint8_t> buf;
+  SerializePrefillRequestComplete(msg, &buf);
+
+  PrefillRequestComplete out;
+  EXPECT_GT(DeserializePrefillRequestComplete(buf.data(), buf.size(), &out), 0u);
+  EXPECT_EQ(out.generated_tokens, msg.generated_tokens);
+  EXPECT_EQ(out.draft_tokens, msg.draft_tokens);
+}
+
+// The completion as sent by a Prefill peer built before draft_tokens existed.
+struct LegacyPrefillRequestComplete {
+  uint64_t req_id = 0;
+  PdCompleteStatus status = PdCompleteStatus::kOk;
+  PeerHealth snapshot;
+  std::vector<int> generated_tokens;
+  int32_t pf_prefix_cache_hit_tokens = 0;
+  uint64_t pf_queue_us = 0;
+  uint64_t pf_compute_us = 0;
+  uint64_t pf_send_us = 0;
+  MSGPACK_DEFINE_MAP(req_id, status, snapshot, generated_tokens, pf_prefix_cache_hit_tokens, pf_queue_us, pf_compute_us,
+                     pf_send_us);
+};
+
+// Rolling upgrade: a map without the draft_tokens key still decodes, with no drafts.
+TEST(PrefillRequestWireTest, CompleteFromPeerWithoutDraftTokensDecodes) {
+  LegacyPrefillRequestComplete legacy;
+  legacy.req_id = 99;
+  legacy.snapshot = MakeSnapshot();
+  legacy.generated_tokens = {2024};
+
+  std::vector<uint8_t> buf;
+  SerializeMsg(legacy, &buf);
+
+  // A fresh output object per message is what the connector does
+  // (mooncake_engine_connector_decode.cpp builds one per completion), and it is the only usage
+  // this asserts: a peer without the key must leave no drafts behind. msgpack leaves missing
+  // keys untouched rather than clearing them, so a REUSED output object would carry the
+  // previous message's drafts into this one — do not reuse one.
+  PrefillRequestComplete out;
+  EXPECT_GT(DeserializePrefillRequestComplete(buf.data(), buf.size(), &out), 0u);
+  EXPECT_EQ(out.req_id, 99u);
+  EXPECT_EQ(out.generated_tokens, legacy.generated_tokens);
+  EXPECT_TRUE(out.draft_tokens.empty()) << "a peer that predates the field must yield no drafts";
 }
 
 TEST(PrefillRequestWireTest, RoundTripCompleteFailedHasEmptyTokens) {

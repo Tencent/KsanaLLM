@@ -7,7 +7,29 @@
 #include <cstdint>
 #include <vector>
 
+#ifdef ENABLE_CUDA
+#  include <cuda_runtime.h>
+#endif
+
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "pd_v2/public/pd_v2_device_checksum.h"
+
+namespace {
+
+// The probe's gates are cached in function-local statics on first use, so they
+// have to be in place before the first PrepareCompressorV41Host call anywhere in
+// this binary -- i.e. before main(). KLLM_PD_KVCHK is the operator opt-in and
+// KLLM_LOG_LEVEL=DEBUG is the second gate (the probe is a per-request D2H copy,
+// so it only runs when someone is explicitly debugging).
+struct ProbeEnvInit {
+  ProbeEnvInit() {
+    setenv("KLLM_PD_KVCHK", "1", /*overwrite=*/1);
+    setenv("KLLM_LOG_LEVEL", "DEBUG", /*overwrite=*/1);
+  }
+};
+const ProbeEnvInit kProbeEnvInit;
+
+}  // namespace
 #include "test.h"
 
 using namespace ksana_llm;
@@ -167,3 +189,82 @@ TEST_P(DeepSeekV41CompressorRoutingTest, OrdinaryDpKeepsPrefillLocal) {
 }
 
 INSTANTIATE_TEST_SUITE_P(AddCardGroups, DeepSeekV41CompressorRoutingTest, testing::Values(2u, 4u, 8u));
+
+// The probe is the only thing that can tell "Prefill shipped a slot that was
+// never written" (the C2 double-registration bug) from "Prefill shipped real
+// bytes". With KLLM_PD_KVCHK=1 and DEBUG on, a paged (pd_v2 decode) request must
+// drive it over a live ring, and the scan must not disturb the ring -- it is a
+// read-only diagnostic on the serving path.
+class DeepSeekV41CompressorProbeTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    // The ring below is a real device allocation, so this fixture needs a *visible*
+    // GPU: on a CUDA build running on a card-less runner (CI CPU queue,
+    // CUDA_VISIBLE_DEVICES="") cudaMalloc would fail and report an environment gap
+    // as a code defect. Only the absence of a device is skipped -- once one is
+    // visible, a later failure (cudaMalloc included) is genuine and must still FAIL.
+#ifdef ENABLE_CUDA
+    int device_count = 0;
+    const cudaError_t cuda_status = cudaGetDeviceCount(&device_count);
+    if (cuda_status != cudaSuccess || device_count == 0) {
+      GTEST_SKIP() << "no CUDA device available; device_count=" << device_count
+                   << ", CUDA status=" << cudaGetErrorString(cuda_status);
+    }
+#endif
+    RuntimeConfig runtime;
+    runtime.max_batch_size = 8;
+    slots_.Init(runtime);
+    shared_.slot_resource_ = &slots_;
+    shared_.c2_layer_num_on_node = 1;
+    shared_.block_token_num = kBlockTokenNum;
+    // [slot_pool_capacity, ring_size, row_bytes]. slot_pool_capacity must match
+    // CompressorSlotResource's pool (max_batch_size), or the probe strides past
+    // the allocation for a high slot id -- the same class of bug it exists to find.
+    shared_.state_ring_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {8, 2, 8});
+  }
+
+  CompressorSlotResource slots_;
+  CompressorV41SharedAttentionMeta shared_;
+  CompressorV41AttentionMeta flash_;
+  CompressorV41AttentionMeta paged_;
+};
+
+TEST_F(DeepSeekV41CompressorProbeTest, PagedRequestDrivesProbeOverLiveRing) {
+  ASSERT_TRUE(pd_v2::PdKvChecksumEnabled()) << "KLLM_PD_KVCHK must be set before the first probe call";
+  ASSERT_FALSE(shared_.state_ring_buffer.shape.empty());
+
+  ForwardRequest request;
+  request.req_id = 11;
+  request.attn_dp_group_id = 0;
+  request.forwarding_tokens = std::make_shared<std::vector<int>>(3, 233);
+  request.kv_cached_token_num = 2;  // forces kPage through the remote-KV contract
+  request.kv_from_remote = true;
+  request.atb_kv_cache_base_blk_ids = {2};
+  slots_.Alloc(11);
+  std::vector<ForwardRequest> requests{request};
+
+  PrepareCompressorV41Host(requests, 0, shared_, flash_, &paged_);
+  ASSERT_EQ(paged_.dp_reqs.size(), 1u);
+
+  // The probe is read-only: whatever the ring held before, it still holds after.
+  const size_t slot = static_cast<size_t>(slots_.Get(11));
+  const size_t stride = shared_.state_ring_buffer.GetTotalBytes() / shared_.state_ring_buffer.shape[0];
+  size_t nz = 1;
+  size_t first = 0;
+  // ring is [8 slots, 2 ring rows, 8 B] = 128 B total, so one slot is 16 B.
+  ASSERT_EQ(stride, 16u);
+  ASSERT_NE(shared_.state_ring_buffer.GetPtr<uint8_t>(), nullptr) << "ring must be device-allocated";
+  const uint8_t* slot_ptr = shared_.state_ring_buffer.GetPtr<uint8_t>() + slot * stride;
+#ifdef ENABLE_CUDA
+  ASSERT_TRUE(pd_v2::DeviceScanNonZero(slot_ptr, stride, &nz, &first))
+      << "ring_ptr=" << static_cast<const void*>(slot_ptr) << " stride=" << stride
+      << " slot=" << slot << " total=" << shared_.state_ring_buffer.GetTotalBytes();
+  EXPECT_EQ(nz, 0u) << "probe must not write into the ring it inspects";
+#else
+  // Non-CUDA backends have no device buffer to scan: DeviceScanNonZero's stub
+  // reports failure rather than fabricating "zero non-zero bytes". This target
+  // is registered on every backend, so the assertion must branch, not assume
+  // the CUDA path.
+  EXPECT_FALSE(pd_v2::DeviceScanNonZero(slot_ptr, stride, &nz, &first));
+#endif
+}

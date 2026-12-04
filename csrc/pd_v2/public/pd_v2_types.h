@@ -202,12 +202,19 @@ struct PdPrefillMetrics {
   // Piggy-backed on the completion metrics so the Decode hook can stamp it onto the
   // request's topology at kv-done, propagating K to the remote PP worker. -1 = none.
   int32_t decode_compressor_slot = -1;
+
+  // MTP / DSpark draft tokens Prefill proposed after its first token (spec_state.draft_tokens.mtp
+  // of the finishing step). Not a metric: it rides here, like decode_compressor_slot, so the
+  // completion callback keeps its signature. The Decode hook verifies them on its first step
+  // instead of starting speculation one step late. Empty when Prefill runs no draft head.
+  std::vector<int> draft_tokens;
 };
 
 // Fired from the connector engine (Decode) side when a Submit'd request
-// finishes. The callback receives the tokens Prefill produced
-// (1 main + ptp_token_num drafts) so the Decode hook can splice them
-// directly into req->output_tokens / draft_tokens before re-entering EDS.
+// finishes. The callback receives the token(s) Prefill sampled (Decode pins
+// max_new_tokens to 1, so normally exactly one) so the Decode hook can splice them
+// into req->output_tokens before re-entering EDS; draft tokens ride on
+// `prefill_metrics.draft_tokens`.
 // `generated_tokens` is empty unless status == kOk.
 // `prefill_metrics` carries Prefill-side timing/prefix-cache for the access log.
 // `prefill_peer` is the selected peer Prefill engine's server_name (empty for local prefill).
@@ -220,8 +227,8 @@ using PdRequestCompleteCb = void (*)(uint64_t req_id, PdCompleteStatus status, c
 // from a Decode peer. The callback (PdV2PrefillIntakeWrapper) builds a
 // minimal InferRequest from the carried sampling config + input_tokens
 // and submits it to Prefill EDS with infer_stage=kContext and
-// max_new_tokens = sampling.max_new_tokens (already pinned to
-// 1 + ptp_token_num by the Decode hook).
+// max_new_tokens = sampling.max_new_tokens (already pinned to 1 by the
+// Decode hook).
 //
 // decode_engine_inference_addr is the per-node key the connector remembers
 // for reverse-routing the eventual prefill_complete back. It's the only

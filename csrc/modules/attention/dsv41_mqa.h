@@ -155,6 +155,11 @@ class Dsv41Mqa {
   std::unique_ptr<Linear> wo_b_proj_;
 
   // ── Flags & dimensions ───────────────────────────────────────────────────────
+  // = attn_config.idx (0-based within this pipeline node); reported to the pd_v2 layer tracker.
+  int local_layer_idx_ = 0;
+  // True for a DSpark stage layer: its prompt KV is written by the main forward's
+  // InjectKVForward, which reports the layer to pd_v2 itself (see DeepSeekV41DSparkLayer).
+  bool pd_v2_progress_from_inject_ = false;
   // 0 = pure SWA, 1 = C1 (per-token latent), 2 = C2 (pair-pooled latent)
   uint32_t compress_ratio_;
 
