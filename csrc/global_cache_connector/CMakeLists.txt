@@ -71,6 +71,7 @@ if(USE_MOONCAKE_REAL_STORE)
 
     add_library(mooncake_connector SHARED
         ${CMAKE_CURRENT_SOURCE_DIR}/mooncake_connector.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/crc32c.cpp
         ${PROJECT_SOURCE_DIR}/csrc/utils/logger.cpp
         ${PROJECT_SOURCE_DIR}/csrc/utils/status.cpp
     )

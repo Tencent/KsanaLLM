@@ -232,13 +232,14 @@ void MooncakeConnector::InitStagingPool(int block_size, size_t block_byte_size) 
     // 每块 block_byte_size 字节，池子大小 = KLLM_GC_STAGING_POOL_MB（默认 2048 MiB）。
     const int64_t pool_mb = GcEnvInt("KLLM_GC_STAGING_POOL_MB", GcEnvInt("KLLM_GC_STAGING_POOL_MAX_MB", 2048));
     const size_t pool_bytes = static_cast<size_t>(std::max<int64_t>(pool_mb, 1)) * 1024 * 1024;
-    // 每个 staging item = [value 头部 40B][KV block 数据]：BatchPut/BatchGet 直接按 item 整块收发，
-    // 头部与数据在同一段连续内存里，不需要额外的小 buffer，也不会被拆成两次 RDMA。
-    const size_t item_bytes = block_byte_size + kGcValueHeaderBytes;
+    // 每个 staging item = [value 头部 64B][KV block 数据][value 尾部 64B]：BatchPut/BatchGet
+    // 按 value_bytes 整块收发；64B 对齐的 payload 与 64B 头尾天然对齐，另走 GcStagingStrideBytes 兜底奇数测试块。
+    const size_t value_bytes = GcValueBytes(block_byte_size);
+    const size_t item_bytes = GcStagingStrideBytes(value_bytes);
     size_t pool_count = std::max<size_t>(pool_bytes / std::max<size_t>(item_bytes, 1), size_t(4));
     KLLM_LOG_INFO << "staging pool sizing: KLLM_GC_STAGING_POOL_MB=" << pool_mb << " MiB, block_size="
-                  << block_byte_size << " => blocks=" << pool_count
-                  << ", item_bytes=" << item_bytes << ", total=" << ((pool_count * item_bytes) >> 20)
+                  << block_byte_size << " => blocks=" << pool_count << ", value_bytes=" << value_bytes
+                  << ", stride=" << item_bytes << ", total=" << ((pool_count * item_bytes) >> 20)
                   << " MiB, 单批上限=" << pool_count << " blocks";
 
     // 分配失败不要直接 throw（会把整个 serving 进程带走）：减半重试，直到能分配为止。
@@ -400,13 +401,14 @@ void MooncakeConnector::InitSwaStagingPool(int block_size, size_t swa_block_byte
     // SWA 每个请求只需要少数几个 block（尾部窗口），512 MiB 已经能覆盖几十个并发请求。
     const int64_t swa_pool_mb = GcEnvInt("KLLM_GC_SWA_POOL_MB", 512);
     const size_t swa_pool_bytes = static_cast<size_t>(std::max<int64_t>(swa_pool_mb, 1)) * 1024 * 1024;
-    // 同主 KV：每个 SWA staging item 也带 value 头部。
-    const size_t swa_item_bytes = swa_block_byte_size + kGcValueHeaderBytes;
+    // 同主 KV：远端按 swa_value_bytes（64B 头 + payload + 64B 尾）收发，本地槽位步长按 64B 对齐。
+    const size_t swa_value_bytes = GcValueBytes(swa_block_byte_size);
+    const size_t swa_item_bytes = GcStagingStrideBytes(swa_value_bytes);
     size_t pool_count = std::max<size_t>(swa_pool_bytes / std::max<size_t>(swa_item_bytes, 1), size_t(4));
     KLLM_LOG_INFO << "swa staging pool sizing: KLLM_GC_SWA_POOL_MB=" << swa_pool_mb
                   << " MiB, block_size=" << swa_block_byte_size << " => blocks=" << pool_count
-                  << ", item_bytes=" << swa_item_bytes << ", total=" << ((pool_count * swa_item_bytes) >> 20)
-                  << " MiB";
+                  << ", value_bytes=" << swa_value_bytes << ", stride=" << swa_item_bytes
+                  << ", total=" << ((pool_count * swa_item_bytes) >> 20) << " MiB";
 
     {
       size_t attempt_blocks = pool_count;
@@ -565,6 +567,12 @@ Status MooncakeConnector::Initialize(const GlobalCacheConnectorConfig& config) {
       }
     }
   }
+  local_ip_v4_ = ParseIpv4NetworkOrder(resolved_ip);
+  if (local_ip_v4_ == 0) {
+    KLLM_LOG_WARNING << "failed to parse local IPv4 for value header meta, ip=0.0.0.0, resolved_ip="
+                     << resolved_ip << ", source=" << resolved_ip_source;
+  }
+  executor_id_ = ParseGcExecutorId(std::getenv("KSANA_EXECUTOR_ID"));
 
   // 2–3. 选 ephemeral 端口并 Client::Create。
   // bind→close→Create 之间存在 TOCTOU：多卡并发初始化时端口可能被抢走，需换端口重试。
@@ -717,9 +725,11 @@ Status MooncakeConnector::FinishInitialize(const GlobalCacheConnectorConfig& con
   InitCopyStreamPools(config.fetch_thread_num);
 
   KLLM_LOG_INFO << "Initialize success"
-                << ", local_hostname=" << local_hostname_ << ", endpoint=" << config.service_endpoint
-                << ", protocol=" << config.protocol << ", max_step_tokens=" << max_step_tokens_
-                << ", put_hotkey_window_sec=" << config.put_hotkey_window_sec;
+                << ", local_hostname=" << local_hostname_ << ", local_ip=" << FormatIpv4(local_ip_v4_)
+                << ", endpoint=" << config.service_endpoint << ", protocol=" << config.protocol
+                << ", max_step_tokens=" << max_step_tokens_
+                << ", put_hotkey_window_sec=" << config.put_hotkey_window_sec
+                << ", executor_id=" << executor_id_;
 
   // Eagerly initialize staging pool if block config is available (avoids first-request latency).
   if (config.block_token_num > 0 && config.block_byte_size > 0) {
@@ -876,9 +886,10 @@ int MooncakeConnector::AlignHitBoundaryBySwa(const std::vector<int>& token_ids, 
         swa_staging_pool_->PutN(bufs);
         return start_block;
       }
+      const size_t swa_value_bytes = GcValueBytes(swa_ctx.swa_block_byte_size);
       for (size_t k = 0; k < need_idxs.size(); ++k) {
         const std::string& key = swa_keys[need_idxs[k] - start_block];
-        slices_map[key] = {{bufs[k]->ptr, swa_ctx.swa_block_byte_size + kGcValueHeaderBytes}};
+        slices_map[key] = {{bufs[k]->ptr, swa_value_bytes}};
         hits.push_back({key, need_idxs[k], bufs[k]});
       }
     }
@@ -915,18 +926,21 @@ int MooncakeConnector::AlignHitBoundaryBySwa(const std::vector<int>& token_ids, 
           all_ok = false;
           break;
         }
-        // 与主 KV 同口径：SWA value 也带完整摘要头部，校验不过就整体放弃扩展（按 miss 处理）。
+        // 与主 KV 同口径：SWA value 也带 64B 头部（完整摘要 + 写入元信息）与 64B 尾部（CRC32C），
+        // 校验不过就整体放弃扩展（按 miss 处理）。
         const size_t digest_idx = static_cast<size_t>(hits[i].block_idx - start_block);
         if (digest_idx >= block_digests.size()) {
           KLLM_LOG_WARNING << "missing full digest for swa block=" << hits[i].block_idx;
           all_ok = false;
           break;
         }
-        const GcValueCheckResult value_check =
-            CheckGcValueHeader(hits[i].staging->ptr, block_digests[digest_idx].data());
+        GcValueCheckDetail check_detail{};
+        const GcValueCheckResult value_check = CheckGcValue(
+            hits[i].staging->ptr, GcValueBytes(swa_ctx.swa_block_byte_size), swa_ctx.swa_block_byte_size,
+            block_digests[digest_idx].data(), &check_detail);
         if (value_check != GcValueCheckResult::kOk) {
-          KLLM_LOG_WARNING << "swa value header check failed, drop global extension: block=" << hits[i].block_idx
-                           << ", key=" << hits[i].key << ", reason=" << GcValueCheckResultName(value_check);
+          KLLM_LOG_WARNING << FormatGcValueBadLog("swa", hits[i].key, check_detail)
+                           << " block=" << hits[i].block_idx;
           all_ok = false;
           break;
         }
@@ -1111,12 +1125,12 @@ Status MooncakeConnector::QueryAndFetch(const std::vector<int>& token_ids, size_
       }
     }
     int64_t budget_keys = static_cast<int64_t>(fa_keys.size()) + hit_keys;
-    int64_t budget_bytes = hit_keys * static_cast<int64_t>(block_byte_size + kGcValueHeaderBytes);
+    int64_t budget_bytes = hit_keys * static_cast<int64_t>(GcValueBytes(block_byte_size));
     if (swa_ctx != nullptr) {
       // SWA 对齐会再做一次 exist + 一次 get，单请求最多 swa_blocks_per_req_ 个块。
       const int64_t swa_est = std::max<int64_t>(swa_blocks_per_req_, 1);
       budget_keys += swa_est * 2;
-      budget_bytes += swa_est * static_cast<int64_t>(swa_ctx->swa_block_byte_size + kGcValueHeaderBytes);
+      budget_bytes += swa_est * static_cast<int64_t>(GcValueBytes(swa_ctx->swa_block_byte_size));
     }
     budget = ComputeBudget(budget_keys, budget_bytes, /*is_put=*/false, cap_ms);
     deadline = budget_begin + std::chrono::milliseconds(budget.budget_ms);
@@ -1165,6 +1179,8 @@ Status MooncakeConnector::QueryAndFetch(const std::vector<int>& token_ids, size_
                  << ", timeout_ms=" << timeout_ms;
 
   std::vector<bool> block_fetched(static_cast<size_t>(total_blocks), false);
+  // 非重试模式下记录本轮已失败/校验不通过的块，分批续拉时跳过，避免重复查/告警同一坏块。
+  std::vector<bool> block_failed(static_cast<size_t>(total_blocks), false);
   constexpr int kRetryIntervalMs = 10;
   int attempt = 0;
   int remaining = total_blocks - start_block;
@@ -1195,7 +1211,7 @@ Status MooncakeConnector::QueryAndFetch(const std::vector<int>& token_ids, size_
     std::vector<std::string> pending_keys;
     std::vector<int> pending_block_indices;
     for (int bi = start_block; bi < total_blocks; ++bi) {
-      if (block_fetched[static_cast<size_t>(bi)]) {
+      if (block_fetched[static_cast<size_t>(bi)] || block_failed[static_cast<size_t>(bi)]) {
         continue;
       }
       const size_t hash_idx = static_cast<size_t>(bi - start_block);
@@ -1252,8 +1268,10 @@ Status MooncakeConnector::QueryAndFetch(const std::vector<int>& token_ids, size_
       mark(GC_STAGE_OTHER);
       return Status();
     }
+    bool pool_truncated = false;
     if (need_bufs > 0) {
       const size_t batch = std::min(need_bufs, staging_pool_->BlockCount());
+      pool_truncated = (need_bufs > batch);
       std::vector<StagingBuffer*> bufs = staging_pool_->GetN(batch, staging_get_timeout_ms_);
       if (bufs.empty()) {
         ++profile_pool_blocked;
@@ -1264,11 +1282,12 @@ Status MooncakeConnector::QueryAndFetch(const std::vector<int>& token_ids, size_
         return Status(RetCode::RET_RUNTIME_FAILED, "staging pool GetN timeout");
       }
       size_t buf_idx = 0;
+      const size_t value_bytes = GcValueBytes(block_byte_size);
       for (size_t i = 0; i < pending_keys.size() && buf_idx < bufs.size(); ++i) {
         if (!pending_exist[i]) {
           continue;
         }
-        slices_map[pending_keys[i]] = {{bufs[buf_idx]->ptr, block_byte_size + kGcValueHeaderBytes}};
+        slices_map[pending_keys[i]] = {{bufs[buf_idx]->ptr, value_bytes}};
         hits.push_back({pending_keys[i], pending_block_indices[i], bufs[buf_idx]});
         ++buf_idx;
       }
@@ -1305,25 +1324,36 @@ Status MooncakeConnector::QueryAndFetch(const std::vector<int>& token_ids, size_
       for (size_t i = 0; i < hits.size(); ++i) {
         if (!get_results[i].has_value()) {
           ++profile_errors;
+          if (!retry_until_full_hit) {
+            block_failed[static_cast<size_t>(hits[i].block_idx)] = true;
+          }
           KLLM_LOG_WARNING << "BatchGet failed for block=" << hits[i].block_idx << ", key=" << hits[i].key
                            << ", error=" << get_results[i].error();
           continue;
         }
-        // value = [kGcValueHeaderBytes 头部(完整摘要)][KV 数据]。key 里的 prefix_hash 可能被截短，
-        // 不同前缀撞到同一个 key 时会取到别的前缀的 value；先按完整摘要校验，不匹配就按 miss 处理，
-        // 绝不下发到设备（冲突退化成 miss，而不是脏数据）。
+        // value = [64B 头部(摘要+写入元信息)][KV 数据][64B 尾部(CRC32C)]。
+        // 先校验 magic/version/完整摘要（防截短 key 冲突），再校验 CRC32C（防传输/存储损坏），
+        // 任一不匹配均按 miss 处理并打印写入方信息，绝不下发到设备。
         const size_t digest_idx = static_cast<size_t>(hits[i].block_idx - start_block);
         if (digest_idx >= block_digests.size()) {
           ++value_check_fail_count;
+          if (!retry_until_full_hit) {
+            block_failed[static_cast<size_t>(hits[i].block_idx)] = true;
+          }
           KLLM_LOG_ERROR << "missing full digest for block=" << hits[i].block_idx << ", key=" << hits[i].key;
           continue;
         }
-        const GcValueCheckResult value_check =
-            CheckGcValueHeader(hits[i].staging->ptr, block_digests[digest_idx].data());
+        GcValueCheckDetail check_detail{};
+        const GcValueCheckResult value_check = CheckGcValue(
+            hits[i].staging->ptr, GcValueBytes(block_byte_size), block_byte_size, block_digests[digest_idx].data(),
+            &check_detail);
         if (value_check != GcValueCheckResult::kOk) {
           ++value_check_fail_count;
-          KLLM_LOG_WARNING << "value header check failed, treat as miss: block=" << hits[i].block_idx
-                           << ", key=" << hits[i].key << ", reason=" << GcValueCheckResultName(value_check);
+          if (!retry_until_full_hit) {
+            block_failed[static_cast<size_t>(hits[i].block_idx)] = true;
+          }
+          KLLM_LOG_WARNING << FormatGcValueBadLog("kv", hits[i].key, check_detail)
+                           << " block=" << hits[i].block_idx;
           continue;
         }
 #ifndef NDEBUG
@@ -1399,9 +1429,9 @@ Status MooncakeConnector::QueryAndFetch(const std::vector<int>& token_ids, size_
       break;
     }
     if (!retry_until_full_hit) {
-      // 池子不够时本轮只取到一部分 block：继续下一轮把剩余拉完（同一调用内），
-      // 而不是直接返回。连续多轮毫无进展才放弃，避免死循环。
-      if (hit_count > 0 && ++chunk_rounds <= kMaxChunkRounds) {
+      // 仅当本轮因 staging 池容量不足发生分批截断、且有新进展时继续续拉剩余块，
+      // 不对同一批已失败或校验不通过的坏块重复发起 BatchIsExist + BatchGet。
+      if (pool_truncated && hit_count > 0 && ++chunk_rounds <= kMaxChunkRounds) {
         continue;
       }
       break;
@@ -1461,14 +1491,14 @@ Status MooncakeConnector::QueryAndFetch(const std::vector<int>& token_ids, size_
     const int64_t elapsed_us = GcNowUs() - t_op_begin;
     RecordOpProfile(query_profile_, "Query", stage_us, elapsed_us,
                     static_cast<uint64_t>(std::max(total_blocks - start_block, 0)), fetched_blocks,
-                    fetched_blocks * (block_byte_size + kGcValueHeaderBytes), profile_pool_blocked,
+                    fetched_blocks * GcValueBytes(block_byte_size), profile_pool_blocked,
                     static_cast<uint64_t>(attempt), profile_errors);
     // 预算对账：算出来的预算 / 实际耗时 / 实际搬运字节 / key 数（含 remain 未拉完 = 超时截断）。
     // elapsed 用 budget_begin 起算，与预算同口径（不含 staging 池一次性初始化）。
     const int64_t budget_elapsed_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - budget_begin).count();
     LogBudgetLine("query", budget, budget_elapsed_us,
-                  static_cast<int64_t>(fetched_blocks * (block_byte_size + kGcValueHeaderBytes)),
+                  static_cast<int64_t>(fetched_blocks * GcValueBytes(block_byte_size)),
                   static_cast<int64_t>(fetched_blocks), static_cast<int64_t>(std::max(total_blocks - start_block, 0)),
                   budget_exhausted);
   }
@@ -1657,10 +1687,10 @@ Status MooncakeConnector::PutGlobalCacheBlocks(const std::vector<int>& token_ids
 
   // 第二段预算：按**真正需要上传**的块数重算（已存在的块不产生传输）。
   //   keys  = BatchIsExist 的 key 数 + BatchPut 的 key 数
-  //   bytes = need_put × (block_byte_size + value 头部)
+  //   bytes = need_put × (block_byte_size + 头尾 128B 开销)
   put_budget = ComputeBudget(
       static_cast<int64_t>(all_keys.size()) + static_cast<int64_t>(need_put.size()),
-      static_cast<int64_t>(need_put.size()) * static_cast<int64_t>(block_byte_size + kGcValueHeaderBytes),
+      static_cast<int64_t>(need_put.size()) * static_cast<int64_t>(GcValueBytes(block_byte_size)),
       /*is_put=*/true, put_cap_ms);
   put_deadline = put_budget_begin + std::chrono::milliseconds(put_budget.budget_ms);
 
@@ -1735,7 +1765,7 @@ Status MooncakeConnector::PutGlobalCacheBlocks(const std::vector<int>& token_ids
                            << " dst=" << dst << " src=" << src;
             continue;
           }
-          // KV 数据体落在头部之后，头部由下面的 FillGcValueHeader 填。
+          // KV 数据体落在头部之后，头尾由下面的 FillGcValue 统一填。
           MemcpyAsync(static_cast<uint8_t*>(dst) + kGcValueHeaderBytes, src, block_byte_size, MEMCPY_DEVICE_TO_HOST,
                       d2h_stream);
         }
@@ -1748,6 +1778,9 @@ Status MooncakeConnector::PutGlobalCacheBlocks(const std::vector<int>& token_ids
             KLLM_LOG_ERROR << "D2H sync error, device=" << device_id_ << " err=" << cudaGetErrorString(after);
           }
         }
+        const GcValueMeta value_meta{GetGcValueEpochMs(), local_ip_v4_, executor_id_,
+                                     static_cast<uint32_t>(token_ids.size())};
+        const size_t value_bytes = GcValueBytes(block_byte_size);
         for (size_t j = 0; j < acquired_blks.size(); ++j) {
           const auto& info = need_put[pending_info_idx[j]];
           if (acquired_blks[j] == nullptr || static_cast<size_t>(info.ptr_idx) >= block_ptrs.size() ||
@@ -1760,10 +1793,10 @@ Status MooncakeConnector::PutGlobalCacheBlocks(const std::vector<int>& token_ids
           KLLM_LOG_DEBUG << "PutGlobalCacheBlocks block=" << info.block_idx << " key=" << info.key
                          << " checksum=" << checksum;
 #endif
-          // 头部写入该 block 前缀的完整摘要，读侧据此校验 key 是否发生了截短冲突。
-          FillGcValueHeader(acquired_blks[j]->ptr, info.digest.data());
+          // 填充 64B 头部（完整摘要 + 写入元信息）与 64B 尾部（覆盖头+payload 的 CRC32C）。
+          FillGcValue(acquired_blks[j]->ptr, block_byte_size, info.digest.data(), value_meta);
           batch_keys.push_back(info.key);
-          batch_slices.push_back({{acquired_blks[j]->ptr, block_byte_size + kGcValueHeaderBytes}});
+          batch_slices.push_back({{acquired_blks[j]->ptr, value_bytes}});
           ready_blks.push_back(acquired_blks[j]);
           acquired_blks[j] = nullptr;
         }
@@ -1842,13 +1875,13 @@ Status MooncakeConnector::PutGlobalCacheBlocks(const std::vector<int>& token_ids
     const int64_t elapsed_us = GcNowUs() - t_op_begin;
     RecordOpProfile(put_profile_, "Put", stage_us, elapsed_us, static_cast<uint64_t>(need_put.size()),
                     static_cast<uint64_t>(put_count),
-                    static_cast<uint64_t>(put_count) * (block_byte_size + kGcValueHeaderBytes), profile_pool_blocked, 0,
+                    static_cast<uint64_t>(put_count) * GcValueBytes(block_byte_size), profile_pool_blocked, 0,
                     profile_errors);
     const int64_t budget_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                           std::chrono::steady_clock::now() - put_budget_begin)
                                           .count();
     LogBudgetLine("put", put_budget, budget_elapsed_us,
-                  static_cast<int64_t>(put_count) * static_cast<int64_t>(block_byte_size + kGcValueHeaderBytes),
+                  static_cast<int64_t>(put_count) * static_cast<int64_t>(GcValueBytes(block_byte_size)),
                   static_cast<int64_t>(put_count), static_cast<int64_t>(need_put.size()), timed_out);
   }
   // 操作预算耗尽：本次 put 停止（已成功的 block 已计入 put_ok_out），并把超时作为
@@ -1971,7 +2004,7 @@ Status MooncakeConnector::PutSwaBlocks(const std::vector<int>& token_ids, int tp
   // 第二段预算：按真正要写的 SWA 块数与字节数重算（SWA block 比主 KV block 大得多）。
   put_budget = ComputeBudget(
       static_cast<int64_t>(all_keys.size()) + static_cast<int64_t>(need_put.size()),
-      static_cast<int64_t>(need_put.size()) * static_cast<int64_t>(swa_block_byte_size + kGcValueHeaderBytes),
+      static_cast<int64_t>(need_put.size()) * static_cast<int64_t>(GcValueBytes(swa_block_byte_size)),
       /*is_put=*/true, put_cap_ms);
   put_deadline = put_budget_begin + std::chrono::milliseconds(put_budget.budget_ms);
 
@@ -2028,6 +2061,9 @@ Status MooncakeConnector::PutSwaBlocks(const std::vector<int>& token_ids, int tp
                       MEMCPY_DEVICE_TO_HOST, d2h_stream);
         }
         StreamSynchronize(d2h_stream);
+        const GcValueMeta value_meta{GetGcValueEpochMs(), local_ip_v4_, executor_id_,
+                                     static_cast<uint32_t>(token_ids.size())};
+        const size_t swa_value_bytes = GcValueBytes(swa_block_byte_size);
         for (size_t j = 0; j < acquired_blks.size(); ++j) {
           const auto& info = need_put[pending_info_idx[j]];
           if (acquired_blks[j] == nullptr || static_cast<size_t>(info.ptr_idx) >= block_ptrs.size() ||
@@ -2039,10 +2075,10 @@ Status MooncakeConnector::PutSwaBlocks(const std::vector<int>& token_ids, int tp
             ++fail_count;
             continue;
           }
-          // 头部写入完整摘要，读侧据此校验 key 是否发生了截短冲突。
-          FillGcValueHeader(acquired_blks[j]->ptr, info.digest.data());
+          // 填充 64B 头部（完整摘要 + 写入元信息）与 64B 尾部（覆盖头+payload 的 CRC32C）。
+          FillGcValue(acquired_blks[j]->ptr, swa_block_byte_size, info.digest.data(), value_meta);
           batch_keys.push_back(info.key);
-          batch_slices.push_back({{acquired_blks[j]->ptr, swa_block_byte_size + kGcValueHeaderBytes}});
+          batch_slices.push_back({{acquired_blks[j]->ptr, swa_value_bytes}});
           ready_blks.push_back(acquired_blks[j]);
           acquired_blks[j] = nullptr;
         }
@@ -2117,7 +2153,7 @@ Status MooncakeConnector::PutSwaBlocks(const std::vector<int>& token_ids, int tp
     const int64_t elapsed_us =
         std::chrono::duration_cast<std::chrono::microseconds>(put_elapsed).count();
     LogBudgetLine("swa_put", put_budget, elapsed_us,
-                  static_cast<int64_t>(put_count) * static_cast<int64_t>(swa_block_byte_size + kGcValueHeaderBytes),
+                  static_cast<int64_t>(put_count) * static_cast<int64_t>(GcValueBytes(swa_block_byte_size)),
                   static_cast<int64_t>(put_count), static_cast<int64_t>(need_put.size()), timed_out);
   }
   if (put_ok_out != nullptr) {

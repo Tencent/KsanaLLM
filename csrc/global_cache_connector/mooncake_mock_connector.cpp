@@ -52,9 +52,16 @@ Status MooncakeMockConnector::Initialize(const GlobalCacheConnectorConfig& confi
   // 与真机相同：key 隔离 PP；不改变本 stage 整包 layer_index=0。
   pp_rank_ = config.pp_rank;
   pp_size_ = config.pp_size > 0 ? config.pp_size : 1;
+  const char* bind_addr_env = std::getenv("MC_TCP_BIND_ADDRESS");
+  const std::string ip_str = (bind_addr_env != nullptr && bind_addr_env[0] != '\0') ? bind_addr_env : "127.0.0.1";
+  local_ip_v4_ = ParseIpv4NetworkOrder(ip_str);
+  if (local_ip_v4_ == 0) {
+    local_ip_v4_ = ParseIpv4NetworkOrder("127.0.0.1");
+  }
+  executor_id_ = ParseGcExecutorId(std::getenv("KSANA_EXECUTOR_ID"));
   initialized_ = true;
   KLLM_LOG_INFO << "success, endpoint=" << config.service_endpoint << ", pp_rank=" << pp_rank_
-                << ", pp_size=" << pp_size_;
+                << ", pp_size=" << pp_size_ << ", executor_id=" << executor_id_;
   return Status();
 }
 
@@ -121,9 +128,9 @@ int MooncakeMockConnector::AlignHitBoundaryBySwa(const std::vector<int>& token_i
   }
 
   // 边界窗口必须完整拉到，缺一块就整体放弃。
-  // value = [头部(完整摘要)][SWA 数据]；get_into 必须按整条 value 取，
-  // 长度不足即旧格式/残缺条目，直接按 miss 处理（不会越界读）。
-  const size_t swa_value_bytes = swa_ctx.swa_block_byte_size + kGcValueHeaderBytes;
+  // value = [64B 头部(摘要+写入元信息)][SWA 数据][64B 尾部(CRC32C)]；
+  // get_into 必须按整条 value 取，长度不足即残缺条目，直接按 miss 处理（不会越界读）。
+  const size_t swa_value_bytes = GcValueBytes(swa_ctx.swa_block_byte_size);
   std::vector<char> cpu_buffer(swa_value_bytes);
   for (int idx = std::max(boundary - window, start_block); idx < boundary; ++idx) {
     const std::string& key = swa_keys[static_cast<size_t>(idx - start_block)];
@@ -141,10 +148,12 @@ int MooncakeMockConnector::AlignHitBoundaryBySwa(const std::vector<int>& token_i
       swa_result->filled_block_idxs.clear();
       return start_block;
     }
-    const GcValueCheckResult value_check = CheckGcValueHeader(cpu_buffer.data(), block_digests[digest_idx].data());
+    GcValueCheckDetail check_detail{};
+    const GcValueCheckResult value_check = CheckGcValue(
+        cpu_buffer.data(), static_cast<size_t>(fetched), swa_ctx.swa_block_byte_size,
+        block_digests[digest_idx].data(), &check_detail);
     if (value_check != GcValueCheckResult::kOk) {
-      KLLM_LOG_WARNING << "swa block=" << idx << " key=" << key
-                       << " value header check failed, treat as miss: " << GcValueCheckResultName(value_check);
+      KLLM_LOG_WARNING << FormatGcValueBadLog("swa", key, check_detail) << " block=" << idx;
       swa_result->filled_block_idxs.clear();
       return start_block;
     }
@@ -254,8 +263,8 @@ Status MooncakeMockConnector::QueryAndFetch(const std::vector<int>& token_ids, s
                  << ", block_size=" << block_size << ", retry=" << retry_until_full_hit
                  << ", timeout_ms=" << timeout_ms;
 
-  // 整条 value = 头部 + KV 数据；get_into 按整条长度取，旧格式（无头部）条目会因长度不足判 miss。
-  const size_t value_bytes = block_byte_size + kGcValueHeaderBytes;
+  // 整条 value = 64B 头部 + KV 数据 + 64B 尾部；get_into 按整条长度取，长度不足按 miss 处理。
+  const size_t value_bytes = GcValueBytes(block_byte_size);
   std::vector<char> cpu_buffer(value_bytes);
   std::vector<bool> block_fetched(static_cast<size_t>(total_blocks), false);
 
@@ -327,10 +336,12 @@ Status MooncakeMockConnector::QueryAndFetch(const std::vector<int>& token_ids, s
         ++miss_count;
         continue;
       }
-      const GcValueCheckResult value_check = CheckGcValueHeader(cpu_buffer.data(), block_digests[digest_idx].data());
+      GcValueCheckDetail check_detail{};
+      const GcValueCheckResult value_check = CheckGcValue(
+          cpu_buffer.data(), static_cast<size_t>(fetched), block_byte_size, block_digests[digest_idx].data(),
+          &check_detail);
       if (value_check != GcValueCheckResult::kOk) {
-        KLLM_LOG_WARNING << "block=" << bi << " key=" << key
-                         << " value header check failed, treat as miss: " << GcValueCheckResultName(value_check);
+        KLLM_LOG_WARNING << FormatGcValueBadLog("kv", key, check_detail) << " block=" << bi;
         ++miss_count;
         continue;
       }
@@ -426,8 +437,8 @@ Status MooncakeMockConnector::PutSwaBlocks(const std::vector<int>& token_ids, in
   }
 
   const int total_tokens = static_cast<int>(token_ids.size());
-  // 整条 value = 头部 + SWA 数据。
-  const size_t swa_value_bytes = swa_block_byte_size + kGcValueHeaderBytes;
+  // 整条 value = 64B 头部 + SWA 数据 + 64B 尾部。
+  const size_t swa_value_bytes = GcValueBytes(swa_block_byte_size);
   std::vector<char> cpu_buffer(swa_value_bytes);
 
   // 先组齐 keys，一次 BatchIsExist（与真机 PutSwa 同形）。
@@ -453,6 +464,8 @@ Status MooncakeMockConnector::PutSwaBlocks(const std::vector<int>& token_ids, in
 
   int put_count = 0;
   int skip_exist_count = 0;
+  const GcValueMeta value_meta{GetGcValueEpochMs(), local_ip_v4_, executor_id_,
+                               static_cast<uint32_t>(token_ids.size())};
   for (size_t i = 0; i < block_idxs.size(); ++i) {
     if (exist_flags[i]) {
       ++skip_exist_count;
@@ -466,8 +479,8 @@ Status MooncakeMockConnector::PutSwaBlocks(const std::vector<int>& token_ids, in
       continue;
     }
 
-    // 头部写入完整摘要，读侧据此校验 key 是否发生了截短冲突。
-    FillGcValueHeader(cpu_buffer.data(), all_digests[i].data());
+    // 填充 64B 头部（完整摘要 + 写入元信息）与 64B 尾部（覆盖头+payload 的 CRC32C）。
+    FillGcValue(cpu_buffer.data(), swa_block_byte_size, all_digests[i].data(), value_meta);
     store_->put(all_keys[i].c_str(), cpu_buffer.data(), swa_value_bytes);
     ++put_count;
   }
@@ -571,11 +584,13 @@ Status MooncakeMockConnector::PutGlobalCacheBlocks(const std::vector<int>& token
     return Status(RetCode::RET_RUNTIME_FAILED, "BatchIsExist result size mismatch");
   }
 
-  // 整条 value = 头部 + KV 数据。
-  const size_t value_bytes = block_byte_size + kGcValueHeaderBytes;
+  // 整条 value = 64B 头部 + KV 数据 + 64B 尾部。
+  const size_t value_bytes = GcValueBytes(block_byte_size);
   std::vector<char> cpu_buffer(value_bytes);
   int put_count = 0;
   int skip_exist_count = 0;
+  const GcValueMeta value_meta{GetGcValueEpochMs(), local_ip_v4_, executor_id_,
+                               static_cast<uint32_t>(token_ids.size())};
   for (size_t i = 0; i < all_blocks.size(); ++i) {
     if (exist_flags[i]) {
       KLLM_LOG_DEBUG << "block=" << all_blocks[i].block_idx << " key=" << all_blocks[i].key
@@ -591,8 +606,8 @@ Status MooncakeMockConnector::PutGlobalCacheBlocks(const std::vector<int>& token
                        << " Memcpy D2H failed: " << e.what();
       continue;
     }
-    // 头部写入完整摘要，读侧据此校验 key 是否发生了截短冲突。
-    FillGcValueHeader(cpu_buffer.data(), all_blocks[i].digest.data());
+    // 填充 64B 头部（完整摘要 + 写入元信息）与 64B 尾部（覆盖头+payload 的 CRC32C）。
+    FillGcValue(cpu_buffer.data(), block_byte_size, all_blocks[i].digest.data(), value_meta);
     store_->put(all_blocks[i].key.c_str(), cpu_buffer.data(), value_bytes);
     ++put_count;
   }

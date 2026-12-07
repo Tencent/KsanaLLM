@@ -15,6 +15,7 @@
 
 #include "configure/env_setup.h"
 #include "device/device_utils.h"
+#include "global_cache_connector/crc32c.h"
 #include "global_cache_connector/global_cache_connector_factory.h"
 #include "global_cache_connector/global_cache_key_utils.h"
 #include "global_cache_connector/global_cache_value_header.h"
@@ -616,9 +617,9 @@ TEST_F(MockConnectorSwaTest, PutSwaBlocksRejectsBadArguments) {
           .OK());
 }
 
-// ==================== value 头部：32 字节原始 SHA-256 摘要校验 ====================
+// ==================== value 头部(64B) + 尾部 CRC32C(64B) 校验 ====================
 
-// 直接往 mock store 里写原始 value，用于伪造「别的前缀的 KV 占了我的 key」「旧格式条目」等场景。
+// 直接往 mock store 里写原始 value，用于伪造「别的前缀的 KV 占了我的 key」「内容篡改」「截断」等场景。
 class MockConnectorValueHeaderTest : public MockConnectorTest {
  protected:
   // 主 KV 某个 block 的 key（与 connector 内部同一套拼法）。
@@ -645,10 +646,11 @@ class MockConnectorValueHeaderTest : public MockConnectorTest {
     return digest;
   }
 
-  // 组装一条 [40B 头部 + payload] 的 value 并直接写进 mock store。
-  void PutRawValue(const std::string& key, const GcDigest& digest, size_t payload_bytes, uint8_t payload_fill) {
-    std::vector<char> value(kGcValueHeaderBytes + payload_bytes, static_cast<char>(payload_fill));
-    FillGcValueHeader(value.data(), digest.data());
+  // 组装一条 [64B 头部 + payload + 64B 尾部] 的 value 并直接写进 mock store。
+  void PutRawValue(const std::string& key, const GcDigest& digest, size_t payload_bytes, uint8_t payload_fill,
+                   const GcValueMeta& meta = {1700000000123ULL, ParseIpv4NetworkOrder("30.221.161.249"), 3, 128}) {
+    std::vector<char> value(GcValueBytes(payload_bytes), static_cast<char>(payload_fill));
+    FillGcValue(value.data(), payload_bytes, digest.data(), meta);
     ASSERT_EQ(connector_->store_->put(key.c_str(), value.data(), value.size()), 0);
   }
 
@@ -657,7 +659,78 @@ class MockConnectorValueHeaderTest : public MockConnectorTest {
   int64_t StoreSize(const std::string& key) const { return connector_->store_->get_size(key.c_str()); }
 };
 
-// value 里存的是 32 字节原始摘要（不是 64 字符 hex），每块只多 40 字节。
+// RFC 3720 标准测试向量与硬件/软件一致性校验。
+TEST(Crc32cTest, KnownVectorsAndHardwareMatchesSoftware) {
+  const char* digits = "123456789";
+  EXPECT_EQ(Crc32cSoftware(digits, 9), 0xe3069283u);
+  EXPECT_EQ(Crc32c(digits, 9), 0xe3069283u);
+
+  uint8_t zeros[32] = {};
+  EXPECT_EQ(Crc32cSoftware(zeros, 32), 0x8a9136aau);
+  EXPECT_EQ(Crc32c(zeros, 32), 0x8a9136aau);
+
+  uint8_t ones[32];
+  std::memset(ones, 0xFF, sizeof(ones));
+  EXPECT_EQ(Crc32cSoftware(ones, 32), 0x62a8ab43u);
+  EXPECT_EQ(Crc32c(ones, 32), 0x62a8ab43u);
+
+  uint8_t inc[32];
+  uint8_t dec[32];
+  for (int i = 0; i < 32; ++i) {
+    inc[i] = static_cast<uint8_t>(i);
+    dec[i] = static_cast<uint8_t>(31 - i);
+  }
+  EXPECT_EQ(Crc32c(inc, 32), 0x46dd794eu);
+  EXPECT_EQ(Crc32c(dec, 32), 0x113fdb5cu);
+
+  // 覆盖任意非对齐偏移与非 8 整除长度（含 64 + 412160 实测块大小）。
+  std::vector<uint8_t> buf(64 + 412160 + 32);
+  for (size_t i = 0; i < buf.size(); ++i) {
+    buf[i] = static_cast<uint8_t>(i * 131u + 7u);
+  }
+  const size_t lengths[] = {0, 1, 2, 3, 7, 8, 9, 15, 16, 63, 64, 65, 127, 1027, 412160 + 64};
+  for (size_t off = 0; off < 16; ++off) {
+    for (size_t n : lengths) {
+      EXPECT_EQ(Crc32c(buf.data() + off, n), Crc32cSoftware(buf.data() + off, n))
+          << "off=" << off << " len=" << n;
+    }
+  }
+
+  // 分段 init_crc 累加应与一次性全量计算一致（跨大块与 3 路分块边界）。
+  const uint32_t part1 = Crc32c(buf.data(), 123);
+  const uint32_t part2 = Crc32c(buf.data() + 123, 500, part1);
+  EXPECT_EQ(part2, Crc32c(buf.data(), 623));
+  const uint32_t big_p1 = Crc32c(buf.data(), 50000);
+  const uint32_t big_p2 = Crc32c(buf.data() + 50000, 60000, big_p1);
+  EXPECT_EQ(big_p2, Crc32c(buf.data(), 110000));
+  EXPECT_EQ(Crc32c(nullptr, 100, 0x12345678u), 0x12345678u);
+}
+
+// 正确性红线：单线程 3 路 CRC32C 必须与单路硬件实现、slice-by-8 软件实现逐字节等价。
+TEST(Crc32cTest, SingleWayEqualsThreeWayEqualsSoftware) {
+  std::vector<uint8_t> buf(412160 + 128);
+  for (size_t i = 0; i < buf.size(); ++i) {
+    buf[i] = static_cast<uint8_t>((i * 223u + 19u) ^ (i >> 5));
+  }
+  const size_t lengths[] = {0,     1,     2,     3,     7,     8,      9,      15,     16,     63,     64,
+                            65,    127,   1027,  8191,  8192,  8193,   24575,  24576,  24577,  49151,  49152,
+                            49153, 412160, 412160 + 64};
+  const uint32_t init_crcs[] = {0u, 0x12345678u};
+  for (uint32_t init_crc : init_crcs) {
+    for (size_t off = 0; off < 16; ++off) {
+      for (size_t n : lengths) {
+        const uint8_t* ptr = buf.data() + off;
+        const uint32_t three_way = Crc32c(ptr, n, init_crc);
+        const uint32_t single_way = Crc32cSingleWay(ptr, n, init_crc);
+        const uint32_t software = Crc32cSoftware(ptr, n, init_crc);
+        EXPECT_EQ(three_way, single_way) << "init=" << init_crc << " off=" << off << " len=" << n;
+        EXPECT_EQ(three_way, software) << "init=" << init_crc << " off=" << off << " len=" << n;
+      }
+    }
+  }
+}
+
+// value 布局为 64B 头 + payload + 64B 尾（总开销 128B），头部带摘要与写入元信息，尾部带 CRC32C。
 TEST_F(MockConnectorValueHeaderTest, StoredValueCarriesRawDigestHeader) {
   std::vector<int> token_ids = {10, 20, 30, 40};
   GpuBuffer src(kBlockByteSize);
@@ -672,27 +745,50 @@ TEST_F(MockConnectorValueHeaderTest, StoredValueCarriesRawDigestHeader) {
   const std::string key = KvKeyFor(token_ids, 0);
   ASSERT_TRUE(StoreHas(key));
 
-  // 摘要按 SHA-256 原生输出存二进制：32 字节，不是 64 字符 hex 字符串。
+  // 64B 头 + 64B 尾 = 128B 总开销（412,160B → 412,288B 与 64B 步长自然对齐）；摘要为 32 字节原始二进制。
   EXPECT_EQ(kGcValueDigestBytes, 32u);
-  EXPECT_EQ(kGcValueHeaderBytes, 40u);
-  // 远端一条 value = KV 数据 + 40B 头部；若按 hex 存摘要会多出 64 字符。
-  EXPECT_EQ(StoreSize(key), static_cast<int64_t>(kBlockByteSize + 40));
-  EXPECT_NE(StoreSize(key), static_cast<int64_t>(kBlockByteSize + 64));
+  EXPECT_EQ(kGcValueHeaderBytes, 64u);
+  EXPECT_EQ(kGcValueTrailerBytes, 64u);
+  EXPECT_EQ(kGcValueOverheadBytes, 128u);
+  EXPECT_EQ(GcValueBytes(412160), 412288u);
+  EXPECT_EQ(GcStagingStrideBytes(GcValueBytes(412160)), 412288u);
+  EXPECT_EQ(StoreSize(key), static_cast<int64_t>(kBlockByteSize + 128));
 
-  std::vector<char> raw(kBlockByteSize + kGcValueHeaderBytes);
+  std::vector<char> raw(GcValueBytes(kBlockByteSize));
   ASSERT_EQ(connector_->store_->get_into(key.c_str(), reinterpret_cast<uintptr_t>(raw.data()), raw.size()),
             static_cast<int64_t>(raw.size()));
 
   const GcDigest expected = DigestFor(token_ids, 0);
-  EXPECT_EQ(CheckGcValueHeader(raw.data(), expected.data()), GcValueCheckResult::kOk);
+  GcValueCheckDetail detail{};
+  EXPECT_EQ(CheckGcValue(raw.data(), raw.size(), kBlockByteSize, expected.data(), &detail),
+            GcValueCheckResult::kOk);
+  EXPECT_TRUE(detail.header_valid);
+  EXPECT_TRUE(detail.digest_ok);
+  EXPECT_TRUE(detail.trailer_valid);
+  EXPECT_EQ(detail.expect_crc, detail.got_crc);
 
-  // 头部字段：定长整数 magic/version + 32 字节原始摘要，逐字节 memcmp 相等。
+  // 头部字段：64B KGC2 + version=2 + 32B 原始摘要 + 写入元信息。
   GcValueHeader header{};
   std::memcpy(&header, raw.data(), sizeof(header));
   EXPECT_EQ(header.magic, kGcValueMagic);
   EXPECT_EQ(header.version, kGcValueVersion);
+  EXPECT_EQ(header.reserved0, 0u);
+  EXPECT_EQ(header.reserved1, 0u);
   EXPECT_EQ(std::memcmp(header.digest, expected.data(), kGcValueDigestBytes), 0);
-  // 数据体逐字节一致，且落在头部之后。
+  EXPECT_GT(header.ts_ms, 0u);
+  EXPECT_NE(header.ip, 0u);
+  EXPECT_EQ(header.req_len, token_ids.size());
+
+  // 尾部字段：64B KGCT + CRC32C(head + payload) + 56B reserved(0)。
+  GcValueTrailer trailer{};
+  std::memcpy(&trailer, raw.data() + kGcValueHeaderBytes + kBlockByteSize, sizeof(trailer));
+  EXPECT_EQ(trailer.magic, kGcTrailerMagic);
+  EXPECT_EQ(trailer.crc32c, Crc32c(raw.data(), kGcValueHeaderBytes + kBlockByteSize));
+  for (uint8_t b : trailer.reserved) {
+    EXPECT_EQ(b, 0u);
+  }
+
+  // 数据体逐字节一致，且落在 64B 头部之后。
   EXPECT_EQ(std::memcmp(raw.data() + kGcValueHeaderBytes, payload.data(), kBlockByteSize), 0);
 }
 
@@ -718,6 +814,193 @@ TEST_F(MockConnectorValueHeaderTest, TamperedDigestTreatedAsMiss) {
   std::vector<uint8_t> readback(kBlockByteSize);
   dst.Download(readback.data());
   EXPECT_EQ(readback, sentinel) << "校验失败时绝不能把 value 拷进显存";
+}
+
+// payload 内容篡改（头部与摘要均合法）→ CRC32C 检出 crc_mismatch，日志带全写入方字段，显存不写入。
+TEST_F(MockConnectorValueHeaderTest, TamperedPayloadDetectedByCrcTreatedAsMiss) {
+  std::vector<int> token_ids = {11, 22, 33, 44};
+  const std::string key = KvKeyFor(token_ids, 0);
+  const GcDigest expected = DigestFor(token_ids, 0);
+  const GcValueMeta meta{1765064467312ULL, ParseIpv4NetworkOrder("30.221.161.249"), 3, 30144};
+
+  std::vector<char> raw(GcValueBytes(kBlockByteSize), static_cast<char>(0x5A));
+  FillGcValue(raw.data(), kBlockByteSize, expected.data(), meta);
+  // 篡改 payload 中间 1 个字节（头部与摘要完全不动）。
+  raw[kGcValueHeaderBytes + 128] ^= 0x01;
+  ASSERT_EQ(connector_->store_->put(key.c_str(), raw.data(), raw.size()), 0);
+
+  GcValueCheckDetail detail{};
+  EXPECT_EQ(CheckGcValue(raw.data(), raw.size(), kBlockByteSize, expected.data(), &detail),
+            GcValueCheckResult::kCrcMismatch);
+  EXPECT_TRUE(detail.header_valid);
+  EXPECT_TRUE(detail.digest_ok);
+  EXPECT_TRUE(detail.trailer_valid);
+  EXPECT_NE(detail.expect_crc, detail.got_crc);
+  EXPECT_EQ(detail.executor_id, 3);
+  EXPECT_EQ(detail.req_len, 30144u);
+  EXPECT_EQ(FormatIpv4(detail.ip), "30.221.161.249");
+
+  const std::string bad_log = FormatGcValueBadLog("kv", key, detail);
+  EXPECT_NE(bad_log.find("reason=crc_mismatch"), std::string::npos);
+  EXPECT_NE(bad_log.find("expect_crc=0x"), std::string::npos);
+  EXPECT_NE(bad_log.find("got_crc=0x"), std::string::npos);
+  EXPECT_NE(bad_log.find("digest_ok=1"), std::string::npos);
+  EXPECT_NE(bad_log.find("ip=30.221.161.249"), std::string::npos);
+  EXPECT_NE(bad_log.find("executor=3"), std::string::npos);
+  EXPECT_NE(bad_log.find("req_len=30144"), std::string::npos);
+  EXPECT_NE(bad_log.find("ts="), std::string::npos);
+
+  GpuBuffer dst(kBlockByteSize);
+  std::vector<uint8_t> sentinel(kBlockByteSize, 0x33);
+  dst.Upload(sentinel.data());
+  std::vector<void*> ptrs = {dst.ptr()};
+  std::vector<int> matched_ranges;
+  ASSERT_TRUE(connector_
+                  ->QueryAndFetch(token_ids, 0, kTpSize, kTpRank, kLayerIndex, kBlockSize, kBlockByteSize, ptrs,
+                                  matched_ranges)
+                  .OK());
+  EXPECT_TRUE(matched_ranges.empty()) << "CRC 不匹配必须按 miss 处理";
+
+  std::vector<uint8_t> readback(kBlockByteSize);
+  dst.Download(readback.data());
+  EXPECT_EQ(readback, sentinel) << "CRC 校验失败时绝不能把 value 拷进显存";
+}
+
+// 头部写入信息（如 ts_ms）被篡改，同样触发 crc_mismatch，防止读出不可信写入方信息。
+TEST_F(MockConnectorValueHeaderTest, TamperedHeaderMetaDetectedByCrc) {
+  std::vector<int> token_ids = {21, 22, 23, 24};
+  const GcDigest expected = DigestFor(token_ids, 0);
+  const GcValueMeta meta{1765064467312ULL, ParseIpv4NetworkOrder("10.0.0.1"), 2, 4};
+
+  std::vector<char> raw(GcValueBytes(kBlockByteSize), static_cast<char>(0x6B));
+  FillGcValue(raw.data(), kBlockByteSize, expected.data(), meta);
+  // 改写 ts_ms（offset 40）1 个字节。
+  raw[40] ^= 0x01;
+
+  GcValueCheckDetail detail{};
+  EXPECT_EQ(CheckGcValue(raw.data(), raw.size(), kBlockByteSize, expected.data(), &detail),
+            GcValueCheckResult::kCrcMismatch);
+  EXPECT_TRUE(detail.digest_ok);
+}
+
+// 尾部 magic 损坏与 value 截断均能检出并判 miss。
+TEST_F(MockConnectorValueHeaderTest, TamperedTrailerMagicAndTruncatedValueTreatedAsMiss) {
+  std::vector<int> token_ids = {31, 32, 33, 34};
+  const std::string key = KvKeyFor(token_ids, 0);
+  const GcDigest expected = DigestFor(token_ids, 0);
+  const GcValueMeta meta{1765064467312ULL, ParseIpv4NetworkOrder("10.0.0.2"), 1, 4};
+
+  std::vector<char> raw(GcValueBytes(kBlockByteSize), static_cast<char>(0x7C));
+  FillGcValue(raw.data(), kBlockByteSize, expected.data(), meta);
+  // 破坏尾部 magic 后校验 kTrailerMagicMismatch。
+  std::vector<char> bad_magic = raw;
+  bad_magic[kGcValueHeaderBytes + kBlockByteSize] ^= 0xFF;
+  GcValueCheckDetail detail{};
+  EXPECT_EQ(CheckGcValue(bad_magic.data(), bad_magic.size(), kBlockByteSize, expected.data(), &detail),
+            GcValueCheckResult::kTrailerMagicMismatch);
+
+  // detail=nullptr 与超长/截断/不足头部均须正确处理。
+  EXPECT_EQ(CheckGcValue(raw.data(), raw.size(), kBlockByteSize, expected.data(), nullptr), GcValueCheckResult::kOk);
+  EXPECT_EQ(CheckGcValue(raw.data(), raw.size() + 1, kBlockByteSize, expected.data(), &detail),
+            GcValueCheckResult::kSizeMismatch);
+  EXPECT_EQ(CheckGcValue(raw.data(), 16, kBlockByteSize, expected.data(), &detail), GcValueCheckResult::kSizeMismatch);
+  EXPECT_EQ(GcStagingStrideBytes(GcValueBytes(412160)) % 64u, 0u);
+  EXPECT_EQ(GcStagingStrideBytes(GcValueBytes(1027)) % 64u, 0u);
+
+  // 截断 1 字节仍应保留头部的写入方元信息供日志溯源。
+  EXPECT_EQ(CheckGcValue(raw.data(), raw.size() - 1, kBlockByteSize, expected.data(), &detail),
+            GcValueCheckResult::kSizeMismatch);
+  EXPECT_TRUE(detail.header_valid);
+  EXPECT_EQ(detail.executor_id, 1);
+
+  ASSERT_EQ(connector_->store_->put(key.c_str(), raw.data(), raw.size() - 1), 0);
+  GpuBuffer dst(kBlockByteSize);
+  std::vector<uint8_t> sentinel(kBlockByteSize, 0x55);
+  dst.Upload(sentinel.data());
+  std::vector<int> matched_ranges;
+  ASSERT_TRUE(connector_
+                  ->QueryAndFetch(token_ids, 0, kTpSize, kTpRank, kLayerIndex, kBlockSize, kBlockByteSize, {dst.ptr()},
+                                  matched_ranges)
+                  .OK());
+  EXPECT_TRUE(matched_ranges.empty());
+}
+
+// 非 8 整除 payload 长度：全量覆盖尾部剩余字节，写入读回与篡改检出均正确。
+TEST_F(MockConnectorValueHeaderTest, NonEightByteAlignedPayloadWorksEndToEnd) {
+  constexpr size_t kOddBytes = 1027;
+  std::vector<int> token_ids = {41, 42, 43, 44};
+  GpuBuffer src(kOddBytes);
+  std::vector<uint8_t> payload(kOddBytes);
+  for (size_t i = 0; i < kOddBytes; ++i) {
+    payload[i] = static_cast<uint8_t>((i * 37u + 3u) & 0xFFu);
+  }
+  src.Upload(payload.data());
+  ASSERT_TRUE(connector_
+                  ->PutGlobalCacheBlocks(token_ids, kTpSize, kTpRank, kLayerIndex, kBlockSize, kOddBytes,
+                                         {0, static_cast<int>(token_ids.size()) - 1}, {src.ptr()})
+                  .OK());
+
+  const std::string key = KvKeyFor(token_ids, 0);
+  EXPECT_EQ(StoreSize(key), static_cast<int64_t>(GcValueBytes(kOddBytes)));
+
+  GpuBuffer dst(kOddBytes);
+  dst.Clear();
+  std::vector<int> matched_ranges;
+  ASSERT_TRUE(connector_
+                  ->QueryAndFetch(token_ids, 0, kTpSize, kTpRank, kLayerIndex, kBlockSize, kOddBytes, {dst.ptr()},
+                                  matched_ranges)
+                  .OK());
+  ASSERT_EQ(matched_ranges.size(), 2u);
+  std::vector<uint8_t> readback(kOddBytes);
+  dst.Download(readback.data());
+  EXPECT_EQ(readback, payload);
+
+  // 篡改最后 1 字节（落在非 8 对齐长尾内），必须触发 crc_mismatch。
+  std::vector<char> raw(GcValueBytes(kOddBytes));
+  ASSERT_EQ(connector_->store_->get_into(key.c_str(), reinterpret_cast<uintptr_t>(raw.data()), raw.size()),
+            static_cast<int64_t>(raw.size()));
+  raw[kGcValueHeaderBytes + kOddBytes - 1] ^= 0x80;
+  ASSERT_EQ(connector_->store_->put(key.c_str(), raw.data(), raw.size()), 0);
+  matched_ranges.clear();
+  ASSERT_TRUE(connector_
+                  ->QueryAndFetch(token_ids, 0, kTpSize, kTpRank, kLayerIndex, kBlockSize, kOddBytes, {dst.ptr()},
+                                  matched_ranges)
+                  .OK());
+  EXPECT_TRUE(matched_ranges.empty());
+}
+
+// KSANA_EXECUTOR_ID 与 MC_TCP_BIND_ADDRESS 写入头部，可被读回验证。
+TEST_F(MockConnectorValueHeaderTest, WriterMetadataCapturedInHeader) {
+  TempDir meta_dir;
+  setenv("KSANA_EXECUTOR_ID", "7", 1);
+  setenv("MC_TCP_BIND_ADDRESS", "10.20.30.40", 1);
+  MooncakeMockConnector writer;
+  GlobalCacheConnectorConfig cfg;
+  cfg.backend_type = "mooncake-mock";
+  cfg.service_endpoint = meta_dir.path();
+  ASSERT_TRUE(writer.Initialize(cfg).OK());
+  unsetenv("KSANA_EXECUTOR_ID");
+  unsetenv("MC_TCP_BIND_ADDRESS");
+
+  std::vector<int> token_ids = {61, 62, 63, 64};
+  GpuBuffer src(kBlockByteSize);
+  ASSERT_TRUE(writer
+                  .PutGlobalCacheBlocks(token_ids, kTpSize, kTpRank, kLayerIndex, kBlockSize, kBlockByteSize, {0, 3},
+                                        {src.ptr()})
+                  .OK());
+
+  const std::string key = KvKeyFor(token_ids, 0);
+  std::vector<char> raw(GcValueBytes(kBlockByteSize));
+  ASSERT_EQ(writer.store_->get_into(key.c_str(), reinterpret_cast<uintptr_t>(raw.data()), raw.size()),
+            static_cast<int64_t>(raw.size()));
+
+  GcValueHeader header{};
+  std::memcpy(&header, raw.data(), sizeof(header));
+  EXPECT_EQ(header.executor_id, 7);
+  EXPECT_EQ(FormatIpv4(header.ip), "10.20.30.40");
+  EXPECT_EQ(header.req_len, 4u);
+  EXPECT_GT(header.ts_ms, 0u);
+  writer.Shutdown();
 }
 
 // 截短 key 冲突：别的前缀的 KV 占着同一个 key，完整摘要对不上 → miss。
@@ -764,7 +1047,7 @@ TEST_F(MockConnectorValueHeaderTest, LegacyValueWithoutHeaderTreatedAsMiss) {
   EXPECT_TRUE(matched_ranges.empty()) << "旧格式条目必须按 miss 处理";
 }
 
-// SWA 路径同样校验：摘要不匹配 → 整体放弃扩展，SWA 落点不被写入。
+// SWA 路径同样校验：摘要不匹配或 CRC 篡改 → 整体放弃扩展，SWA 落点不被写入。
 TEST_F(MockConnectorValueHeaderTest, SwaDigestMismatchDropsExtension) {
   constexpr int kBlockNum = 4;
   constexpr size_t kSwaBytes = 2048;
@@ -828,6 +1111,21 @@ TEST_F(MockConnectorValueHeaderTest, SwaDigestMismatchDropsExtension) {
     dst_swa_bufs[idx]->Download(readback.data());
     EXPECT_EQ(readback, std::vector<uint8_t>(kSwaBytes, 0)) << "校验失败时不得写 SWA 落点, idx=" << idx;
   }
+
+  // SWA 摘要合法但 payload 被篡改 → CRC32C 检出并放弃扩展。
+  std::vector<char> swa_raw(GcValueBytes(kSwaBytes), static_cast<char>(0x66));
+  FillGcValue(swa_raw.data(), kSwaBytes, DigestFor(token_ids, 1).data(),
+              {1765064467312ULL, ParseIpv4NetworkOrder("30.221.161.249"), 1, 16});
+  swa_raw[kGcValueHeaderBytes + 64] ^= 0x01;
+  ASSERT_EQ(connector_->store_->put(SwaKeyFor(token_ids, 1).c_str(), swa_raw.data(), swa_raw.size()), 0);
+  PutRawValue(SwaKeyFor(token_ids, 2), DigestFor(token_ids, 2), kSwaBytes, 0x66);
+  ASSERT_TRUE(connector_
+                  ->QueryAndFetch(token_ids, 0, kTpSize, kTpRank, kLayerIndex, kBlockSize, kBlockByteSize, dst_kv_ptrs,
+                                  matched_ranges, false, 0, &swa_ctx, &swa_result)
+                  .OK());
+  EXPECT_EQ(swa_result.swa_aligned_hit_len, 0u) << "SWA CRC 不匹配时必须放弃扩展";
+  EXPECT_TRUE(swa_result.filled_block_idxs.empty());
+  EXPECT_TRUE(matched_ranges.empty());
 }
 
 // 统计 StoreBatchIsExist：用于断言 Query 路径主 KV 不重复 Exist。
@@ -844,9 +1142,9 @@ class CountingExistMockConnector : public MooncakeMockConnector {
  protected:
   std::vector<bool> StoreBatchIsExist(const std::vector<std::string>& keys) override {
     for (const auto& key : keys) {
-      if (key.rfind("skv_", 0) == 0) {
+      if (key.rfind("skv2_", 0) == 0) {
         ++skv_exist_calls;
-      } else if (key.rfind("kv_", 0) == 0) {
+      } else if (key.rfind("kv2_", 0) == 0) {
         ++kv_exist_calls;
       }
     }
@@ -1440,19 +1738,19 @@ TEST(KeyUtilsTest, HashTokenPrefixSingleElement) {
 TEST(KeyUtilsTest, MakeKeysAcceptConfiguredHashLen) {
   const std::string h32 = "0123456789abcdef0123456789abcdef";
   ASSERT_EQ(h32.size(), 32u);
-  EXPECT_EQ(MakeBlockKey(h32, 2, 0, 5, 10), "kv_" + h32 + "_tp2_pp0_l5_b10");
-  EXPECT_EQ(MakeSwaBlockKey(h32, 1, 0, 0, 3), "skv_" + h32 + "_tp1_pp0_l0_b3");
+  EXPECT_EQ(MakeBlockKey(h32, 2, 0, 5, 10), "kv2_" + h32 + "_tp2_pp0_l5_b10");
+  EXPECT_EQ(MakeSwaBlockKey(h32, 1, 0, 0, 3), "skv2_" + h32 + "_tp1_pp0_l0_b3");
   EXPECT_EQ(MakeFirstTokenKey(h32), "ft_" + h32);
 }
 
 TEST(KeyUtilsTest, MakeBlockKeyFormat) {
   std::string key = MakeBlockKey("abcdef0123456789", 2, 0, 5, 10);
-  EXPECT_EQ(key, "kv_abcdef0123456789_tp2_pp0_l5_b10");
+  EXPECT_EQ(key, "kv2_abcdef0123456789_tp2_pp0_l5_b10");
   EXPECT_NE(MakeBlockKey("abcdef0123456789", 2, 0, 5, 10), MakeBlockKey("abcdef0123456789", 2, 1, 5, 10));
 }
 
 TEST(KeyUtilsTest, MakeSwaBlockKeyFormatIncludesPp) {
-  EXPECT_EQ(MakeSwaBlockKey("abcdef0123456789", 1, 0, 0, 3), "skv_abcdef0123456789_tp1_pp0_l0_b3");
+  EXPECT_EQ(MakeSwaBlockKey("abcdef0123456789", 1, 0, 0, 3), "skv2_abcdef0123456789_tp1_pp0_l0_b3");
   EXPECT_NE(MakeSwaBlockKey("abcdef0123456789", 1, 0, 0, 3), MakeSwaBlockKey("abcdef0123456789", 1, 1, 0, 3));
 }
 

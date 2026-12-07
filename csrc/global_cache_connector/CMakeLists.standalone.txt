@@ -102,6 +102,7 @@ add_subdirectory(${MOCK_STORE_DIR} ${CMAKE_BINARY_DIR}/mooncake-mock-store)
 # 包含 factory + mock connector，不依赖 Mooncake。
 # MooncakeConnector 通过 dlopen 按需加载。
 set(CONNECTOR_BASE_SOURCES
+    ${CONNECTOR_SRC_DIR}/crc32c.cpp
     ${CONNECTOR_SRC_DIR}/global_cache_connector_factory.cpp
     ${CONNECTOR_SRC_DIR}/mooncake_mock_connector.cpp
     ${CSRC_DIR}/utils/logger.cpp
@@ -174,6 +175,7 @@ if(USE_MOONCAKE_REAL_STORE)
 
     add_library(mooncake_connector SHARED
         ${CONNECTOR_SRC_DIR}/mooncake_connector.cpp
+        ${CONNECTOR_SRC_DIR}/crc32c.cpp
         ${CSRC_DIR}/utils/logger.cpp
         ${CSRC_DIR}/utils/status.cpp
     )

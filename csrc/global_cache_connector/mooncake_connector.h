@@ -261,6 +261,10 @@ class MooncakeConnector : public GlobalCacheConnectorInterface {
   // 线程数超过拷贝流池大小时的回退次数（不再抛异常，见 Get*Stream）。
   std::atomic<uint64_t> stream_slot_fallbacks_{0};
 
+  // 写入方元信息（Initialize 时缓存，填进 64B value 头部便于校验失败定位写入来源）。
+  uint32_t local_ip_v4_ = 0;
+  int32_t executor_id_ = -1;
+
   bool initialized_ = false;
 };
 

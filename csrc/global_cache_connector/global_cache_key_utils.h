@@ -276,39 +276,39 @@ inline void HashTokenPrefixesIncremental(const int* data, int total_tokens, int 
                                       GetGlobalCacheHashHexLen(), out_digests);
 }
 
-// 单机也写 _pp0。旧格式 kv_{hash}_tp{r}_l{l}_b{b} 不再生成、不读、不迁。
+// 单机也写 _pp0。v1 旧格式 kv_/skv_ 不再生成、不读、不迁，v2 与 v1 key 空间天然隔离。
 /**
- * @brief 拼出主 KV block 的 key。
+ * @brief 拼出主 KV block 的 key（v2 版本化前缀）。
  *
  * @param prefix_hash 前缀哈希
  * @param tp_rank TP rank
  * @param pp_rank PP rank
  * @param layer_index 层号
  * @param block_idx block 序号
- * @return 形如 kv_{prefix_hash}_tp{t}_pp{p}_l{l}_b{b} 的 key
+ * @return 形如 kv2_{prefix_hash}_tp{t}_pp{p}_l{l}_b{b} 的 key
  */
 inline std::string MakeBlockKey(const std::string& prefix_hash, int tp_rank, int pp_rank, int layer_index,
                                 int block_idx) {
-  return "kv_" + prefix_hash + "_tp" + std::to_string(tp_rank) + "_pp" + std::to_string(pp_rank) + "_l" +
+  return "kv2_" + prefix_hash + "_tp" + std::to_string(tp_rank) + "_pp" + std::to_string(pp_rank) + "_l" +
          std::to_string(layer_index) + "_b" + std::to_string(block_idx);
 }
 
 /**
- * @brief SWA block 的 key，与主 KV 共用同一个前缀哈希，只靠 "skv_" 前缀区分命名空间。
+ * @brief SWA block 的 key，与主 KV 共用同一个前缀哈希，只靠 "skv2_" 前缀区分命名空间。
  *
  * 共用前缀哈希使得「主 KV 命中」与「SWA 命中」可以按同一个 block index 直接对齐比较。
- * 格式同样带 pp_rank，与主 KV 一起整体换新。
+ * 格式同样带 pp_rank 与 v2 版本前缀，与主 KV 一起整体换新。
  *
  * @param prefix_hash 前缀哈希
  * @param tp_rank TP rank
  * @param pp_rank PP rank
  * @param layer_index 层号
  * @param block_idx block 序号
- * @return 形如 skv_{prefix_hash}_tp{t}_pp{p}_l{l}_b{b} 的 key
+ * @return 形如 skv2_{prefix_hash}_tp{t}_pp{p}_l{l}_b{b} 的 key
  */
 inline std::string MakeSwaBlockKey(const std::string& prefix_hash, int tp_rank, int pp_rank, int layer_index,
                                    int block_idx) {
-  return "skv_" + prefix_hash + "_tp" + std::to_string(tp_rank) + "_pp" + std::to_string(pp_rank) + "_l" +
+  return "skv2_" + prefix_hash + "_tp" + std::to_string(tp_rank) + "_pp" + std::to_string(pp_rank) + "_l" +
          std::to_string(layer_index) + "_b" + std::to_string(block_idx);
 }
 
