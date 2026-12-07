@@ -576,8 +576,15 @@ TEST(Dsv41IndexerScratchTest, AllocatesDedicatedQForLocalAndCpProfiles) {
     const Tensor& q = buffers.q_indexer_buffer->PeekTensor();
     const size_t rows = cp_size == 1 ? runtime.max_step_token_num : buffers.topk_indices_buffer->PeekTensor().shape[0];
     ASSERT_GE(rows, runtime.max_step_token_num);
+    // Kunlun's PCP indexer runs on rank-owned rows only (see Dsv41Mqa::CreateBuffers), so its Q scratch
+    // stays at the global budget instead of the CP full-sequence width.
+#ifdef ENABLE_KUNLUN
+    const size_t q_rows = runtime.max_step_token_num;
+#else
+    const size_t q_rows = rows;
+#endif
     EXPECT_EQ(q.dtype, TYPE_BF16);
-    EXPECT_EQ(q.GetElementNumber(), rows * base.dsa_config.index_n_heads * base.dsa_config.index_head_dim);
+    EXPECT_EQ(q.GetElementNumber(), q_rows * base.dsa_config.index_n_heads * base.dsa_config.index_head_dim);
     ASSERT_NE(q.GetPtr<void>(false), nullptr);
     EXPECT_NE(q.GetPtr<void>(false), buffers.kv_compressed_output_buffer->PeekTensor().GetPtr<void>(false));
     if (cp_size > 1) {

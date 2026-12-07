@@ -229,8 +229,10 @@ Status SparseMlaIndexer::ForwardProjections(const Tensor& x, const Tensor& qr, c
   // Input: x [total_tokens, dim]
   // Output: k [total_tokens, head_dim]
   size_t workspace_offset = 0;
-  std::vector<Tensor> k_indexer_tensors{workspace.GetView({is_kv_source_ ? total_tokens : 0, head_dim_})};
-  if (is_kv_source_) {
+  // PCP may publish a full K latent while Q and weights cover only the local rows.
+  const size_t k_rows = is_kv_source_ ? (latent ? latent->shape[0] : total_tokens) : 0;
+  std::vector<Tensor> k_indexer_tensors{workspace.GetView({k_rows, head_dim_})};
+  if (k_rows > 0) {
     workspace_offset += k_indexer_tensors[0].GetElementNumber();
     PROFILE_EVENT_SCOPE(wk_forward, "indexer_wk", rank);
     STATUS_CHECK_RETURN(wk_->Forward(latent != nullptr ? *latent : x, k_indexer_tensors));
@@ -309,7 +311,7 @@ Status SparseMlaIndexer::ForwardProjections(const Tensor& x, const Tensor& qr, c
   std::vector<Tensor> q_indexer_tensors{q_scratch_src->GetView({total_tokens, n_heads_, head_dim_})};
   {
     PROFILE_EVENT_SCOPE(wq_b_forward, "indexer_wq_b", rank);
-    if (context_use_dsa || dp_context_tokens == 0) {
+    if (total_tokens > 0 && (context_use_dsa || dp_context_tokens == 0)) {
       STATUS_CHECK_RETURN(wq_b_->Forward(qr, q_indexer_tensors));
     } else if (dp_decode_tokens > 0) {
       Tensor decode_qr = qr.GetView({dp_decode_tokens, qr.shape[1]}, dp_context_tokens * qr.shape[1]);

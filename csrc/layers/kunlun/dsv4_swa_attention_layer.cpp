@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 #include <fmt/format.h>
+#include <infer_ops.h>
 #include <infer_ops_fusion.h>
 #include <infer_ops_rope.h>
 
@@ -64,17 +65,18 @@ Status WriteSwaKv(const Dsv4AttentionInputs& inputs, const Dsv41MqaBatchMeta& me
 }
 
 // Undoes the absorbed output's rotation on the rope tail, at the given per-token positions.
-Status InverseRopeAt(const int64_t* positions, Tensor* output, Context* context, int num_heads, int head_dim,
-                     int rope_dim, int max_position, const float* cos_sin_cache, int64_t token_num) {
+Status RopeAt(const int64_t* positions, Tensor* output, Context* context, int num_heads, int head_dim, int rope_dim,
+              int max_position, const float* cos_sin_cache, int64_t token_num, bool inverse) {
   auto* xctx = static_cast<xdnn::Context*>(
       context->device->ext->GetXdnnContext(context->device->GetPrimaryComputeStream().Get()));
   const int ret = infer_ops::rotary_embedding<xdnn_t<bfloat16>, int64_t, float>(
       xctx, positions, reinterpret_cast<xdnn_t<bfloat16>*>(output->GetPtr<void>()), /*key=*/nullptr, cos_sin_cache,
       rope_dim, /*query_stride=*/static_cast<int64_t>(num_heads) * head_dim, /*key_stride=*/0,
       /*head_stride=*/head_dim, num_heads, /*num_kv_heads=*/0, head_dim, token_num, max_position,
-      /*is_neox=*/false, head_dim - rope_dim, /*inverse=*/true, /*force_sdnn=*/false);
+      /*is_neox=*/false, head_dim - rope_dim, inverse, /*force_sdnn=*/false);
   if (ret != 0) {
-    return Status(RET_INFER_FAILED, fmt::format("Dsv4SwaAttentionLayer: output inverse RoPE failed, ret={}", ret));
+    return Status(RET_INFER_FAILED,
+                  fmt::format("Dsv4SwaAttentionLayer: RoPE failed, ret={}, inverse={}", ret, inverse));
   }
   return Status();
 }
@@ -82,8 +84,8 @@ Status InverseRopeAt(const int64_t* positions, Tensor* output, Context* context,
 // Last step of the single-phase path: positions come from the batch meta.
 Status InverseRope(const Dsv4AttentionInputs& inputs, Tensor* output, Context* context, int num_heads, int head_dim,
                    int rope_dim, int max_position, const float* cos_sin_cache, int64_t token_num) {
-  return InverseRopeAt(inputs.mqa_meta->positions_tensor.GetPtr<int64_t>(), output, context, num_heads, head_dim,
-                       rope_dim, max_position, cos_sin_cache, token_num);
+  return RopeAt(inputs.mqa_meta->positions_tensor.GetPtr<int64_t>(), output, context, num_heads, head_dim, rope_dim,
+                max_position, cos_sin_cache, token_num, /*inverse=*/true);
 }
 
 Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context* context, int layer_index,
@@ -225,41 +227,23 @@ Status ForwardPcpWriteOnly(const Dsv4AttentionInputs& inputs, Tensor* expanded_q
   return Status();
 }
 
-// PCP attend: this rank's zigzag rows, one causal query per row, against the step's PCP plan. Expanded Q is compacted
-// to the local head width, then one joint softmax over the window and the local compressed rows includes the sink once.
-Status ForwardPcpAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in, Tensor* output,
-                            Dsv4KunlunPcpScratch& scratch, Context* context, int layer_index, int num_heads,
-                            int head_dim, int rope_dim, int max_position, float scale, const float* cos_sin_cache) {
-  constexpr int64_t kMinNumHeads = 64;
+// PCP attend: one joint softmax over the window and local compressed rows includes the sink once.
+Status AttendPcp(const Dsv4AttentionInputs& inputs, const Tensor& q, Tensor* output, Context* context, int layer_index,
+                 int num_heads, int head_dim, int rope_dim, int max_position, float scale, const float* cos_sin_cache) {
   KLLM_CHECK_WITH_INFO(inputs.mqa_meta != nullptr && inputs.attn_sink != nullptr,
                        "PCP attend needs the batch meta and the attention sink");
   const auto& meta = *inputs.mqa_meta;
   KLLM_CHECK_WITH_INFO(!meta.noncausal, "PCP attend runs on causal batches only");
-  const int64_t rows = static_cast<int64_t>(expanded_q_in.shape[0]);
+  const int64_t rows = static_cast<int64_t>(q.shape[0]);
   KLLM_CHECK_WITH_INFO(size_t(rows) == meta.pcp_rows, "PCP attend: local rows do not match the PCP plan");
-  if (rows == 0) {
-    return Status();
-  }
-  KLLM_CHECK_WITH_INFO(rows <= static_cast<int64_t>(scratch.q_compact->shape[0]),
-                       "PCP attend: local rows exceed the PCP scratch capacity");
+  if (rows == 0) return Status();
   const auto& layer = meta.layers->at(layer_index);
-  Stream& stream = context->device->GetPrimaryComputeStream();
-
-  const int copy_ret = launch_copy_pitched_rows_u16_kernel(
-      reinterpret_cast<const uint16_t*>(expanded_q_in.GetPtr<void>()),
-      reinterpret_cast<uint16_t*>(scratch.q_compact->GetPtr<void>()), rows,
-      /*src_pitch=*/kMinNumHeads * head_dim, /*dst_pitch=*/static_cast<int64_t>(num_heads) * head_dim,
-      /*row_elems=*/static_cast<int64_t>(num_heads) * head_dim, stream.Get());
-  if (copy_ret != 0) {
-    return Status(RET_INFER_FAILED, fmt::format("PCP attend: Q compaction failed, ret={}", copy_ret));
-  }
-
   const bool has_com = layer.compress_ratio > 0 && inputs.extra_indices != nullptr;
   const int64_t topk_columns = has_com ? inputs.extra_indices->shape[1] : 0;
   auto* attn_ctx = static_cast<xdnn::Context*>(context->device->ext->GetMultiStreamContext());
   const int ret = XpuHybridAttention<xbfloat16_t, int32_t>(
-      attn_ctx, reinterpret_cast<const xbfloat16_t*>(scratch.q_compact->GetPtr<void>()),
-      reinterpret_cast<const xbfloat16_t*>(layer.swa_cache), meta.pcp_win_indices_tensor.GetPtr<int32_t>(),
+      attn_ctx, q.GetPtr<xbfloat16_t>(), reinterpret_cast<const xbfloat16_t*>(layer.swa_cache),
+      meta.pcp_win_indices_tensor.GetPtr<int32_t>(),
       has_com ? reinterpret_cast<const xbfloat16_t*>(layer.compressed_cache) : nullptr,
       has_com ? inputs.extra_indices->GetPtr<int32_t>() : nullptr, output->GetPtr<bfloat16>(),
       /*max_logits=*/nullptr, /*lse=*/nullptr, rows, /*max_seq_q=*/1, std::max<int64_t>(meta.pcp_max_kv, 1),
@@ -274,8 +258,31 @@ Status ForwardPcpAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_
     return Status(RET_INFER_FAILED, fmt::format("PCP attend: hybrid attention failed, ret={}", ret));
   }
 
-  return InverseRopeAt(meta.pcp_positions_tensor.GetPtr<int64_t>(), output, context, num_heads, head_dim, rope_dim,
-                       max_position, cos_sin_cache, rows);
+  return RopeAt(meta.pcp_positions_tensor.GetPtr<int64_t>(), output, context, num_heads, head_dim, rope_dim,
+                max_position, cos_sin_cache, rows, /*inverse=*/true);
+}
+
+Status ForwardPcpAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in, Tensor* output,
+                            Dsv4KunlunPcpScratch& scratch, Context* context, int layer_index, int num_heads,
+                            int head_dim, int rope_dim, int max_position, float scale, const float* cos_sin_cache) {
+  constexpr int64_t kMinNumHeads = 64;
+  const size_t rows = expanded_q_in.shape[0];
+  if (rows == 0) return Status();
+  KLLM_CHECK_WITH_INFO(rows <= scratch.q_compact->shape[0], "PCP attend: local rows exceed scratch capacity");
+  Stream& stream = context->device->GetPrimaryComputeStream();
+
+  const int copy_ret = launch_copy_pitched_rows_u16_kernel(
+      reinterpret_cast<const uint16_t*>(expanded_q_in.GetPtr<void>()),
+      reinterpret_cast<uint16_t*>(scratch.q_compact->GetPtr<void>()), rows,
+      /*src_pitch=*/kMinNumHeads * head_dim, /*dst_pitch=*/static_cast<int64_t>(num_heads) * head_dim,
+      /*row_elems=*/static_cast<int64_t>(num_heads) * head_dim, stream.Get());
+  if (copy_ret != 0) {
+    return Status(RET_INFER_FAILED, fmt::format("PCP attend: Q compaction failed, ret={}", copy_ret));
+  }
+
+  auto q = scratch.q_compact->GetView({rows, static_cast<size_t>(num_heads * head_dim)});
+  return AttendPcp(inputs, q, output, context, layer_index, num_heads, head_dim, rope_dim, max_position, scale,
+                   cos_sin_cache);
 }
 
 // ── FlashDsv4AttentionLayer (prefill) ───────────────────────────────────────
@@ -284,10 +291,8 @@ Status FlashDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, co
                                      std::shared_ptr<Context> context, int rank) {
   STATUS_CHECK_RETURN(AttentionLayer::Init(parameters, runtime_config, context, rank));
   KLLM_CHECK_WITH_INFO(rotary_embedding_klx_.has_value(), "Dsv4SwaAttentionLayer requires a RoPE cache");
-  // The PCP attend scratch is only written by ForwardAttendOnly, which runs on the CP path; skip it otherwise.
   if (runtime_config.parallel_basic_config.attn_cp_size > 1) {
-    kunlun_pcp_scratch_ =
-        AcquirePcpScratch(rank, static_cast<int64_t>(PcpScratchRows(runtime_config)), num_heads_, head_size_);
+    kunlun_pcp_max_rows_ = PcpScratchRows(runtime_config);
   }
   return Status();
 }
@@ -305,10 +310,44 @@ Status FlashDsv4AttentionLayer::ForwardWriteOnly(const Dsv4AttentionInputs& inpu
 
 Status FlashDsv4AttentionLayer::ForwardAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in,
                                                   Tensor* output) {
-  KLLM_CHECK_WITH_INFO(kunlun_pcp_scratch_ != nullptr, "FlashDsv4AttentionLayer: PCP scratch missing");
+  if (!kunlun_pcp_scratch_) {
+    kunlun_pcp_scratch_ = AcquirePcpScratch(rank_, kunlun_pcp_max_rows_, num_heads_, head_size_);
+  }
   return ForwardPcpAttendOnly(inputs, expanded_q_in, output, *kunlun_pcp_scratch_, context_.get(), layer_index_,
                               num_heads_, head_size_, qk_rope_head_dim_, max_position_embeddings_, attn_scale_,
                               static_cast<const float*>(rotary_embedding_klx_->GetCosSinCache()));
+}
+
+Status FlashDsv4AttentionLayer::ForwardPcpLocal(const Dsv4AttentionInputs& inputs, Tensor* output) {
+  const auto& meta = *inputs.mqa_meta;
+  const auto& layer = meta.layers->at(layer_index_);
+  const auto* cos_sin = static_cast<const float*>(rotary_embedding_klx_->GetCosSinCache());
+  auto* xctx = static_cast<xdnn::Context*>(
+      context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
+  Tensor kv = *inputs.kv;
+  KLLM_CHECK(kv.shape[0] == meta.token_num && inputs.q->shape[0] == meta.pcp_rows);
+  if (meta.token_num > 0) {
+    STATUS_CHECK_RETURN(RopeAt(meta.positions_tensor.GetPtr<int64_t>(), &kv, context_.get(), 1, head_size_,
+                               qk_rope_head_dim_, max_position_embeddings_, cos_sin, meta.token_num,
+                               /*inverse=*/false));
+    const int ret = infer_ops::reshape_and_cache_cast<xdnn_t<bfloat16>, xbfloat16_t, int64_t>(
+        xctx, xcast(kv.GetPtr<bfloat16>()), /*v=*/nullptr, static_cast<xbfloat16_t*>(layer.swa_cache),
+        /*v_cache=*/nullptr, meta.slot_mapping_tensor.GetPtr<int64_t>(), meta.token_num, layer.swa_rows,
+        /*num_heads=*/1, head_size_, head_size_, /*block_size=*/1, /*block_stride=*/head_size_);
+    if (ret != 0) {
+      return Status(RET_INFER_FAILED, fmt::format("PCP SWA cache write failed, ret={}", ret));
+    }
+  }
+  if (meta.pcp_rows == 0) return Status();
+
+  Tensor q = *inputs.q;
+  STATUS_CHECK_RETURN(RopeAt(meta.pcp_positions_tensor.GetPtr<int64_t>(), &q, context_.get(), num_heads_, head_size_,
+                             qk_rope_head_dim_, max_position_embeddings_, cos_sin, meta.pcp_rows, /*inverse=*/false));
+  const int ret =
+      XpuBf16ToXbf16<bfloat16, xbfloat16_t>(xctx, q.GetPtr<bfloat16>(), q.GetPtr<xbfloat16_t>(), q.GetElementNumber());
+  if (ret != 0) return Status(RET_INFER_FAILED, fmt::format("PCP Q conversion failed, ret={}", ret));
+  return AttendPcp(inputs, q, output, context_.get(), layer_index_, num_heads_, head_size_, qk_rope_head_dim_,
+                   max_position_embeddings_, attn_scale_, cos_sin);
 }
 
 // ── PagedDsv4AttentionLayer (decode) ────────────────────────────────────────

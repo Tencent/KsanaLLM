@@ -59,7 +59,14 @@ struct Dsv4IndexerBatchMeta {
 
   int attn_head_dim = 0;
 
+  struct PrefillSpan {
+    size_t request;
+    size_t begin;
+    size_t end;
+  };
   std::vector<ForwardRequest*> requests;
+  std::vector<PrefillSpan> prefill_spans;
+  bool pcp_local = false;
   std::array<Dsv4IndexerRatioMeta, 2> ratio_metas;
 
   Tensor positions_tensor;
@@ -93,6 +100,8 @@ class Dsv4IndexerMeta {
   void BindBatchViews(const std::vector<ForwardRequest*>& requests, Dsv4IndexerBatchMeta::Type type,
                       Dsv4IndexerBatchMeta& meta, const std::vector<int32_t>& query_lens = {});
 
+  void SetPcpPrefillRows(Dsv4IndexerBatchMeta& meta, const std::vector<int>& local_abs_positions);
+
   void Prepare(Dsv4IndexerBatchMeta& meta, Stream& stream);
 
  private:
@@ -121,6 +130,7 @@ class Dsv4IndexerMeta {
   std::array<size_t, 2> max_chunked_q_tokens_{};
   int attn_head_dim_ = 0;
   Dsv4IndexerShardMeta shard_meta_;
+  bool pcp_enabled_ = false;
 };
 
 }  // namespace ksana_llm

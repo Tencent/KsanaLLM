@@ -244,6 +244,59 @@ TEST_F(CompressorLayerTest, C2PreparedMetaCompletesPairAcrossForwardSteps) {
   ExpectCache(RotateTail(expected), 3, kBlockSize / 2);
 }
 
+TEST_F(CompressorLayerTest, C2PcpPoolingAndRestoredRingMatchFullPrefill) {
+  ASSERT_NO_FATAL_FAILURE(Init(2));
+  constexpr size_t kRows = 6;
+  constexpr size_t kWidth = 2 * kHeadDim;
+  std::vector<float> input(kRows * kWidth, 0.0f);
+  for (size_t row = 0; row < kRows; ++row) {
+    for (int d = 0; d < kHeadDim; ++d) {
+      input[row * kWidth + d] = static_cast<float>((row + d) % 7);
+      input[row * kWidth + kHeadDim + d] = 0.125f * static_cast<float>(row);
+    }
+  }
+  Tensor scores = Upload(input, TYPE_FP32, {kRows, kWidth});
+  Tensor projected = Upload(ToBf16(input), TYPE_BF16, {kRows, kWidth});
+  const std::vector<float> initial_state(2 * kWidth, -123.0f);
+  Tensor state = Upload(initial_state, TYPE_FP32, {2, kWidth});
+  CompressorBatchMeta meta;
+  meta.token_num = kRows;
+  meta.ring_size = 2;
+  meta.state_blocks = 1;
+  meta.layer_state_ptr_tensor = Tensor(LOCATION_HOST, TYPE_INT64, {1});
+  meta.layer_state_ptr_tensor.GetPtr<float*>()[0] = state.GetPtr<float>();
+  meta.positions_tensor = Upload<int64_t>({0, 1, 2, 3, 4, 5}, TYPE_INT64, {kRows});
+  meta.state_slot_tensor = Upload<int64_t>({0, 1, 0, 1, 0, 1}, TYPE_INT64, {kRows});
+  meta.query_start_loc_tensor = Upload<int32_t>({0, kRows}, TYPE_INT32, {2});
+  meta.token_to_req_tensor = Upload(std::vector<int32_t>(kRows, 0), TYPE_INT32, {kRows});
+  meta.pcp_state_copies = Upload<int64_t>({4, 0, 5, 1}, TYPE_INT64, {2, 2});
+  Tensor reference(LOCATION_DEVICE, TYPE_BF16, {kRows, kHeadDim});
+  ASSERT_TRUE(layer_.PoolC2(scores, norm_, meta, reference).OK());
+  const auto reference_output = Download<uint16_t>(reference);
+  const auto reference_state = Download<float>(state);
+
+  for (size_t rank = 0; rank < 2; ++rank) {
+    SCOPED_TRACE(rank);
+    Memcpy(state.GetPtr<void>(), initial_state.data(), state.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    C2PcpRange range;
+    range.begin = rank == 0 ? 0 : 2;
+    range.count = rank == 0 ? 3 : 4;
+    range.query_start_loc = Upload<int32_t>({0, static_cast<int32_t>(range.count)}, TYPE_INT32, {2});
+    range.token_to_req = Upload(std::vector<int32_t>(range.count, 0), TYPE_INT32, {range.count});
+    Tensor shard_scores = scores.GetView({range.count, kWidth}, range.begin * kWidth);
+    Tensor shard_output(LOCATION_DEVICE, TYPE_BF16, {range.count, kHeadDim});
+    ASSERT_TRUE(layer_.PoolC2(shard_scores, norm_, meta, shard_output, &range).OK());
+    ASSERT_TRUE(layer_.RestorePcpC2State(projected, meta).OK());
+    auto local = Download<uint16_t>(shard_output);
+    for (size_t row = 3 * rank; row < 3 * (rank + 1); ++row) {
+      if ((row & 1) == 0) continue;
+      const auto expected = reference_output.begin() + row * kHeadDim;
+      EXPECT_TRUE(std::equal(expected, expected + kHeadDim, local.begin() + (row - range.begin) * kHeadDim));
+    }
+    EXPECT_EQ(Download<float>(state), reference_state);
+  }
+}
+
 TEST_F(CompressorLayerTest, C2MixedBatchMatchesSeparateRequests) {
   ASSERT_NO_FATAL_FAILURE(Init(2));
   // Request 0 prefills positions 0..3 (wrapping the ring); request 1 decodes a parked pair at 3.

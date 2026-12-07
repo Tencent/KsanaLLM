@@ -31,7 +31,7 @@ Status BkclAllGatherLayer::Forward(const std::vector<Tensor>& input_tensors, std
     stream = context_->device->GetCommStream().Get();
   }
 
-  BKCLDataType dtype = GetBkclDataType(inter_data_type_);
+  BKCLDataType dtype = GetBkclDataType(sub_comm != nullptr ? input_tensors[0].dtype : inter_data_type_);
   size_t send_count = input_tensors[0].GetElementNumber();
 
   // If input_tensors.size() == 1: gather along dim 0, output directly to output_tensors[0].

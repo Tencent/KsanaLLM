@@ -3,6 +3,7 @@
 ===============================================================================*/
 #include "layers/kunlun/compressor_v41_meta.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <set>
@@ -240,6 +241,37 @@ TEST_F(CompressorMetaTest, EmptyGroupAndC1OnlyDoNotRequireSlots) {
   meta_.Prepare(batch_, nullptr, device_->GetH2DStream());
   EXPECT_EQ(Download<int64_t>(batch_.positions_tensor), (std::vector<int64_t>{0, 1}));
   EXPECT_EQ(batch_.state_blocks, 0);
+}
+
+TEST_F(CompressorMetaTest, PcpC2ShardIncludesCrossRankPairAndReplicatesOnlyLatestRingWrites) {
+  runtime_.parallel_basic_config.attn_cp_size = 2;
+  runtime_.max_step_token_num = 8;
+  Init();
+  std::vector<ForwardRequest> requests{Request(10, 6, 0), Request(11, 5, 4)};
+  requests[1].infer_stage = InferStage::kDecode;
+  slots_.Alloc(10);
+  slots_.Alloc(11);
+  auto& stream = device_->GetH2DStream();
+  meta_.Partition(requests, 0, batch_);
+  meta_.Prepare(batch_, &slots_, stream);
+  meta_.PreparePcp(batch_, 6, 2, 1, stream);
+
+  EXPECT_EQ(batch_.pcp_owned_begin, 3u);
+  EXPECT_EQ(batch_.pcp_owned_rows, 3u);
+  EXPECT_EQ(batch_.pcp_padded_rows, 3u);
+  EXPECT_EQ(batch_.pcp_prefill.begin, 2u);
+  EXPECT_EQ(batch_.pcp_prefill.count, 4u);
+  EXPECT_EQ(Download<int32_t>(batch_.pcp_prefill.query_start_loc), (std::vector<int32_t>{0, 4}));
+  EXPECT_EQ(Download<int32_t>(batch_.pcp_prefill.token_to_req), (std::vector<int32_t>{0, 0, 0, 0}));
+  EXPECT_EQ(batch_.pcp_decode.begin, 6u);
+  EXPECT_EQ(batch_.pcp_decode.count, 1u);
+  EXPECT_EQ(Download<int32_t>(batch_.pcp_decode.token_to_req), (std::vector<int32_t>{0}));
+  std::vector<int64_t> expected_copies;
+  for (size_t row = 6 - std::min<size_t>(6, batch_.ring_size); row < 6; ++row) {
+    expected_copies.push_back(row);
+    expected_copies.push_back(batch_.state_slot_host[row]);
+  }
+  EXPECT_EQ(Download<int64_t>(batch_.pcp_state_copies), expected_copies);
 }
 
 using CompressorRatioParams = testing::WithParamInterface<std::vector<uint32_t>>;

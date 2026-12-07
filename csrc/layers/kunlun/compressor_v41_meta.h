@@ -13,6 +13,15 @@
 namespace ksana_llm {
 class CompressorSlotResource;
 
+struct C2PcpRange {
+  size_t begin = 0;
+  size_t count = 0;
+  Tensor query_start_loc;
+  Tensor token_to_req;
+  std::vector<int32_t> query_start_host;
+  std::vector<int32_t> token_to_req_host;
+};
+
 // Views and persistent H2D staging for one compressor invocation.
 struct CompressorBatchMeta {
   enum class Type { kPrefill, kDecode };
@@ -48,6 +57,14 @@ struct CompressorBatchMeta {
   std::vector<int64_t> c2_out_loc_host;
   std::vector<int32_t> query_start_loc_host;
   std::vector<int32_t> token_to_req_host;
+
+  C2PcpRange pcp_prefill;
+  C2PcpRange pcp_decode;
+  size_t pcp_padded_rows = 0;
+  size_t pcp_owned_begin = 0;
+  size_t pcp_owned_rows = 0;
+  Tensor pcp_state_copies;
+  std::vector<int64_t> pcp_state_copies_host;
 };
 
 // Owns token metadata and the C2 ring across forward steps. Batch tensors are views;
@@ -63,6 +80,7 @@ class CompressorMeta {
 
   // Enqueues preparation once per Partition; repeated calls are no-ops.
   void Prepare(CompressorBatchMeta& meta, CompressorSlotResource* slot_resource, Stream& stream);
+  void PreparePcp(CompressorBatchMeta& meta, size_t full_prefill, size_t cp_size, size_t cp_rank, Stream& stream);
 
  private:
   Tensor positions_tensor_;
@@ -74,6 +92,9 @@ class CompressorMeta {
   Tensor token_to_req_tensor_;
   Tensor state_ring_buffer_tensor_;
   Tensor layer_state_ptr_tensor_;
+  Tensor pcp_query_start_loc_tensor_;
+  Tensor pcp_token_to_req_tensor_;
+  Tensor pcp_state_copies_tensor_;
 
   size_t max_token_num_ = 0;
   size_t max_batch_size_ = 0;

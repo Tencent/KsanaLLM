@@ -13,6 +13,8 @@
 
 namespace ksana_llm {
 
+class CpCommunicator;
+
 // CompressorV41 module for DeepSeek-V4.1 token compression (ratios 1 and 2).
 class CompressorV41 {
  public:
@@ -34,6 +36,11 @@ class CompressorV41 {
                  ForwardingContext& forwarding_context, const Tensor* projected_input = nullptr);
 
   Status Project(const Tensor& x, Tensor& output) { return proj_->Forward(x, output); }
+
+#ifdef ENABLE_KUNLUN
+  Status ForwardPcp(const Tensor& projected, const Tensor& projection_scratch, const Tensor& workspace,
+                    Tensor& compressed, CpCommunicator& communicator, ForwardingContext& forwarding_context);
+#endif
 
  private:
   const int local_layer_idx_;

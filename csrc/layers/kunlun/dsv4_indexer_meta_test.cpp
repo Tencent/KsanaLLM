@@ -240,6 +240,40 @@ class Dsv4IndexerMetaTest : public testing::Test {
   std::array<Tensor, 2> guarded_chunk_lod_;
 };
 
+TEST_F(Dsv4IndexerMetaTest, PcpZigzagChunksKeepRequestAndCausalEndpoints) {
+  runtime_.parallel_basic_config.attn_cp_size = 2;
+  owner_.Init(runtime_, model_, 2, 3, 0);
+  auto first = Request(/*prefix=*/3, /*extend=*/6);
+  auto skipped = Request(/*prefix=*/0, /*extend=*/2);
+  auto last = Request(/*prefix=*/4, /*extend=*/3);
+  const std::vector<ForwardRequest*> requests{&first, &skipped, &last};
+  Dsv4IndexerBatchMeta meta;
+  owner_.BindBatchViews(requests, Dsv4IndexerBatchMeta::Type::kPrefill, meta);
+  // Disjoint spans of the first request, followed by a span of the third.
+  owner_.SetPcpPrefillRows(meta, {0, 1, 4, 5, 9});
+  owner_.Prepare(meta, context_->device->GetH2DStream());
+  StreamSynchronize(context_->device->GetH2DStream());
+  EXPECT_EQ(meta.token_num, 5u);
+  EXPECT_EQ(meta.positions_host, (std::vector<int64_t>{3, 4, 7, 8, 5}));
+  EXPECT_EQ(meta.batch_indices_host, (std::vector<int32_t>{0, 0, 0, 0, 2}));
+  const auto& c2 = meta.ratio_metas[1];
+  EXPECT_EQ(c2.seq_lens_host, (std::vector<int32_t>{2, 2, 4, 4, 3}));
+  ASSERT_EQ(c2.chunks.size(), 3u);
+  EXPECT_EQ(c2.chunks[0].first_request, 0u);
+  EXPECT_EQ(c2.chunks[1].first_request, 0u);
+  EXPECT_EQ(c2.chunks[2].first_request, 2u);
+  EXPECT_EQ(c2.chunk_lod_host, (std::vector<int32_t>{0, 2, 0, 2, 0, 5, 0, 2, 0, 4, 0, 9, 0, 1, 0, 3, 0, 6}));
+
+  owner_.ResetCursor();
+  owner_.BindBatchViews(requests, Dsv4IndexerBatchMeta::Type::kPrefill, meta);
+  owner_.SetPcpPrefillRows(meta, {});
+  owner_.Prepare(meta, context_->device->GetH2DStream());
+  StreamSynchronize(context_->device->GetH2DStream());
+  EXPECT_EQ(meta.token_num, 0u);
+  EXPECT_TRUE(meta.positions_host.empty());
+  EXPECT_TRUE(meta.ratio_metas[1].chunks.empty());
+}
+
 TEST_F(Dsv4IndexerMetaTest, RuntimeTableWidthAndSpeculativeLookaheadRemainAddressable) {
   runtime_.max_batch_size = 3;
   runtime_.max_seq_len = 32;

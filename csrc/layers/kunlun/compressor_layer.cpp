@@ -77,33 +77,40 @@ Status CompressorLayer::ForwardC1(const Tensor* kv_score_input, const Tensor* no
   KLLM_CHECK_WITH_INFO(norm_weight->dtype == TYPE_BF16, "ForwardC1 requires a BF16 norm_weight");
   KLLM_CHECK_WITH_INFO(positions->dtype == TYPE_INT64, "ForwardC1 requires INT64 positions");
   KLLM_CHECK(rotary_embedding_klx_.has_value());
+  STATUS_CHECK_RETURN(NormalizeC1(*kv_score_input, *norm_weight, *output));
+  return StoreCompressed(*output, *positions, *layer_kv_cache_ptr, *compressed_out_loc);
+}
 
-  const size_t num_tokens = kv_score_input->shape[0];
-  output->shape = {num_tokens, static_cast<size_t>(head_dim_)};
-  output->dtype = TYPE_BF16;
-  if (num_tokens == 0) {
-    return Status();
-  }
+Status CompressorLayer::NormalizeC1(const Tensor& input, const Tensor& norm_weight, Tensor& latent) {
+  KLLM_CHECK(compress_ratio_ == 1 && input.dtype == TYPE_BF16 && norm_weight.dtype == TYPE_BF16);
+  const size_t rows = input.shape[0];
+  latent.shape = {rows, static_cast<size_t>(head_dim_)};
+  latent.dtype = TYPE_BF16;
+  if (rows == 0) return Status();
+
+  auto* xctx = static_cast<xdnn::Context*>(
+      context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
+  const int ret = XpuRmsLayerNorm<bfloat16, bfloat16, bfloat16>(
+      xctx, input.GetPtr<bfloat16>(), latent.GetPtr<bfloat16>(), rows, head_dim_, rms_norm_eps_,
+      norm_weight.GetPtr<bfloat16>(), /*bias=*/nullptr, /*var=*/nullptr);
+  if (ret != 0) return Status(RET_INFER_FAILED, fmt::format("ForwardC1: RMSNorm failed, ret={}", ret));
+  return Status();
+}
+
+Status CompressorLayer::StoreCompressed(const Tensor& latent, const Tensor& positions, const Tensor& layer_kv_cache_ptr,
+                                        const Tensor& slots) {
+  KLLM_CHECK(latent.dtype == TYPE_BF16 && positions.dtype == TYPE_INT64 && slots.dtype == TYPE_INT64);
+  const size_t rows = latent.shape[0];
+  if (rows == 0) return Status();
 
   Stream& stream = context_->device->GetPrimaryComputeStream();
   auto* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream.Get()));
-
-  bfloat16* latent = output->GetPtr<bfloat16>();
-  int ret = XpuRmsLayerNorm<bfloat16, bfloat16, bfloat16>(xctx, kv_score_input->GetPtr<bfloat16>(), latent, num_tokens,
-                                                          head_dim_, rms_norm_eps_, norm_weight->GetPtr<bfloat16>(),
-                                                          /*bias=*/nullptr, /*var=*/nullptr);
-  if (ret != 0) {
-    return Status(RET_INFER_FAILED, fmt::format("ForwardC1: RMSNorm failed, ret={}", ret));
-  }
-
-  auto* const cache = static_cast<xbfloat16_t*>(layer_kv_cache_ptr->GetPtr<void*>()[1 + layer_idx_ * 2]);
-  ret = launch_compressor_rope_kv_insert(latent, static_cast<const float*>(freqs_cis_), positions->GetPtr<int64_t>(),
-                                         compressed_out_loc->GetPtr<int64_t>(), cache, num_tokens,
-                                         int64_t{1} << compressed_page_bits_, page_stride_, /*compress_ratio=*/1,
-                                         xctx->ncluster(), stream.Get());
-  if (ret != 0) {
-    return Status(RET_INFER_FAILED, fmt::format("ForwardC1: compressed-KV store failed, ret={}", ret));
-  }
+  auto* cache = static_cast<xbfloat16_t*>(layer_kv_cache_ptr.GetPtr<void*>()[1 + layer_idx_ * 2]);
+  const int ret = launch_compressor_rope_kv_insert(latent.GetPtr<void>(), static_cast<const float*>(freqs_cis_),
+                                                   positions.GetPtr<int64_t>(), slots.GetPtr<int64_t>(), cache, rows,
+                                                   int64_t{1} << compressed_page_bits_, page_stride_, compress_ratio_,
+                                                   xctx->ncluster(), stream.Get());
+  if (ret != 0) return Status(RET_INFER_FAILED, fmt::format("Compressor: compressed-KV store failed, ret={}", ret));
   return Status();
 }
 
@@ -112,32 +119,28 @@ Status CompressorLayer::ForwardC1(const Tensor* kv_score_input, const Tensor* no
 Status CompressorLayer::ForwardC2Decode(const Tensor* kv_score_input, const Tensor* norm_weight,
                                         const Tensor* layer_kv_cache_ptr, const CompressorBatchMeta& meta,
                                         Tensor* output) {
-  const Tensor* positions = &meta.positions_tensor;
-  const Tensor* indices = &meta.state_slot_tensor;
-  const Tensor* compressed_out_loc = &meta.c2_out_loc_tensor;
+  STATUS_CHECK_RETURN(PoolC2(*kv_score_input, *norm_weight, meta, *output));
+  return StoreCompressed(*output, meta.positions_tensor, *layer_kv_cache_ptr, meta.c2_out_loc_tensor);
+}
+
+Status CompressorLayer::PoolC2(const Tensor& input, const Tensor& norm_weight, const CompressorBatchMeta& meta,
+                               Tensor& latent, const C2PcpRange* range) {
+  static_assert(CompressorBatchMeta::type == CompressorBatchMeta::Type::kDecode);
+  KLLM_CHECK(compress_ratio_ == 2 && input.dtype == TYPE_FP32 && input.dtype == compressor_dtype_);
+  KLLM_CHECK(norm_weight.dtype == TYPE_BF16 && meta.positions_tensor.dtype == TYPE_INT64 &&
+             meta.state_slot_tensor.dtype == TYPE_INT64);
   const uint32_t ring_size = meta.ring_size;
-  static_assert(CompressorBatchMeta::type == CompressorBatchMeta::Type::kDecode,
-                "ForwardC2Decode requires decode compressor metadata");
-  KLLM_CHECK(compress_ratio_ == 2);
-  KLLM_CHECK_WITH_INFO(kv_score_input->dtype == TYPE_FP32 && kv_score_input->dtype == compressor_dtype_,
-                       "ForwardC2 requires an FP32 kv_score_input aligned with compressor dtype");
-  KLLM_CHECK_WITH_INFO(norm_weight->dtype == TYPE_BF16, "ForwardC2 requires a BF16 norm_weight");
-  KLLM_CHECK_WITH_INFO(
-      positions->dtype == TYPE_INT64 && indices->dtype == TYPE_INT64 && compressed_out_loc->dtype == TYPE_INT64,
-      "ForwardC2 requires INT64 indices");
-  KLLM_CHECK_WITH_INFO(ring_size >= 2 && (ring_size & (ring_size - 1)) == 0,
-                       fmt::format("ForwardC2: the pair-ring capacity {} is not a power of two", ring_size));
-  KLLM_CHECK(rotary_embedding_klx_.has_value());
+  KLLM_CHECK(ring_size >= 2 && (ring_size & (ring_size - 1)) == 0);
+  const size_t begin = range ? range->begin : 0;
+  const size_t rows = range ? range->count : input.shape[0];
+  latent.shape = {rows, static_cast<size_t>(head_dim_)};
+  latent.dtype = TYPE_BF16;
+  if (rows == 0) return Status();
 
-  const size_t num_tokens = kv_score_input->shape[0];
-  output->shape = {num_tokens, static_cast<size_t>(head_dim_)};
-  output->dtype = TYPE_BF16;
-  if (num_tokens == 0) {
-    return Status();
-  }
-
-  Stream& stream = context_->device->GetPrimaryComputeStream();
-  auto* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream.Get()));
+  const Tensor& query_start = range ? range->query_start_loc : meta.query_start_loc_tensor;
+  const Tensor& token_to_req = range ? range->token_to_req : meta.token_to_req_tensor;
+  auto* xctx = static_cast<xdnn::Context*>(
+      context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
 
   // The C2-state pool is [slot][layer][ring row] of [kv(512) | score(512)] fp32 rows, and the
   // per-layer base pointer already folds in this layer's offset inside a slot region scaled by
@@ -146,30 +149,27 @@ Status CompressorLayer::ForwardC2Decode(const Tensor* kv_score_input, const Tens
   // index, so the op's BLOCK is one (slot, layer) pair: `ring_size` rows of ONE layer's
   // [kv | score]. Both strides are measured in fp32 elements.
   auto* const state = static_cast<float*>(meta.layer_state_ptr_tensor.GetPtr<void*>()[layer_idx_]);
-  bfloat16* latent = output->GetPtr<bfloat16>();
   const int64_t state_stride1 = 2 * static_cast<int64_t>(head_dim_);
   const int64_t state_stride0 = static_cast<int64_t>(ring_size) * state_stride1;
-  const int64_t num_reqs = static_cast<int64_t>(meta.query_start_loc_tensor.GetElementNumber()) - 1;
-
-  int ret = infer_ops::fused_save_compress_norm<xdnn_t<bfloat16>, xdnn_t<bfloat16>>(
-      xctx, kv_score_input->GetPtr<float>(), positions->GetPtr<int64_t>(), state, indices->GetPtr<int64_t>(),
-      meta.query_start_loc_tensor.GetPtr<int32_t>(), meta.token_to_req_tensor.GetPtr<int32_t>(),
-      xcast(norm_weight->GetPtr<bfloat16>()), xcast_m(latent), rms_norm_eps_,
-      /*compress_ratio=*/2, num_tokens, num_reqs, meta.state_blocks, state_stride0, state_stride1,
+  const int64_t num_reqs = static_cast<int64_t>(query_start.GetElementNumber()) - 1;
+  const int ret = infer_ops::fused_save_compress_norm<xdnn_t<bfloat16>, xdnn_t<bfloat16>>(
+      xctx, input.GetPtr<float>(), meta.positions_tensor.GetPtr<int64_t>() + begin, state,
+      meta.state_slot_tensor.GetPtr<int64_t>() + begin, query_start.GetPtr<int32_t>(), token_to_req.GetPtr<int32_t>(),
+      xcast(norm_weight.GetPtr<bfloat16>()), xcast_m(latent.GetPtr<bfloat16>()), rms_norm_eps_,
+      /*compress_ratio=*/2, rows, num_reqs, meta.state_blocks, state_stride0, state_stride1,
       /*state_block=*/static_cast<int64_t>(ring_size));
-  if (ret != 0) {
-    return Status(RET_INFER_FAILED, fmt::format("ForwardC2: pooling failed, ret={}", ret));
-  }
+  if (ret != 0) return Status(RET_INFER_FAILED, fmt::format("ForwardC2: pooling failed, ret={}", ret));
+  return Status();
+}
 
-  auto* const cache = static_cast<xbfloat16_t*>(layer_kv_cache_ptr->GetPtr<void*>()[1 + layer_idx_ * 2]);
-  // The store aligns original positions to the C2 pair start and skips open pairs with negative slots.
-  ret = launch_compressor_rope_kv_insert(latent, static_cast<const float*>(freqs_cis_), positions->GetPtr<int64_t>(),
-                                         compressed_out_loc->GetPtr<int64_t>(), cache, num_tokens,
-                                         int64_t{1} << compressed_page_bits_, page_stride_, compress_ratio_,
-                                         xctx->ncluster(), stream.Get());
-  if (ret != 0) {
-    return Status(RET_INFER_FAILED, fmt::format("ForwardC2: compressed-KV store failed, ret={}", ret));
-  }
+Status CompressorLayer::RestorePcpC2State(const Tensor& input, const CompressorBatchMeta& meta) {
+  KLLM_CHECK(input.dtype == TYPE_BF16);
+  Stream& stream = context_->device->GetPrimaryComputeStream();
+  auto* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream.Get()));
+  auto* state = meta.layer_state_ptr_tensor.GetPtr<float*>()[layer_idx_];
+  const int ret = launch_pcp_c2_restore_state(input.GetPtr<uint16_t>(), meta.pcp_state_copies.GetPtr<int64_t>(), state,
+                                              meta.pcp_state_copies.shape[0], xctx->ncluster(), stream.Get());
+  if (ret != 0) return Status(RET_INFER_FAILED, fmt::format("PCP C2 ring restore failed, ret={}", ret));
   return Status();
 }
 

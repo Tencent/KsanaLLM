@@ -256,7 +256,7 @@ class Dsv41MqaMetaTest : public testing::Test {
     }
   }
 
-  void CheckPcpWriteAttend(int ratio, int heads = kHeads);
+  void CheckPcpWriteAttend(int ratio, int heads = kHeads, bool compact_query = false);
 
   std::shared_ptr<Context> context_;
   RuntimeConfig runtime_;
@@ -1029,7 +1029,14 @@ TEST_F(Dsv41MqaMetaTest, PcpWriteAttendMatchesSinglePhaseRowsForEachCpRank) {
   for (int ratio : {0, 1, 2}) CheckPcpWriteAttend(ratio, 32);
 }
 
-void Dsv41MqaMetaTest::CheckPcpWriteAttend(int ratio, int heads) {
+TEST_F(Dsv41MqaMetaTest, PcpCompactQueryMatchesSinglePhaseForReplicatedSwa) {
+  for (int ratio : {0, 1, 2}) {
+    CheckPcpWriteAttend(ratio, kHeads, /*compact_query=*/true);
+    CheckPcpWriteAttend(ratio, 32, /*compact_query=*/true);
+  }
+}
+
+void Dsv41MqaMetaTest::CheckPcpWriteAttend(int ratio, int heads, bool compact_query) {
   SCOPED_TRACE(testing::Message() << "ratio=" << ratio << " heads=" << heads);
   Init(ratio);
   constexpr size_t kMinNumHeads = 64;  // the expanded-Q pitch the write/attend pair uses
@@ -1042,6 +1049,8 @@ void Dsv41MqaMetaTest::CheckPcpWriteAttend(int ratio, int heads) {
   for (int t = 0; t < kExtend; ++t) {
     for (int head = 0; head < heads; ++head) {
       q_host[(size_t(t) * heads + head) * kHeadDim] = kunlun_host::Fp32ToBf16Rounded(1.0f + 0.25f * t);
+      q_host[(size_t(t) * heads + head) * kHeadDim + kHeadDim - kRopeDim] =
+          kunlun_host::Fp32ToBf16Rounded(0.5f + 0.125f * t);
     }
     kv_host[size_t(t) * kHeadDim] = kunlun_host::Fp32ToBf16Rounded(1.0f + t % 7);
     kv_host[size_t(t) * kHeadDim + kHeadDim - kRopeDim] = kunlun_host::Fp32ToBf16Rounded(1.0f);
@@ -1113,25 +1122,6 @@ void Dsv41MqaMetaTest::CheckPcpWriteAttend(int ratio, int heads) {
                     .Init(AttentionParameters(0, cos_sin_tensor_.GetPtr<void>(), PositionEncoding::ROPE, heads),
                           runtime_, context_, 0)
                     .OK());
-    Dsv4AttentionInputs write_inputs;
-    write_inputs.q = &q_tensor;
-    write_inputs.kv = &kv_tensor;
-    write_inputs.mqa_meta = &batch;
-    Tensor full_expanded_q(LOCATION_DEVICE, TYPE_BF16, {size_t(kExtend), kMinNumHeads * kHeadDim});
-    Zero(full_expanded_q);
-    StreamSynchronize(context_->device->GetH2DStream());
-    ASSERT_TRUE(attention.ForwardWriteOnly(write_inputs, &full_expanded_q).OK());
-
-    // ScatterToLocal on one card: copy this rank's rows out of the gathered expanded Q.
-    const auto full_rows = Download<uint16_t>(full_expanded_q);
-    std::vector<uint16_t> local_rows(local.size() * kMinNumHeads * kHeadDim, 0);
-    for (size_t t = 0; t < local.size(); ++t) {
-      std::copy_n(full_rows.begin() + size_t(local[t]) * kMinNumHeads * kHeadDim, kMinNumHeads * kHeadDim,
-                  local_rows.begin() + t * kMinNumHeads * kHeadDim);
-    }
-    Tensor local_expanded_q(LOCATION_DEVICE, TYPE_BF16, {local.size(), kMinNumHeads * kHeadDim});
-    Memcpy(local_expanded_q.GetPtr<void>(), local_rows.data(), local_expanded_q.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
-
     Tensor attend_out(LOCATION_DEVICE, TYPE_BF16, {local.size(), heads, kHeadDim});
     Zero(attend_out);
     // ScatterToLocal of the top-K rows, the same selection the expanded Q above went through.
@@ -1146,7 +1136,38 @@ void Dsv41MqaMetaTest::CheckPcpWriteAttend(int ratio, int heads) {
     attend_inputs.attn_sink = &sink_tensor;
     attend_inputs.mqa_meta = &batch;
     if (ratio > 0) attend_inputs.extra_indices = &local_topk_tensor;
-    ASSERT_TRUE(attention.ForwardAttendOnly(attend_inputs, local_expanded_q, &attend_out).OK());
+    StreamSynchronize(context_->device->GetH2DStream());
+    if (compact_query) {
+      const size_t width = heads * kHeadDim;
+      std::vector<uint16_t> local_rows(local.size() * width);
+      for (size_t t = 0; t < local.size(); ++t) {
+        std::copy_n(q_host.begin() + size_t(local[t]) * width, width, local_rows.begin() + t * width);
+      }
+      Tensor local_q(LOCATION_DEVICE, TYPE_BF16, {local.size(), width});
+      Memcpy(local_q.GetPtr<void>(), local_rows.data(), local_q.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+      attend_inputs.q = &local_q;
+      attend_inputs.kv = &kv_tensor;
+      ASSERT_TRUE(attention.ForwardPcpLocal(attend_inputs, &attend_out).OK());
+      StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    } else {
+      Dsv4AttentionInputs write_inputs;
+      write_inputs.q = &q_tensor;
+      write_inputs.kv = &kv_tensor;
+      write_inputs.mqa_meta = &batch;
+      Tensor full_q(LOCATION_DEVICE, TYPE_BF16, {size_t(kExtend), kMinNumHeads * kHeadDim});
+      Zero(full_q);
+      ASSERT_TRUE(attention.ForwardWriteOnly(write_inputs, &full_q).OK());
+      const auto full_rows = Download<uint16_t>(full_q);
+      const size_t width = kMinNumHeads * kHeadDim;
+      std::vector<uint16_t> local_rows(local.size() * width);
+      for (size_t t = 0; t < local.size(); ++t) {
+        std::copy_n(full_rows.begin() + size_t(local[t]) * width, width, local_rows.begin() + t * width);
+      }
+      Tensor local_q(LOCATION_DEVICE, TYPE_BF16, {local.size(), width});
+      Memcpy(local_q.GetPtr<void>(), local_rows.data(), local_q.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+      ASSERT_TRUE(attention.ForwardAttendOnly(attend_inputs, local_q, &attend_out).OK());
+      StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    }
     const auto output = Download<uint16_t>(attend_out);
 
     for (size_t t = 0; t < local.size(); ++t) {

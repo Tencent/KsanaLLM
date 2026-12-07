@@ -58,6 +58,13 @@ class CompressorLayer : public BaseLayer {
                    const Tensor* layer_kv_cache_ptr, const Tensor* compressed_out_loc, Tensor* output);
 
 #ifdef ENABLE_KUNLUN
+  Status NormalizeC1(const Tensor& input, const Tensor& norm_weight, Tensor& latent);
+  Status PoolC2(const Tensor& input, const Tensor& norm_weight, const CompressorBatchMeta& meta, Tensor& latent,
+                const C2PcpRange* range = nullptr);
+  Status RestorePcpC2State(const Tensor& input, const CompressorBatchMeta& meta);
+  Status StoreCompressed(const Tensor& latent, const Tensor& positions, const Tensor& layer_kv_cache_ptr,
+                         const Tensor& slots);
+
   // Unified path for prefill/decode - compress_ratio_ == 2.
   Status ForwardC2Decode(const Tensor* kv_score_input, const Tensor* norm_weight, const Tensor* layer_kv_cache_ptr,
                          const CompressorBatchMeta& meta, Tensor* output);

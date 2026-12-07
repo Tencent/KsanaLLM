@@ -6,6 +6,17 @@
 
 #include "kernels/kunlun/compressor_kernels_launcher.h"
 
+__attribute__((global)) void pcp_c2_restore_state_kernel(const uint16_t*, const int64_t*, float*, int64_t);
+
+extern "C" int launch_pcp_c2_restore_state(const uint16_t* projected, const int64_t* copies, float* state,
+                                           int64_t count, int num_clusters, void* stream) {
+  if (count == 0) return 0;
+  const int64_t active_clusters = (count - 1) / 64 + 1;
+  if (active_clusters < num_clusters) num_clusters = static_cast<int>(active_clusters);
+  return pcp_c2_restore_state_kernel<<<num_clusters, 64, static_cast<XPUStream>(stream)>>>(projected, copies, state,
+                                                                                           count);
+}
+
 __attribute__((global)) void compressor_rope_kv_insert_small_kernel(const uint16_t*, const float*, const int64_t*,
                                                                     const int64_t*, uint16_t*, int64_t, uint32_t,
                                                                     int64_t, int64_t);

@@ -62,6 +62,32 @@ __attribute__((always_inline)) __device__ inline __global_ptr__ uint16_t* CacheR
 
 }  // namespace
 
+// Each destination is a distinct cell holding the latest token written into that cell.
+__global__ void pcp_c2_restore_state_kernel(const uint16_t* projected, const int64_t* copies, float* state,
+                                            int64_t count) {
+  constexpr int kStateWidth = 2 * kHeadDim;
+  const int64_t lane = core_id() * cluster_num() + cluster_id();
+  const int64_t stride = core_num() * cluster_num();
+  __simd__ int64_t mapping[2];
+  __simd__ uint16_t input[kStateWidth];
+  __simd__ float row[kStateWidth];
+  for (int64_t i = lane; i < count; i += stride) {
+    GM2LM_ASYNC(copies + 2 * i, mapping, sizeof(mapping));
+    mfence_lm();
+    GM2LM_ASYNC(projected + mapping[0] * kStateWidth, input, sizeof(input));
+    mfence_lm();
+    for (int d = 0; d < kStateWidth; d += 32) {
+      float32x16_t even, odd;
+      LoadBf16Pair(input + d, even, odd);
+      vstore_lm_float32x16(row + d, vvmerge_l_float32x16(even, odd));
+      vstore_lm_float32x16(row + d + 16, vvmerge_h_float32x16(even, odd));
+    }
+    mfence_lm();
+    LM2GM_ASYNC(row, state + mapping[1] * kStateWidth, sizeof(row));
+    mfence();
+  }
+}
+
 // At most one token per core (guaranteed by the launcher), without SM setup or a cluster barrier.
 __global__ void compressor_rope_kv_insert_small_kernel(const uint16_t* input, const float* cos_sin,
                                                        const int64_t* positions, const int64_t* slots,

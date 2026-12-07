@@ -42,6 +42,10 @@ class FlashDsv4AttentionLayer : public AttentionLayer {
   // way; inputs.q/inputs.kv/inputs.raw_out_loc are unused (no write happens here). Writes this
   // rank's local-row attention output into *output.
   Status ForwardAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in, Tensor* output);
+#ifdef ENABLE_KUNLUN
+  // Writes the gathered KV to the replicated SWA pool and attends with compact, rank-local Q.
+  Status ForwardPcpLocal(const Dsv4AttentionInputs& inputs, Tensor* output);
+#endif
 
   size_t GetExpandedQueryHeadCount() const {
 #if defined(HAS_SM120) || defined(HAS_SM120A)
@@ -75,7 +79,8 @@ class FlashDsv4AttentionLayer : public AttentionLayer {
   int compressed_block_token_num_;  // block_token_num / compress_ratio
   bool has_compressed_cache_ = false;
 #ifdef ENABLE_KUNLUN
-  // Kunlun two-phase (PCP) attend scratch, shared by layers of one geometry. Created in Init.
+  // Scratch for callers that supply an expanded Q to ForwardAttendOnly.
+  size_t kunlun_pcp_max_rows_ = 0;
   std::shared_ptr<Dsv4KunlunPcpScratch> kunlun_pcp_scratch_;
 #endif
 };

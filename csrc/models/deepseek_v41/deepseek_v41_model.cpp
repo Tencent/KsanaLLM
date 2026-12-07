@@ -681,7 +681,11 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
       const size_t cp_max_batch_size = static_cast<size_t>(creation_context.runtime_config.max_batch_size);
       const size_t cp_per_rank_max_tokens =
           DivRoundUp<size_t>(cp_max_step_token_num, static_cast<size_t>(model_cp_size)) + 2 * cp_max_batch_size;
-      const size_t cp_max_feature_dim = std::max({cp_q_lora_rank, cp_head_dim, cp_hidden_units});
+      size_t cp_max_feature_dim = std::max({cp_q_lora_rank, cp_head_dim, cp_hidden_units});
+#ifdef ENABLE_KUNLUN
+      const size_t index_topk = creation_context.base_cfg->dsa->index_topk;
+      cp_max_feature_dim = std::max(cp_max_feature_dim, index_topk * (sizeof(int32_t) / sizeof(uint16_t)));
+#endif
       cp_communicator_->Reserve(model_cp_size, cp_per_rank_max_tokens, cp_max_feature_dim);
     }
   }

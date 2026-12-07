@@ -4,12 +4,26 @@
 #include "layers/kunlun/dsv4_indexer_meta.h"
 
 #include <algorithm>
+#include <utility>
 
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 
 namespace ksana_llm {
 namespace {
+
+// Lod arrays appended per chunk: Q LOD + compressed K LOD, plus an uncompressed K LOD when ratio==2.
+constexpr size_t LodArrayCount(size_t ratio_index) { return ratio_index == 1 ? 3 : 2; }
+
+// Worst case each token appends one entry to every lod array, each chunk prepends a leading zero per
+// array, and there can be as many chunks as tokens: 2 entries per token per array.
+constexpr size_t MaxChunkLodEntriesPerToken(size_t ratio_index) { return 2 * LodArrayCount(ratio_index); }
+
+// Backing capacity of one ratio meta's chunk_lod storage: the prefill worst case above, plus room for
+// the decode query offsets that reuse the same allocation (C1 decode, see BindBatchViews).
+constexpr size_t ChunkLodCapacity(size_t ratio_index, size_t max_token_num, size_t max_batch_size) {
+  return MaxChunkLodEntriesPerToken(ratio_index) * max_token_num + 2 * max_batch_size + 2;
+}
 
 template <typename T>
 void Upload(const std::vector<T>& host, Tensor& tensor, Stream& stream) {
@@ -23,6 +37,7 @@ void Upload(const std::vector<T>& host, Tensor& tensor, Stream& stream) {
 void Dsv4IndexerMeta::Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config,
                            int layer_num_on_node, size_t max_table_block_num, int rank) {
   shard_meta_.Init(runtime_config, rank);
+  pcp_enabled_ = runtime_config.parallel_basic_config.attn_cp_size > 1;
   max_token_num_ = runtime_config.max_step_token_num;
   max_batch_size_ = runtime_config.max_batch_size;
   const size_t block_token_num = runtime_config.attn_backend_config.block_token_num;
@@ -50,7 +65,7 @@ void Dsv4IndexerMeta::Init(const RuntimeConfig& runtime_config, const BaseModelC
     storage.seq_lens_tensor = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
     // C2 packs its uncompressed K LOD into the same allocation; the tail owns an independent instance.
     storage.chunk_lod_tensor =
-        Tensor(LOCATION_DEVICE, TYPE_INT32, {(i == 1 ? 6 : 4) * max_token_num_ + 2 * max_batch_size_ + 2});
+        Tensor(LOCATION_DEVICE, TYPE_INT32, {ChunkLodCapacity(i, max_token_num_, max_batch_size_)});
   }
   layer_kv_cache_ptr_tensor_ = Tensor(LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(2 * layer_num_on_node)});
   ResetCursor();
@@ -109,6 +124,10 @@ void Dsv4IndexerMeta::BindBatchViews(const std::vector<ForwardRequest*>& request
     const size_t tokens = replay ? static_cast<size_t>(meta.query_lens[r]) : request->GetInputIdsLength();
     KLLM_CHECK(tokens > 0 && tokens <= request->forwarding_tokens->size());
     meta.extend_len = std::max(meta.extend_len, tokens);
+    if (type == Dsv4IndexerBatchMeta::Type::kPrefill) {
+      const size_t prefix = request->forwarding_tokens->size() - tokens;
+      meta.prefill_spans.push_back({r, prefix, prefix + tokens});
+    }
     meta.token_num += tokens;
     pages = std::max(pages, request->atb_kv_cache_base_blk_ids.size());
   }
@@ -149,7 +168,7 @@ void Dsv4IndexerMeta::BindBatchViews(const std::vector<ForwardRequest*>& request
   for (size_t i = 0; i < meta.ratio_metas.size(); ++i) {
     auto& ratio_meta = meta.ratio_metas[i];
     auto& storage = ratio_storage_[i];
-    const size_t chunk_lod_elements = (i == 1 ? 6 : 4) * max_token_num_ + 2 * max_batch_size_ + 2;
+    const size_t chunk_lod_elements = ChunkLodCapacity(i, max_token_num_, max_batch_size_);
     ratio_meta.seq_lens_tensor = view(storage.seq_lens_tensor, max_token_num_, {meta.token_num});
     if (type == Dsv4IndexerBatchMeta::Type::kDecode) {
       if (i == 0) {
@@ -158,8 +177,48 @@ void Dsv4IndexerMeta::BindBatchViews(const std::vector<ForwardRequest*>& request
       continue;
     }
     PreparePrefillChunks(meta, ratio_meta);
-    ratio_meta.chunk_lod_tensor =
-        view(storage.chunk_lod_tensor, chunk_lod_elements, {ratio_meta.chunk_lod_host.size()});
+    // Zigzag may introduce more chunk boundaries than a contiguous batch; PCP re-shrinks after
+    // SetPcpPrefillRows, so reserve the per-token worst case for the full (pre-PCP) token count.
+    const size_t lod_capacity =
+        pcp_enabled_ ? MaxChunkLodEntriesPerToken(i) * meta.token_num : ratio_meta.chunk_lod_host.size();
+    ratio_meta.chunk_lod_tensor = view(storage.chunk_lod_tensor, chunk_lod_elements, {lod_capacity});
+  }
+}
+
+void Dsv4IndexerMeta::SetPcpPrefillRows(Dsv4IndexerBatchMeta& meta, const std::vector<int>& local_abs_positions) {
+  KLLM_CHECK(pcp_enabled_ && meta.type == Dsv4IndexerBatchMeta::Type::kPrefill);
+  std::vector<Dsv4IndexerBatchMeta::PrefillSpan> spans;
+  size_t full_rows = 0;
+  size_t local_row = 0;
+  for (const auto& span : meta.prefill_spans) {
+    const size_t request_end = full_rows + span.end - span.begin;
+    while (local_row < local_abs_positions.size() &&
+           static_cast<size_t>(local_abs_positions[local_row]) < request_end) {
+      const size_t first = local_abs_positions[local_row++];
+      KLLM_CHECK(first >= full_rows);
+      size_t end = first + 1;
+      while (local_row < local_abs_positions.size() && end < request_end &&
+             static_cast<size_t>(local_abs_positions[local_row]) == end) {
+        ++local_row;
+        ++end;
+      }
+      spans.push_back({span.request, span.begin + first - full_rows, span.begin + end - full_rows});
+    }
+    full_rows = request_end;
+  }
+  KLLM_CHECK(local_row == local_abs_positions.size());
+  meta.prefill_spans = std::move(spans);
+  meta.pcp_local = true;
+  meta.token_num = local_row;
+  meta.positions_tensor.shape = {local_row};
+  meta.batch_indices_tensor.shape = {local_row};
+  for (auto& ratio : meta.ratio_metas) {
+    ratio.chunks.clear();
+    ratio.chunk_lod_host.clear();
+    ratio.seq_lens_tensor.shape = {local_row};
+    PreparePrefillChunks(meta, ratio);
+    KLLM_CHECK(ratio.chunk_lod_host.size() <= ratio.chunk_lod_tensor.GetElementNumber());
+    ratio.chunk_lod_tensor.shape = {ratio.chunk_lod_host.size()};
   }
 }
 
@@ -185,33 +244,34 @@ void Dsv4IndexerMeta::PreparePrefillChunks(const Dsv4IndexerBatchMeta& meta, Dsv
     k_lod = {0};
     uncompressed_k_lod = {0};
   };
-  for (size_t r = 0; r < meta.requests.size(); ++r) {
-    const auto* request = meta.requests[r];
-    const size_t seq = request->forwarding_tokens->size();
-    const size_t extend = meta.query_lens.empty() ? request->GetInputIdsLength() : meta.query_lens[r];
-    const size_t prefix = seq - extend;
-    size_t taken = 0;
-    while (taken < extend) {
-      const size_t next_kv = (prefix + taken + 1) / ratio;
-      // Close before adding the next request's prefix to a full chunk.
+  size_t next_request = 0;
+  for (const auto& span : meta.prefill_spans) {
+    // The SDK takes a contiguous slice of the block table; a second span of
+    // the same request or a skipped request starts a new logits chunk.
+    if (chunk.token_num > 0 && span.request != next_request) close();
+    next_request = span.request + 1;
+    size_t position = span.begin;
+    while (position < span.end) {
+      const size_t next_kv = (position + 1) / ratio;
       if (chunk.token_num == q_limit || chunk.kv_num + next_kv > max_chunked_kv_tokens_) close();
       KLLM_CHECK_WITH_INFO(next_kv <= max_chunked_kv_tokens_,
                            "Dsv4IndexerMeta: a request prefix exceeds the KV chunk capacity");
       const size_t available_kv = max_chunked_kv_tokens_ - chunk.kv_num;
-      const size_t kv_bound = (available_kv + 1) * ratio - 1 - (prefix + taken);
-      const size_t tokens = std::min({extend - taken, q_limit - chunk.token_num, kv_bound});
+      const size_t kv_bound = (available_kv + 1) * ratio - 1 - position;
+      const size_t tokens = std::min({span.end - position, q_limit - chunk.token_num, kv_bound});
       KLLM_CHECK_WITH_INFO(tokens > 0, "Dsv4IndexerMeta: chunk must make progress");
-      if (chunk.request_num == 0) chunk.first_request = r;
-      taken += tokens;
+      if (chunk.request_num == 0) chunk.first_request = span.request;
+      position += tokens;
       chunk.token_num += tokens;
-      chunk.kv_num += (prefix + taken) / ratio;
+      chunk.kv_num += position / ratio;
       ++chunk.request_num;
       chunk.max_seq_q = std::max(chunk.max_seq_q, static_cast<int>(tokens));
-      chunk.max_seq_kv = std::max(chunk.max_seq_kv, static_cast<int>(seq / ratio));
+      const size_t kv_end = meta.pcp_local ? position : meta.requests[span.request]->forwarding_tokens->size();
+      chunk.max_seq_kv = std::max(chunk.max_seq_kv, static_cast<int>(kv_end / ratio));
       q_lod.push_back(chunk.token_num);
       k_lod.push_back(chunk.kv_num);
-      uncompressed_k_lod.push_back(uncompressed_k_lod.back() + prefix + taken);
-      if (taken < extend) close();
+      uncompressed_k_lod.push_back(uncompressed_k_lod.back() + position);
+      if (position < span.end) close();
     }
   }
   close();
@@ -230,33 +290,35 @@ void Dsv4IndexerMeta::Prepare(Dsv4IndexerBatchMeta& meta, Stream& stream) {
     ratio_meta.seq_lens_host.clear();
     ratio_meta.max_seq_kv = 0;
   }
+  auto add_token = [&](size_t request, size_t position) {
+    meta.positions_host.push_back(position);
+    for (auto& ratio_meta : meta.ratio_metas) {
+      const int32_t visible = (position + 1) / ratio_meta.compress_ratio;
+      ratio_meta.seq_lens_host.push_back(visible);
+      ratio_meta.max_seq_kv = std::max(ratio_meta.max_seq_kv, visible);
+    }
+    meta.batch_indices_host.push_back(request);
+  };
   for (size_t r = 0; r < meta.requests.size(); ++r) {
     const auto* request = meta.requests[r];
     const auto& blocks = request->atb_kv_cache_base_blk_ids;
     std::copy(blocks.begin(), blocks.end(), meta.block_table_host.begin() + r * pages);
+    if (meta.type != Dsv4IndexerBatchMeta::Type::kDecode) continue;
     const size_t seq = request->forwarding_tokens->size();
     const size_t extend = meta.query_lens.empty() ? request->GetInputIdsLength() : meta.query_lens[r];
-    const size_t prefix = seq - extend;
-    const size_t start = prefix;
-    const size_t end = seq;
-    if (meta.type == Dsv4IndexerBatchMeta::Type::kDecode) {
-      meta.request_seq_lens_host.push_back(static_cast<int32_t>(seq));
-      meta.query_lod_host.push_back(meta.query_lod_host.back() + static_cast<int32_t>(end - start));
-    }
-    for (size_t pos = start; pos < end; ++pos) {
-      meta.positions_host.push_back(pos);
-      for (auto& ratio_meta : meta.ratio_metas) {
-        const int32_t visible = (pos + 1) / ratio_meta.compress_ratio;
-        ratio_meta.seq_lens_host.push_back(visible);
-        ratio_meta.max_seq_kv = std::max(ratio_meta.max_seq_kv, visible);
-      }
-      meta.batch_indices_host.push_back(r);
-      if (meta.type == Dsv4IndexerBatchMeta::Type::kDecode && meta.token_num != meta.requests.size()) {
+    meta.request_seq_lens_host.push_back(static_cast<int32_t>(seq));
+    meta.query_lod_host.push_back(meta.query_lod_host.back() + static_cast<int32_t>(extend));
+    for (size_t pos = seq - extend; pos < seq; ++pos) {
+      add_token(r, pos);
+      if (meta.token_num != meta.requests.size()) {
         meta.expanded_block_table_host.insert(meta.expanded_block_table_host.end(),
                                               meta.block_table_host.begin() + r * pages,
                                               meta.block_table_host.begin() + (r + 1) * pages);
       }
     }
+  }
+  for (const auto& span : meta.prefill_spans) {
+    for (size_t pos = span.begin; pos < span.end; ++pos) add_token(span.request, pos);
   }
   if (meta.type == Dsv4IndexerBatchMeta::Type::kDecode) Upload(meta.query_lod_host, meta.query_lod_tensor, stream);
   Upload(meta.positions_host, meta.positions_tensor, stream);

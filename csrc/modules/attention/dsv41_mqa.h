@@ -55,10 +55,10 @@ struct Dsv41AttnBuffer {
   // ── PCP (cp_size > 1) full-sequence scratch, mirroring Dsv4AttnBuffer's cp_* fields (see that
   // struct's comments for the sizing rationale; same formulas, V4.1 shapes) ──
   TensorBuffer* cp_full_x_buffer = nullptr;             // [cp_full_tokens, hidden]
-  TensorBuffer* cp_full_q_a_buffer = nullptr;           // [cp_full_tokens, q_lora_rank]
+  TensorBuffer* cp_full_q_a_buffer = nullptr;           // Full Q A on CUDA, gathered C2 projection on Kunlun.
   TensorBuffer* cp_full_kv_a_buffer = nullptr;          // [cp_full_tokens, head_dim]
   TensorBuffer* cp_full_rotary_pos_buffer = nullptr;    // [cp_full_tokens] int64
-  TensorBuffer* cp_full_q_buffer = nullptr;             // [cp_full_tokens, n_local_heads * head_dim]
+  TensorBuffer* cp_full_q_buffer = nullptr;             // Full Q on CUDA, rank-local Q on Kunlun.
   TensorBuffer* cp_full_workspace_buffer = nullptr;     // [cp_full_tokens, hidden] (indexer/compressor)
   TensorBuffer* cp_full_expanded_q_buffer = nullptr;    // [cp_full_tokens, 64 * head_dim]
   // This rank's own rows after ScatterToLocal. cp_local_expanded_q_buffer is its own allocation
@@ -109,17 +109,15 @@ class Dsv41Mqa {
                           Tensor* layer_swa_kv_cache_ptr_tensor = nullptr);
 
 #ifdef ENABLE_KUNLUN
-  // Kunlun PCP two-phase (kunlun-cp's RunDsv4AttentionCP on Dsv41MqaBatchMeta): write over the CP group's full gathered
-  // new-token set, ScatterToLocal this rank's zigzag rows, attend with the host geometry the mqa meta carries.
-  Status RunDsv4AttentionCPKunlun(std::shared_ptr<CpCommunicator> cp_communicator, FlashAttentionMeta& flash_meta,
-                                  Dsv41MqaBatchMeta& mqa_meta, Tensor& full_q, Tensor& full_kv,
-                                  Tensor& full_topk_indices, Tensor& attn_output, ForwardingContext& forwarding_context,
-                                  size_t full_token_count, size_t local_token_count, size_t decode_token_count);
+  // True iff layer_idx + 1 == LateLayerStart(): publish the packed C1 topk here (set in ctor).
+  bool pcp_tail_boundary_ = false;
+  Status ForwardKunlunPcp(CpCommunicator& communicator, const Tensor& x, const Tensor& norm_scratch,
+                          Tensor& attn_output, ForwardingContext& forwarding_context);
 #else
   // PCP two-phase (mirrors Dsv4Mqa::RunDsv4AttentionCP): write over the CP group's full gathered
   // new-token set, ScatterToLocal this rank's zigzag rows, attend. It takes the per-axis metas
   // directly (FlashAttentionMeta / MqaV41AttentionMeta); the Kunlun variant (ENABLE_KUNLUN branch
-  // above) goes through Dsv41MqaBatchMeta instead (see RunDsv4AttentionCPKunlun).
+  // above) goes through Dsv41MqaBatchMeta instead (see ForwardKunlunPcp).
   Status RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicator, FlashAttentionMeta& flash_meta,
                             MqaV41AttentionMeta& mqa_meta, Tensor& full_q, Tensor& full_kv, Tensor& full_rotary_pos,
                             Tensor& full_topk_indices, Tensor& attn_output, Tensor& layer_kv_cache_ptr,
@@ -155,7 +153,8 @@ class Dsv41Mqa {
   std::unique_ptr<Linear> wo_b_proj_;
 
   // ── Flags & dimensions ───────────────────────────────────────────────────────
-  // = attn_config.idx (0-based within this pipeline node); reported to the pd_v2 layer tracker.
+  // = attn_config.idx (0-based within this pipeline node); reported to the pd_v2 layer tracker
+  // and used in the tail-boundary publish diagnostic.
   int local_layer_idx_ = 0;
   // True for a DSpark stage layer: its prompt KV is written by the main forward's
   // InjectKVForward, which reports the layer to pd_v2 itself (see DeepSeekV41DSparkLayer).

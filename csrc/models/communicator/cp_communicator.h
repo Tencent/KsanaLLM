@@ -50,6 +50,10 @@ class CpCommunicator {
   // deadlocks on mismatched counts.
   Status AllGatherKv(const Tensor& local_kv, Tensor& full_kv, const Tensor& token_reverse_index,
                      size_t max_rank_tokens);
+#ifdef ENABLE_KUNLUN
+  Status AllGatherKvWithLocalTail(const Tensor& local, Tensor& full, const Tensor& token_reverse_index,
+                                  size_t max_rank_tokens, size_t local_prefill);
+#endif
 
   // Gather the rank-local hidden states of every CP rank into the full-sequence hidden, along dim 0.
   // max_rank_tokens: see AllGatherKv.
@@ -102,6 +106,7 @@ class CpCommunicator {
   size_t reserved_max_tokens_per_rank_ = 0;
   Tensor padded_local_buffer_;
   bool reserved_ = false;
+  Event input_ready_event_;
   Event comm_finish_event_;
 #endif
 };

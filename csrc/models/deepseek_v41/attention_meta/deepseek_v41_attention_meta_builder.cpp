@@ -119,8 +119,10 @@ void DeepSeekV41FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Share
   if (config_.runtime_config.parallel_basic_config.attn_cp_size > 1) {
     // PCP: this rank's zigzag rows plus the decode rows of the step, against the merged batch meta (context first).
     // Must run on every CP rank, including one whose zigzag share is empty: its attend still covers the decode rows
-    // (attend_rows = local + decode), so pcp_rows must be set to match or RunDsv4AttentionCPKunlun's check fails.
+    // (attend_rows = local + decode), so pcp_rows must be set to match or Dsv41Mqa::ForwardKunlunPcp's check fails.
     dsv41_shared.shared_mqa_v41.PreparePcp(dsv41_shared.mqa_v41, meta.local_abs_positions, stream);
+    dsv41_shared.shared_compressor_v41.PreparePcp(dsv41_shared.compressor_v41, meta.token_reverse_index.shape[0],
+                                                  config_.cp_size, config_.cp_rank, stream);
   }
 #elif defined(ENABLE_CUDA)
   auto& standard_meta = static_cast<StandardAttentionMeta&>(meta);
@@ -135,6 +137,9 @@ void DeepSeekV41FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Share
   if (config_.run_mode == RunMode::kMain) {
 #ifdef ENABLE_KUNLUN
     // NOTE(zhongzhicao): meta prepare无同步，forward时间远大于meta H2D时间，风险极低，此处仅记录
+    if (config_.runtime_config.parallel_basic_config.attn_cp_size > 1) {
+      dsv41_shared.shared_indexer.SetPcpPrefillRows(dsv41_meta.indexer, meta.local_abs_positions);
+    }
     dsv41_shared.shared_indexer.Prepare(dsv41_meta.indexer, stream);
 #elif defined(ENABLE_CUDA)
     PrepareFlashIndexer(dsv41_meta.c1_indexer, dsv41_shared.c1_indexer, meta, config_);

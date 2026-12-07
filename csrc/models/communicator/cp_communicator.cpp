@@ -26,6 +26,7 @@ CpCommunicator::CpCommunicator(const RuntimeConfig& runtime_config, std::shared_
   gather_first_dim_layer_->Init({}, runtime_config, context_, context_->device->GetDeviceId());
 #elif defined(ENABLE_KUNLUN)
   inter_data_type_ = runtime_config.inter_data_type;
+  EventCreateWithFlags(&input_ready_event_, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&comm_finish_event_, EVENT_DISABLE_TIMING);
   bkcl_all_gather_layer_ = std::make_shared<BkclAllGatherLayer>();
   bkcl_all_gather_layer_->Init({}, runtime_config, context_, context_->device->GetDeviceId());
@@ -37,6 +38,9 @@ CpCommunicator::CpCommunicator(const RuntimeConfig& runtime_config, std::shared_
 }
 
 CpCommunicator::~CpCommunicator() {
+#ifdef ENABLE_KUNLUN
+  EventDestroy(input_ready_event_);
+#endif
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
   EventDestroy(comm_finish_event_);
 #endif
@@ -122,21 +126,30 @@ Status CpCommunicator::AllGatherImpl(const Tensor& local, Tensor& output, size_t
       fmt::format("CpCommunicator::AllGatherImpl: this step's max_rank_tokens={} exceeds the capacity Reserve() "
                   "allocated ({}) -- padded_local_buffer_/raw_gather_buffer_ are undersized for this workload",
                   max_rank_tokens, reserved_max_tokens_per_rank_));
+  KLLM_CHECK_WITH_INFO(max_rank_tokens * local.shape[1] * local.GetDTypeSize() <= padded_local_buffer_.GetTotalBytes(),
+                       "CP gather row width exceeds reserved scratch capacity");
+  Tensor padded = padded_local_buffer_;
   if (local.shape[0] < max_rank_tokens) {
-    padded_local_buffer_.shape = {max_rank_tokens, local.shape[1]};
-    padded_local_buffer_.dtype = local.dtype;
+    padded.shape = {max_rank_tokens, local.shape[1]};
+    padded.dtype = local.dtype;
     // Only the first local.shape[0] rows are written: the tail [local.shape[0], max_rank_tokens)
     // holds stale bytes broadcast as-is -- safe only because every consumer reorders via
     // GatherFirstDimLayer (cp_reverse_index/local_abs_positions), which never addresses padding rows.
-    Tensor padded_rows = padded_local_buffer_.GetView({local.shape[0], local.shape[1]}, 0);
-    STATUS_CHECK_RETURN(copy_layer_->Forward(&local, &padded_rows));
-    gather_input = &padded_local_buffer_;
+    Tensor padded_rows = padded.GetView({local.shape[0], local.shape[1]}, 0);
+    if (local.shape[0] > 0) {
+      STATUS_CHECK_RETURN(copy_layer_->Forward(&local, &padded_rows));
+    }
+    gather_input = &padded;
   } else {
     KLLM_CHECK_WITH_INFO(local.shape[0] == max_rank_tokens,
                          "CpCommunicator::AllGatherImpl: local row count exceeds this step's max_rank_tokens");
   }
 
   {
+    if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
+      EventRecord(input_ready_event_, context_->device->GetPrimaryComputeStream());
+      StreamWaitEvent(context_->device->GetCommStream(), input_ready_event_);
+    }
     std::vector<Tensor> inputs = {*gather_input};
     std::vector<Tensor> outputs = {output};
     STATUS_CHECK_RETURN(bkcl_all_gather_layer_->Forward(inputs, outputs, {}, &cp_comm));
@@ -190,6 +203,26 @@ Status CpCommunicator::AllGatherKv(const Tensor& local_kv, Tensor& full_kv, cons
 Status CpCommunicator::AllGatherHidden(const Tensor& local_hidden, Tensor& full_hidden, size_t max_rank_tokens) {
   return AllGatherImpl(local_hidden, full_hidden, max_rank_tokens);
 }
+
+#ifdef ENABLE_KUNLUN
+Status CpCommunicator::AllGatherKvWithLocalTail(const Tensor& local, Tensor& full, const Tensor& token_reverse_index,
+                                                size_t max_rank_tokens, size_t local_prefill) {
+  const size_t width = local.shape[1];
+  const size_t full_prefill = token_reverse_index.shape[0];
+  KLLM_CHECK(local_prefill <= local.shape[0]);
+  const size_t decode = local.shape[0] - local_prefill;
+  KLLM_CHECK(full.shape[0] == full_prefill + decode && full.shape[1] == width && local.dtype == full.dtype);
+  const Tensor prefill_src = local.GetView({local_prefill, width});
+  Tensor prefill_dst = full.GetView({full_prefill, width});
+  STATUS_CHECK_RETURN(AllGatherKv(prefill_src, prefill_dst, token_reverse_index, max_rank_tokens));
+  if (decode > 0) {
+    const Tensor decode_src = local.GetView({decode, width}, local_prefill * width);
+    Tensor decode_dst = full.GetView({decode, width}, full_prefill * width);
+    STATUS_CHECK_RETURN(copy_layer_->Forward(&decode_src, &decode_dst));
+  }
+  return Status();
+}
+#endif
 
 Status CpCommunicator::ScatterToLocal(Tensor& full, Tensor& local_out, const Tensor& local_abs_positions) {
 #ifdef ENABLE_CUDA

@@ -3,6 +3,8 @@
 ===============================================================================*/
 #include "layers/kunlun/compressor_v41_meta.h"
 
+#include <algorithm>
+
 #include "cache_manager/cache_layout/deepseek_v41_cache_layout.h"
 #include "device/device_utils.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
@@ -44,6 +46,12 @@ void CompressorMeta::Init(const RuntimeConfig& runtime_config, const BaseModelCo
   token_to_req_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
 
   ring_size_ = ComputeC2RingSize();
+  if (runtime_config.parallel_basic_config.attn_cp_size > 1 && c2_layer_num_ > 0) {
+    pcp_query_start_loc_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {2 * (max_batch_size_ + 1)});
+    pcp_token_to_req_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
+    pcp_state_copies_tensor_ =
+        Tensor(LOCATION_DEVICE, TYPE_INT64, {2 * std::min(max_token_num_, max_batch_size_ * ring_size_)});
+  }
   const auto state_layout = cache_layout.GetBlockCacheLayout("C2-state");
   state_blocks_ = static_cast<int64_t>(runtime_config.SlotPoolCapacity()) * c2_layer_num_;
   layer_state_ptr_tensor_ = Tensor(LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(layer_num_on_node)});
@@ -136,6 +144,67 @@ void CompressorMeta::Prepare(CompressorBatchMeta& meta, CompressorSlotResource* 
   Upload(meta.query_start_loc_host, meta.query_start_loc_tensor, stream);
   Upload(meta.token_to_req_host, meta.token_to_req_tensor, stream);
   meta.prepared = true;
+}
+
+void CompressorMeta::PreparePcp(CompressorBatchMeta& meta, size_t full_prefill, size_t cp_size, size_t cp_rank,
+                                Stream& stream) {
+  if (c2_layer_num_ == 0) return;
+  KLLM_CHECK(meta.prepared && cp_rank < cp_size && full_prefill > 0 && full_prefill <= meta.token_num);
+
+  // Contiguous compressor shards use the gathered projection. Include the preceding even token
+  // if the shard starts midway through a pair in this step. A pair that spans steps uses the ring.
+  meta.pcp_padded_rows = (full_prefill + cp_size - 1) / cp_size;
+  meta.pcp_owned_begin = std::min(full_prefill, cp_rank * meta.pcp_padded_rows);
+  meta.pcp_owned_rows = std::min(meta.pcp_padded_rows, full_prefill - meta.pcp_owned_begin);
+  size_t begin = meta.pcp_owned_begin;
+  if (meta.pcp_owned_rows > 0 && begin > 0 && (meta.positions_host[begin] & 1) != 0 &&
+      meta.token_to_req_host[begin] == meta.token_to_req_host[begin - 1]) {
+    --begin;
+  }
+  const size_t end = meta.pcp_owned_begin + meta.pcp_owned_rows;
+
+  size_t q_offset = 0;
+  size_t token_offset = 0;
+  auto bind = [&](C2PcpRange& range, size_t first, size_t last) {
+    range.begin = first;
+    range.count = last - first;
+    range.query_start_host.assign(1, 0);
+    range.token_to_req_host.clear();
+    for (size_t row = first; row < last;) {
+      const size_t request = meta.token_to_req_host[row];
+      const size_t request_end = std::min(last, static_cast<size_t>(meta.query_start_loc_host[request + 1]));
+      range.token_to_req_host.insert(range.token_to_req_host.end(), request_end - row,
+                                     static_cast<int32_t>(range.query_start_host.size() - 1));
+      range.query_start_host.push_back(static_cast<int32_t>(request_end - first));
+      row = request_end;
+    }
+    range.query_start_loc = pcp_query_start_loc_tensor_.GetView({range.query_start_host.size()}, q_offset);
+    range.token_to_req = pcp_token_to_req_tensor_.GetView({range.count}, token_offset);
+    q_offset += range.query_start_host.size();
+    token_offset += range.count;
+    KLLM_CHECK(q_offset <= pcp_query_start_loc_tensor_.GetElementNumber() &&
+               token_offset <= pcp_token_to_req_tensor_.GetElementNumber());
+    Upload(range.query_start_host, range.query_start_loc, stream);
+    Upload(range.token_to_req_host, range.token_to_req, stream);
+  };
+  bind(meta.pcp_prefill, begin, end);
+  bind(meta.pcp_decode, full_prefill, meta.token_num);
+
+  // Keep the latest write of every touched ring cell on all ranks, including ranks with no queries.
+  meta.pcp_state_copies_host.clear();
+  for (size_t i = 1; i < meta.query_start_loc_host.size(); ++i) {
+    const size_t first = meta.query_start_loc_host[i - 1];
+    const size_t last = meta.query_start_loc_host[i];
+    if (first >= full_prefill) break;
+    KLLM_CHECK(last <= full_prefill);
+    for (size_t row = last - std::min(last - first, static_cast<size_t>(ring_size_)); row < last; ++row) {
+      meta.pcp_state_copies_host.push_back(row);
+      meta.pcp_state_copies_host.push_back(meta.state_slot_host[row]);
+    }
+  }
+  KLLM_CHECK(meta.pcp_state_copies_host.size() <= pcp_state_copies_tensor_.GetElementNumber());
+  meta.pcp_state_copies = pcp_state_copies_tensor_.GetView({meta.pcp_state_copies_host.size() / 2, 2});
+  Upload(meta.pcp_state_copies_host, meta.pcp_state_copies, stream);
 }
 
 }  // namespace ksana_llm

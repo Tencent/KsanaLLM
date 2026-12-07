@@ -6,8 +6,12 @@
 
 #include <fmt/core.h>
 
+#include <algorithm>
+
+#include "models/communicator/cp_communicator.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
 #include "profiler/profile_event.h"
+#include "utils/logger.h"
 
 namespace ksana_llm {
 
@@ -178,5 +182,77 @@ Status CompressorV41::Forward(const Tensor& x, const Tensor& workspace, Tensor& 
 
   return Status();
 }
+
+#ifdef ENABLE_KUNLUN
+Status CompressorV41::ForwardPcp(const Tensor& projected, const Tensor& projection_scratch, const Tensor& workspace,
+                                 Tensor& compressed, CpCommunicator& communicator,
+                                 ForwardingContext& forwarding_context) {
+  PROFILE_EVENT_SCOPE(compressor_v41_forward, "compressor_v41_pcp_forward", forwarding_context.GetCurrentRank());
+  const auto& input = forwarding_context.GetModelInput();
+  const auto& flash = input->GetFlashMeta();
+  auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(input->GetSharedAttentionMeta());
+  const auto& meta = shared.compressor_v41;
+  const Tensor& cache = shared.GetStandard()->layer_kv_cache_ptr;
+  const size_t full_prefill = flash.token_reverse_index.shape[0];
+  const size_t full_rows = full_prefill + input->dp_decode_tokens;
+  const size_t width = head_dim_;
+  // Read the allocation capacity before the reshape below: the C2 AllGatherHidden writes
+  // cp_size * pcp_padded_rows rows (padding tail past full_rows is stale, but decoded rows are
+  // rewritten by pool(decode) after the gather -- keep that ordering).
+  const size_t compressed_capacity_rows = compressed.GetElementNumber() / width;
+  compressed.shape = {full_rows, width};
+  compressed.dtype = TYPE_BF16;
+
+  auto gather_prefill = [&](const Tensor& local, Tensor& full) {
+    return communicator.AllGatherKvWithLocalTail(local, full, flash.token_reverse_index, flash.cp_max_rank_tokens,
+                                                 input->dp_context_tokens);
+  };
+  if (compress_ratio_ == 1) {
+    Tensor local_latent = workspace.GetView({projected.shape[0], width});
+    STATUS_CHECK_RETURN(compressor_layer_->NormalizeC1(projected, norm_weight_, local_latent));
+    STATUS_CHECK_RETURN(gather_prefill(local_latent, compressed));
+    return compressor_layer_->StoreCompressed(compressed, meta.positions_tensor, cache, meta.c1_out_loc_tensor);
+  }
+
+  // Pool complete pairs on contiguous shards of the narrow projection. The metadata includes
+  // the previous in-step row when needed, while the ring supplies a previous-step row.
+  KLLM_CHECK(meta.pcp_padded_rows > 0 && meta.token_num == full_rows);
+  Tensor full_projection = projection_scratch.GetView({full_rows, 2 * width});
+  STATUS_CHECK_RETURN(gather_prefill(projected, full_projection));
+
+  const auto& prefill = meta.pcp_prefill;
+  const auto& decode = meta.pcp_decode;
+  // workspace must be a 2-byte dtype: local_latent below inherits it and is all-gathered into
+  // `compressed` (hardcoded BF16), while the scores view is a byte reservation for CastLayer's
+  // fixed-FP32 output — both invariants silently break for any other width (cf. compressor.cpp).
+  KLLM_CHECK_WITH_INFO(workspace.dtype == TYPE_BF16,
+                       "CompressorV41 PCP scratch workspace must be BF16 to match the compressed output");
+  const size_t cast_elements =
+      std::max(prefill.count, decode.count) * 2 * width * sizeof(float) / workspace.GetDTypeSize();
+  auto pool = [&](const C2PcpRange& range, Tensor& latent) -> Status {
+    if (range.count == 0) return Status();
+    const Tensor input = full_projection.GetView({range.count, 2 * width}, range.begin * 2 * width);
+    Tensor scores = workspace.GetView({cast_elements});
+    STATUS_CHECK_RETURN(cast_layer_->Forward(&input, 0, 1, 1, &scores));
+    return compressor_layer_->PoolC2(scores, norm_weight_, meta, latent, &range);
+  };
+  Tensor local_latent = workspace.GetView({prefill.count, width}, cast_elements);
+  STATUS_CHECK_RETURN(pool(prefill, local_latent));
+  Tensor owned = local_latent.GetView({meta.pcp_owned_rows, width}, (meta.pcp_owned_begin - prefill.begin) * width);
+  Tensor gathered = compressed;
+  const size_t gather_rows = static_cast<size_t>(input->cp_size_) * meta.pcp_padded_rows;
+  KLLM_CHECK_WITH_INFO(gather_rows <= compressed_capacity_rows,
+                       fmt::format("C2 PCP gather writes {} rows, buffer holds {} (full_rows={})", gather_rows,
+                                   compressed_capacity_rows, full_rows));
+  STATUS_CHECK_RETURN(communicator.AllGatherHidden(owned, gathered, meta.pcp_padded_rows));
+  STATUS_CHECK_RETURN(compressor_layer_->RestorePcpC2State(full_projection, meta));
+
+  if (decode.count > 0) {
+    Tensor decode_latent = compressed.GetView({decode.count, width}, decode.begin * width);
+    STATUS_CHECK_RETURN(pool(decode, decode_latent));
+  }
+  return compressor_layer_->StoreCompressed(compressed, meta.positions_tensor, cache, meta.c2_out_loc_tensor);
+}
+#endif
 
 }  // namespace ksana_llm
