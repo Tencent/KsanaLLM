@@ -17,6 +17,7 @@
 #include "device/device_utils.h"
 #include "global_cache_connector/global_cache_connector_factory.h"
 #include "global_cache_connector/global_cache_key_utils.h"
+#include "global_cache_connector/global_cache_value_header.h"
 #include "global_cache_connector/mooncake_mock_connector.h"
 #include "global_cache_connector/staging_buffer_pool.h"
 
@@ -615,6 +616,220 @@ TEST_F(MockConnectorSwaTest, PutSwaBlocksRejectsBadArguments) {
           .OK());
 }
 
+// ==================== value 头部：32 字节原始 SHA-256 摘要校验 ====================
+
+// 直接往 mock store 里写原始 value，用于伪造「别的前缀的 KV 占了我的 key」「旧格式条目」等场景。
+class MockConnectorValueHeaderTest : public MockConnectorTest {
+ protected:
+  // 主 KV 某个 block 的 key（与 connector 内部同一套拼法）。
+  std::string KvKeyFor(const std::vector<int>& token_ids, int block_idx) const {
+    const size_t prefix_len = std::min(static_cast<size_t>(block_idx + 1) * kBlockSize, token_ids.size());
+    uint8_t digest[kGcValueDigestBytes] = {0};
+    const std::string hex = HashTokenPrefixWithDigest(token_ids.data(), prefix_len, digest);
+    return MakeBlockKey(hex, kTpRank, connector_->pp_rank_, kLayerIndex, block_idx);
+  }
+
+  // SWA 某个 block 的 key（与 connector 内部同一套拼法）。
+  std::string SwaKeyFor(const std::vector<int>& token_ids, size_t block_idx) const {
+    const size_t prefix_len = std::min((block_idx + 1) * static_cast<size_t>(kBlockSize), token_ids.size());
+    uint8_t digest[kGcValueDigestBytes] = {0};
+    const std::string hex = HashTokenPrefixWithDigest(token_ids.data(), prefix_len, digest);
+    return MakeSwaBlockKey(hex, kTpRank, connector_->pp_rank_, kLayerIndex, static_cast<int>(block_idx));
+  }
+
+  // 某个 block 前缀的完整 32 字节摘要。
+  GcDigest DigestFor(const std::vector<int>& token_ids, int block_idx) const {
+    const size_t prefix_len = std::min(static_cast<size_t>(block_idx + 1) * kBlockSize, token_ids.size());
+    GcDigest digest{};
+    HashTokenPrefixWithDigest(token_ids.data(), prefix_len, digest.data());
+    return digest;
+  }
+
+  // 组装一条 [40B 头部 + payload] 的 value 并直接写进 mock store。
+  void PutRawValue(const std::string& key, const GcDigest& digest, size_t payload_bytes, uint8_t payload_fill) {
+    std::vector<char> value(kGcValueHeaderBytes + payload_bytes, static_cast<char>(payload_fill));
+    FillGcValueHeader(value.data(), digest.data());
+    ASSERT_EQ(connector_->store_->put(key.c_str(), value.data(), value.size()), 0);
+  }
+
+  bool StoreHas(const std::string& key) const { return connector_->store_->is_exist(key.c_str()) == 1; }
+
+  int64_t StoreSize(const std::string& key) const { return connector_->store_->get_size(key.c_str()); }
+};
+
+// value 里存的是 32 字节原始摘要（不是 64 字符 hex），每块只多 40 字节。
+TEST_F(MockConnectorValueHeaderTest, StoredValueCarriesRawDigestHeader) {
+  std::vector<int> token_ids = {10, 20, 30, 40};
+  GpuBuffer src(kBlockByteSize);
+  std::vector<uint8_t> payload(kBlockByteSize, 0x5A);
+  src.Upload(payload.data());
+  std::vector<void*> ptrs = {src.ptr()};
+  ASSERT_TRUE(connector_
+                  ->PutGlobalCacheBlocks(token_ids, kTpSize, kTpRank, kLayerIndex, kBlockSize, kBlockByteSize,
+                                         {0, static_cast<int>(token_ids.size()) - 1}, ptrs)
+                  .OK());
+
+  const std::string key = KvKeyFor(token_ids, 0);
+  ASSERT_TRUE(StoreHas(key));
+
+  // 摘要按 SHA-256 原生输出存二进制：32 字节，不是 64 字符 hex 字符串。
+  EXPECT_EQ(kGcValueDigestBytes, 32u);
+  EXPECT_EQ(kGcValueHeaderBytes, 40u);
+  // 远端一条 value = KV 数据 + 40B 头部；若按 hex 存摘要会多出 64 字符。
+  EXPECT_EQ(StoreSize(key), static_cast<int64_t>(kBlockByteSize + 40));
+  EXPECT_NE(StoreSize(key), static_cast<int64_t>(kBlockByteSize + 64));
+
+  std::vector<char> raw(kBlockByteSize + kGcValueHeaderBytes);
+  ASSERT_EQ(connector_->store_->get_into(key.c_str(), reinterpret_cast<uintptr_t>(raw.data()), raw.size()),
+            static_cast<int64_t>(raw.size()));
+
+  const GcDigest expected = DigestFor(token_ids, 0);
+  EXPECT_EQ(CheckGcValueHeader(raw.data(), expected.data()), GcValueCheckResult::kOk);
+
+  // 头部字段：定长整数 magic/version + 32 字节原始摘要，逐字节 memcmp 相等。
+  GcValueHeader header{};
+  std::memcpy(&header, raw.data(), sizeof(header));
+  EXPECT_EQ(header.magic, kGcValueMagic);
+  EXPECT_EQ(header.version, kGcValueVersion);
+  EXPECT_EQ(std::memcmp(header.digest, expected.data(), kGcValueDigestBytes), 0);
+  // 数据体逐字节一致，且落在头部之后。
+  EXPECT_EQ(std::memcmp(raw.data() + kGcValueHeaderBytes, payload.data(), kBlockByteSize), 0);
+}
+
+// 头部被篡改（摘要不对）→ 判 miss，且不下发设备。
+TEST_F(MockConnectorValueHeaderTest, TamperedDigestTreatedAsMiss) {
+  std::vector<int> token_ids = {7, 8, 9, 10};
+  const std::string key = KvKeyFor(token_ids, 0);
+  GcDigest wrong = DigestFor(token_ids, 0);
+  wrong[0] ^= 0xFF;  // 篡改一个字节
+  PutRawValue(key, wrong, kBlockByteSize, 0xEE);
+
+  GpuBuffer dst(kBlockByteSize);
+  std::vector<uint8_t> sentinel(kBlockByteSize, 0x11);
+  dst.Upload(sentinel.data());
+  std::vector<void*> ptrs = {dst.ptr()};
+  std::vector<int> matched_ranges;
+  ASSERT_TRUE(connector_
+                  ->QueryAndFetch(token_ids, 0, kTpSize, kTpRank, kLayerIndex, kBlockSize, kBlockByteSize, ptrs,
+                                  matched_ranges)
+                  .OK());
+  EXPECT_TRUE(matched_ranges.empty()) << "摘要不匹配必须按 miss 处理";
+
+  std::vector<uint8_t> readback(kBlockByteSize);
+  dst.Download(readback.data());
+  EXPECT_EQ(readback, sentinel) << "校验失败时绝不能把 value 拷进显存";
+}
+
+// 截短 key 冲突：别的前缀的 KV 占着同一个 key，完整摘要对不上 → miss。
+// 这正是把 KSANA_GLOBAL_CACHE_HASH_HEX_LEN 设短后要防的场景：冲突退化成 miss，而不是脏数据。
+TEST_F(MockConnectorValueHeaderTest, TruncatedKeyCollisionTreatedAsMiss) {
+  std::vector<int> mine = {10, 20, 30, 40};
+  std::vector<int> other = {99, 98, 97, 96};  // 前缀不同 → 截短 hash 可能相同 → key 相同
+  const std::string key = KvKeyFor(mine, 0);
+  // 把「别的前缀的 KV」放在我的 key 下：key 一样，value 头部的完整摘要属于 other。
+  PutRawValue(key, DigestFor(other, 0), kBlockByteSize, 0xEE);
+
+  GpuBuffer dst(kBlockByteSize);
+  std::vector<uint8_t> sentinel(kBlockByteSize, 0x22);
+  dst.Upload(sentinel.data());
+  std::vector<void*> ptrs = {dst.ptr()};
+  std::vector<int> matched_ranges;
+  ASSERT_TRUE(connector_
+                  ->QueryAndFetch(mine, 0, kTpSize, kTpRank, kLayerIndex, kBlockSize, kBlockByteSize, ptrs,
+                                  matched_ranges)
+                  .OK());
+  EXPECT_TRUE(matched_ranges.empty()) << "key 撞了别的前缀时必须 miss";
+
+  std::vector<uint8_t> readback(kBlockByteSize);
+  dst.Download(readback.data());
+  EXPECT_EQ(readback, sentinel) << "冲突时绝不能把别人的 KV 当自己的用";
+}
+
+// 旧格式条目（value 里没有头部，长度只有 block_byte_size）→ 长度不足 → miss，且不越界读。
+TEST_F(MockConnectorValueHeaderTest, LegacyValueWithoutHeaderTreatedAsMiss) {
+  std::vector<int> token_ids = {1, 2, 3, 4};
+  const std::string key = KvKeyFor(token_ids, 0);
+  std::vector<char> legacy(kBlockByteSize, static_cast<char>(0x33));
+  ASSERT_EQ(connector_->store_->put(key.c_str(), legacy.data(), legacy.size()), 0);
+
+  GpuBuffer dst(kBlockByteSize);
+  std::vector<uint8_t> sentinel(kBlockByteSize, 0x44);
+  dst.Upload(sentinel.data());
+  std::vector<void*> ptrs = {dst.ptr()};
+  std::vector<int> matched_ranges;
+  ASSERT_TRUE(connector_
+                  ->QueryAndFetch(token_ids, 0, kTpSize, kTpRank, kLayerIndex, kBlockSize, kBlockByteSize, ptrs,
+                                  matched_ranges)
+                  .OK());
+  EXPECT_TRUE(matched_ranges.empty()) << "旧格式条目必须按 miss 处理";
+}
+
+// SWA 路径同样校验：摘要不匹配 → 整体放弃扩展，SWA 落点不被写入。
+TEST_F(MockConnectorValueHeaderTest, SwaDigestMismatchDropsExtension) {
+  constexpr int kBlockNum = 4;
+  constexpr size_t kSwaBytes = 2048;
+  std::vector<int> token_ids(static_cast<size_t>(kBlockNum) * kBlockSize);
+  for (size_t i = 0; i < token_ids.size(); ++i) {
+    token_ids[i] = static_cast<int>(i + 1);
+  }
+  std::vector<int> other(token_ids.size());
+  for (size_t i = 0; i < other.size(); ++i) {
+    other[i] = 1000 + static_cast<int>(i);  // 另一个前缀，摘要必然不同
+  }
+
+  // 主 KV 正常写入 4 块。
+  std::vector<std::unique_ptr<GpuBuffer>> kv_bufs;
+  std::vector<void*> kv_ptrs;
+  for (int i = 0; i < kBlockNum; ++i) {
+    kv_bufs.emplace_back(std::make_unique<GpuBuffer>(kBlockByteSize));
+    kv_ptrs.push_back(kv_bufs.back()->ptr());
+    std::vector<uint8_t> data(kBlockByteSize, static_cast<uint8_t>(0xA0 + i));
+    kv_bufs.back()->Upload(data.data());
+  }
+  ASSERT_TRUE(connector_
+                  ->PutGlobalCacheBlocks(token_ids, kTpSize, kTpRank, kLayerIndex, kBlockSize, kBlockByteSize,
+                                         {0, static_cast<int>(token_ids.size()) - 1}, kv_ptrs)
+                  .OK());
+
+  // SWA block 1、2 用「别的前缀的完整摘要」伪造，模拟 key 冲突。
+  PutRawValue(SwaKeyFor(token_ids, 1), DigestFor(other, 1), kSwaBytes, 0x77);
+  PutRawValue(SwaKeyFor(token_ids, 2), DigestFor(other, 2), kSwaBytes, 0x77);
+
+  std::vector<std::unique_ptr<GpuBuffer>> dst_kv_bufs, dst_swa_bufs;
+  std::vector<void*> dst_kv_ptrs, dst_swa_ptrs;
+  for (int i = 0; i < kBlockNum; ++i) {
+    dst_kv_bufs.emplace_back(std::make_unique<GpuBuffer>(kBlockByteSize));
+    dst_kv_ptrs.push_back(dst_kv_bufs.back()->ptr());
+    dst_kv_bufs.back()->Clear();
+    dst_swa_bufs.emplace_back(std::make_unique<GpuBuffer>(kSwaBytes));
+    dst_swa_ptrs.push_back(dst_swa_bufs.back()->ptr());
+    dst_swa_bufs.back()->Clear();
+  }
+
+  GlobalCacheSwaContext swa_ctx;
+  swa_ctx.swa_block_ptrs = dst_swa_ptrs;
+  swa_ctx.local_swa_block_idxs = {0, 1, 2, 3};
+  swa_ctx.swa_block_byte_size = kSwaBytes;
+  swa_ctx.swa_window_block_num = 2;
+  swa_ctx.max_hit_token_num = token_ids.size() - 1;
+
+  GlobalCacheSwaResult swa_result;
+  std::vector<int> matched_ranges;
+  ASSERT_TRUE(connector_
+                  ->QueryAndFetch(token_ids, 0, kTpSize, kTpRank, kLayerIndex, kBlockSize, kBlockByteSize, dst_kv_ptrs,
+                                  matched_ranges, false, 0, &swa_ctx, &swa_result)
+                  .OK());
+  EXPECT_EQ(swa_result.swa_aligned_hit_len, 0u) << "SWA 摘要不匹配时必须放弃扩展";
+  EXPECT_TRUE(swa_result.filled_block_idxs.empty());
+  EXPECT_TRUE(matched_ranges.empty());
+
+  std::vector<uint8_t> readback(kSwaBytes);
+  for (size_t idx : {1u, 2u}) {
+    dst_swa_bufs[idx]->Download(readback.data());
+    EXPECT_EQ(readback, std::vector<uint8_t>(kSwaBytes, 0)) << "校验失败时不得写 SWA 落点, idx=" << idx;
+  }
+}
+
 // 统计 StoreBatchIsExist：用于断言 Query 路径主 KV 不重复 Exist。
 class CountingExistMockConnector : public MooncakeMockConnector {
  public:
@@ -1127,13 +1342,73 @@ TEST_F(ThrowingConnectorTest, QueryWithMemcpyFailureSkipsBlock) {
 
 // ==================== KeyUtils 测试 ====================
 
-TEST(KeyUtilsTest, HashTokenPrefixReturns16HexChars) {
+// prefix_hash 长度由 KSANA_GLOBAL_CACHE_HASH_HEX_LEN 决定，未配置时必须是默认的 16 位十六进制。
+TEST(KeyUtilsTest, HashTokenPrefixReturnsDefaultHexLen) {
   std::vector<int> tokens = {1, 2, 3, 4};
   std::string hash = HashTokenPrefix(tokens.data(), tokens.size());
-  EXPECT_EQ(hash.size(), 16u);
+  const int hex_len = GetGlobalCacheHashHexLen();
+  EXPECT_EQ(hash.size(), static_cast<size_t>(hex_len));
+  // 进程没有显式配置该环境变量时，生效长度必须是默认值 16
+  if (std::getenv(kGlobalCacheHashHexLenEnv) == nullptr) {
+    EXPECT_EQ(kGlobalCacheDefaultHashHexLen, 16);
+    EXPECT_EQ(hex_len, kGlobalCacheDefaultHashHexLen);
+    EXPECT_EQ(hash.size(), 16u);
+  }
   for (char c : hash) {
     EXPECT_TRUE((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) << "non-hex char: " << c;
   }
+}
+
+// 环境变量解析：未设置/非法值一律回落默认 16，合法值必须是 [1, 64] 内的偶数。
+TEST(KeyUtilsTest, ParseGlobalCacheHashHexLenFallsBackToDefault) {
+  EXPECT_EQ(ParseGlobalCacheHashHexLen(nullptr), kGlobalCacheDefaultHashHexLen);
+  EXPECT_EQ(ParseGlobalCacheHashHexLen(""), kGlobalCacheDefaultHashHexLen);
+  const std::vector<const char*> invalid_values = {"0",   "1",   "3",   "17", "63",  "65",  "80",
+                                                  "-16", "abc", "16x", " 16", "16 ", "1e1", "0x10"};
+  for (const char* raw : invalid_values) {
+    bool applied = true;
+    EXPECT_EQ(ParseGlobalCacheHashHexLen(raw, &applied), kGlobalCacheDefaultHashHexLen) << "raw=" << raw;
+    EXPECT_FALSE(applied) << "raw=" << raw;
+  }
+}
+
+// 合法取值：1..64 且为偶数，解析结果原样采纳。
+TEST(KeyUtilsTest, ParseGlobalCacheHashHexLenAcceptsValidEvenValues) {
+  for (const int len : {2, 4, 6, 8, 16, 32, 62, 64}) {
+    const std::string raw = std::to_string(len);
+    bool applied = false;
+    EXPECT_EQ(ParseGlobalCacheHashHexLen(raw.c_str(), &applied), len) << "raw=" << raw;
+    EXPECT_TRUE(applied) << "raw=" << raw;
+    EXPECT_TRUE(IsValidGlobalCacheHashHexLen(len)) << "len=" << len;
+  }
+  EXPECT_FALSE(IsValidGlobalCacheHashHexLen(0));
+  EXPECT_FALSE(IsValidGlobalCacheHashHexLen(1));
+  EXPECT_FALSE(IsValidGlobalCacheHashHexLen(63));
+  EXPECT_FALSE(IsValidGlobalCacheHashHexLen(65));
+  EXPECT_FALSE(IsValidGlobalCacheHashHexLen(-2));
+}
+
+// 自定义长度：按整字节截取，短长度的结果必须是长长度结果的前缀（同一个 digest）。
+TEST(KeyUtilsTest, HashTokenPrefixHonorsExplicitHexLen) {
+  std::vector<int> tokens = {1, 2, 3, 4};
+  const std::string h16 = HashTokenPrefixWithLen(tokens.data(), tokens.size(), 16);
+  ASSERT_EQ(h16.size(), 16u);
+  for (const int hex_len : {2, 4, 16, 32, 64}) {
+    const std::string h = HashTokenPrefixWithLen(tokens.data(), tokens.size(), hex_len);
+    ASSERT_EQ(h.size(), static_cast<size_t>(hex_len)) << "hex_len=" << hex_len;
+    for (char c : h) {
+      EXPECT_TRUE((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) << "non-hex char: " << c;
+    }
+    const size_t common = std::min(h.size(), h16.size());
+    EXPECT_EQ(h.substr(0, common), h16.substr(0, common)) << "hex_len=" << hex_len;
+  }
+}
+
+// 同一 token 前缀，不同十六进制长度得到不同字符串（长度参与区分）。
+TEST(KeyUtilsTest, HashTokenPrefixDifferentHexLenDiffer) {
+  std::vector<int> tokens = {7, 8, 9};
+  EXPECT_NE(HashTokenPrefixWithLen(tokens.data(), tokens.size(), 16),
+            HashTokenPrefixWithLen(tokens.data(), tokens.size(), 32));
 }
 
 TEST(KeyUtilsTest, HashTokenPrefixDeterministic) {
@@ -1158,7 +1433,16 @@ TEST(KeyUtilsTest, HashTokenPrefixDifferentLengthsDiffer) {
 TEST(KeyUtilsTest, HashTokenPrefixSingleElement) {
   int token = 42;
   std::string hash = HashTokenPrefix(&token, 1);
-  EXPECT_EQ(hash.size(), 16u);
+  EXPECT_EQ(hash.size(), static_cast<size_t>(GetGlobalCacheHashHexLen()));
+}
+
+// key 只做字符串拼接，没有按固定 16 字符反解的逻辑，换长度不影响格式。
+TEST(KeyUtilsTest, MakeKeysAcceptConfiguredHashLen) {
+  const std::string h32 = "0123456789abcdef0123456789abcdef";
+  ASSERT_EQ(h32.size(), 32u);
+  EXPECT_EQ(MakeBlockKey(h32, 2, 0, 5, 10), "kv_" + h32 + "_tp2_pp0_l5_b10");
+  EXPECT_EQ(MakeSwaBlockKey(h32, 1, 0, 0, 3), "skv_" + h32 + "_tp1_pp0_l0_b3");
+  EXPECT_EQ(MakeFirstTokenKey(h32), "ft_" + h32);
 }
 
 TEST(KeyUtilsTest, MakeBlockKeyFormat) {
@@ -1224,6 +1508,41 @@ TEST(KeyUtilsTest, HashTokenPrefixesIncrementalSingleBlock) {
   HashTokenPrefixesIncremental(tokens.data(), static_cast<int>(tokens.size()), 16, 0, 1, incr);
   ASSERT_EQ(incr.size(), 1u);
   EXPECT_EQ(incr[0], HashTokenPrefix(tokens.data(), tokens.size()));
+}
+
+// 自定义长度下，增量哈希仍与一次性哈希逐 block 一致。
+TEST(KeyUtilsTest, HashTokenPrefixesIncrementalMatchesOneShotWithCustomLen) {
+  constexpr int kBlockSize = 4;
+  std::vector<int> tokens(20);
+  std::iota(tokens.begin(), tokens.end(), 1);
+  for (const int hex_len : {2, 16, 32, 64}) {
+    std::vector<std::string> incr;
+    HashTokenPrefixesIncrementalWithLen(tokens.data(), static_cast<int>(tokens.size()), kBlockSize, 0, 5, incr,
+                                        hex_len);
+    ASSERT_EQ(incr.size(), 5u) << "hex_len=" << hex_len;
+    for (int bi = 0; bi < 5; ++bi) {
+      const size_t prefix_len = std::min(static_cast<size_t>(bi + 1) * kBlockSize, tokens.size());
+      const std::string one_shot = HashTokenPrefixWithLen(tokens.data(), prefix_len, hex_len);
+      EXPECT_EQ(incr[bi], one_shot) << "bi=" << bi << " hex_len=" << hex_len;
+      EXPECT_EQ(incr[bi].size(), static_cast<size_t>(hex_len)) << "bi=" << bi << " hex_len=" << hex_len;
+    }
+  }
+}
+
+// 默认入口（读环境变量配置）产出的长度与一次性哈希一致，且长度等于生效配置值。
+TEST(KeyUtilsTest, HashTokenPrefixesIncrementalUsesConfiguredLen) {
+  constexpr int kBlockSize = 8;
+  std::vector<int> tokens(40);
+  std::iota(tokens.begin(), tokens.end(), 3);
+  std::vector<std::string> incr;
+  HashTokenPrefixesIncremental(tokens.data(), static_cast<int>(tokens.size()), kBlockSize, 0, 5, incr);
+  ASSERT_EQ(incr.size(), 5u);
+  const int hex_len = GetGlobalCacheHashHexLen();
+  for (int bi = 0; bi < 5; ++bi) {
+    const size_t prefix_len = std::min(static_cast<size_t>(bi + 1) * kBlockSize, tokens.size());
+    EXPECT_EQ(incr[bi], HashTokenPrefixWithLen(tokens.data(), prefix_len, hex_len)) << "bi=" << bi;
+    EXPECT_EQ(incr[bi].size(), static_cast<size_t>(hex_len)) << "bi=" << bi;
+  }
 }
 
 // ==================== StagingBufferPool 测试 ====================

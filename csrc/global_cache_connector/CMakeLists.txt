@@ -194,8 +194,15 @@ if(WITH_TESTING AND NOT WITH_DCU)
     list(FILTER GCC_TEST_SRCS EXCLUDE REGEX ".*global_cache_circuit_breaker_test\\.cpp")
     add_executable(global_cache_connector_test ${GCC_TEST_SRCS})
     target_compile_options(global_cache_connector_test PRIVATE -fno-access-control -g -O0)
+    # mooncake_store 必须显式列出：测试用例用 -fno-access-control 直连
+    # MooncakeMockConnector::store_ 往 mock store 里塞「伪造/篡改头部」的 value
+    # （value 头部校验的用例），于是测试 TU 直接引用 mooncake::MockStore 的符号。
+    # 而 global_cache_connector 是以 PRIVATE 方式链 mooncake_store 的，不会传递给
+    # 下游，漏掉这一项时链接会报 “DSO missing from command line”。
+    # mooncake_store 由文件开头的 add_subdirectory(3rdparty/mooncake-mock-store)
+    # 无条件创建，CUDA / KUNLUN 两个分支都适用，所以放在公共这段。
     target_link_libraries(global_cache_connector_test
-        global_cache_connector loguru gtest_main gtest -pthread)
+        global_cache_connector loguru gtest_main gtest -pthread mooncake_store)
     if(WITH_CUDA)
         target_link_libraries(global_cache_connector_test -lcudart device configure ${TORCH_LIBRARIES})
     elseif(WITH_KUNLUN)

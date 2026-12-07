@@ -68,7 +68,7 @@ class MooncakeMockConnector : public GlobalCacheConnectorInterface {
   int AlignHitBoundaryBySwa(const std::vector<int>& token_ids, int tp_rank, int layer_index, int block_size,
                             int start_block, int fa_contig_end, const GlobalCacheSwaContext& swa_ctx,
                             GlobalCacheSwaResult* swa_result, const std::vector<std::string>& block_hashes,
-                            int hash_start_block);
+                            const std::vector<GcDigest>& block_digests, int hash_start_block);
 
   std::unique_ptr<mooncake::MockStore> store_;
   bool initialized_ = false;

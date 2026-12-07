@@ -131,7 +131,7 @@ class MooncakeConnector : public GlobalCacheConnectorInterface {
   int AlignHitBoundaryBySwa(const std::vector<int>& token_ids, int tp_rank, int layer_index, int block_size,
                             int start_block, int fa_contig_end, const GlobalCacheSwaContext& swa_ctx,
                             GlobalCacheSwaResult* swa_result, const std::vector<std::string>& block_hashes,
-                            int hash_start_block, int64_t remaining_ms);
+                            const std::vector<GcDigest>& block_digests, int hash_start_block, int64_t remaining_ms);
 
   size_t max_step_tokens_ = 0;
   // 单请求最大 token 数；staging pool 按它申请，保证长 prompt 的全局 cache 能一次拉完。
