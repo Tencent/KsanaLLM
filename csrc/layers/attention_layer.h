@@ -71,6 +71,7 @@ class AttentionLayer : public BaseLayer {
   bool use_qk_norm_;                           // Check if normlize the attention out q and k.
   float layernorm_eps_;                        // The epsilon value used in layer normalization layers.
   bool enable_qk_pre_norm_before_rotary_pos_;  // Whether to normalize q and k before rotary position
+  int sliding_window_ = -1;                    // Negative means full causal attention.
   // kv_cache storage type and kv scale
   DataType kv_cache_dtype_;
   float k_scale_;

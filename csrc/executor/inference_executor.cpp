@@ -32,6 +32,7 @@
 #include "runtime/fast_path_controller.h"
 #include "runtime/model_instance.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
+#include "runtime/speculative/dflash/dflash_decoder_adapter.h"
 #include "runtime/speculative/orchestration/composite_speculative_decoder.h"
 #include "utils/memory_allocator.h"
 
@@ -44,6 +45,7 @@ namespace ksana_llm {
 InferenceExecutor::InferenceExecutor(int executor_id, std::shared_ptr<Environment> env,
                                      std::shared_ptr<Context> context)
     : executor_id_(executor_id), env_(env), context_(context) {
+  EnsureDFlashDecoderAdapterLinked();
   terminated_.store(false);
 
   // Set distributed config.
@@ -139,9 +141,9 @@ void InferenceExecutor::LoadWeights() {
 // sampling with no d2t remap (0% draft acceptance). Inject now only if the sampler already exists;
 // otherwise defer to the post-init hook, which fires at the end of Initialize() once the sampler
 // is constructed.
-void InferenceExecutor::InjectEagle3D2TMapIntoSampler(const std::shared_ptr<ModelWeight>& dev_weight) {
+void InferenceExecutor::InjectEagle3D2TMapIntoSampler(const std::shared_ptr<ModelWeight> &dev_weight) {
   bool has_d2t_map = false;
-  for (const auto& weight_name : dev_weight->GetWeightNames()) {
+  for (const auto &weight_name : dev_weight->GetWeightNames()) {
     if (weight_name == "eagle3.d2t.hot_token_id") {
       has_d2t_map = true;
       break;
@@ -159,10 +161,9 @@ void InferenceExecutor::InjectEagle3D2TMapIntoSampler(const std::shared_ptr<Mode
     if (sampler == nullptr) {
       return false;
     }
-    const Tensor& hot_token_id = dev_weight->GetWeightTensor("eagle3.d2t.hot_token_id");
+    const Tensor &hot_token_id = dev_weight->GetWeightTensor("eagle3.d2t.hot_token_id");
     sampler->SetDraftTokenMap(hot_token_id.GetPtr<int32_t>(), static_cast<int64_t>(hot_token_id.shape[0]));
-    KLLM_LOG_INFO << "EAGLE3 d2t hot-token map injected into the sampler: " << hot_token_id.shape[0]
-                  << " entries.";
+    KLLM_LOG_INFO << "EAGLE3 d2t hot-token map injected into the sampler: " << hot_token_id.shape[0] << " entries.";
     return true;
   };
   // A pruned draft running without its d2t map would emit draft-vocab ids as target ids — wrong tokens.
@@ -170,13 +171,15 @@ void InferenceExecutor::InjectEagle3D2TMapIntoSampler(const std::shared_ptr<Mode
     if (executor_runtime_ != nullptr) {
       executor_runtime_->RegisterPostInitCallback([inject_d2t]() {
         if (!inject_d2t()) {
-          KLLM_THROW("EAGLE3 d2t hot-token map: sampler unavailable at post-init; refusing to run the "
-                     "pruned draft unmapped.");
+          KLLM_THROW(
+              "EAGLE3 d2t hot-token map: sampler unavailable at post-init; refusing to run the "
+              "pruned draft unmapped.");
         }
       });
     } else {
-      KLLM_THROW("EAGLE3 d2t hot-token map: executor_runtime_ is null during weight loading; cannot "
-                 "inject or defer the draft token map.");
+      KLLM_THROW(
+          "EAGLE3 d2t hot-token map: executor_runtime_ is null during weight loading; cannot "
+          "inject or defer the draft token map.");
     }
   }
 }
@@ -399,6 +402,11 @@ Status InferenceExecutor::Initialize() {
     if (result.adapter) {
       composite_decoder->Register(std::move(result.adapter));
       KLLM_LOG_INFO << "Registered speculative decoder: " << batch_scheduler_config.speculative_method;
+    } else if (SpeculativeRegistry::Get().HasDecoderMethod(batch_scheduler_config.speculative_method)) {
+      // Some model-bound decoders (DFlash2) can only be constructed after the
+      // target ModelInstance is loaded. Their registered post-init setup adds
+      // the concrete adapter later; keep speculative scheduling enabled here.
+      KLLM_LOG_INFO << "Deferred speculative decoder initialization: " << batch_scheduler_config.speculative_method;
     } else {
       KLLM_LOG_WARNING << "Unknown speculative_method: " << batch_scheduler_config.speculative_method
                        << ", speculative decoding disabled.";
@@ -409,8 +417,7 @@ Status InferenceExecutor::Initialize() {
     auto result = SpeculativeRegistry::Get().CreateDecoder("ptp", batch_scheduler_config);
     if (result.adapter) {
       composite_decoder->Register(std::move(result.adapter));
-      KLLM_LOG_INFO << "Registered speculative decoder: ptp"
-                    << ", ptp_step_num=" << batch_scheduler_config.ptp_step_num
+      KLLM_LOG_INFO << "Registered speculative decoder: ptp" << ", ptp_step_num=" << batch_scheduler_config.ptp_step_num
                     << ", ptp_token_id=" << batch_scheduler_config.ptp_token_id;
     }
   }

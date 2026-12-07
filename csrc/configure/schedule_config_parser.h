@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -31,6 +32,7 @@ namespace ksana_llm {
 
 // Forward declare.
 class BaseModelCacheLayout;
+struct DFlashConfig;
 
 enum ScheduleStrategy { CONTINUOUS_BATCHING = 0 };
 
@@ -202,6 +204,11 @@ struct BatchSchedulerConfig {
   // New speculative decoding methods read their parameters from here instead of adding
   // dedicated fields to BatchSchedulerConfig.
   std::unordered_map<std::string, std::string> speculative_config;
+
+  // Parsed once during configuration and shared read-only with model/runtime
+  // construction. Keeping this separate from mtp_step_num prevents DFlash
+  // from accidentally assembling the checkpoint's built-in MTP layer.
+  std::shared_ptr<const DFlashConfig> dflash_config;
 
   bool enable_async = false;
 
@@ -744,6 +751,8 @@ struct RuntimeConfig {
 
   bool enable_speculative_decoding = false;
   std::string speculative_method;
+  std::unordered_map<std::string, std::string> speculative_config;
+  std::shared_ptr<const DFlashConfig> dflash_config;
 
   // Single source of truth for the per-request state slot pool capacity.
   size_t SlotPoolCapacity() const {
@@ -1169,7 +1178,7 @@ class ScheduleConfigParser {
 
   // Parse batch scheduler config (scheduler type, strategy, speculative/MTP/PTP, ADP balance)
   // from the batch_scheduler section of the YAML.
-  void ParseBatchSchedulerConfig(YamlReader &yaml_reader, const BaseModelConfig &model_config);
+  Status ParseBatchSchedulerConfig(YamlReader &yaml_reader, const BaseModelConfig &model_config);
 };
 
 }  // namespace ksana_llm

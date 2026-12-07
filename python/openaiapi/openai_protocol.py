@@ -279,6 +279,8 @@ class ChatCompletionRequest(OpenAIRequestModel):
     stop: Optional[Union[str, List[str]]] = []
     stream: Optional[bool] = False
     stream_options: Optional[StreamOptions] = None
+    # SGLang-compatible extension for speculative decoding statistics.
+    return_spec_tokens_details: bool = False
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     user: Optional[str] = None
@@ -553,6 +555,16 @@ class TimesInfo(BaseModel):
     encoder_recv_time_ms: float = 0.0
 
 
+class SpecTokensDetails(BaseModel):
+    spec_num_correct_drafts: int = 0
+    spec_num_proposed_drafts: int = 0
+    spec_verify_ct: int = 0
+
+
+class SglangExtensionInfo(BaseModel):
+    spec_tokens_details: Optional[SpecTokensDetails] = None
+
+
 class ChatCompletionResponse(BaseModel):
     id: str = Field(default_factory=lambda: f"chatcmpl-{random_uuid()}")
     object: Literal["chat.completion"] = "chat.completion"
@@ -561,6 +573,7 @@ class ChatCompletionResponse(BaseModel):
     choices: List[ChatCompletionResponseChoice]
     usage: UsageInfo
     times: Optional[TimesInfo] = None
+    sglext: Optional[SglangExtensionInfo] = None
 
 
 class DeltaMessage(BaseModel):
@@ -585,6 +598,7 @@ class ChatCompletionStreamResponse(BaseModel):
     choices: List[ChatCompletionResponseStreamChoice]
     usage: Optional[UsageInfo] = Field(default=None)
     times: Optional[TimesInfo] = None
+    sglext: Optional[SglangExtensionInfo] = None
 
 
 class CompletionRequest(OpenAIRequestModel):

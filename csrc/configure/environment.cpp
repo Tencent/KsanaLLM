@@ -13,6 +13,7 @@
 
 #include "utils/memory_utils.h"
 
+#include "configure/dflash_config.h"
 #include "configure/json_config_utils.h"
 #include "device/device_utils.h"
 #include "layers/base_moe_layer.h"
@@ -166,18 +167,37 @@ size_t GetDecodeTokenNumThreshold() {
   if (decode_token_num_threshold == 0) {
     const auto env = Singleton<Environment>::GetInstance();
     RuntimeConfig runtime_config;
-    if (env->GetRuntimeConfig(runtime_config).OK() &&
-        (runtime_config.mtp_step_num + runtime_config.eagle3_step_num) > 0 &&
+    const bool runtime_config_ok = env->GetRuntimeConfig(runtime_config).OK();
+    // NOTE: must be derived only after runtime_config has been populated.
+    const size_t speculative_step_num = !runtime_config_ok ? 0
+                                        : runtime_config.dflash_config != nullptr
+                                            ? runtime_config.dflash_config->DraftTokenNum()
+                                            : runtime_config.mtp_step_num + runtime_config.eagle3_step_num;
+    std::string speculative_mode = "disabled";
+    if (!runtime_config_ok) {
+      speculative_mode = "config-unavailable";
+    } else if (runtime_config.dflash_config != nullptr) {
+      speculative_mode = "dflash2";
+    } else if (runtime_config.mtp_step_num > 0) {
+      speculative_mode = "mtp";
+    } else if (runtime_config.eagle3_step_num > 0) {
+      speculative_mode = "eagle3";
+    } else if (runtime_config.enable_speculative_decoding && !runtime_config.speculative_method.empty()) {
+      speculative_mode = runtime_config.speculative_method;
+    }
+    KLLM_LOG_INFO << fmt::format("Effective speculative decoding: mode={}, draft_token_num={}", speculative_mode,
+                                 speculative_step_num);
+
+    if (runtime_config_ok && speculative_step_num > 0 &&
         runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
       const auto base_cfg = env->GetBaseModelConfig();
       // MTP and EAGLE3 are mutually exclusive; the sum is the active draft step count.
-      const size_t draft_token_num = runtime_config.mtp_step_num + runtime_config.eagle3_step_num;
       // For models with MTP/EAGLE3 enabled and blocked multi-token forwarding KV (e.g., DeepSeek V3, GLM4-MoE),
       // the threshold is set to draft_token_num + 1, corresponding to the number of tokens during the
       // validation phase. This allows multi-token decode to use the kPage path instead of falling
       // back to the kFlash prefill path.
       // PTP in steady state needs 2*ptp_step_num (verify + placeholder) + 1 (generated) tokens.
-      decode_token_num_threshold = draft_token_num + 2 * (base_cfg ? base_cfg->ptp_step_num : 0) + 1;
+      decode_token_num_threshold = speculative_step_num + 2 * (base_cfg ? base_cfg->ptp_step_num : 0) + 1;
     } else {
       // Set to one by default
       decode_token_num_threshold = 1;
@@ -330,7 +350,7 @@ Status Environment::ParseModelAndScheduleConfig(YamlReader &yaml_reader, const s
     expert_parallel_config.expert_para_size = parallel_basic_config.expert_parallel_size;
     // Model parsers snapshot this config for expert weight sharding. Populate
     // the node rank now; service/executor initialization happens after parsing.
-    const char* expert_node_rank = std::getenv("EXPERT_NODE_RANK");
+    const char *expert_node_rank = std::getenv("EXPERT_NODE_RANK");
     expert_parallel_config.expert_node_rank = expert_node_rank ? std::stoi(expert_node_rank) : 0;
     SetExpertParallelConfig(expert_parallel_config);
 

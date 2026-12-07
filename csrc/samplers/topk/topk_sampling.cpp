@@ -67,6 +67,14 @@ TopkSampling::~TopkSampling() {
   }
 }
 
+#ifdef ENABLE_DCU
+Status TopkSampling::RunGreedyBf16(const void* logits, uint32_t* output_token,
+                                   SamplingDeviceParameter sampling_device_parameter, Stream& stream) {
+  return ArgMax(reinterpret_cast<const hip_bfloat16*>(logits), sampling_device_parameter.bs,
+                sampling_device_parameter.vocab_size_padded, output_token, stream, nullptr, workspace_);
+}
+#endif
+
 Status TopkSampling::RunSampling(float* logits, uint32_t* output_token, const SamplingConfig* sampling_config,
                                  SamplingDeviceParameter sampling_device_parameter, Stream& stream) {
 #ifdef ENABLE_DCU

@@ -27,7 +27,8 @@ from openaiapi.openai_protocol import (ChatCompletionNamedToolChoiceParam, ChatC
                                        ChatCompletionResponse, ChatCompletionResponseChoice,
                                        ChatCompletionResponseStreamChoice, ChatCompletionStreamResponse, ChatMessage,
                                        ChoiceLogprobs, DeltaFunctionCall, DeltaMessage, DeltaToolCall, FunctionCall,
-                                       FunctionDefinition, PromptTokenUsageInfo, TimesInfo, ToolCall, UsageInfo)
+                                       FunctionDefinition, PromptTokenUsageInfo, SglangExtensionInfo,
+                                       SpecTokensDetails, TimesInfo, ToolCall, UsageInfo)
 from openaiapi.reasoning import ReasoningParser, ReasoningParserManager
 from openaiapi.request_converter import RequestConverter
 from openaiapi.tool_parsers import ToolParser, ToolParserManager
@@ -163,6 +164,13 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             input_prompt = formatted_prompt
         return self._count_tokens(input_prompt)
 
+    @staticmethod
+    def _build_spec_tokens_extension(outputs: List[Any]) -> SglangExtensionInfo:
+        return SglangExtensionInfo(spec_tokens_details=SpecTokensDetails(
+            spec_num_correct_drafts=sum(int(getattr(output, "draft_hit_tokens", 0)) for output in outputs),
+            spec_num_proposed_drafts=sum(int(getattr(output, "draft_tokens", 0)) for output in outputs),
+            spec_verify_ct=sum(int(getattr(output, "draft_verify_ct", 0)) for output in outputs)))
+
     async def _generate_stream_chunk(
         self,
         request_id: str,
@@ -174,6 +182,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         logprobs: Optional[Dict[str, Any]] = None,
         usage: Optional[Any] = None,
         times: Optional[Dict[str, Any]] = None,
+        sglext: Optional[SglangExtensionInfo] = None,
         choice_index: int = 0,
         delta_message: Optional[DeltaMessage] = None,
         current_output_token: Optional[List[int]] = None,
@@ -184,7 +193,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         if delta_message is not None and parallel_tool_calls is False and delta_message.tool_calls:
             delta_message.tool_calls = [call for call in delta_message.tool_calls if call.index == 0]
 
-        if content is None and finish_reason is None and role is None and delta_message is None:
+        if content is None and finish_reason is None and role is None and delta_message is None and sglext is None:
             return "data: [DONE]\n"
 
         if delta_message is not None and logprobs is None:
@@ -211,6 +220,8 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 chunk_data["usage"] = usage
             if times:
                 chunk_data["times"] = times
+            if sglext is not None:
+                chunk_data["sglext"] = sglext.model_dump(exclude_none=True)
             return f"data: {json.dumps(chunk_data, ensure_ascii=False)}\n\n"
 
         converter = RequestConverter(self.config, tokenizer)
@@ -223,6 +234,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             logprobs=logprobs,
             usage=usage,
             times=times,
+            sglext=sglext,
             choice_index=choice_index,
             delta_message=delta_message,
             current_output_token=current_output_token,
@@ -901,6 +913,9 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     finish_reason=finish_reason,
                     usage=usage_info,
                     times=times_info,
+                    sglext=(self._build_spec_tokens_extension([last_output])
+                            if request.return_spec_tokens_details and last_output is not None and i == num_choices - 1
+                            else None),
                     choice_index=i
                 )
                 if chunk:
@@ -1473,7 +1488,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 model=model_name,
                 choices=choices,
                 usage=usage,
-                times=times
+                times=times,
+                sglext=(self._build_spec_tokens_extension(
+                    [output for status, output, _ in all_outputs if status.OK()])
+                    if request.return_spec_tokens_details else None),
             )
 
             response_dict = response.model_dump(exclude_none=True)

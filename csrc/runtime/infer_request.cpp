@@ -301,8 +301,7 @@ void InferRequest::ResetPrefillingTokens() {
 void InferRequest::AppendCachedTokens(const std::vector<int> &tokens) {
   std::lock_guard<std::mutex> guard(output_mutex);
   KLLM_LOG_DEBUG << "InferRequest::AppendCachedTokens: req_id=" << req_id << ", appending " << tokens.size()
-                 << " tokens"
-                 << ", output_tokens_before=" << output_tokens.size()
+                 << " tokens" << ", output_tokens_before=" << output_tokens.size()
                  << ", prefilling_tokens_before=" << prefilling_tokens_.size();
   for (int token : tokens) {
     output_tokens.push_back(token);
@@ -403,9 +402,11 @@ bool InferRequest::UpdateAfterInflightTaskFinished() {
       // Accumulate MTP/draft acceptance stats for access-log hit-rate.
       mtp_draft_token_num_ += forwarding_tokens_draft_num;
       mtp_hit_token_num_ += accepted_tokens.size();
+      ++mtp_verify_ct_;
       if (req_ctx) {
         (*req_ctx)["mtp_draft_tokens"] = std::to_string(mtp_draft_token_num_);
         (*req_ctx)["mtp_hit_tokens"] = std::to_string(mtp_hit_token_num_);
+        (*req_ctx)["mtp_verify_ct"] = std::to_string(mtp_verify_ct_);
       }
       accepted_tokens.clear();
     }

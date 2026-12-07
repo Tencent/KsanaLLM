@@ -35,6 +35,9 @@ struct PagedAttentionInputs {
 #  ifdef ENABLE_DCU
   bool use_qwen_paged_fa = false;
   bool require_graph_safe_attention = false;
+  // DFlash submits one fixed multi-token draft block through the native DAS
+  // block-paged kernel instead of expanding it into independent decode rows.
+  bool use_dflash_paged_fa = false;
 #  endif
 #elif defined(ENABLE_ACL)
   const Tensor* qkv_tensor;

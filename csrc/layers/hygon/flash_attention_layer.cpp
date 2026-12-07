@@ -65,7 +65,10 @@ Status FlashAttentionLayer::ForwardT(const CudaForwardParams& p, Tensor* output)
   int32_t* precomputed_dense_cu_seqlens =
       p.precomputed_dense_cu_seqlens == nullptr ? nullptr : p.precomputed_dense_cu_seqlens->GetPtr<int32_t>();
 
-  const Status attention_status = AttenVarlen<SCALAR_T, CACHE_T, KV_DTYPE>(
+  // The current ModelInput no longer carries the graph-only prefix seqused_k
+  // tensor. DFlash uses the eager path, where the backend derives this metadata.
+  int32_t* precomputed_prefix_seqused_k = nullptr;
+  const bool attention_succeeded = AttenVarlen<SCALAR_T, CACHE_T, KV_DTYPE>(
       p.qkv->GetPtr<void>(), p.rotary_embedding_pos->GetPtr<void>(), p.rotary_embedding_mask->GetPtr<void>(),
       output->GetPtr<void>(), p.token_offset->GetPtr<void>(), this->rotary_embedding_cuda_, total_tokens, p.max_tokens,
       p.total_k_tokens, p.batch_size, this->num_heads_, this->num_kv_heads_, this->head_size_, this->stride_size_,
@@ -74,11 +77,13 @@ Status FlashAttentionLayer::ForwardT(const CudaForwardParams& p, Tensor* output)
       this->layernorm_eps_, this->use_qk_norm_, p.query_layernorm_weight->GetPtr<void>(),
       p.key_layernorm_weight->GetPtr<void>(), p.use_cache, this->context_->device->GetPrimaryComputeStream().Get(),
       k_cache_ptr, v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq, input_without_prefix_offset,
-      precomputed_dense_cu_seqlens, p.max_forwarding_tokens, this->no_rope_,
+      precomputed_dense_cu_seqlens, precomputed_prefix_seqused_k, p.max_forwarding_tokens, this->no_rope_,
       this->enable_blocked_multi_token_forwarding_kv_, p.require_graph_safe_attention, p.use_qwen_paged_fa,
-      p.has_cached_prefix);
+      this->sliding_window_);
 
-  STATUS_CHECK_RETURN(attention_status);
+  if (!attention_succeeded) {
+    return Status(RET_RUNTIME_FAILED, "DCU variable-length attention rejected the selected shape.");
+  }
 
   output->shape = {static_cast<size_t>(total_tokens), static_cast<size_t>(this->num_heads_ * this->head_size_)};
   output->dtype = p.qkv->dtype;

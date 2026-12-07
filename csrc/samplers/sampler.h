@@ -145,6 +145,11 @@ class Sampler {
                         Stream& stream, size_t slot = 0, RunMode run_mode = RunMode::kMain);
 
  private:
+  // TP 下只有 rank 0 采样；其他 rank 也在本地使用采样结果时，需要广播 rank 0 的结果：
+  // MTP draft、build-ahead fast path，以及 DFlash2（各 rank 本地 Verify 的结果会作为 draft anchor，
+  // 并决定 target 上下文提交行数）。
+  bool RanksNeedIdenticalSampledTokens() const;
+
   // 选取 slot 对应的 device output tokens 起始指针 (slot 1 未分配时回落 slot 0).
   uint32_t* GetDeviceOutputTokens(size_t slot) {
     return (slot == 1 && device_output_tokens_slot1_ != nullptr) ? device_output_tokens_slot1_ : device_output_tokens_;

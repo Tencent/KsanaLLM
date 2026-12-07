@@ -63,6 +63,10 @@ struct AttentionBuilderConfig {
   int kv_block_rank_id = 0;
   // An optional backend policy for fixed decode table width and valid page padding.
   size_t (*decode_block_table_bucket)(size_t) = nullptr;
+  // Optional physical page stride supplied by hybrid cache layouts. Zero preserves legacy geometry.
+  size_t kv_cache_block_stride_in_pages = 0;
+  // Unit of ForwardRequest::atb_kv_cache_base_blk_ids; converted when the physical geometry differs.
+  size_t external_kv_cache_block_stride_in_pages = 0;
 };
 
 // Empty base class for all shared attention meta objects.
@@ -182,9 +186,8 @@ inline size_t ComputeMaxBlocksPerSeq(const BaseModelConfig& model_config, const 
   if (block_token_num == 0) {
     return 0;
   }
-  const size_t prefill_blocks =
-      (runtime.max_seq_len + block_token_num) / block_token_num +
-      DivRoundUp(runtime.spec_extra_kv_tokens, block_token_num);
+  const size_t prefill_blocks = (runtime.max_seq_len + block_token_num) / block_token_num +
+                                DivRoundUp(runtime.spec_extra_kv_tokens, block_token_num);
   // Decode block reservation (GetMaxRequiredTokenNum) adds next-step extra_token_capacity on top of
   // GetPlanningSequenceLen(), which already includes the inflight step's workload_multiplier:
   // - MTP / Eagle3 / DSpark each reserve 1x step_num for inflight + 1x step_num for next step = 2x.
@@ -196,13 +199,11 @@ inline size_t ComputeMaxBlocksPerSeq(const BaseModelConfig& model_config, const 
   const size_t ptp_steps = model_config.ptp_step_num;
   const size_t dspark_steps =
       model_config.dspark != nullptr ? static_cast<size_t>(model_config.dspark->dspark_block_size) : 0;
-  const size_t decode_lookahead =
-      std::max({size_t{0},
-                kDecodeInflightAndNextStepMultiplier * runtime.mtp_step_num,
-                kDecodeInflightAndNextStepMultiplier * runtime.eagle3_step_num,
-                kDecodeInflightAndNextStepMultiplier * dspark_steps,
-                kPtpDecodeInflightAndNextStepMultiplier * ptp_steps,
-                runtime.enable_speculative_decoding ? kMaxTrieSpeculativeDraftTokens : size_t{0}});
+  const size_t decode_lookahead = std::max(
+      {size_t{0}, kDecodeInflightAndNextStepMultiplier * runtime.mtp_step_num,
+       kDecodeInflightAndNextStepMultiplier * runtime.eagle3_step_num,
+       kDecodeInflightAndNextStepMultiplier * dspark_steps, kPtpDecodeInflightAndNextStepMultiplier * ptp_steps,
+       runtime.enable_speculative_decoding ? kMaxTrieSpeculativeDraftTokens : size_t{0}});
   size_t max_blocks_per_seq =
       std::max(prefill_blocks, (runtime.max_seq_len + decode_lookahead + block_token_num) / block_token_num);
 #ifdef ENABLE_KUNLUN
@@ -243,6 +244,8 @@ inline size_t GetDSAExpandedBlockTableCapacity(size_t max_blocks_per_seq, const 
   }
   return max_rows * max_blocks_per_seq;
 }
+
+int32_t ConvertKvCacheBlockId(int32_t block_id, size_t source_stride, size_t destination_stride);
 
 void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMeta& shared_meta,
                           const AttentionBuilderConfig& config);

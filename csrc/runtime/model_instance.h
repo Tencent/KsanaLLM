@@ -15,8 +15,8 @@
 #include "runtime/forward_request.h"
 #include "runtime/hidden_unit_buffer.h"
 #include "runtime/infer_stage.h"
-#include "runtime/profile_metrics.h"
 #include "runtime/model_perf_tensor_saver.h"
+#include "runtime/profile_metrics.h"
 #include "runtime/threadpool.h"
 #include "utils/search_path.h"
 #include "utils/singleton.h"
@@ -84,6 +84,14 @@ class ModelInstance {
 
   std::shared_ptr<BaseModelConfig> GetBaseModelConfig() const { return base_cfg_; }
   bool RequiresUnifiedForward() const { return runtime_config_.requires_unified_forward; }
+  std::shared_ptr<BaseWeight> GetModelWeight() const { return weight_; }
+  const RuntimeConfig& GetRuntimeConfig() const { return runtime_config_; }
+  std::shared_ptr<BaseModelCacheLayout> GetBlockCacheLayout() const { return block_cache_layout_; }
+
+  size_t GetKvCacheBlockStrideInPages() const {
+    if (block_cache_layout_ == nullptr || !block_cache_layout_->IsBlockCacheTypeExist("kv-cache")) return 0;
+    return block_cache_layout_->GetBlockCacheLayout("kv-cache")->GetKvCacheBlockStrideInPages();
+  }
 
   size_t GetMaxTokenNum() { return runtime_config_.max_seq_len; }
 

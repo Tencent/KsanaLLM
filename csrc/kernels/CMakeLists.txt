@@ -222,6 +222,9 @@ if(WITH_DCU)
   list(FILTER hygon_kernels_SRCS EXCLUDE REGEX ".*test.cpp")
   set(hygon_hip_SRCS
     ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/gather_first_dim.hip
+    ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/dflash_grouped_conv.hip
+    ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/dflash_selector.hip
+    ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/dflash_context_kv.hip
     ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/qwen_gdn_spec_conv.hip
     ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/gdn_snapshot.hip
     ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/qwen_moe_fused_reduce.hip
@@ -235,7 +238,6 @@ if(WITH_DCU)
   # Match causal-conv's SiLU arithmetic in the MTP convolution path.
   set_property(SOURCE ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/qwen_gdn_spec_conv.hip
     APPEND_STRING PROPERTY COMPILE_FLAGS " -ffast-math")
-
   set(hygon_aiter_custom_ar_SRC ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/aiter_custom_all_reduce_wrapper.hip)
   set_source_files_properties(${hygon_aiter_custom_ar_SRC} PROPERTIES
     LANGUAGE CXX
@@ -377,7 +379,10 @@ endif()
 if(WITH_DCU AND WITH_TESTING)
   file(GLOB hygon_kernels_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/kernels/hygon/*test.cpp)
   if(hygon_kernels_test_SRCS)
-    cpp_test(hygon_kernels_test SRCS ${hygon_kernels_test_SRCS} DEPS kernels)
+    # attention_kernel_wrapper_test and qwen_gdn_wrapper pull ATen symbols;
+    # keep the DCU test executable linked against the same libtorch ABI as kernels.
+    cpp_test(hygon_kernels_test SRCS ${hygon_kernels_test_SRCS} DEPS kernels
+             LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
   endif()
   foreach(_gdn_stage decode prefill verify)
     set(_gdn_test_dir "${PROJECT_SOURCE_DIR}/3rdparty/LLM_kernels/csrc/kernels/hygon/gdn_${_gdn_stage}")

@@ -26,6 +26,7 @@ file(GLOB_RECURSE draft_generator_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/ptp/*_test.cpp
   ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/trie/*_test.cpp
   ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/asr/*_test.cpp
+  ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/dflash/*_test.cpp
   ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/dspark/dspark_decoder_test.cpp)
 cpp_test(draft_generator_test SRCS ${draft_generator_test_SRCS})
 cpp_test(draft_pruner_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/speculative/draft_pruner_test.cpp)

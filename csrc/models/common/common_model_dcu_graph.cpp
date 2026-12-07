@@ -116,7 +116,11 @@ Status CommonModel::ForwardLayersWithDcuGraph(std::vector<ForwardRequest>& reque
     GraphExecuteRequest request;
     request.stage = GraphExecutionStage::DECODE;
     request.mode = runtime_config_.graph_execution.decode_mode;
-    request.workload = runtime_config_.mtp_step_num > 0 ? GraphWorkload::MTP_TARGET_VERIFY : GraphWorkload::MAIN;
+    if (runtime_config_.dflash_config != nullptr) {
+      request.workload = GraphWorkload::DFLASH_TARGET_VERIFY;
+    } else if (runtime_config_.mtp_step_num > 0) {
+      request.workload = GraphWorkload::MTP_TARGET_VERIFY;
+    }
     request.actual_tokens = request.bucket_tokens = actual_tokens;
     request.batch_size = input->dp_single_token_request_num;
     request.sequence_bucket = sequence_bucket;

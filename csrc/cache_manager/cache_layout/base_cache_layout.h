@@ -98,6 +98,29 @@ class BaseBlockCacheLayout {
   // error, so non-DSv4 layouts keep working unchanged. Unlike the accessors above
   // this does not throw: it is queried opportunistically at pool-registration time.
   virtual std::vector<uint64_t> GetLayerBaseOffsets() { return {}; }
+
+  // Number of flattened K/V pages occupied by one logical allocator block.
+  // Zero keeps the legacy layer-count-based calculation. Hybrid layouts whose
+  // active attention layer count differs from the model layer count override
+  // this so block-table IDs use the physical layout stride.
+  virtual size_t GetKvCacheBlockStrideInPages() const { return 0; }
+
+  // Page stride used by block IDs supplied in ForwardRequest. Normally this
+  // equals GetKvCacheBlockStrideInPages (or zero for the legacy path). An
+  // auxiliary cache view can override it when it consumes target-model block
+  // IDs expressed in a different page geometry.
+  virtual size_t GetExternalKvCacheBlockStrideInPages() const { return GetKvCacheBlockStrideInPages(); }
+
+  // Optional DFlash2 draft-KV region appended to the same logical allocator
+  // block as the target KV cache.  Offsets are bytes from the allocator block
+  // base; the stride is expressed in DFlash KV pages (whose geometry can
+  // differ from the target model's page geometry).
+  virtual bool HasDFlashKvCache() const { return false; }
+  virtual KvCacheLayerOffsets GetDFlashKvCacheLayerOffsets(int32_t layer_index) {
+    throw std::runtime_error("DFlash2 KV cache is not present in this layout");
+  }
+  virtual size_t GetDFlashKvCacheBlockStrideInPages() const { return 0; }
+  virtual size_t GetDFlashKvCachePageSize() const { return 0; }
 };
 
 class BaseModelCacheLayout {

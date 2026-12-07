@@ -422,7 +422,23 @@ struct IncrementalTestEnv {
   std::shared_ptr<FakeDeviceBlockAllocator> swa_allocator;
 };
 
-std::shared_ptr<ModelInstance> MakeModelInstance(bool use_mla, bool use_dsa) {
+class FixedStrideBlockCacheLayout : public BaseBlockCacheLayout {
+ public:
+  explicit FixedStrideBlockCacheLayout(size_t stride) : stride_(stride) {}
+  size_t GetKvCacheBlockStrideInPages() const override { return stride_; }
+
+ private:
+  size_t stride_;
+};
+
+class FixedStrideModelCacheLayout : public BaseModelCacheLayout {
+ public:
+  explicit FixedStrideModelCacheLayout(size_t stride) {
+    RegisterBlockCacheLayout("kv-cache", std::make_shared<FixedStrideBlockCacheLayout>(stride));
+  }
+};
+
+std::shared_ptr<ModelInstance> MakeModelInstance(bool use_mla, bool use_dsa, size_t kv_stride = 0) {
   auto context = std::make_shared<Context>();
   context->global = std::make_shared<GlobalContext>(1, 1, 1, Singleton<Environment>::GetInstance());
   auto base_cfg = std::make_shared<BaseModelConfig>();
@@ -431,10 +447,15 @@ std::shared_ptr<ModelInstance> MakeModelInstance(bool use_mla, bool use_dsa) {
   base_cfg->mla = use_mla ? &mla_cfg : nullptr;
   base_cfg->dsa = use_dsa ? &dsa_cfg : nullptr;
   RuntimeConfig runtime_config;
-  return std::make_shared<ModelInstance>(runtime_config, context, base_cfg);
+  auto instance = std::make_shared<ModelInstance>(runtime_config, context, base_cfg);
+  if (kv_stride > 0) {
+    instance->SetBlockCacheLayout(std::make_shared<FixedStrideModelCacheLayout>(kv_stride));
+  }
+  return instance;
 }
 
-IncrementalTestEnv CreateIncrementalReq(bool use_mla = false, bool use_dsa = false, int base_id = 100) {
+IncrementalTestEnv CreateIncrementalReq(bool use_mla = false, bool use_dsa = false, int base_id = 100,
+                                        size_t kv_stride = 0) {
   IncrementalTestEnv env;
   env.req = CreateReq();
   env.allocator = std::make_shared<FakeDeviceBlockAllocator>(base_id);
@@ -443,7 +464,7 @@ IncrementalTestEnv CreateIncrementalReq(bool use_mla = false, bool use_dsa = fal
   env.swa_allocator = std::make_shared<FakeDeviceBlockAllocator>(base_id);
   env.req->swa_block_allocator_manager =
       std::make_shared<FakeBlockAllocatorManager>(std::make_shared<FakeBlockAllocatorGroup>(env.swa_allocator));
-  env.req->model_instance = MakeModelInstance(use_mla, use_dsa);
+  env.req->model_instance = MakeModelInstance(use_mla, use_dsa, kv_stride);
   return env;
 }
 
@@ -489,7 +510,17 @@ TEST_F(ExecutorInferRequestTest, ForwardAtbBlkIdsStandardMapping) {
   EXPECT_EQ(fr->atb_kv_cache_base_blk_ids, (std::vector<int32_t>{0, 4, 8}));
 }
 
-// MLA mapping falls back to id * layer_num when no physical layout stride is configured.
+TEST_F(ExecutorInferRequestTest, ForwardAtbBlkIdsUsePhysicalLayoutStride) {
+  auto env = CreateIncrementalReq(/*use_mla=*/false, /*use_dsa=*/false,
+                                  /*base_id=*/100, /*kv_stride=*/68);
+  auto* req = env.req.get();
+
+  req->kv_cache_blocks = {100, 101, 102};
+  ForwardRequest* fr = req->GetForwardRequest(0, 0, /*layer_num=*/10);
+  EXPECT_EQ(fr->atb_kv_cache_base_blk_ids, (std::vector<int32_t>{0, 68, 136}));
+}
+
+// MLA mapping: id * layer_num (single latent cache, no K+V factor).
 TEST_F(ExecutorInferRequestTest, ForwardAtbBlkIdsMlaMapping) {
   auto env = CreateIncrementalReq(/*use_mla=*/true);
   auto* req = env.req.get();

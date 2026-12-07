@@ -20,7 +20,8 @@ from openaiapi.openai_protocol import (ChatCompletionNamedToolChoiceParam, ChatC
                                        ChoiceLogprobs, CompletionLogProbs, CompletionRequest, CompletionResponse,
                                        CompletionResponseChoice, CompletionResponseStreamChoice,
                                        CompletionStreamResponse, DeltaMessage, EmbeddingRequest, EmbeddingResponse,
-                                       EmbeddingResponseData, MultimodalEmbeddingInput, TopLogprob, UsageInfo)
+                                       EmbeddingResponseData, MultimodalEmbeddingInput, SglangExtensionInfo,
+                                       TopLogprob, UsageInfo)
 from openaiapi.tool_parsers.structural_tag import build_model_tool_structural_tag
 from openaiapi.utils import is_multimodal_messages
 from pydantic import BaseModel
@@ -895,6 +896,7 @@ class RequestConverter:
         logprobs: Optional[Any] = None,
         usage: Optional[UsageInfo] = None,
         times: Optional[Any] = None,
+        sglext: Optional[SglangExtensionInfo] = None,
         choice_index: int = 0,
         #  delta_message是构建完成的增量消息
         delta_message: Optional[DeltaMessage] = None,
@@ -939,6 +941,8 @@ class RequestConverter:
                 usage=usage,
                 times=times,
             )
+            if sglext is not None:
+                chunk.sglext = sglext
 
             return f"data: {orjson.dumps(chunk.model_dump(exclude_unset=True)).decode()}\n\n"
 

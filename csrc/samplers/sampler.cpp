@@ -26,6 +26,12 @@
 #endif
 
 #include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
 
 #include "configure/environment.h"
 #include "device/common_device.h"
@@ -43,6 +49,55 @@ namespace ksana_llm {
 
 static size_t kCudaMemAlignmentSize = alignof(std::max_align_t);
 static constexpr float kBitsPerInt = 32.0f;  // Number of bits in an integer for bitmask calculations
+
+#ifdef ENABLE_DCU
+// DEBUG ONLY (spec-vs-nospec numerics). KLLM_DEBUG_LOGITS_DUMP=<file> appends one JSONL line per sampled
+// logits row: the absolute position the row predicts, the token fed at the row, and the row's top-5 logits.
+static void DebugDumpLogitsTopK(const std::vector<SamplingRequest>& sampling_reqs, bool bf16_logits, size_t row_stride,
+                                Stream& stream) {
+  static FILE* file = [] {
+    const char* path = std::getenv("KLLM_DEBUG_LOGITS_DUMP");
+    return path != nullptr ? std::fopen(path, "a") : nullptr;
+  }();
+  if (file == nullptr) return;
+  constexpr size_t kTopK = 5;
+  const size_t elem_bytes = bf16_logits ? sizeof(uint16_t) : sizeof(float);
+  std::vector<char> host_row(row_stride * elem_bytes);
+  std::vector<float> row(row_stride);
+  std::vector<int> idx(row_stride);
+  StreamSynchronize(stream);
+  for (const auto& req : sampling_reqs) {
+    const size_t fwd_size = req.forwarding_tokens != nullptr ? req.forwarding_tokens->size() : 0;
+    for (size_t j = 0; j < req.sampling_token_num; ++j) {
+      const char* src =
+          reinterpret_cast<const char*>(req.logits_buf) + (req.logits_offset + j) * row_stride * elem_bytes;
+      MemcpyAsync(host_row.data(), src, host_row.size(), MEMCPY_DEVICE_TO_HOST, stream);
+      StreamSynchronize(stream);
+      for (size_t v = 0; v < row_stride; ++v) {
+        float x;
+        if (bf16_logits) {
+          const uint32_t bits = static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(host_row.data())[v]) << 16;
+          std::memcpy(&x, &bits, sizeof(float));
+        } else {
+          x = reinterpret_cast<const float*>(host_row.data())[v];
+        }
+        row[v] = std::isnan(x) ? -INFINITY : x;
+      }
+      std::iota(idx.begin(), idx.end(), 0);
+      std::partial_sort(idx.begin(), idx.begin() + kTopK, idx.end(),
+                        [&](int a, int b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+      const size_t fed_pos = fwd_size + j - req.sampling_token_num;
+      const int fed = fwd_size >= req.sampling_token_num ? (*req.forwarding_tokens)[fed_pos] : -1;
+      std::fprintf(file, "{\"req\":%" PRId64 ",\"pos\":%zu,\"fed\":%d,\"rows\":%zu,\"j\":%zu,\"bf16\":%d,\"top\":[",
+                   static_cast<int64_t>(req.req_id), fed_pos + 1, fed, req.sampling_token_num, j,
+                   bf16_logits ? 1 : 0);
+      for (size_t k = 0; k < kTopK; ++k) std::fprintf(file, "%s[%d,%.6f]", k ? "," : "", idx[k], row[idx[k]]);
+      std::fprintf(file, "]}\n");
+    }
+  }
+  std::fflush(file);
+}
+#endif
 
 Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int rank, std::shared_ptr<Context> context)
     : batch_schedule_config_(batch_scheduler_config), rank_(rank), context_(context) {
@@ -890,7 +945,10 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
   SamplingParameterToDevice(use_top_k, use_top_p, use_temperature, sampling_device_parameter, stream, slot);
   return Status();
 }
-
+bool Sampler::RanksNeedIdenticalSampledTokens() const {
+  return context_->global->GetDraftStepNum() > 0 || FastPathController::GetInstance().IsEnabledAtStartup() ||
+         (batch_schedule_config_.enable_speculative_decoding && batch_schedule_config_.speculative_method == "dflash2");
+}
 void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_parameter, float* const device_logits,
                                Stream& stream, size_t slot, RunMode run_mode) {
   if (!sampling_device_parameter.do_sampling) {
@@ -941,9 +999,7 @@ void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_pa
     // collective (NCCL on CUDA, BKCL on Kunlun).
 #if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
     const bool has_multiple_tensor_parallel_ranks = context_->global->GetTensorParallelSize() > 1;
-    const bool ranks_need_identical_sampled_tokens =
-        context_->global->GetDraftStepNum() > 0 || FastPathController::GetInstance().IsEnabledAtStartup();
-    if (has_multiple_tensor_parallel_ranks && ranks_need_identical_sampled_tokens) {
+    if (has_multiple_tensor_parallel_ranks && RanksNeedIdenticalSampledTokens()) {
       NCCL_CHECK(ncclBroadcast(dev_out_tokens, dev_out_tokens, sampling_device_parameter.bs, ncclUint32, 0,
                                context_->device->ext->GetNCCLParam().nccl_comm, stream.Get()));
     }
@@ -1236,7 +1292,27 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
     }
   }
 
-  SelectTopkTokens(sampling_device_parameter, device_logits, stream, slot, run_mode);
+#ifdef ENABLE_DCU
+  if (rank_ == 0) {
+    DebugDumpLogitsTopK(sampling_reqs, use_bf16_greedy_logits, batch_schedule_config_.max_vocab_size, stream);
+  }
+  if (use_bf16_greedy_logits) {
+    uint32_t* dev_out_tokens = GetDeviceOutputTokens(slot);
+    if (rank_ == 0) {
+      PROFILE_EVENT_SCOPE(SelectTopkTokensBf16_, "SelectTopkTokens.BF16", rank_);
+      STATUS_CHECK_RETURN(
+          topk_sampling_->RunGreedyBf16(device_logits, dev_out_tokens, sampling_device_parameter, stream));
+    }
+    if (context_->global->GetTensorParallelSize() > 1 && RanksNeedIdenticalSampledTokens()) {
+      NCCL_CHECK(ncclBroadcast(dev_out_tokens, dev_out_tokens, sampling_device_parameter.bs, ncclUint32, 0,
+                               context_->device->ext->GetNCCLParam().nccl_comm, stream.Get()));
+    }
+  } else {
+#endif
+    SelectTopkTokens(sampling_device_parameter, device_logits, stream, slot, run_mode);
+#ifdef ENABLE_DCU
+  }
+#endif
   probs_output.resize(sampling_reqs.size());
   const size_t selected_probability_count =
       use_bf16_greedy_logits ? 0 : CopyProbsOutput(sampling_reqs, stream, probs_output);

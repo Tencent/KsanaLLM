@@ -17,6 +17,7 @@ MtpStateGuard::MtpStateGuard(std::vector<std::shared_ptr<ExecutorInferRequest>>&
     state.prefix_cache_len = req->prefix_cache_len;
     state.forwarding_tokens_draft_num = req->spec_state.forwarding_tokens_draft_num;
     state.sampling_token_num = req->sampling_token_num;
+    state.sampling_result_tokens = req->sampling_result_tokens;
     saved_states_.emplace(req->req_id, std::move(state));
   }
   KLLM_LOG_DEBUG << "MtpStateGuard saved state for " << saved_states_.size() << " requests";
@@ -30,12 +31,16 @@ MtpStateGuard::~MtpStateGuard() noexcept {
       KLLM_LOG_ERROR << "MtpStateGuard: req_id " << req->req_id << " not found in saved states";
       continue;
     }
-    const auto& saved = it->second;
-    req->forwarding_tokens = saved.forwarding_tokens;
+    auto& saved = it->second;
+    req->forwarding_tokens.swap(saved.forwarding_tokens);
     req->kv_cached_token_num = saved.kv_cached_token_num;
     req->prefix_cache_len = saved.prefix_cache_len;
     req->spec_state.forwarding_tokens_draft_num = saved.forwarding_tokens_draft_num;
-    req->sampling_token_num = saved.sampling_token_num;
+    if (!complete_) {
+      req->sampling_token_num = saved.sampling_token_num;
+      req->sampling_result_tokens.swap(saved.sampling_result_tokens);
+      req->spec_state.draft_tokens.clear();
+    }
   }
   KLLM_LOG_DEBUG << "MtpStateGuard restored state for " << saved_states_.size() << " requests";
 }

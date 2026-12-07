@@ -99,7 +99,21 @@ void ModelInput::BindInputPackDeviceViews() {
 ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context,
                        std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
                        const AttentionMetaCreatorFactory& creator_factory, bool is_speculative_draft)
-    : base_cfg_(Singleton<Environment>::GetInstance()->GetBaseModelConfig().get()),
+    : ModelInput(runtime_config, rank, std::move(context), std::move(block_cache_layout), creator_factory,
+                 is_speculative_draft, nullptr, PipelineConfig{}) {}
+
+ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context,
+                       std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
+                       const BaseModelConfig& explicit_base_cfg, const PipelineConfig& explicit_pipeline_config)
+    : ModelInput(runtime_config, rank, std::move(context), std::move(block_cache_layout), {}, false, &explicit_base_cfg,
+                 explicit_pipeline_config) {}
+
+ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context,
+                       std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
+                       const AttentionMetaCreatorFactory& creator_factory, bool is_speculative_draft,
+                       const BaseModelConfig* explicit_base_cfg, const PipelineConfig& explicit_pipeline_config)
+    : base_cfg_(explicit_base_cfg != nullptr ? explicit_base_cfg
+                                             : Singleton<Environment>::GetInstance()->GetBaseModelConfig().get()),
       runtime_config_(runtime_config),
       rank_(rank),
       context_(context),
@@ -108,14 +122,16 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
 
   auto env = Singleton<Environment>::GetInstance();
   env->GetConnectorConfigs(connector_config_);
-  PipelineConfig pipeline_config;
-  env->GetPipelineConfig(pipeline_config);
+  PipelineConfig pipeline_config = explicit_pipeline_config;
+  const bool use_process_wide_config = explicit_base_cfg == nullptr;
+  if (use_process_wide_config) env->GetPipelineConfig(pipeline_config);
   enable_blocked_multi_token_forwarding_kv_ =
       runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv;
   use_flashinfer_for_decode_ = runtime_config.attn_backend_config.use_flashinfer_for_decode;
 
-  // Update runtime config, because runtime_config maybe changed.
-  env->GetRuntimeConfig(runtime_config_);
+  // The normal model follows late process-wide runtime updates. A standalone
+  // auxiliary model must preserve its explicitly derived BF16 draft config.
+  if (use_process_wide_config) env->GetRuntimeConfig(runtime_config_);
 
   block_size_ = runtime_config_.attn_backend_config.block_size;
   const size_t max_batch_size = runtime_config_.max_batch_size;
@@ -173,10 +189,9 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   kv_block_group_id_ = rank_ / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
   kv_block_rank_id_ = static_cast<int>(rank_ % runtime_config.parallel_basic_config.attn_tensor_parallel_size);
   const bool dp_grouping = runtime_config.parallel_basic_config.IsAddCardDpGrouping();
-  const size_t route_group_width =
-      dp_grouping ? runtime_config.parallel_basic_config.tensor_parallel_size /
-                        runtime_config.parallel_basic_config.attn_cp_size
-                  : runtime_config.parallel_basic_config.attn_tensor_parallel_size;
+  const size_t route_group_width = dp_grouping ? runtime_config.parallel_basic_config.tensor_parallel_size /
+                                                     runtime_config.parallel_basic_config.attn_cp_size
+                                               : runtime_config.parallel_basic_config.attn_tensor_parallel_size;
   // Clamp to at least 1: a test-only tp=1/attn_tp=8 config (or any tp < attn_tp) would floor-divide
   // to 0, emptying attn_dp_group_offsets_/dp_input_ids_lens and corrupting the kunlun block table.
   const size_t route_dp_size =
@@ -208,8 +223,7 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
 #endif
   // Share a single source of truth with AttentionMetaCreator for the per-request block-ID upper bound
   // across prefill two-stage rounding, decode speculative lookahead, and XPU Graph fixed table width.
-  const size_t max_blocks_per_seq =
-      attention_meta_builder_detail::ComputeMaxBlocksPerSeq(*base_cfg_, runtime_config_);
+  const size_t max_blocks_per_seq = attention_meta_builder_detail::ComputeMaxBlocksPerSeq(*base_cfg_, runtime_config_);
   size_t max_table_block_num = max_blocks_per_seq * max_batch_size;
   // layers_block_table is indexed as [layer_idx * batch_size * max_num_blocks_per_query + ...] by the
   // attention layers, so it needs max_batch_size columns of max_blocks_per_seq each. In XPU graph mode
@@ -339,13 +353,13 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   }
 #endif
 
-  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig {
-    *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
-        layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
-        context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
+  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig{
+      *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
+      layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
+      context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
 #if defined(ENABLE_KUNLUN)
-        ,
-        xpu_graph_mode_, &graph_rotary_pos_buf
+      ,
+      xpu_graph_mode_, &graph_rotary_pos_buf
 #endif  // ENABLE_KUNLUN
   });
   builder_config_->kv_block_group_id = kv_block_group_id_;
@@ -355,6 +369,8 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   builder_config_->draft_kv_cache_layer_offsets = draft_kv_cache_layer_offsets_;
   builder_config_->cp_size = cp_size_;
   builder_config_->cp_rank = cp_rank_;
+  builder_config_->kv_cache_block_stride_in_pages = kv_block_layout->GetKvCacheBlockStrideInPages();
+  builder_config_->external_kv_cache_block_stride_in_pages = kv_block_layout->GetExternalKvCacheBlockStrideInPages();
   attention_meta_creator_->ConfigureBuilder(*builder_config_);
   flash_builder_ = attention_meta_creator_->CreateFlashBuilder(*builder_config_);
   paged_builder_ = attention_meta_creator_->CreatePagedBuilder(*builder_config_);
@@ -464,13 +480,13 @@ void ModelInput::ReplaceAttentionMetaCreator(std::unique_ptr<AttentionMetaCreato
   flash_meta = attention_meta_creator_->CreateFlashAttentionMeta();
   shared_attention_meta = attention_meta_creator_->CreateSharedAttentionMeta();
 
-  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig {
-    *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
-        layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
-        context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
+  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig{
+      *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
+      layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
+      context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
 #if defined(ENABLE_KUNLUN)
-        ,
-        xpu_graph_mode_, &graph_rotary_pos_buf
+      ,
+      xpu_graph_mode_, &graph_rotary_pos_buf
 #endif  // ENABLE_KUNLUN
   });
   builder_config_->kv_block_group_id = kv_block_group_id_;
@@ -483,7 +499,12 @@ void ModelInput::ReplaceAttentionMetaCreator(std::unique_ptr<AttentionMetaCreato
   builder_config_->draft_kv_cache_layer_offsets = draft_kv_cache_layer_offsets_;
   builder_config_->cp_size = cp_size_;
   builder_config_->cp_rank = cp_rank_;
+  builder_config_->kv_cache_block_stride_in_pages =
+      block_cache_layout_->GetBlockCacheLayout("kv-cache")->GetKvCacheBlockStrideInPages();
+  builder_config_->external_kv_cache_block_stride_in_pages =
+      block_cache_layout_->GetBlockCacheLayout("kv-cache")->GetExternalKvCacheBlockStrideInPages();
   attention_meta_creator_->ConfigureBuilder(*builder_config_);
+  KLLM_LOG_INFO << "Creating model-specific attention builders.";
   flash_builder_ = attention_meta_creator_->CreateFlashBuilder(*builder_config_);
   paged_builder_ = attention_meta_creator_->CreatePagedBuilder(*builder_config_);
 }
@@ -817,7 +838,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   PrepareDecode();
   if (runtime_config_.enable_decoder_swa_bounded_replay && run_mode == RunMode::kMain) {
     attention_meta_creator_->PrepareLateLayerTailMetadata(*flash_meta, *shared_attention_meta, *builder_config_,
-                                                         page_metas, forward_reqs);
+                                                          page_metas, forward_reqs);
   }
 
 #ifdef ENABLE_CUDA
@@ -1626,8 +1647,8 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
 
   // DMA packs stay on H2D; only the in-page AddOne kernels run on compute during graph decode.
   const bool pack_addone_on_compute = xpu_graph_mode_ && !is_multi_token_forward && can_device_inc;
-  Stream& pack_stream = pack_addone_on_compute ? context_->device->GetPrimaryComputeStream()
-                                               : context_->device->GetH2DStream();
+  Stream& pack_stream =
+      pack_addone_on_compute ? context_->device->GetPrimaryComputeStream() : context_->device->GetH2DStream();
   if (can_device_inc) {
 #  ifdef ENABLE_KUNLUN
     XpuAddOneI32(pack_stream.Get(), context_len_device.GetPtr<int32_t>(), static_cast<int64_t>(batch_size));
@@ -1987,9 +2008,8 @@ void ModelInput::PrepareBatchShared(const std::vector<ForwardRequest>& forward_r
                     "while only a single contiguous slice starting from position 0 is supported "
                     "(prefix_cache_len = {}, shared_token_len = {}, logits_custom_length = {}, "
                     "forwarding_tokens size = {})",
-                    req.req_id, req.prefix_cache_len, req.prefix_cache_len + shared_token_len,
-                    format_slices(req), req.prefix_cache_len, shared_token_len, req.logits_custom_length,
-                    req.forwarding_tokens->size()));
+                    req.req_id, req.prefix_cache_len, req.prefix_cache_len + shared_token_len, format_slices(req),
+                    req.prefix_cache_len, shared_token_len, req.logits_custom_length, req.forwarding_tokens->size()));
     // 已校验合法的源索引备忘：一段共享前缀通常指向同一个源，避免逐 token 重复校验。
     int validated_src_index = -1;
     // Process each shared token in current request (from other requests' prefixes)
@@ -2074,7 +2094,7 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
   single_token_request_max_tokens = 0;
   dp_multi_token_request_max_tokens = 0;
   dp_single_token_request_max_tokens = 0;
-  dp_max_forwarding_tokens = 0;              // used for blocked_prefill
+  dp_max_forwarding_tokens = 0;                  // used for blocked_prefill
   dp_multi_token_request_max_prefix_tokens = 0;  // max prefix_len among flash dp requests
   dp_multi_token_request_max_new_tokens = 0;     // max q_len (new tokens) among flash dp requests
 

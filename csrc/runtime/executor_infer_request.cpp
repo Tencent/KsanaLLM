@@ -303,7 +303,7 @@ void ExecutorInferRequest::UpdateSwaFields(size_t kv_block_group_id, size_t attn
 }
 
 void ExecutorInferRequest::AppendFlatKVCacheBlkIds(size_t kv_block_group_id, uint32_t layer_num,
-                                                    size_t attn_dp_rank_id) {
+                                                   size_t attn_dp_rank_id) {
   // The allocator and model_instance are absent when a unit test constructs ExecutorInferRequest
   // directly (CreateReq); there is no physical block metadata to append in that case.
   if (block_allocator_manager == nullptr || model_instance == nullptr) {
@@ -348,8 +348,12 @@ void ExecutorInferRequest::AppendFlatKVCacheBlkIds(size_t kv_block_group_id, uin
     } else if (base_cfg->mla != nullptr) {
       blk_ids.emplace_back(original_block_id * layer_num_per_block);
     } else {
-      // NOTE(karlluo): only support bfloat16 or float16, so we just dedicate sizeof(float16) here
-      blk_ids.emplace_back(static_cast<int32_t>(original_block_id * layer_num_per_block * 2));
+      // Hybrid and DFlash-augmented layouts may contain padding or auxiliary
+      // KV pages, so the physical stride is not necessarily layer_num * 2.
+      // A zero layout stride preserves the legacy plain-MHA calculation.
+      const size_t layout_stride = model_instance->GetKvCacheBlockStrideInPages();
+      const size_t block_stride = layout_stride > 0 ? layout_stride : layer_num_per_block * 2;
+      blk_ids.emplace_back(original_block_id * block_stride);
     }
   }
 }

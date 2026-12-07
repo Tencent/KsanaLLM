@@ -145,6 +145,12 @@ struct LayerCreationContext {
   void Init(std::shared_ptr<BaseWeight> base_weight_, std::shared_ptr<Context> context_, int rank_,
             PipelineConfig& pipeline_config_, const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
             BufferManager* buffer_mgr);
+
+  // Initialize layers for a standalone auxiliary model (for example DFlash)
+  // whose dimensions and weights differ from the process-wide target model.
+  void InitStandalone(std::shared_ptr<BaseWeight> base_weight_, const BaseModelConfig* base_cfg_,
+                      std::shared_ptr<Context> context_, int rank_, PipelineConfig& pipeline_config_,
+                      const RuntimeConfig& runtime_config_, BufferManager* buffer_mgr);
 };
 
 // Attention layer creation parameters: a LayerCreateInfo view plus the two
@@ -158,6 +164,11 @@ struct AttentionCreationConfig {
   int idx;  // TODO(robertyuan): this param is strange, try to remove later
   // Set by Eagle3DraftRuntime: this attention instance owns the split Draft KV pool.
   bool use_draft_kv_pool = false;
+
+  // Negative means an unbounded window. Auxiliary models such as DFlash may
+  // override the window and causality per layer without changing the target model.
+  int sliding_window = -1;
+  bool is_causal = true;
 };
 
 struct LayernormCreationConfig {
@@ -169,15 +180,17 @@ struct ModelCreationConfig {
   AttentionCreationConfig attn_config;
   LayernormCreationConfig layernorm_config;
 
-  void Init(const RuntimeConfig& runtime_config, std::shared_ptr<Context> context,
+  void Init(const RuntimeConfig& runtime_config, std::shared_ptr<Context> context, const Tensor& cos_sin_cache_tensor_,
+            const Tensor& compress_cos_sin_cache_tensor_, PositionEncoding position_encoding, bool reuse_prefix_caching,
+            int layer_num_on_node, const int* mrope_section_ptr, const int* xdrope_section_ptr);
+  void Init(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, std::shared_ptr<Context> context,
             const Tensor& cos_sin_cache_tensor_, const Tensor& compress_cos_sin_cache_tensor_,
             PositionEncoding position_encoding, bool reuse_prefix_caching, int layer_num_on_node,
             const int* mrope_section_ptr, const int* xdrope_section_ptr);
-  void Init(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
-            std::shared_ptr<Context> context, const Tensor& cos_sin_cache_tensor_,
-            const Tensor& compress_cos_sin_cache_tensor_, PositionEncoding position_encoding,
-            bool reuse_prefix_caching, int layer_num_on_node, const int* mrope_section_ptr,
-            const int* xdrope_section_ptr);
+
+  void InitStandalone(const BaseModelConfig& base_cfg, const RuntimeConfig& runtime_config,
+                      const Tensor& cos_sin_cache_tensor_, PositionEncoding position_encoding,
+                      bool reuse_prefix_caching, int layer_num_on_node);
 };
 
 }  // namespace ksana_llm

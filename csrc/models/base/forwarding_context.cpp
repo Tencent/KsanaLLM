@@ -80,8 +80,7 @@ size_t AttentionDpGroupCount(size_t tensor_para_size, size_t attn_tensor_paralle
   if (tensor_para_size >= attn_tensor_parallel_size && tensor_para_size % attn_tensor_parallel_size != 0) {
     KLLM_LOG_WARNING << "AttentionDpGroupCount: tensor_para_size (" << tensor_para_size
                      << ") is not divisible by attn_tensor_parallel_size (" << attn_tensor_parallel_size
-                     << "); integer division yields " << (tensor_para_size / attn_tensor_parallel_size)
-                     << " DP groups";
+                     << "); integer division yields " << (tensor_para_size / attn_tensor_parallel_size) << " DP groups";
   }
   return std::max<size_t>(1, tensor_para_size / attn_tensor_parallel_size);
 }
@@ -97,7 +96,8 @@ size_t ComputeDpReduceBufferElements(size_t max_token_num, size_t hidden_units, 
 }
 
 void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, const size_t batch_size,
-                                              const size_t max_token_num, const DataType& weight_type) {
+                                              const size_t max_token_num, const DataType& weight_type,
+                                              bool include_logits_workspace) {
   auto env = Singleton<Environment>::GetInstance();
   const size_t tensor_para_size = runtime_config.parallel_basic_config.tensor_parallel_size;
   const size_t head_num = base_cfg->head_num;
@@ -212,8 +212,9 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
         vocab_size_pad, max_dim, mla_flash_attn_size, mla_max_dim, mla_hidden_buffer_size);
   }
 
+  const size_t logits_workspace_size = include_logits_workspace ? max_logits_tokens * vocab_size_pad : 0;
   size_t hidden_buffer_size =
-      std::max(std::max(max_logits_tokens * vocab_size_pad, max_token_num * max_dim), mla_hidden_buffer_size);
+      std::max(std::max(logits_workspace_size, max_token_num * max_dim), mla_hidden_buffer_size);
   if (enable_dspark) {
     hidden_buffer_size = std::max(batch_size * vocab_size_pad, hidden_buffer_size);  // for DSpark logits bias
   }
@@ -288,7 +289,23 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
 
 void ForwardingBuffers::Init(std::shared_ptr<Context> context, const int rank, const RuntimeConfig& runtime_config,
                              BufferManager* const buffer_mgr) {
-  base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
+  InitWithConfig(std::move(context), rank, runtime_config, *Singleton<Environment>::GetInstance()->GetBaseModelConfig(),
+                 buffer_mgr, "",
+                 /*include_logits_workspace=*/true);
+}
+
+void ForwardingBuffers::InitStandalone(std::shared_ptr<Context> context, const int rank,
+                                       const RuntimeConfig& runtime_config, const BaseModelConfig& base_config,
+                                       BufferManager* const buffer_mgr, const std::string& buffer_prefix) {
+  InitWithConfig(std::move(context), rank, runtime_config, base_config, buffer_mgr, buffer_prefix,
+                 /*include_logits_workspace=*/false);
+}
+
+void ForwardingBuffers::InitWithConfig(std::shared_ptr<Context> context, const int rank,
+                                       const RuntimeConfig& runtime_config, const BaseModelConfig& base_config,
+                                       BufferManager* const buffer_mgr, const std::string& buffer_prefix,
+                                       bool include_logits_workspace) {
+  base_cfg = &base_config;
   this->runtime_config = runtime_config;
   const DataType weight_type = base_cfg->weight_data_type;
   // LCOV_EXCL_START - Singleton fetch requires full Environment init, covered by integration.
@@ -299,42 +316,45 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, const int rank, c
   if (runtime_config.is_decode_only) {
     KLLM_LOG_INFO << FormatDecodeOnlyShrinkLog(runtime_config, batch_scheduler_config, effective_token_num);
   }
-  CalculateBuffersShape(context, runtime_config.max_batch_size, effective_token_num, weight_type);
+  CalculateBuffersShape(context, runtime_config.max_batch_size, effective_token_num, weight_type,
+                        include_logits_workspace);
 
   Stream* const stream = &(context->device->GetMemoryManageStream());
 
   // NOTE(karlluo): all create tensor used dynamic memory pool
-  hidden_buffer_0 = buffer_mgr->CreateBufferTensor("hidden_buffer_0", buffers_shape_map["hidden_buffer_0"], weight_type,
-                                                   MemoryLocation::LOCATION_DEVICE, stream);
-  hidden_buffer_1 = buffer_mgr->CreateBufferTensor("hidden_buffer_1", buffers_shape_map["hidden_buffer_1"], weight_type,
-                                                   MemoryLocation::LOCATION_DEVICE, stream);
+  hidden_buffer_0 =
+      buffer_mgr->CreateBufferTensor(buffer_prefix + "hidden_buffer_0", buffers_shape_map["hidden_buffer_0"],
+                                     weight_type, MemoryLocation::LOCATION_DEVICE, stream);
+  hidden_buffer_1 =
+      buffer_mgr->CreateBufferTensor(buffer_prefix + "hidden_buffer_1", buffers_shape_map["hidden_buffer_1"],
+                                     weight_type, MemoryLocation::LOCATION_DEVICE, stream);
   // When using multicast, place shared_buffer (used for allreduce) at the multicast address
-  shared_buffer = buffer_mgr->CreateBufferTensor("shared_buffer", buffers_shape_map["shared_buffer"], weight_type,
-                                                 context->device->ext->IsMulticastSupported()
-                                                     ? MemoryLocation::LOCATION_MULTICAST
-                                                     : MemoryLocation::LOCATION_DEVICE_IPC);
+  shared_buffer = buffer_mgr->CreateBufferTensor(
+      buffer_prefix + "shared_buffer", buffers_shape_map["shared_buffer"], weight_type,
+      context->device->ext->IsMulticastSupported() ? MemoryLocation::LOCATION_MULTICAST
+                                                   : MemoryLocation::LOCATION_DEVICE_IPC);
   // 判据必须与 DeepSeekV41DecoderLayer::Forward 选择该 buffer 的条件同源
   // （AttentionDpGroupCount），否则会拿到 nullptr 并在 TensorBufferScope 构造时崩溃。
   if (buffers_shape_map["dp_reduce_buffer"][0] != 0) {
-    dp_reduce_buffer =
-        buffer_mgr->CreateBufferTensor("dp_reduce_buffer", buffers_shape_map["dp_reduce_buffer"], weight_type,
-                                       MemoryLocation::LOCATION_DEVICE, stream);
+    dp_reduce_buffer = buffer_mgr->CreateBufferTensor("dp_reduce_buffer", buffers_shape_map["dp_reduce_buffer"],
+                                                      weight_type, MemoryLocation::LOCATION_DEVICE, stream);
     KLLM_LOG_INFO << "attention-DP enabled ("
                   << AttentionDpGroupCount(runtime_config.parallel_basic_config.tensor_parallel_size,
                                            runtime_config.parallel_basic_config.attn_tensor_parallel_size)
-                  << " routing groups): allocated dp_reduce_buffer with "
-                  << buffers_shape_map["dp_reduce_buffer"][0] << " elements (shared_buffer has "
-                  << buffers_shape_map["shared_buffer"][0] << ")";
+                  << " routing groups): allocated dp_reduce_buffer with " << buffers_shape_map["dp_reduce_buffer"][0]
+                  << " elements (shared_buffer has " << buffers_shape_map["shared_buffer"][0] << ")";
   }
-  kv_cache_buffer = buffer_mgr->CreateBufferTensor("kv_cache_buffer", buffers_shape_map["kv_cache_buffer"], TYPE_FP32,
-                                                   MemoryLocation::LOCATION_DEVICE, stream);
-
-  prefix_residual_buffer =
-      buffer_mgr->CreateBufferTensor("prefix_residual_buffer", buffers_shape_map["prefix_residual_buffer"], weight_type,
+  kv_cache_buffer =
+      buffer_mgr->CreateBufferTensor(buffer_prefix + "kv_cache_buffer", buffers_shape_map["kv_cache_buffer"], TYPE_FP32,
                                      MemoryLocation::LOCATION_DEVICE, stream);
 
-  attn_gate_buffer = buffer_mgr->CreateBufferTensor("attn_gate_buffer", buffers_shape_map["attn_gate_buffer"],
-                                                    weight_type, MemoryLocation::LOCATION_DEVICE, stream);
+  prefix_residual_buffer = buffer_mgr->CreateBufferTensor(buffer_prefix + "prefix_residual_buffer",
+                                                          buffers_shape_map["prefix_residual_buffer"], weight_type,
+                                                          MemoryLocation::LOCATION_DEVICE, stream);
+
+  attn_gate_buffer =
+      buffer_mgr->CreateBufferTensor(buffer_prefix + "attn_gate_buffer", buffers_shape_map["attn_gate_buffer"],
+                                     weight_type, MemoryLocation::LOCATION_DEVICE, stream);
 
   StreamSynchronize(*stream);
 }
@@ -510,6 +530,45 @@ void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const R
     CREATE_BUFFER_SCOPE(reduce_buffer_tensors, buffers_->shared_buffer);
     model_communicator_ = std::make_shared<ModelCommunicator>(
         /* input */ &(reduce_buffer_tensors[0]), rank_, runtime_config, context_);
+  } else {
+    model_communicator_ = nullptr;
+  }
+}
+
+void ForwardingContext::InitStandalone(std::shared_ptr<Context> context, int rank, const BaseModelConfig& base_config,
+                                       const RuntimeConfig& runtime_config, const PipelineConfig& pipeline_config,
+                                       ForwardingBuffers* buffers, BufferManager* buffer_mgr,
+                                       std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
+                                       std::shared_ptr<ModelCommunicator> shared_communicator) {
+  pipeline_config_ = pipeline_config;
+  context_ = std::move(context);
+  rank_ = rank;
+  attn_data_parallel_size_ = runtime_config.parallel_basic_config.attn_data_parallel_size;
+  buffers_ = buffers;
+  block_cache_layout_ = std::move(block_cache_layout);
+  vocab_size_ = base_config.vocab_size;
+  vocab_size_pad_ = DivRoundUp(base_config.vocab_size, runtime_config.parallel_basic_config.tensor_parallel_size) *
+                    runtime_config.parallel_basic_config.tensor_parallel_size;
+
+  TensorBuffer* forward_shape_buffer = buffer_mgr->CreateBufferTensor("dflash_forward_shape", {1}, TYPE_INVALID);
+  attn_ctxs_[kMainModelInputSlot].forward_shape = forward_shape_buffer->GetTensors()[0];
+  attn_ctxs_[kMainModelInputSlot].flag_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_BOOL, {1});
+
+  model_inputs_[kMainModelInputSlot] =
+      std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_, base_config, pipeline_config_);
+  for (size_t slot = kMainModelInputSlot + 1; slot < model_inputs_.size(); ++slot) model_inputs_[slot] = nullptr;
+  active_slot_ = kMainModelInputSlot;
+  // DFlash consumes hidden states and uses the target LM head separately; it
+  // does not own a normal ModelOutput/logits allocation.
+  model_output_ = nullptr;
+
+  const int tensor_para_size = runtime_config.parallel_basic_config.tensor_parallel_size;
+  if (tensor_para_size > 1 && shared_communicator != nullptr) {
+    model_communicator_ = std::move(shared_communicator);
+  } else if (tensor_para_size > 1) {
+    CREATE_BUFFER_SCOPE(reduce_buffer_tensors, buffers_->shared_buffer);
+    model_communicator_ =
+        std::make_shared<ModelCommunicator>(&reduce_buffer_tensors[0], rank_, runtime_config, context_);
   } else {
     model_communicator_ = nullptr;
   }

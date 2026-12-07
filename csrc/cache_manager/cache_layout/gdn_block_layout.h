@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
+#include "configure/dflash_config.h"
 #include "configure/schedule_config_parser.h"  // RuntimeConfig
 #include "device/device_types.h"               // GetTypeSize
 #include "models/base/base_model_config.h"
@@ -151,7 +152,10 @@ inline void GdnBlockLayout::Initialize(const BaseModelConfig& model_config, cons
   const int conv_dim =
       (gdn.num_key_heads / attn_tp) * gdn.head_k_dim * 2 + (gdn.num_value_heads / attn_tp) * gdn.head_v_dim;
   const int num_value_heads = gdn.num_value_heads / attn_tp;
-  const int mtp_step_num = static_cast<int>(runtime_config.mtp_step_num);
+  // TODO(zezhao): 混淆了 dflash_config 与 mtp_step_num 的语义，后续考虑拆开。
+  const int mtp_step_num =
+      static_cast<int>(runtime_config.dflash_config != nullptr ? runtime_config.dflash_config->DraftTokenNum()
+                                                               : runtime_config.mtp_step_num);
 
   // 本 rank 主窗口内的 LA 层数（nextn 层是 FA，不占 state 池）+ 序号表。
   const int layer_start_on_node = pipeline_config.lower_layer_idx;

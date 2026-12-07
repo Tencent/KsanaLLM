@@ -17,6 +17,10 @@ namespace {
 constexpr const char* kEnvVar = "KSANA_DCU_ATTN_BACKEND";
 constexpr const char* kModuleName = "flash_attn_2_cuda";
 constexpr const char* kDistName = "flash_attn";
+// Older DAS wheels exported this helper with C++ linkage.  Current wheels
+// (2.8.4+das.opt1.dtk2604) export the same Tensor ABI with C linkage.
+// Resolve the stable name first and retain the legacy spelling as fallback.
+constexpr const char* kPagedKvToContiguousMangled = "_Z23pagedkv_to_contiguouskvRN2at6TensorES1_S1_S1_S1_S1_S1_ii";
 constexpr const char* kHgPrefixDecodeMangled =
     "_Z27hg_prefix_decode_varlen_fwdRN2at6TensorERKS0_S3_RSt8optionalIS0_ES3_S6_S1_S6_S1_iiffbbiifbiS5_S5_S5_S5_b";
 constexpr const char* kHgPrefixPrefillMangled =
@@ -57,10 +61,12 @@ std::string HygonFlashAttentionBackend::RunPython(const std::string& code) const
 }
 
 std::string HygonFlashAttentionBackend::LookupModulePath(const std::string& module_name) const {
-  // torch must be imported first; flash_attn_2_cuda.so depends on libc10 and
-  // libtorch which only resolve after torch pokes its LD_LIBRARY_PATH hooks.
+  // Do not import the extension merely to discover its path.  Besides being
+  // unnecessarily expensive, import would turn an optional symbol mismatch
+  // into a Python exception before RuntimeDllManager can report the real
+  // dlopen error.  find_spec only inspects package metadata.
   const std::string code =
-      "import sys\n"
+      "import importlib.util, sys\n"
       "try:\n"
       "    import torch, " +
       module_name +
@@ -113,9 +119,13 @@ bool HygonFlashAttentionBackend::LoadDasLibrary() {
   mha_varlen_fwd_ = resolve("mha_varlen_fwd");
   pagedkv_to_contiguouskv_ = resolve("pagedkv_to_contiguouskv");
   if (pagedkv_to_contiguouskv_ == nullptr) {
-    pagedkv_to_contiguouskv_ = resolve("_Z23pagedkv_to_contiguouskvRN2at6TensorES1_S1_S1_S1_S1_S1_ii");
+    pagedkv_to_contiguouskv_ = resolve(kPagedKvToContiguousMangled);
   }
   paged_attention_ = resolve("paged_attention");
+  // Wheel local-version strings changed independently of this C/Tensor ABI.
+  // Gate the optimized path on the exported capabilities instead of an exact
+  // package version; PrewarmDasPagedAttention validates shape support before
+  // graph capture or request execution.
 
   // Prefix prefill/decode use HG entry points provided by
   // the extension's DT_NEEDED libflash_attention.so. Resolve them through the

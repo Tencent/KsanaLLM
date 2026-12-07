@@ -332,15 +332,15 @@ template void InvokeMulThenAdd<hip_bfloat16>(const void*, const void*, float, fl
 // --------------------------------------------------------------------------
 template <typename T>
 void InvokeArgMax(const void* input, const int32_t batch_size, const int32_t vocab_size, void* output,
-                  hipStream_t stream) {
+                  hipStream_t stream, void* workspace) {
   using K = DcuT<T>;
   llm_kernels::hygon::InvokeArgMax<K>(reinterpret_cast<const K*>(input), batch_size, vocab_size,
-                                      reinterpret_cast<uint32_t*>(output), stream);
+                                      reinterpret_cast<uint32_t*>(output), stream, workspace);
   CheckKernelLaunch("InvokeArgMax");
 }
-template void InvokeArgMax<float>(const void*, const int32_t, const int32_t, void*, hipStream_t);
-template void InvokeArgMax<uint16_t>(const void*, const int32_t, const int32_t, void*, hipStream_t);
-template void InvokeArgMax<hip_bfloat16>(const void*, const int32_t, const int32_t, void*, hipStream_t);
+template void InvokeArgMax<float>(const void*, const int32_t, const int32_t, void*, hipStream_t, void*);
+template void InvokeArgMax<uint16_t>(const void*, const int32_t, const int32_t, void*, hipStream_t, void*);
+template void InvokeArgMax<hip_bfloat16>(const void*, const int32_t, const int32_t, void*, hipStream_t, void*);
 
 // --------------------------------------------------------------------------
 // Sampler-facing FP32 and BF16 greedy reduction, with persistent stream-ordered workspace.

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "cache_manager/cache_layout/glm5_int8_kv.h"
+#include "configure/dflash_config.h"
 #include "fmt/core.h"
 #include "gflags/gflags.h"
 
@@ -655,9 +656,8 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
         fmt::format("tensor_parallel_size {} must be divisible by attn_cp_size {}", tp_size, attn_cp_size));
     // decode_grouping == 1 only makes sense with CP: without it the routing groups collapse to a
     // single full batch and the flag is silently ignored.
-    KLLM_CHECK_WITH_INFO(
-        !(runtime_config_.parallel_basic_config.decode_grouping == 1 && attn_cp_size <= 1),
-        "decode_grouping=1 requires attn_cp_size > 1");
+    KLLM_CHECK_WITH_INFO(!(runtime_config_.parallel_basic_config.decode_grouping == 1 && attn_cp_size <= 1),
+                         "decode_grouping=1 requires attn_cp_size > 1");
     // deployment_mode == 0 (squeeze) is a single model whose CP groups are sequence-split, not
     // independent replicas, so decode DP grouping (X-1) is impossible -- only add_card supports it.
     KLLM_CHECK_WITH_INFO(
@@ -679,8 +679,7 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     // (node-wide vs CP-scoped) was not confirmed for the add-card topology before shipping. Refuse the
     // combination until it is verified and effective_tp is corrected accordingly.
     KLLM_CHECK_WITH_INFO(
-        !(runtime_config_.enable_full_shared_expert &&
-          runtime_config_.parallel_basic_config.deployment_mode == 1),
+        !(runtime_config_.enable_full_shared_expert && runtime_config_.parallel_basic_config.deployment_mode == 1),
         "enable_full_shared_expert with deployment_mode=1 (add_card) is not yet verified");
     KLLM_CHECK_WITH_INFO(
         device_num >= static_cast<int>(attn_cp_size),
@@ -711,7 +710,7 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
   }
 }
 
-void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, const BaseModelConfig &model_config) {
+Status ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, const BaseModelConfig &model_config) {
   // Read batch scheduler config.
   int scheduler_type_int =
       yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.batch_scheduler.scheduler_type", 0);
@@ -793,6 +792,12 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
       yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_speculative_decoding", false);
   batch_scheduler_config_.speculative_method =
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.batch_scheduler.speculative_method", "");
+  KLLM_CHECK_WITH_INFO(
+      !(batch_scheduler_config_.mtp_step_num > 0 && model_config.num_nextn_predict_layers > 0 &&
+        batch_scheduler_config_.enable_speculative_decoding && !batch_scheduler_config_.speculative_method.empty()),
+      fmt::format("mtp_step_num={} cannot be combined with speculative_method='{}'",
+                  batch_scheduler_config_.mtp_step_num, batch_scheduler_config_.speculative_method));
+
   if (batch_scheduler_config_.enable_speculative_decoding) {
     if (batch_scheduler_config_.speculative_method.empty()) {
       // MTP registers its decoder via post-init setup and does not rely on speculative_method.
@@ -825,6 +830,18 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
       const std::string &value = it->second.as<std::string>();
       batch_scheduler_config_.speculative_config[key] = value;
     }
+  }
+
+  if (batch_scheduler_config_.enable_speculative_decoding && batch_scheduler_config_.speculative_method == "dflash2") {
+    auto dflash_config = std::make_shared<DFlashConfig>();
+    STATUS_CHECK_RETURN(ParseDFlashConfig(batch_scheduler_config_.speculative_config, dflash_config.get()));
+    batch_scheduler_config_.dflash_config = std::move(dflash_config);
+    KLLM_LOG_INFO << fmt::format(
+        "DFlash2 config: model_dir={}, block_size={}, draft_tokens={}, layers={}, selector_top_k={}",
+        batch_scheduler_config_.dflash_config->model_dir, batch_scheduler_config_.dflash_config->block_size,
+        batch_scheduler_config_.dflash_config->DraftTokenNum(),
+        batch_scheduler_config_.dflash_config->num_hidden_layers,
+        batch_scheduler_config_.dflash_config->selector_top_k);
   }
 
   if (batch_scheduler_config_.mtp_step_num > 0 && batch_scheduler_config_.ptp_step_num > 0) {
@@ -932,6 +949,7 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
   runtime_config_.spec_extra_kv_tokens = spec_profile.extra_kv_tokens;
   KLLM_LOG_INFO << "Speculative resource profile - spec_extra_kv_tokens: " << runtime_config_.spec_extra_kv_tokens
                 << ", max_decode_tokens_per_req: " << batch_scheduler_config_.max_decode_tokens_per_req;
+  return Status();
 }
 
 // Visual models that rewrite the image prefix before enqueue (model_type matches config.json / plugin name).
@@ -964,7 +982,7 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
   }
 
   ParseRuntimeConfig(yaml_reader, model_config);
-  ParseBatchSchedulerConfig(yaml_reader, model_config);
+  STATUS_CHECK_RETURN(ParseBatchSchedulerConfig(yaml_reader, model_config));
 
   // Read block manager config.
   block_manager_config_.device_allocator_config.block_token_num =
@@ -1162,7 +1180,7 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseMo
   // QSA (Qwen4-Exp sparse attention) reads the per-request block table and the
   // layer-major layer_kv_cache_ptr, both of which only exist on the blocked
   // multi-token forwarding KV meta path (attention_meta_builder).
-  auto* qwen4_exp_cfg = dynamic_cast<const Qwen4ExpConfig*>(&model_config);
+  auto *qwen4_exp_cfg = dynamic_cast<const Qwen4ExpConfig *>(&model_config);
   if (qwen4_exp_cfg != nullptr && qwen4_exp_cfg->qsa_config.enable &&
       !runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
     runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
@@ -1425,8 +1443,8 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
     const size_t heads = tp > 0 ? model_config.head_num / tp : 0;
     KLLM_CHECK_WITH_INFO(GetCurrentDeviceSmVersion() == 120 && model_config.dsv4_attn &&
                              model_config.size_per_head == 512 && model_config.dsv4_attn->qk_rope_head_dim == 64 &&
-                             model_config.weight_data_type == TYPE_BF16 && tp > 0 &&
-                             model_config.head_num % tp == 0 && (heads == 8 || heads == 16),
+                             model_config.weight_data_type == TYPE_BF16 && tp > 0 && model_config.head_num % tp == 0 &&
+                             (heads == 8 || heads == 16),
                          "nvfp4_ds_mla requires SM120 DSv4/DSv4.1 BF16 448+64 and native H8/H16");
 #else
     KLLM_THROW("nvfp4_ds_mla requires an SM120a build");
@@ -1452,13 +1470,13 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
       kv_cache_dtype_str = "auto";
     }
 #else
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
+#  if (defined(HAS_SM120) || defined(HAS_SM120A))
     // Preserve auto -> packed. Explicit dense512 is supported only for
     // DSV4/DSV4.1's 448+64 geometry with native 8/16 heads on SM120.
     int sm_version = 0;
-#ifdef ENABLE_CUDA
+#    ifdef ENABLE_CUDA
     sm_version = GetCurrentDeviceSmVersion();
-#endif
+#    endif
     const bool is_sm120 = (sm_version / 10) == 12;  // SM120
     if (kv_cache_dtype_str == "auto") {
       kv_cache_dtype_str = "fp8_ds_mla";  // DSv4 default, kept for backwards compatibility
@@ -1474,13 +1492,13 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
       if (kv_cache_dtype_str != "fp8_e4m3") {
         kv_cache_dtype_str = "fp8_ds_mla";
       }
-#else
+#  else
     // If fp8_e4m3 is not specified,
     // DSA/DSV4 prefers the custom fp8 format (Better precision,
     // but larger block size, and computation uses BF16)
     if (kv_cache_dtype_str != "fp8_e4m3") {
       kv_cache_dtype_str = "fp8_ds_mla";
-#endif
+#  endif
     }
 #endif
   } else if (!cake_codec) {
@@ -2123,6 +2141,9 @@ Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
   runtime_config_.mtp_step_num = batch_scheduler_config_.mtp_step_num;
   runtime_config_.enable_adaptive_mtp = batch_scheduler_config_.enable_adaptive_mtp;
   runtime_config_.eagle3_step_num = batch_scheduler_config_.eagle3_step_num;
+  runtime_config_.speculative_method = batch_scheduler_config_.speculative_method;
+  runtime_config_.speculative_config = batch_scheduler_config_.speculative_config;
+  runtime_config_.dflash_config = batch_scheduler_config_.dflash_config;
   runtime_config_.enable_async = batch_scheduler_config_.enable_async;
   runtime_config_.enable_executor_build_ahead = batch_scheduler_config_.enable_executor_build_ahead;
   runtime_config_.enable_speculative_decoding = batch_scheduler_config_.enable_speculative_decoding;
@@ -2618,8 +2639,8 @@ Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t dev
 
   size_t device_blocks_num = device_block_memory_size / effective_block_size;
   size_t host_blocks_num = host_block_memory_size / block_manager_config_.host_allocator_config.block_size;
-  KLLM_LOG_INFO << "Device blocks limit = " << device_blocks_num << "."
-                << "Host blocks limit = " << host_blocks_num << ".";
+  KLLM_LOG_INFO << "Device blocks limit = " << device_blocks_num << "." << "Host blocks limit = " << host_blocks_num
+                << ".";
   // Control max device_blocks_num through KLLM_MAX_DEVICE_BLOCKS
   const char *max_blocks_str = std::getenv("KLLM_MAX_DEVICE_BLOCKS");
   if (max_blocks_str != nullptr) {

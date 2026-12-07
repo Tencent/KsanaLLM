@@ -686,11 +686,11 @@ void BatchScheduler::ReportTotalState() {
     total_free_blocks_num += cache_manager->GetUsableBlockNumber();
   }
   size_t total_block_num = total_used_blocks_num + total_free_blocks_num;
+  const size_t block_utils = total_block_num == 0 ? 0 : total_used_blocks_num * 100 / total_block_num;
   KLLM_LOG_INFO << "running_req_num=" << total_running_size << ", decoding_req_num=" << total_decoding_size
                 << ", waiting_req_num=" << total_waiting_size << ", transfer_req_num=" << total_transfer_size
                 << ", free_block_num=" << total_free_blocks_num
-                << ", block_utils=" << (total_used_blocks_num * 100 / total_block_num) << "% (" << total_used_blocks_num
-                << "/" << total_block_num << ")";
+                << ", block_utils=" << block_utils << "% (" << total_used_blocks_num << "/" << total_block_num << ")";
 
   // Balance reporting: per-multi_batch last step_token, instantaneous
   // imbalance ratio (min/max), and accumulated average ratio over rounds.

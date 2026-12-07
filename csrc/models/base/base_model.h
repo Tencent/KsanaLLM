@@ -66,6 +66,9 @@ class BaseModel {
   // no-op (CUDA single-forward and non-EAGLE3 models keep row base 0).
   virtual void SetDraftRowOffset(size_t /*row_offset*/) {}
 
+  // Packed target-model features consumed by DFlash2.
+  virtual Tensor* GetDFlashTargetHiddenStates() { return nullptr; }
+
   // Mark the next forward call as an MTP step. MtpDecoder calls this before Forward
   // to let CommonModel apply MTP-specific behavior (embedding, MHC, norm) without kNextN.
 

@@ -81,6 +81,13 @@ class RotaryEmbeddingHip {
   template <typename T>
   void Forward();
 
+  // DFlash decode applies per-head Q/K RMSNorm immediately before NeoX RoPE.
+  // Fuse both operations into one launch while preserving the BF16 rounding
+  // point of the original normalize-then-rotate sequence. Returns false when
+  // the configured rotary geometry is not supported by the fused kernel.
+  template <typename T>
+  bool ForwardQKRmsNorm(const void* query_gamma, const void* key_gamma, float eps);
+
  private:
   RotaryEmbeddingParam params_;
   void* cos_sin_cache_ = nullptr;

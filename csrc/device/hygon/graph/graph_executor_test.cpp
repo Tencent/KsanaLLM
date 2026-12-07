@@ -524,6 +524,8 @@ TEST(DcuGraphExecutorTest, DraftPiecewiseUsesCurrentAttentionAndNeverReusesTarge
   request.workload = GraphWorkload::MTP_TARGET_VERIFY;
   request.mode = GraphExecutionMode::FULL;
   EXPECT_FALSE(executor.HasProgram(request));
+  request.workload = GraphWorkload::DFLASH_TARGET_VERIFY;
+  EXPECT_FALSE(executor.HasProgram(request));
 }
 
 }  // namespace

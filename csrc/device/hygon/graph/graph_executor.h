@@ -14,7 +14,9 @@
 namespace ksana_llm {
 
 enum class GraphExecutionStage { DECODE, PREFILL };
-enum class GraphWorkload { MAIN, MTP_TARGET_VERIFY, MTP_DRAFT };
+// DFlash draft execution owns a standalone backbone and currently remains eager,
+// so only its target-side verification needs a graph workload key.
+enum class GraphWorkload { MAIN, MTP_TARGET_VERIFY, MTP_DRAFT, DFLASH_TARGET_VERIFY };
 
 struct GraphRuntimeContext {
   size_t actual_tokens = 0;

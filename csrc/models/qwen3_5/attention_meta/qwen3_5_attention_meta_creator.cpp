@@ -6,6 +6,7 @@
 
 #include <algorithm>
 
+#include "configure/dflash_config.h"
 #include "executor/inflight_resource.h"
 #include "models/base/forwarding_context.h"
 #include "models/qwen3_5/attention_meta/qwen3_5_compressor_slot_resource.h"
@@ -36,7 +37,10 @@ void Qwen35SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int mt
 std::unique_ptr<SharedAttentionMeta> Qwen35AttentionMetaCreator::CreateSharedAttentionMeta() {
   auto meta = std::make_unique<Qwen35SharedAttentionMeta>();
   InitStandardSharedAttentionMeta(*meta);
-  meta->Init(config_.runtime_config, static_cast<int>(config_.runtime_config.mtp_step_num));
+  const int speculative_step_num = static_cast<int>(config_.runtime_config.dflash_config != nullptr
+                                                        ? config_.runtime_config.dflash_config->DraftTokenNum()
+                                                        : config_.runtime_config.mtp_step_num);
+  meta->Init(config_.runtime_config, speculative_step_num);
   // GDN 布局 + state 池随 meta 构建（KimiK3 同款：几何从 block_cache_layout 的
   // "mamba-state" 注册布局取，mamba_state_buffer 在 SharedAttentionMeta::Init 分配）。
   meta->InitGdnStatePool(config_.model_config, config_.runtime_config, config_.block_cache_layout,

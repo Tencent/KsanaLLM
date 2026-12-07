@@ -64,6 +64,9 @@ set_target_properties(DCU::hip_runtime PROPERTIES
 # Enable HIP compile definition
 add_definitions("-DENABLE_DCU")
 add_definitions("-D__HIP_PLATFORM_AMD__")
+# PyTorch exposes its HIP compatibility aliases (including external-stream
+# helpers used by the graph backend) only when USE_ROCM is defined.
+add_definitions("-DUSE_ROCM")
 
 # Block-table KV cache: the blocked_multi_token_forwarding path (our Qwen2-7B Phase-2
 # target) expects a single contiguous KV-cache arena indexed by block_id. Without

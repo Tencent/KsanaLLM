@@ -271,6 +271,7 @@ PYBIND11_MODULE(libtorch_serving, m) {
                      &ksana_llm::KsanaPythonOutput::clear_cache_skipped_active_swa_blocks)
       .def_readwrite("draft_hit_tokens", &ksana_llm::KsanaPythonOutput::draft_hit_tokens)
       .def_readwrite("draft_tokens", &ksana_llm::KsanaPythonOutput::draft_tokens)
+      .def_readwrite("draft_verify_ct", &ksana_llm::KsanaPythonOutput::draft_verify_ct)
       .def_readwrite("finish_status", &ksana_llm::KsanaPythonOutput::finish_status)
       .def_readwrite("arrive_time_us", &ksana_llm::KsanaPythonOutput::arrive_time_us)
       .def_readwrite("scheduled_time_us", &ksana_llm::KsanaPythonOutput::scheduled_time_us)

@@ -3,6 +3,9 @@
 ==============================================================================*/
 
 #include "executor/executor_runtime.h"
+
+#include "fmt/format.h"
+
 #include "device/device_utils.h"
 #include "models/base/forwarding_context.h"
 #include "models/base/model_delegate.h"
@@ -150,6 +153,19 @@ Status ExecutorRuntime::Initialize() {
   // Execute post-init callbacks (e.g. speculative decoder lazy creation).
   for (auto& cb : post_init_cbs_) {
     cb();
+  }
+
+  // A registered method may defer construction until the model and runtime are
+  // available (DFlash2 does this).  Resource sizing has already consumed the
+  // speculative profile, so silently continuing without the promised decoder
+  // would waste capacity and leave scheduler/executor behavior inconsistent.
+  if (scheduler_config.enable_speculative_decoding &&
+      (!composite_decoder_ || composite_decoder_->GetDecoderCount() == 0)) {
+    const std::string message = fmt::format(
+        "Speculative decoding method '{}' did not register a decoder during post-init",
+        scheduler_config.speculative_method);
+    KLLM_LOG_ERROR << message;
+    return Status(RET_RUNTIME_FAILED, message);
   }
 
   // Verify speculative decoder compatibility after all decoders are registered.

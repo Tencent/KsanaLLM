@@ -60,6 +60,7 @@ const char* StageName(GraphExecutionStage stage) { return stage == GraphExecutio
 const char* WorkloadName(GraphWorkload workload) {
   if (workload == GraphWorkload::MTP_DRAFT) return "mtp_draft";
   if (workload == GraphWorkload::MTP_TARGET_VERIFY) return "mtp_target_verify";
+  if (workload == GraphWorkload::DFLASH_TARGET_VERIFY) return "dflash_target_verify";
   return "main";
 }
 

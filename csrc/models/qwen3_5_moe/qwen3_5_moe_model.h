@@ -30,14 +30,15 @@ namespace ksana_llm {
 
 class Qwen35MoeDecoderLayer {
  public:
-  Qwen35MoeDecoderLayer(int layer_idx, bool is_full_attn, TensorBuffer* moe_buffer,
-                         TensorBuffer* share_gating_buffer, LayerCreationContext& creation_context,
-                         ModelCreationConfig& model_creation_config);
+  Qwen35MoeDecoderLayer(int layer_idx, bool is_full_attn, TensorBuffer* moe_buffer, TensorBuffer* share_gating_buffer,
+                        LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config);
   ~Qwen35MoeDecoderLayer() = default;
 
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                  ForwardingContext& forwarding_context, Qwen35SharedAttentionMeta& shared,
-                 Qwen35FlashAttentionMeta& flash);
+                 Qwen35FlashAttentionMeta& flash, bool need_add_residual_before_attn = false,
+                 bool need_add_residual_after_mlp = true, Tensor* dflash_target_hidden = nullptr,
+                 size_t dflash_capture_slot = 0, size_t dflash_capture_count = 0);
 
  private:
   int layer_idx_;
@@ -48,13 +49,11 @@ class Qwen35MoeDecoderLayer {
   std::shared_ptr<Add> add_;
   std::shared_ptr<TpCommunicator> tp_comm_;
 
-  // Use fused norms only when selected by the backend. Other devices retain their existing norms.
+  // Norms.
   std::shared_ptr<FusePreAttentionAddNorm> pre_attention_add_norm_;
   std::shared_ptr<AddNorm> post_attention_add_norm_;
-  std::shared_ptr<Layernorm> input_layernorm_;
-  std::shared_ptr<Layernorm> post_attention_layernorm_;
-  bool need_add_residual_before_attn_ = false;
-  bool need_add_residual_after_mlp_ = true;
+  bool enable_delayed_mlp_residual_ = false;
+
   // Attention: GDN or FA.
   std::shared_ptr<GatedDeltaNetAttention> deltanet_;
   std::shared_ptr<MultiHeadAttention> mha_;
@@ -76,23 +75,22 @@ class Qwen35MoeDecoderLayer {
 class Qwen35MoeModel : public CommonModel {
  public:
   Qwen35MoeModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
-                  std::shared_ptr<BaseWeight> base_weight,
-                  std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+                 std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
   ~Qwen35MoeModel() = default;
 
- protected:
-  // Widened from private to protected so Qwen4ExpModel can chain into the base
-  // decoder's CreateLayers/LayerForward while its own wrapper adds the hyper
-  // connection / PLE / QSA extensions on top.
-  Status CreateLayers(LayerCreationContext& creation_context,
-                      ModelCreationConfig& model_creation_config) override;
+  Tensor* GetDFlashTargetHiddenStates() override {
+    return dflash_target_hidden_tensors_.empty() ? nullptr : &dflash_target_hidden_tensors_[0];
+  }
 
-  Status LayerForward(ForwardingContext& forwarding_context,
-                      const RunMode run_mode = RunMode::kMain) override;
+ private:
+  Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override;
+
+  Status LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode = RunMode::kMain) override;
 
   // GDN state slot 池（KimiK3/KimiLinear 同款，复用通用 CompressorSlotResource）。
   void RegisterInflightResources(InflightResourceManager& mgr) override;
 
+ protected:
   using CommonModel::GetHiddenUnitBufferTensors;
 
   // GDN 专属 meta（slot / cu_seqlens / spec / prefill kernel 元数据）。
@@ -113,6 +111,14 @@ class Qwen35MoeModel : public CommonModel {
   // Next-step hidden buffer for MTP (owned by the model; injected into the
   // forwarding buffers so the main LmHead saves the last-token hidden).
   std::vector<Tensor> next_step_hidden_tensors_;
+
+  // DFlash2 target features packed as [tokens, K * hidden]. target_layer_ids
+  // are capture-boundary ids for Qwen3.5: capture id i is materialized by the
+  // fused residual add at the entrance of decoder layer i. This matches the
+  // SGLang Qwen3.5 DFlash implementation and the exported checkpoint contract.
+  std::vector<Tensor> dflash_target_hidden_tensors_;
+  std::unordered_map<int, size_t> dflash_capture_slots_;
+  size_t dflash_hidden_size_ = 0;
 };
 
 }  // namespace ksana_llm

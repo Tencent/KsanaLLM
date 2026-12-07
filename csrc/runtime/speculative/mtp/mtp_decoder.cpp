@@ -568,6 +568,12 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
 
   CleanupAfterMtpForward(*model_delegate_->GetForwardingContext());
 
+  // Keep the successfully generated draft tokens and final sampling state.
+  // Without this, MtpStateGuard treats the normal return as an aborted draft
+  // forward and clears the drafts while restoring the temporary request state.
+  if (result_status.OK()) {
+    state_guard.MarkComplete();
+  }
   return result_status;
 }
 

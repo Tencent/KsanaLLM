@@ -260,7 +260,8 @@ class LLMService:
             req_ctx["request-id"] = str(generate_request_id())
         return req_ctx
 
-    async def format_streaming_output(self, ksana_python_output_iterator):
+    async def format_streaming_output(self, ksana_python_output_iterator,
+                                      return_spec_tokens_details: bool = False):
         """Perform streaming generation."""
 
         async def stream_results():
@@ -310,6 +311,12 @@ class LLMService:
                         "input_token_ids": input_token_ids,  # the input token IDs
                         "cache_stat": ksana_python_output.cache_stat,
                     }
+                    if return_spec_tokens_details:
+                        ret["spec_tokens_details"] = {
+                            "spec_num_correct_drafts": ksana_python_output.draft_hit_tokens,
+                            "spec_num_proposed_drafts": ksana_python_output.draft_tokens,
+                            "spec_verify_ct": ksana_python_output.draft_verify_ct,
+                        }
                     yield orjson.dumps(ret) + b"\0"
             except Exception as error:  # pylint: disable=broad-except
                 if isinstance(error, KsanaEngineError):
@@ -338,7 +345,7 @@ class LLMService:
         # Return the asynchronous generator
         return stream_results()
 
-    def format_output(self, ksana_python_output):
+    def format_output(self, ksana_python_output, return_spec_tokens_details: bool = False):
         # Decode the output tokens into a human-readable text using the
         # tokenizer
         output_text = []
@@ -352,13 +359,20 @@ class LLMService:
                 raise ValueError("Invalid token ids!") from error
 
         # Create a response with the generated text and token IDs
-        return {
+        response = {
             "texts": output_text,  # the generated text
             "output_token_ids": ksana_python_output.output_tokens,  # the generated token IDs
             "logprobs": ksana_python_output.logprobs,
             "input_token_ids": ksana_python_output.input_tokens,  # the input token IDs
             "cache_stat": ksana_python_output.cache_stat,
         }
+        if return_spec_tokens_details:
+            response["spec_tokens_details"] = {
+                "spec_num_correct_drafts": ksana_python_output.draft_hit_tokens,
+                "spec_num_proposed_drafts": ksana_python_output.draft_tokens,
+                "spec_verify_ct": ksana_python_output.draft_verify_ct,
+            }
+        return response
 
     async def generate(self, request: Request) -> Response:
         """Generate completion for the request."""
@@ -366,6 +380,8 @@ class LLMService:
             req_ctx = self.get_trace_context(request)
             request_dict = orjson.loads(await request.body())
             enable_streaming = request_dict.get("stream", True)
+            return_spec_tokens_details = bool(
+                request_dict.pop("return_spec_tokens_details", False))
             status, output, _plugin_timing_metrics = await self.model.generate(
                 request_dict=request_dict,
                 streamer=enable_streaming,
@@ -385,10 +401,11 @@ class LLMService:
                 )
 
             if enable_streaming:
-                response_stream = await self.format_streaming_output(output)
+                response_stream = await self.format_streaming_output(
+                    output, return_spec_tokens_details)
                 return StreamingResponse(response_stream)
             else:
-                response_data = self.format_output(output)
+                response_data = self.format_output(output, return_spec_tokens_details)
                 return JSONResponse(response_data)
 
         except Exception as error:  # pylint: disable=broad-except

@@ -17,6 +17,11 @@ class TopkSampling : public BaseSampling {
 
   ~TopkSampling();
 
+#ifdef ENABLE_DCU
+  Status RunGreedyBf16(const void* logits, uint32_t* output_token, SamplingDeviceParameter sampling_device_parameter,
+                       Stream& stream);
+#endif
+
  private:
   Status RunSampling(float* logits, uint32_t* output_token, const SamplingConfig* sampling_config,
                      SamplingDeviceParameter sampling_device_parameter, Stream& stream) override;

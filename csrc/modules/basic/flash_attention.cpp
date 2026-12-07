@@ -6,6 +6,7 @@
 #include <algorithm>
 #ifdef ENABLE_DCU
 #  include "device/hygon/graph/graph_executor.h"
+#  include "kernels/hygon/flash_attn_hygon_wrapper.h"
 #endif
 #include "layers/flash_attention_layer.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
@@ -82,8 +83,20 @@ FlashAttention::FlashAttention(bool is_neox, const LayerCreationContext& creatio
     flash_attention_param.push_back(nullptr);
   }
   flash_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
+  flash_attention_param.push_back(attn_config.sliding_window);
+  flash_attention_param.push_back(attn_config.is_causal);
   STATUS_CHECK_FAILURE(
       flash_attention_layer_->Init(flash_attention_param, creation_context.runtime_config, context_, rank_));
+#ifdef ENABLE_DCU
+  if (use_qwen_paged_fa_ && attn_config.layer_info.base_cfg->weight_data_type == TYPE_BF16 &&
+      attn_config.layer_info.base_cfg->size_per_head == 256 &&
+      creation_context.runtime_config.attn_backend_config.block_token_num == 64 &&
+      ((attn_config.layer_info.head_num_per_tp == 8 && attn_config.layer_info.num_kv_heads_per_tp == 1) ||
+       (attn_config.layer_info.head_num_per_tp == 16 && attn_config.layer_info.num_kv_heads_per_tp == 2))) {
+    KLLM_LOG_INFO << "Qwen BF16 Hygon paged prefill attention: "
+                  << (HasDasPagedKvContiguous() ? "pagedkv_to_contiguouskv+mha_varlen_fwd" : "legacy fallback");
+  }
+#endif
   // Workspace sizing for Kunlun: Q + K + V contiguous buffers.
   // Must be sized by max_step_token_num (total tokens in one forward step), NOT max_batch_size
   // (number of concurrent requests).  Using max_batch_size causes workspace overflow when

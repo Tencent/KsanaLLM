@@ -447,6 +447,7 @@ struct KsanaPythonOutput {
   // Cumulative draft acceptance stats over the request lifetime, for access-log hit-rate.
   int draft_hit_tokens = 0;  // accepted draft tokens
   int draft_tokens = 0;      // proposed draft tokens
+  int draft_verify_ct = 0;   // target verification steps
 
   // Store token and their corresponding float probability values.
   std::vector<std::vector<std::vector<std::pair<int, float>>>> logprobs;

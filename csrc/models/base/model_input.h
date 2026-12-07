@@ -95,6 +95,12 @@ class ModelInput {
   ModelInput(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context,
              std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
              const AttentionMetaCreatorFactory& creator_factory = {}, bool is_speculative_draft = false);
+  // Standalone auxiliary-model path. Explicit configs bypass the process-wide
+  // target model/runtime/pipeline singletons while retaining shared request
+  // and allocator metadata.
+  ModelInput(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context,
+             std::shared_ptr<BaseModelCacheLayout> block_cache_layout, const BaseModelConfig& base_cfg,
+             const PipelineConfig& pipeline_config);
   ~ModelInput();
 
   bool TracksInputConsumption() const { return track_input_consumption_; }
@@ -150,6 +156,10 @@ class ModelInput {
   void PrepareDraftGatherIndices(const std::vector<ForwardRequest>& forward_reqs);
 
  private:
+  ModelInput(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context,
+             std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
+             const AttentionMetaCreatorFactory& creator_factory, bool is_speculative_draft,
+             const BaseModelConfig* explicit_base_cfg, const PipelineConfig& explicit_pipeline_config);
   void PrepareInputRefit(const std::vector<ForwardRequest>& forward_reqs);
   void PrepareVLInputRefit(const std::vector<ForwardRequest>& forward_reqs);
   void CreateVLTensors();
@@ -650,8 +660,8 @@ class ModelInput {
   }
   bool IsLateLayerTailActive() const { return attention_flash_override_ != nullptr; }
   Tensor* GetAttentionTopkOverride() const { return attention_topk_override_; }
-  void SetLateLayerTailView(const Tensor& ids, size_t context_tokens, size_t prefix_tokens,
-                           FlashAttentionMeta* flash, SharedAttentionMeta* shared, Tensor* topk) {
+  void SetLateLayerTailView(const Tensor& ids, size_t context_tokens, size_t prefix_tokens, FlashAttentionMeta* flash,
+                            SharedAttentionMeta* shared, Tensor* topk) {
     input_ids = ids;
     dp_context_tokens = context_tokens;
     dp_total_prefix_len = prefix_tokens;

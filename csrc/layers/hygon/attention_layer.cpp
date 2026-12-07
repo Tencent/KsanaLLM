@@ -51,6 +51,12 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
   block_size_ = runtime_config.attn_backend_config.block_size;
   block_token_num_ = runtime_config.attn_backend_config.block_token_num;
   enable_qk_pre_norm_before_rotary_pos_ = std::any_cast<const bool>(parameters[parameter_index + 7]);
+  if (parameters.size() > parameter_index + 8) {
+    sliding_window_ = std::any_cast<const int>(parameters[parameter_index + 8]);
+  }
+  if (parameters.size() > parameter_index + 9) {
+    is_causal_ = std::any_cast<const bool>(parameters[parameter_index + 9]);
+  }
   use_qk_norm_ = use_qk_norm_ || enable_qk_pre_norm_before_rotary_pos_;
 
   if (num_heads_ <= 0 || num_kv_heads_ <= 0 || num_heads_ % num_kv_heads_ != 0 || head_size_ == 0) {

@@ -85,8 +85,8 @@ void ApplyStructuredGeneratorConfig(Request* req) {
   for (const auto& [type, spec] : constraints) {
     if (!spec->empty()) {
       req->structured_generator_config = StructuredGeneratorConfig(type, *spec);
-      KLLM_LOG_DEBUG << "Request " << req->req_id << " structured_generator_config set: "
-                     << "constraint_type=" << StructuredConstraintTypeName(type)
+      KLLM_LOG_DEBUG << "Request " << req->req_id
+                     << " structured_generator_config set: " << "constraint_type=" << StructuredConstraintTypeName(type)
                      << ", constraint_spec_size=" << spec->size() << ", constraint_spec=" << *spec;
       return;
     }
@@ -231,12 +231,16 @@ KsanaPythonOutput::KsanaPythonOutput(std::shared_ptr<Request> req) {
   embedding_cache_hit_count = req->embedding_cache_hit_count;
   draft_hit_tokens = 0;
   draft_tokens = 0;
+  draft_verify_ct = 0;
   if (req->req_ctx) {
     if (req->req_ctx->count("mtp_hit_tokens")) {
       draft_hit_tokens = std::stoi(req->req_ctx->at("mtp_hit_tokens"));
     }
     if (req->req_ctx->count("mtp_draft_tokens")) {
       draft_tokens = std::stoi(req->req_ctx->at("mtp_draft_tokens"));
+    }
+    if (req->req_ctx->count("mtp_verify_ct")) {
+      draft_verify_ct = std::stoi(req->req_ctx->at("mtp_verify_ct"));
     }
   }
   for (size_t i = 0; i < req->output_group.size(); ++i) {

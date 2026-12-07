@@ -154,6 +154,9 @@ void StreamingIterator::SnapshotTimestamps(ksana_llm::KsanaPythonOutput& ksana_p
     if (request_->req_ctx->count("mtp_draft_tokens")) {
       ksana_python_output.draft_tokens = std::stoi(request_->req_ctx->at("mtp_draft_tokens"));
     }
+    if (request_->req_ctx->count("mtp_verify_ct")) {
+      ksana_python_output.draft_verify_ct = std::stoi(request_->req_ctx->at("mtp_verify_ct"));
+    }
   }
 
   ksana_python_output.global_cache_ext_tokens = request_->global_cache_ext_tokens.load(std::memory_order_relaxed);

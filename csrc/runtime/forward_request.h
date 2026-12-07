@@ -112,6 +112,12 @@ struct ForwardRequest {
   // and the Decode peer would wait forever for KV + PREFILL_RETURN.
   bool kv_to_remote = false;
 
+  // Force an otherwise decode-sized private request through context attention.
+  bool force_flash_attention = false;
+  // A private speculative-model request may contain a fixed multi-token block
+  // that is nevertheless consumed by a native paged block-attention kernel.
+  bool force_paged_attention = false;
+
   // The custom length for the logits output, allowing for a specific size of logits to be generated.
   size_t logits_custom_length = 0;
 
@@ -215,13 +221,6 @@ struct ForwardRequest {
   // |     GPU0   |     GPU1    |     GPU2   |     GPU3    |
   uint32_t attn_dp_group_id = 0;
 
-  // KUNLUN EAGLE3 draft_step=0: when this draft batch contains any request with q_seq_len>1
-  // (the previous verify step accepted draft tokens), the whole batch is forced to kFlash
-  // (extend attention) because KUNLUN paged attention only supports q_seq_len==1. Only ever
-  // set on KUNLUN (in ModelBuilder::BuildModelInput); stays false and inert on CUDA/ACL. The
-  // flag lives on the per-forward ForwardRequest copy, so it resets every BuildModelInput.
-  bool force_flash_attention = false;
-
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN) || defined(ENABLE_DCU)
   // NOTE(xingjinglu)When ENABLE_CUDA, if enable_blocked_multi_token_fowarding_kv is true, it
   // will use the variable the same as ACL. Now, regardless of whether enable_blocked_multi_token_fowarding_kv is
@@ -279,6 +278,9 @@ struct ForwardRequest {
 
   // Get the request type, flash for prefill, page for decode
   ForwardRequestType GetType() const {
+    if (force_paged_attention) {
+      return ForwardRequestType::kPage;
+    }
     return ClassifyForwardRequest(kv_from_remote, kv_to_remote, force_flash_attention, GetInputIdsLength(),
                                   kv_cached_token_num > 0 ? static_cast<size_t>(kv_cached_token_num) : 0);
   }

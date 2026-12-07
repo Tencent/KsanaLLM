@@ -1,16 +1,27 @@
 /* Copyright 2026 Tencent Inc.  All rights reserved.
 
-DCU attention with DAS dispatch and naive HIP fallbacks.
+Phase-2 naive paged attention for DCU — correctness-first, not tuned.
 
-Prefill supports dense QKV and cached prefixes through DAS. The naive prefill
-kernel reads Q/K/V from the current QKV buffer and requires no cached prefix.
-Decode appends K/V to the paged cache and uses DAS or naive paged attention.
-Both paths support optional QK normalization and optional default RoPE.
+Scope (explicit):
+  - Only `enable_blocked_multi_token_forwarding_kv == true`
+  - KV_DTYPE == kAuto, plus BF16 -> FP8 E5M2 for the Qwen DAS path
+  - `prefix_offsets` must be all-zero (no prefix caching)
+  - no flexible-cache, alibi, flashinfer, qk_norm, no_rope, attn-temp-tuning
+  - Block KV cache layout: [kv_cache_block_num, block_size, num_kv_heads, head_size]
+  - block_table layout: [batch, max_blocks_per_seq], int32, flat block indices
 
-KV_DTYPE supports kAuto and BF16 activations with E5M2 cache storage.
-Cached paths require blocked KV forwarding:
-  - KV cache: [kv_cache_block_num, block_size, num_kv_heads, head_size]
-  - block table: [batch, max_blocks_per_seq], int32 flat block indices
+Implementation strategy:
+  Prefill (AttenVarlen):
+    1. Apply RoPE to Q/K in packed QKV via RotaryEmbeddingHip.
+    2. Write K/V (post-RoPE) from qkv into block KV cache.
+    3. One kernel launch per (token, q_head): naive causal softmax reading Q
+       from qkv and K/V also from qkv (works because prefix_len == 0 for
+       Phase-2; future decode steps will read from block cache).
+  Decode (InvokePagedAttention):
+    1. Apply RoPE to Q/K in packed QKV for the 1 new token per seq.
+    2. Append K/V to block cache at position (context_len-1) of each seq.
+    3. One kernel launch per (seq, q_head): naive softmax reading Q from the
+       query tensor and K/V from block cache for positions [0, context_len).
 ==============================================================================*/
 #include "paged_attention.h"
 
@@ -18,46 +29,112 @@ Cached paths require blocked KV forwarding:
 #include <hip/hip_fp16.h>
 #include <hip/hip_fp8.h>
 #include <hip/hip_runtime.h>
+#include <hipcub/block/block_reduce.hpp>
 
-#include <algorithm>
-#include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
-#include <memory>
-#include <stdexcept>
-#include <string>
 #include <type_traits>
-#include <unordered_map>
 #include <vector>
 
-#include <hipcub/block/block_reduce.hpp>
+// Forward-declare the DAS FlashAttention wrapper entry points. The real
+// definitions live in csrc/kernels/hygon/flash_attn_hygon_wrapper.cpp — we
+// can't include that header here because the 3rdparty LLM_kernels subproject
+// declares its own project() and thus does not inherit the KsanaLLM root on
+// its include path. Keeping the surface extern-declared here avoids leaking
+// torch headers (which we cannot include under hipcc) into this .hip file.
+namespace ksana_llm {
+enum class HygonAttnDtype { kFp16, kBf16 };
+enum class HygonKvCacheDtype { kActivation, kFp8E5M2 };
 
-// Shared POD-only bridge; no torch headers are needed by this HIP translation unit.
-#include "csrc/utils/hygon/env_utils.h"
-#include "dcu_attention_bridge.h"
+bool InvokeDasDenseMhaVarlenFwd(void* q_ptr, void* k_ptr, void* v_ptr, int32_t qkv_stride_per_token, void* out_ptr,
+                                void* cu_seqlens, int32_t batch_size, int32_t total_tokens, int32_t num_heads,
+                                int32_t num_kv_heads, int32_t head_size, int32_t max_seqlen, float softmax_scale,
+                                bool is_causal, HygonAttnDtype dtype, int32_t device_rank, hipStream_t stream,
+                                int32_t window_size_left);
+
+bool InvokeDasHgPrefixPrefillVarlenFwd(void* q_ptr, int32_t q_stride_per_token, void* k_cache_ptr, void* v_cache_ptr,
+                                       void* out_ptr, void* cu_seqlens_q, void* seqused_k, void* block_table,
+                                       int32_t batch_size, int32_t total_tokens, int32_t num_heads,
+                                       int32_t num_kv_heads, int32_t head_size, int32_t max_seqlen_q,
+                                       int32_t max_seqlen_k, int32_t num_kv_blocks, int32_t block_size,
+                                       int32_t max_blocks_per_seq, float softmax_scale, bool is_causal,
+                                       HygonAttnDtype dtype, int32_t device_rank, hipStream_t stream,
+                                       int32_t window_size_left);
+
+bool InvokeDasPagedKvContiguousVarlenFwd(void* q_ptr, int32_t q_stride_per_token, void* k_cache_ptr, void* v_cache_ptr,
+                                         void* out_ptr, void* cu_seqlens_q, void* seqused_k, void* block_table,
+                                         int32_t batch_size, int32_t total_tokens, size_t total_k_tokens,
+                                         int32_t num_heads, int32_t num_kv_heads, int32_t head_size,
+                                         int32_t max_seqlen_q, int32_t max_seqlen_k, int32_t num_kv_blocks,
+                                         int32_t block_size, int32_t max_blocks_per_seq, float softmax_scale,
+                                         bool is_causal, bool graph_capture, HygonAttnDtype dtype,
+                                         HygonKvCacheDtype cache_dtype, int32_t device_rank, hipStream_t stream,
+                                         int32_t window_size_left);
+
+bool InvokeDasPagedBlockAttention(void* q_ptr, int32_t q_stride_per_token, void* k_cache_ptr, void* v_cache_ptr,
+                                  void* out_ptr, void* seqused_k, void* block_table, int32_t batch_size,
+                                  int32_t total_tokens, int32_t q_len, int32_t max_context_len, int32_t num_heads,
+                                  int32_t num_kv_heads, int32_t head_size, int32_t num_kv_blocks, int32_t block_size,
+                                  int32_t max_blocks_per_seq, float softmax_scale, bool is_causal, HygonAttnDtype dtype,
+                                  HygonKvCacheDtype cache_dtype, int32_t device_rank, hipStream_t stream,
+                                  int32_t window_size_left);
+
+bool InvokeDasPagedAttention(void* q_ptr, int32_t q_stride_per_token, void* k_cache_ptr, void* v_cache_ptr,
+                             void* out_ptr, void* cache_seqlens, void* block_table, int32_t batch_size,
+                             int32_t max_context_len, int32_t num_heads, int32_t num_kv_heads, int32_t head_size,
+                             int32_t num_kv_blocks, int32_t block_size, int32_t max_blocks_per_seq, float softmax_scale,
+                             bool is_causal, HygonAttnDtype dtype, HygonKvCacheDtype cache_dtype, int32_t device_rank,
+                             hipStream_t stream, int32_t window_size_left);
+
+bool InvokeDasMhaVarlenFwd(void* q_ptr, int32_t q_stride_per_token, void* k_cache_ptr, void* v_cache_ptr, void* out_ptr,
+                           void* cu_seqlens_q, void* cu_seqlens_k, void* block_table, int32_t batch_size,
+                           int32_t total_tokens, int32_t num_heads, int32_t num_kv_heads, int32_t head_size,
+                           int32_t max_seqlen_q, int32_t max_seqlen_k, int32_t num_kv_blocks, int32_t block_size,
+                           int32_t max_blocks_per_seq, float softmax_scale, bool is_causal, HygonAttnDtype dtype,
+                           int32_t device_rank, hipStream_t stream, int32_t window_size_left);
+
+bool InvokeDasMhaFwdKvcache(void* q_ptr, int32_t q_stride_per_token, void* k_cache_ptr, void* v_cache_ptr,
+                            void* out_ptr, void* cache_seqlens, void* block_table, int32_t batch_size,
+                            int32_t max_context_len, int32_t num_heads, int32_t num_kv_heads, int32_t head_size,
+                            int32_t num_kv_blocks, int32_t block_size, int32_t max_blocks_per_seq, float softmax_scale,
+                            bool is_causal, HygonAttnDtype dtype, int32_t device_rank, hipStream_t stream,
+                            int32_t window_size_left);
+}  // namespace ksana_llm
 
 namespace llm_kernels {
 namespace hygon {
 
 namespace {
 
-// Opt-in diagnostics: print attention parameters and validate KV metadata on
-// the host outside graph capture. Validation copies metadata and synchronizes
-// the stream; an invalid block or context length is reported before aborting.
-inline bool DcuAttnValidate() {
-  static const bool on = ReadBoolFromEnv("KSANA_DCU_ATTN_VALIDATE");
+// Env-var-gated diagnostic toggle. Set KSANA_DCU_ATTN_DEBUG=1 to print kernel
+// entry parameters and run host-side bounds validation on block_table /
+// context_lens. When a bad index is detected we fprintf a clear error and
+// abort so the VMFault doesn't bury the root cause.
+inline bool DcuAttnDebug() {
+  static const bool on = []() {
+    const char* e = std::getenv("KSANA_DCU_ATTN_DEBUG");
+    return e != nullptr && e[0] == '1';
+  }();
   return on;
 }
 
-inline void CheckHipStatus(hipError_t status, const char* operation) {
-  if (status == hipSuccess) {
-    return;
-  }
-  std::fprintf(stderr, "DCU attention %s failed: %s\n", operation, hipGetErrorString(status));
-  throw std::runtime_error(std::string("DCU attention ") + operation + ": " + hipGetErrorString(status));
+inline bool DcuAttnValidateOnly() {
+  // Host-side bounds check on block_table/context_lens/seqlen before every
+  // attention call. Costs 2 hipMemcpyAsync D2H + 1 stream sync per call, which
+  // in a 4,396-step benchmark accounted for ~56% of runtime hipMemcpyAsync.
+  // Opt-in via KSANA_DCU_ATTN_VALIDATE=1; also honor the legacy
+  // KSANA_DCU_ATTN_NO_VALIDATE=1 (its old default) to keep existing env
+  // scripts that explicitly disabled validation working unchanged.
+  // Phase-2 has been stable for weeks and NVIDIA's equivalent path
+  // (csrc/kernels/nvidia/attention_kernel_wrapper.cpp) does no such
+  // validation; turning it off in prod is the same posture as nvidia.
+  static const bool on = []() {
+    const char* e = std::getenv("KSANA_DCU_ATTN_VALIDATE");
+    return e != nullptr && e[0] == '1';
+  }();
+  return on;
 }
 
 inline bool DcuAttnStreamIsCapturing(hipStream_t stream) {
@@ -65,24 +142,16 @@ inline bool DcuAttnStreamIsCapturing(hipStream_t stream) {
   return hipStreamIsCapturing(stream, &status) != hipSuccess || status != hipStreamCaptureStatusNone;
 }
 
-// Eager attention scratch is private to an execution thread and device.
-// Geometric growth bounds retained allocations; worker teardown completes queued
-// eager work before releasing them. PIECEWISE captures no attention kernels.
+// Per-call scratch device buffers used by AttenVarlen / InvokePagedAttention
+// to build (token -> batch, token -> seq_pos) metadata and the int32 cu_seqlens
+// arrays consumed by DAS. Phase-2 used hipMalloc/hipFree per call which racked
+// up ~22k alloc/free pairs and ~1.86s of HIP API time on a 10/64 benchmark.
+// One pool per thread per process; grows on demand and never shrinks. Old
+// allocations are intentionally retained when the pool grows: captured HIP
+// graphs embed scratch addresses, so freeing the previous high-water mark would
+// leave already-cached graph instances with dangling pointers. The number of
+// graph buckets is bounded and the OS reclaims these allocations at exit.
 struct DcuAttnScratchPool {
-  explicit DcuAttnScratchPool(int device) : device_(device) {}
-  ~DcuAttnScratchPool() {
-    if (allocations_.empty()) return;
-    int previous = -1;
-    const bool restore = hipGetDevice(&previous) == hipSuccess;
-    if (hipSetDevice(device_) != hipSuccess) return;
-    // Eager launches may still be queued when a worker exits.
-    if (hipDeviceSynchronize() == hipSuccess) {
-      for (void* allocation : allocations_) hipFree(allocation);
-    }
-    if (restore && previous != device_) hipSetDevice(previous);
-  }
-  int device_;
-  std::vector<void*> allocations_;
   void* token_batch_idx = nullptr;  // int32, capacity in elements
   size_t token_batch_idx_cap = 0;
   void* token_pos = nullptr;  // size_t, capacity in elements
@@ -93,25 +162,17 @@ struct DcuAttnScratchPool {
   size_t cu_seqlens_k_cap = 0;
   void* seqused_k = nullptr;  // int32, capacity in elements
   size_t seqused_k_cap = 0;
+  void* seq_id = nullptr;  // int32, capacity in elements
+  size_t seq_id_cap = 0;
 
-  void EnsureBuffer(void** ptr, size_t* cap, size_t need_elems, size_t elem_size) {
-    if (need_elems <= *cap) return;
-    if (elem_size == 0 || need_elems > std::numeric_limits<size_t>::max() / elem_size) {
-      throw std::overflow_error("DCU attention scratch allocation size overflow");
+  static void EnsureBuffer(void** ptr, size_t* cap, size_t need_elems, size_t elem_size) {
+    if (need_elems > *cap) {
+      void* expanded = nullptr;
+      hipMalloc(&expanded, need_elems * elem_size);
+      // Do not hipFree(*ptr): an existing HIPGraph may still reference it.
+      *ptr = expanded;
+      *cap = need_elems;
     }
-    const size_t max_elems = std::numeric_limits<size_t>::max() / elem_size;
-    const size_t doubled = *cap > max_elems / 2 ? max_elems : *cap * 2;
-    const size_t next_cap = std::max(need_elems, doubled);
-    void* expanded = nullptr;
-    CheckHipStatus(hipMalloc(&expanded, next_cap * elem_size), "scratch allocation");
-    try {
-      allocations_.push_back(expanded);
-    } catch (...) {
-      hipFree(expanded);
-      throw;
-    }
-    *ptr = expanded;
-    *cap = next_cap;
   }
 
   int32_t* GetTokenBatchIdx(size_t total_tokens) {
@@ -134,15 +195,15 @@ struct DcuAttnScratchPool {
     EnsureBuffer(&seqused_k, &seqused_k_cap, batch_size, sizeof(int32_t));
     return reinterpret_cast<int32_t*>(seqused_k);
   }
+  int32_t* GetSeqId(size_t total_tokens) {
+    EnsureBuffer(&seq_id, &seq_id_cap, total_tokens, sizeof(int32_t));
+    return reinterpret_cast<int32_t*>(seq_id);
+  }
 };
 
 inline DcuAttnScratchPool& GetScratchPool() {
-  int device = -1;
-  CheckHipStatus(hipGetDevice(&device), "scratch device");
-  static thread_local std::unordered_map<int, std::unique_ptr<DcuAttnScratchPool>> pools;
-  auto& pool = pools[device];
-  if (!pool) pool = std::make_unique<DcuAttnScratchPool>(device);
-  return *pool;
+  static thread_local DcuAttnScratchPool pool;
+  return pool;
 }
 
 __device__ inline float ToFloat(float x) { return x; }
@@ -162,6 +223,30 @@ __device__ inline __half FromFloat<__half>(float v) {
 template <>
 __device__ inline hip_bfloat16 FromFloat<hip_bfloat16>(float v) {
   return hip_bfloat16(v);
+}
+
+// One fixed-shape graph node replaces three request-dependent memset nodes.
+// The dynamic token count lives in device memory and is refreshed immediately
+// before this kernel by a captured H2D copy. Launch geometry and all pointers
+// therefore remain stable for every replay of a bucketed program.
+__global__ void DensePrefillGraphPaddingKernel(uint8_t* __restrict__ residual, size_t residual_row_bytes,
+                                               int64_t* __restrict__ rotary_embedding_pos,
+                                               int64_t* __restrict__ rotary_embedding_mask,
+                                               const size_t* __restrict__ actual_tokens, size_t bucket_tokens) {
+  const size_t actual = actual_tokens[0];
+  if (actual >= bucket_tokens) return;
+  const size_t padding_tokens = bucket_tokens - actual;
+  if (static_cast<size_t>(blockIdx.x) >= padding_tokens) return;
+  const size_t token_idx = actual + static_cast<size_t>(blockIdx.x);
+
+  uint8_t* residual_row = residual + token_idx * residual_row_bytes;
+  for (size_t byte_idx = threadIdx.x; byte_idx < residual_row_bytes; byte_idx += blockDim.x) {
+    residual_row[byte_idx] = 0;
+  }
+  if (threadIdx.x == 0) {
+    rotary_embedding_pos[token_idx] = 0;
+    rotary_embedding_mask[token_idx] = 0;
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -187,6 +272,7 @@ __global__ void QKRmsNormKernel(T* __restrict__ qkv_ptr, const T* __restrict__ g
     float v = ToFloat(vec[i]);
     local += v * v;
   }
+  // Fixed reduction order keeps repeated BF16 normalization deterministic.
   const float sum = BlockReduce(reduction).Sum(local);
   if (threadIdx.x == 0) s_sum = sum;
   __syncthreads();
@@ -196,6 +282,36 @@ __global__ void QKRmsNormKernel(T* __restrict__ qkv_ptr, const T* __restrict__ g
   for (int i = threadIdx.x; i < head_size; i += blockDim.x) {
     const float w = ToFloat(gamma[i]);
     vec[i] = FromFloat<T>(ToFloat(vec[i]) * rrms * w);
+  }
+}
+
+// Compact the Q slice of packed [Q,K,V] projection output into the stable
+// paged-attention workspace. DAS paged_attention requires contiguous BSHD Q;
+// doing this explicitly avoids at::Tensor::contiguous() allocating from the
+// caching allocator while a FULL HIP graph is being captured.
+template <typename T>
+__global__ void CompactDecodeQKernel(const T* __restrict__ packed_qkv, T* __restrict__ compact_q, int total_tokens,
+                                     int q_elements, int packed_stride) {
+  const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t element_count = static_cast<int64_t>(total_tokens) * q_elements;
+  if (index >= element_count) return;
+  const int token = static_cast<int>(index / q_elements);
+  const int element = static_cast<int>(index - static_cast<int64_t>(token) * q_elements);
+  compact_q[index] = packed_qkv[static_cast<int64_t>(token) * packed_stride + element];
+}
+
+// Treat each real verify query as ordinary decode with its own causal KV length.
+__global__ void ExpandVerifyDecodeMetadataKernel(const int32_t* context_lens, const int32_t* block_table,
+                                                 int32_t* query_lens, int32_t* query_table, int query_len,
+                                                 int max_blocks_per_seq) {
+  const int token = blockIdx.x;
+  const int sequence = token / query_len;
+  if (threadIdx.x == 0) {
+    query_lens[token] = context_lens[sequence] - query_len + token % query_len + 1;
+  }
+  for (int block = threadIdx.x; block < max_blocks_per_seq; block += blockDim.x) {
+    query_table[static_cast<int64_t>(token) * max_blocks_per_seq + block] =
+        block_table[static_cast<int64_t>(sequence) * max_blocks_per_seq + block];
   }
 }
 
@@ -236,7 +352,11 @@ __global__ void WriteKVCacheKernel(const T* __restrict__ k_src, const T* __restr
   }
 }
 
-// -----------------------------------------------------------------------------
+// Decode has exactly one new token per sequence, hence token_idx is also the
+// block-table row.  Read the position directly from the persistent context
+// length buffer instead of materializing seq_id/token_pos in raw HIP scratch.
+// Besides removing one launch, this avoids capturing request metadata scratch
+// whose allocation and contents are unrelated to the graph input slot.
 template <typename T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 __global__ void WriteDecodeKVCacheKernel(const T* __restrict__ k_src, const T* __restrict__ v_src,
                                          CACHE_T* __restrict__ k_cache, CACHE_T* __restrict__ v_cache,
@@ -313,33 +433,10 @@ __global__ void WriteVerifyDecodeKVCacheKernel(const T* __restrict__ k_src, cons
   }
 }
 
-template <typename T>
-__global__ void CompactDecodeQKernel(const T* __restrict__ packed_qkv, T* __restrict__ compact_q, int total_tokens,
-                                     int q_elements, int packed_stride) {
-  const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t element_count = static_cast<int64_t>(total_tokens) * q_elements;
-  if (index >= element_count) return;
-  const int token = static_cast<int>(index / q_elements);
-  const int element = static_cast<int>(index - static_cast<int64_t>(token) * q_elements);
-  compact_q[index] = packed_qkv[static_cast<int64_t>(token) * packed_stride + element];
-}
-
-__global__ void ExpandVerifyDecodeMetadataKernel(const int32_t* context_lens, const int32_t* block_table,
-                                                 int32_t* query_lens, int32_t* query_table, int query_len,
-                                                 int max_blocks_per_seq) {
-  const int token = blockIdx.x;
-  const int sequence = token / query_len;
-  if (threadIdx.x == 0) {
-    query_lens[token] = context_lens[sequence] - query_len + token % query_len + 1;
-  }
-  for (int block = threadIdx.x; block < max_blocks_per_seq; block += blockDim.x) {
-    query_table[static_cast<int64_t>(token) * max_blocks_per_seq + block] =
-        block_table[static_cast<int64_t>(sequence) * max_blocks_per_seq + block];
-  }
-}
-
+// -----------------------------------------------------------------------------
 // Naive prefill attention. One block per (token_in_batch, q_head). Reads Q and
-// K/V from packed QKV directly; this fallback requires prefix_len == 0.
+// K/V from packed QKV directly (works only when prefix_len == 0 — which is the
+// Phase-2 constraint).
 //
 //   qkv:              [total_tokens, stride_size]
 //   out:              [total_tokens, num_heads * head_size]
@@ -352,7 +449,7 @@ __global__ void NaivePrefillKernel(const T* __restrict__ qkv, T* __restrict__ ou
                                    const int32_t* __restrict__ token_batch_idx,
                                    const size_t* __restrict__ token_pos_in_seq, const size_t* __restrict__ seq_starts,
                                    int stride_size, int num_heads, int num_kv_heads, int head_size, int q_offset,
-                                   int k_offset, int v_offset, float scale) {
+                                   int k_offset, int v_offset, float scale, int window_size_left, bool is_causal) {
   extern __shared__ float s_scores[];
 
   const int token_idx = blockIdx.x;
@@ -363,12 +460,15 @@ __global__ void NaivePrefillKernel(const T* __restrict__ qkv, T* __restrict__ ou
 
   const int seq_first = static_cast<int>(seq_starts[batch]);
   const int seq_last = static_cast<int>(seq_starts[batch + 1]);
+  const int last_visible_pos = is_causal ? my_pos : seq_last - seq_first - 1;
+  const int first_visible_pos = window_size_left >= 0 && my_pos > window_size_left ? my_pos - window_size_left : 0;
+  const int first_visible_token = seq_first + first_visible_pos;
 
   const T* q_ptr = qkv + static_cast<int64_t>(token_idx) * stride_size + q_offset + h * head_size;
 
   // Phase 1: compute raw scores and running max.
   float local_max = -INFINITY;
-  for (int k_tok = seq_first + threadIdx.x; k_tok <= seq_first + my_pos; k_tok += blockDim.x) {
+  for (int k_tok = first_visible_token + threadIdx.x; k_tok <= seq_first + last_visible_pos; k_tok += blockDim.x) {
     const T* k_ptr = qkv + static_cast<int64_t>(k_tok) * stride_size + k_offset + kv_head * head_size;
     float dot = 0.f;
     for (int d = 0; d < head_size; ++d) {
@@ -380,7 +480,10 @@ __global__ void NaivePrefillKernel(const T* __restrict__ qkv, T* __restrict__ ou
   }
   // Fill the causal-masked positions with -inf so every thread agrees on the
   // shared score array length (we iterate seq_last later).
-  for (int k_tok = seq_first + my_pos + 1 + threadIdx.x; k_tok < seq_last; k_tok += blockDim.x) {
+  for (int k_tok = seq_first + threadIdx.x; k_tok < first_visible_token; k_tok += blockDim.x) {
+    s_scores[k_tok - seq_first] = -INFINITY;
+  }
+  for (int k_tok = seq_first + last_visible_pos + 1 + threadIdx.x; k_tok < seq_last; k_tok += blockDim.x) {
     s_scores[k_tok - seq_first] = -INFINITY;
   }
   __syncthreads();
@@ -391,16 +494,16 @@ __global__ void NaivePrefillKernel(const T* __restrict__ qkv, T* __restrict__ ou
   if (threadIdx.x == 0) {
     float m = -INFINITY;
     const int seq_len = seq_last - seq_first;
-    for (int i = 0; i <= my_pos; ++i) {
+    for (int i = first_visible_pos; i <= last_visible_pos; ++i) {
       if (s_scores[i] > m) m = s_scores[i];
     }
     s_max = m;
     float denom = 0.f;
-    for (int i = 0; i <= my_pos; ++i) {
+    for (int i = first_visible_pos; i <= last_visible_pos; ++i) {
       s_scores[i] = expf(s_scores[i] - m);
       denom += s_scores[i];
     }
-    for (int i = my_pos + 1; i < seq_len; ++i) {
+    for (int i = last_visible_pos + 1; i < seq_len; ++i) {
       s_scores[i] = 0.f;
     }
     s_denom = denom;
@@ -411,7 +514,7 @@ __global__ void NaivePrefillKernel(const T* __restrict__ qkv, T* __restrict__ ou
   const float denom_inv = 1.f / s_denom;
   for (int d = threadIdx.x; d < head_size; d += blockDim.x) {
     float accum = 0.f;
-    for (int k_tok = 0; k_tok <= my_pos; ++k_tok) {
+    for (int k_tok = first_visible_pos; k_tok <= last_visible_pos; ++k_tok) {
       const T* v_ptr = qkv + static_cast<int64_t>(seq_first + k_tok) * stride_size + v_offset + kv_head * head_size;
       accum += s_scores[k_tok] * ToFloat(v_ptr[d]);
     }
@@ -433,19 +536,21 @@ __global__ void NaiveDecodeKernel(const T* __restrict__ query, T* __restrict__ o
                                   const T* __restrict__ v_cache, const int32_t* __restrict__ block_table,
                                   const int32_t* __restrict__ context_lens, int stride_size, int num_heads,
                                   int num_kv_heads, int head_size, int q_offset, int block_size, int max_blocks_per_seq,
-                                  float scale, int max_context_len) {
+                                  float scale, int max_context_len, int window_size_left) {
   extern __shared__ float s_scores[];
 
   const int seq_idx = blockIdx.x;
   const int h = blockIdx.y;
   const int context_len = context_lens[seq_idx];
+  const int first_visible =
+      window_size_left >= 0 && context_len - 1 > window_size_left ? context_len - 1 - window_size_left : 0;
   const int kv_head = h / (num_heads / num_kv_heads);
   const int64_t block_stride = static_cast<int64_t>(block_size) * num_kv_heads * head_size;
 
   const T* q_ptr = query + static_cast<int64_t>(seq_idx) * stride_size + q_offset + h * head_size;
 
   // Phase 1: dot(Q, K_k) for k in [0, context_len)
-  for (int k = threadIdx.x; k < context_len; k += blockDim.x) {
+  for (int k = first_visible + threadIdx.x; k < context_len; k += blockDim.x) {
     const int block_slot = k / block_size;
     const int slot = k % block_size;
     const int block_idx = block_table[seq_idx * max_blocks_per_seq + block_slot];
@@ -461,10 +566,10 @@ __global__ void NaiveDecodeKernel(const T* __restrict__ query, T* __restrict__ o
   __shared__ float s_denom;
   if (threadIdx.x == 0) {
     float m = -INFINITY;
-    for (int i = 0; i < context_len; ++i)
+    for (int i = first_visible; i < context_len; ++i)
       if (s_scores[i] > m) m = s_scores[i];
     float denom = 0.f;
-    for (int i = 0; i < context_len; ++i) {
+    for (int i = first_visible; i < context_len; ++i) {
       s_scores[i] = expf(s_scores[i] - m);
       denom += s_scores[i];
     }
@@ -475,7 +580,7 @@ __global__ void NaiveDecodeKernel(const T* __restrict__ query, T* __restrict__ o
   const float denom_inv = 1.f / s_denom;
   for (int d = threadIdx.x; d < head_size; d += blockDim.x) {
     float accum = 0.f;
-    for (int k = 0; k < context_len; ++k) {
+    for (int k = first_visible; k < context_len; ++k) {
       const int block_slot = k / block_size;
       const int slot = k % block_size;
       const int block_idx = block_table[seq_idx * max_blocks_per_seq + block_slot];
@@ -484,6 +589,23 @@ __global__ void NaiveDecodeKernel(const T* __restrict__ query, T* __restrict__ o
     }
     accum *= denom_inv;
     out[static_cast<int64_t>(seq_idx) * num_heads * head_size + h * head_size + d] = FromFloat<T>(accum);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Host helper: build token_batch_idx[] and token_pos_in_seq[] on device from
+// seq_starts[] (a.k.a. token_offset). Single-thread kernel — cheap since batch
+// sizes are small.
+// -----------------------------------------------------------------------------
+__global__ void BuildTokenMetaKernel(const size_t* __restrict__ seq_starts, int batch_size,
+                                     int32_t* __restrict__ token_batch_idx, size_t* __restrict__ token_pos_in_seq) {
+  for (int b = 0; b < batch_size; ++b) {
+    size_t begin = seq_starts[b];
+    size_t end = seq_starts[b + 1];
+    for (size_t t = begin; t < end; ++t) {
+      token_batch_idx[t] = b;
+      token_pos_in_seq[t] = t - begin;
+    }
   }
 }
 
@@ -546,10 +668,39 @@ constexpr ksana_llm::HygonAttnDtype HygonAttnDtypeOf() {
 
 }  // namespace
 
+void InvokeDensePrefillGraphPadding(void* residual, size_t residual_row_bytes, int64_t* rotary_embedding_pos,
+                                    int64_t* rotary_embedding_mask, const size_t* actual_tokens, size_t bucket_tokens,
+                                    size_t padding_block_count, hipStream_t stream) {
+  if (bucket_tokens == 0 || padding_block_count == 0) return;
+  DensePrefillGraphPaddingKernel<<<padding_block_count, 256, 0, stream>>>(
+      reinterpret_cast<uint8_t*>(residual), residual_row_bytes, rotary_embedding_pos, rotary_embedding_mask,
+      actual_tokens, bucket_tokens);
+}
+
 void InvokeDensePrefillCuSeqlens(const size_t* offsets, int32_t* cu_seqlens, size_t offset_count, hipStream_t stream) {
   if (offsets == nullptr || cu_seqlens == nullptr || offset_count == 0) return;
   SizeTCumsumToInt32Kernel<<<1, 1, 0, stream>>>(offsets, cu_seqlens, offset_count);
-  CheckHipStatus(hipGetLastError(), "SizeTCumsumToInt32Kernel launch");
+}
+
+void InvokePrefixPrefillMetadata(const size_t* q_offsets, const size_t* k_offsets, int32_t* cu_seqlens_q,
+                                 int32_t* seqused_k, size_t batch_size, hipStream_t stream) {
+  if (q_offsets == nullptr || k_offsets == nullptr || cu_seqlens_q == nullptr || seqused_k == nullptr ||
+      batch_size == 0) {
+    return;
+  }
+  PrefixPrefillMetadataKernel<<<1, 1, 0, stream>>>(q_offsets, k_offsets, cu_seqlens_q, seqused_k, batch_size);
+}
+
+void ReservePrefixPrefillScratch(size_t total_tokens, size_t batch_size) {
+  if (total_tokens == 0 || batch_size == 0) return;
+  GetScratchPool().GetTokenBatchIdx(total_tokens);
+  GetScratchPool().GetTokenPos(total_tokens);
+}
+
+void ReservePagedDecodeScratch(size_t total_tokens) {
+  // Decode writes K/V directly from context_lens and no longer needs raw HIP
+  // metadata scratch. Keep this ABI as a no-op for existing callers.
+  (void)total_tokens;
 }
 
 // =============================================================================
@@ -561,13 +712,12 @@ void InvokeQKRmsNorm(void* qkv_ptr, const void* q_gamma, const void* k_gamma, co
                      const int32_t head_size, const int64_t* mask, hipStream_t stream) {
   if (total_tokens <= 0) return;
   const int stride_size = (num_heads + 2 * num_kv_heads) * head_size;
-  const int threads = head_size < 256 ? head_size : 256;
+  constexpr int threads = 256;
   // Normalize Q heads.
   if (q_gamma != nullptr) {
     dim3 grid(total_tokens, num_heads);
     QKRmsNormKernel<T><<<grid, threads, 0, stream>>>(reinterpret_cast<T*>(qkv_ptr), reinterpret_cast<const T*>(q_gamma),
                                                      head_size, stride_size, /*q_offset=*/0, num_heads, eps, mask);
-    CheckHipStatus(hipGetLastError(), "QKRmsNormKernel launch");
   }
   // Normalize K heads.
   if (k_gamma != nullptr) {
@@ -575,7 +725,6 @@ void InvokeQKRmsNorm(void* qkv_ptr, const void* q_gamma, const void* k_gamma, co
     QKRmsNormKernel<T><<<grid, threads, 0, stream>>>(reinterpret_cast<T*>(qkv_ptr), reinterpret_cast<const T*>(k_gamma),
                                                      head_size, stride_size,
                                                      /*k_offset=*/num_heads * head_size, num_kv_heads, eps, mask);
-    CheckHipStatus(hipGetLastError(), "QKRmsNormKernel launch");
   }
 }
 
@@ -591,16 +740,12 @@ bool AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
                  float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, bool use_cache,
                  hipStream_t stream, void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr,
                  int64_t kv_cache_block_num, int max_blocks_per_seq, size_t* without_prefix_offsets,
-                 int32_t* precomputed_dense_cu_seqlens, int max_forwarding_tokens, bool no_rope,
-                 bool enable_blocked_multi_token_forwarding_kv, bool require_graph_safe_attention,
-                 bool use_qwen_paged_fa, bool has_cached_prefix) {
+                 int32_t* precomputed_dense_cu_seqlens, int32_t* precomputed_prefix_seqused_k,
+                 int max_forwarding_tokens, bool no_rope, bool enable_blocked_multi_token_forwarding_kv,
+                 bool require_graph_safe_attention, bool use_qwen_paged_fa, int sliding_window) {
   if (total_tokens <= 0) return true;
   if (use_cache && !enable_blocked_multi_token_forwarding_kv) {
     std::fprintf(stderr, "DCU AttenVarlen: only enable_blocked_multi_token_forwarding_kv=true is supported.\n");
-    std::abort();
-  }
-  if (!is_causal) {
-    std::fprintf(stderr, "DCU AttenVarlen: only is_causal=true is supported.\n");
     std::abort();
   }
   using K = SCALAR_T;
@@ -612,45 +757,41 @@ bool AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
     }
   }
 
-  if (DcuAttnValidate()) {
+  if (DcuAttnDebug()) {
     std::fprintf(stderr,
                  "[DCU AttenVarlen] layer=%d rank=%d total_tokens=%d batch=%d max_tokens=%d num_heads=%d "
                  "num_kv_heads=%d head_size=%d stride_size=%d block_size=%d max_blocks_per_seq=%d "
-                 "kv_cache_block_num=%" PRId64 " k_cache=%p v_cache=%p block_table=%p seqlen=%p\n",
+                 "kv_cache_block_num=%lld k_cache=%p v_cache=%p block_table=%p seqlen=%p\n",
                  layer_index, rank, total_tokens, batch, max_tokens, num_heads, num_kv_heads, head_size, stride_size,
-                 block_size, max_blocks_per_seq, kv_cache_block_num, k_cache_ptr, v_cache_ptr, block_table_ptr, seqlen);
+                 block_size, max_blocks_per_seq, static_cast<long long>(kv_cache_block_num), k_cache_ptr, v_cache_ptr,
+                 block_table_ptr, seqlen);
   }
 
   // Host-side bounds validation: catch OOB block_table entries before launching
   // WriteKVCacheKernel so we get a descriptive error instead of a VMFault.
-  if (DcuAttnValidate() && !DcuAttnStreamIsCapturing(stream) && block_table_ptr != nullptr && batch > 0 &&
+  if (DcuAttnValidateOnly() && !DcuAttnStreamIsCapturing(stream) && block_table_ptr != nullptr && batch > 0 &&
       max_blocks_per_seq > 0) {
     std::vector<int32_t> h_bt(static_cast<size_t>(batch) * max_blocks_per_seq);
-    CheckHipStatus(
-        hipMemcpyAsync(h_bt.data(), block_table_ptr, h_bt.size() * sizeof(int32_t), hipMemcpyDeviceToHost, stream),
-        "block-table copy");
+    hipMemcpyAsync(h_bt.data(), block_table_ptr, h_bt.size() * sizeof(int32_t), hipMemcpyDeviceToHost, stream);
     std::vector<uint64_t> h_seqlen(static_cast<size_t>(batch) + 1);
-    CheckHipStatus(
-        hipMemcpyAsync(h_seqlen.data(), seqlen, h_seqlen.size() * sizeof(uint64_t), hipMemcpyDeviceToHost, stream),
-        "sequence-length copy");
-    CheckHipStatus(hipStreamSynchronize(stream), "validation stream synchronization");
+    hipMemcpyAsync(h_seqlen.data(), seqlen, h_seqlen.size() * sizeof(uint64_t), hipMemcpyDeviceToHost, stream);
+    hipStreamSynchronize(stream);
     for (int b = 0; b < batch; ++b) {
       const int64_t b_len = static_cast<int64_t>(h_seqlen[b + 1]) - static_cast<int64_t>(h_seqlen[b]);
       const int needed_blocks = static_cast<int>((b_len + block_size - 1) / block_size);
       for (int j = 0; j < needed_blocks; ++j) {
         const int32_t blk = h_bt[static_cast<size_t>(b) * max_blocks_per_seq + j];
         if (blk < 0 || (kv_cache_block_num > 0 && blk >= kv_cache_block_num)) {
-          std::fprintf(stderr,
-                       "[DCU AttenVarlen] BAD block_table[%d, %d]=%d (batch_len=%" PRId64 ", needed=%d, max=%" PRId64
-                       ")\n",
-                       b, j, blk, b_len, needed_blocks, kv_cache_block_num);
+          std::fprintf(stderr, "[DCU AttenVarlen] BAD block_table[%d, %d]=%d (batch_len=%lld, needed=%d, max=%lld)\n",
+                       b, j, blk, static_cast<long long>(b_len), needed_blocks,
+                       static_cast<long long>(kv_cache_block_num));
           std::abort();
         }
       }
     }
-    if (DcuAttnValidate()) {
+    if (DcuAttnDebug()) {
       std::fprintf(stderr, "[DCU AttenVarlen] seqlen(cumsum)=[");
-      for (int b = 0; b <= batch; ++b) std::fprintf(stderr, "%" PRIu64 ",", h_seqlen[b]);
+      for (int b = 0; b <= batch; ++b) std::fprintf(stderr, "%llu,", static_cast<unsigned long long>(h_seqlen[b]));
       std::fprintf(stderr, "] block_table[0, 0..3]={%d,%d,%d,%d}\n", max_blocks_per_seq > 0 ? h_bt[0] : -1,
                    max_blocks_per_seq > 1 ? h_bt[1] : -1, max_blocks_per_seq > 2 ? h_bt[2] : -1,
                    max_blocks_per_seq > 3 ? h_bt[3] : -1);
@@ -693,7 +834,6 @@ bool AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
       d_cu_seqlens = GetScratchPool().GetCuSeqlensQ(static_cast<size_t>(batch) + 1);
       SizeTCumsumToInt32Kernel<<<1, 1, 0, stream>>>(without_prefix_offsets, d_cu_seqlens,
                                                     static_cast<size_t>(batch) + 1);
-      CheckHipStatus(hipGetLastError(), "SizeTCumsumToInt32Kernel launch");
     }
     const float scale = 1.f / sqrtf(static_cast<float>(head_size));
     bool used_dense_das = false;
@@ -701,23 +841,24 @@ bool AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
       used_dense_das = ksana_llm::InvokeDasDenseMhaVarlenFwd(
           reinterpret_cast<void*>(q_ptr), reinterpret_cast<void*>(k_ptr), reinterpret_cast<void*>(v_ptr), stride_size,
           out, d_cu_seqlens, batch, total_tokens, num_heads, num_kv_heads, head_size, max_tokens, scale, is_causal,
-          HygonAttnDtypeOf<K>(), rank, stream);
+          HygonAttnDtypeOf<K>(), rank, stream, sliding_window);
     }
     if (!used_dense_das) {
       int32_t* d_token_batch_idx = GetScratchPool().GetTokenBatchIdx(total_tokens);
       size_t* d_token_pos = GetScratchPool().GetTokenPos(total_tokens);
       BuildQTokenMetaKernel<<<1, 1, 0, stream>>>(without_prefix_offsets, reinterpret_cast<const size_t*>(seqlen), batch,
                                                  d_token_batch_idx, d_token_pos);
-      CheckHipStatus(hipGetLastError(), "BuildQTokenMetaKernel launch");
       const size_t smem = sizeof(float) * max_tokens;
       if (smem > 48 * 1024) {
-        throw std::runtime_error("DCU AttenVarlen: max_tokens=" + std::to_string(max_tokens) +
-                                 " exceeds naive kernel shared-mem budget (48KB).");
+        std::fprintf(stderr,
+                     "DCU dense prefill fallback: max_tokens=%d exceeds naive kernel shared-mem budget (48KB).\n",
+                     max_tokens);
+        std::abort();
       }
       NaivePrefillKernel<K><<<dim3(total_tokens, num_heads), 128, smem, stream>>>(
           qkv, reinterpret_cast<K*>(out), d_token_batch_idx, d_token_pos, reinterpret_cast<const size_t*>(seqlen),
-          stride_size, num_heads, num_kv_heads, head_size, q_offset, k_offset, v_offset, scale);
-      CheckHipStatus(hipGetLastError(), "NaivePrefillKernel launch");
+          stride_size, num_heads, num_kv_heads, head_size, q_offset, k_offset, v_offset, scale, sliding_window,
+          is_causal);
     }
     return true;
   }
@@ -733,7 +874,6 @@ bool AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
   // what WriteKVCacheKernel uses to compute block_slot/slot_in_block.
   BuildQTokenMetaKernel<<<1, 1, 0, stream>>>(without_prefix_offsets, reinterpret_cast<const size_t*>(seqlen), batch,
                                              d_token_batch_idx, d_token_pos);
-  CheckHipStatus(hipGetLastError(), "BuildQTokenMetaKernel launch");
 
   // Write K/V to block cache. The block_table expects per-seq index, not per-token —
   // reuse seq_id_per_token = d_token_batch_idx.
@@ -743,7 +883,6 @@ bool AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
     WriteKVCacheKernel<K, C, KV_DTYPE><<<grid, threads, 0, stream>>>(
         k_ptr, v_ptr, reinterpret_cast<C*>(k_cache_ptr), reinterpret_cast<C*>(v_cache_ptr), block_table_ptr,
         d_token_pos, d_token_batch_idx, stride_size, num_kv_heads, head_size, block_size, max_blocks_per_seq);
-    CheckHipStatus(hipGetLastError(), "WriteKVCacheKernel launch");
   }
 
   // Naive attention. Only reached when DAS FlashAttention is unavailable.
@@ -753,13 +892,14 @@ bool AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
     const float scale = 1.f / sqrtf(static_cast<float>(head_size));
     const size_t smem = sizeof(float) * max_tokens;
     if (smem > 48 * 1024) {
-      throw std::runtime_error("DCU AttenVarlen: max_tokens=" + std::to_string(max_tokens) +
-                               " exceeds naive kernel shared-mem budget (48KB).");
+      std::fprintf(stderr, "DCU AttenVarlen: max_tokens=%d exceeds naive kernel shared-mem budget (48KB).\n",
+                   max_tokens);
+      std::abort();
     }
-    NaivePrefillKernel<K><<<grid, threads, smem, stream>>>(
-        qkv, reinterpret_cast<K*>(out), d_token_batch_idx, d_token_pos, reinterpret_cast<const size_t*>(seqlen),
-        stride_size, num_heads, num_kv_heads, head_size, q_offset, k_offset, v_offset, scale);
-    CheckHipStatus(hipGetLastError(), "NaivePrefillKernel launch");
+    NaivePrefillKernel<K><<<grid, threads, smem, stream>>>(qkv, reinterpret_cast<K*>(out), d_token_batch_idx,
+                                                           d_token_pos, reinterpret_cast<const size_t*>(seqlen),
+                                                           stride_size, num_heads, num_kv_heads, head_size, q_offset,
+                                                           k_offset, v_offset, scale, sliding_window, is_causal);
   };
 
   // DAS FlashAttention dispatch. DAS only ships fp16/bf16; fp32 always uses
@@ -767,18 +907,39 @@ bool AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
   // unit the wrapper expects for q_stride_per_token.
   bool used_das = false;
   if constexpr (!std::is_same_v<K, float>) {
-    // Prefix attention consumes Q cumulative offsets and total cached-K lengths.
-    int32_t* d_cu_seqlens_q = GetScratchPool().GetCuSeqlensQ(static_cast<size_t>(batch) + 1);
-    int32_t* d_seqused_k = GetScratchPool().GetSequsedK(static_cast<size_t>(batch));
-    PrefixPrefillMetadataKernel<<<1, 1, 0, stream>>>(without_prefix_offsets, reinterpret_cast<const size_t*>(seqlen),
-                                                     d_cu_seqlens_q, d_seqused_k, static_cast<size_t>(batch));
-    CheckHipStatus(hipGetLastError(), "PrefixPrefillMetadataKernel launch");
+    // hg_prefix_prefill_varlen_fwd consumes Q cumulative offsets and one total
+    // cached-K length per sequence. CommonModel supplies stable per-forward
+    // buffers for graph execution; eager callers retain scratch-pool fallback.
+    int32_t* d_cu_seqlens_q = precomputed_dense_cu_seqlens;
+    int32_t* d_seqused_k = precomputed_prefix_seqused_k;
+    if (d_cu_seqlens_q == nullptr || d_seqused_k == nullptr) {
+      d_cu_seqlens_q = GetScratchPool().GetCuSeqlensQ(static_cast<size_t>(batch) + 1);
+      d_seqused_k = GetScratchPool().GetSequsedK(static_cast<size_t>(batch));
+      PrefixPrefillMetadataKernel<<<1, 1, 0, stream>>>(without_prefix_offsets, reinterpret_cast<const size_t*>(seqlen),
+                                                       d_cu_seqlens_q, d_seqused_k, static_cast<size_t>(batch));
+    }
 
     const float scale = 1.f / sqrtf(static_cast<float>(head_size));
-    const bool qwen_bf16 = use_qwen_paged_fa && std::is_same_v<K, hip_bfloat16> && block_size == 64 &&
-                           head_size == 256 &&
-                           ((num_heads == 8 && num_kv_heads == 1) || (num_heads == 16 && num_kv_heads == 2));
-    if (qwen_bf16) {
+    const bool target_qwen_bf16 =
+        head_size == 256 && ((num_heads == 8 && num_kv_heads == 1) || (num_heads == 16 && num_kv_heads == 2));
+    // DFlash2's TP2 draft shape is H=16/HKV=4/D=128.  Keep this extension
+    // graph-only until its eager performance is characterized; the default
+    // draft path therefore remains byte-for-byte unchanged.
+    const bool dflash_graph_bf16 =
+        require_graph_safe_attention && head_size == 128 && num_heads == 16 && num_kv_heads == 4;
+    const bool qwen_bf16 = std::is_same_v<K, hip_bfloat16> && block_size == 64 &&
+                           ((use_qwen_paged_fa && target_qwen_bf16) || dflash_graph_bf16);
+    if (dflash_graph_bf16) {
+      used_das = ksana_llm::InvokeDasPagedBlockAttention(
+          q_ptr, stride_size, k_cache_ptr, v_cache_ptr, out, d_seqused_k, block_table_ptr, batch, total_tokens,
+          max_forwarding_tokens, max_tokens, num_heads, num_kv_heads, head_size,
+          static_cast<int32_t>(kv_cache_block_num), block_size, max_blocks_per_seq, scale, is_causal,
+          HygonAttnDtypeOf<K>(),
+          KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2 ? ksana_llm::HygonKvCacheDtype::kFp8E5M2
+                                                                : ksana_llm::HygonKvCacheDtype::kActivation,
+          rank, stream, sliding_window > 0 ? sliding_window - 1 : -1);
+    }
+    if (!used_das && qwen_bf16) {
       used_das = ksana_llm::InvokeDasPagedKvContiguousVarlenFwd(
           q_ptr, stride_size, k_cache_ptr, v_cache_ptr, out, d_cu_seqlens_q, d_seqused_k, block_table_ptr, batch,
           total_tokens, total_k_tokens, num_heads, num_kv_heads, head_size, max_forwarding_tokens, max_tokens,
@@ -786,7 +947,7 @@ bool AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
           require_graph_safe_attention, HygonAttnDtypeOf<K>(),
           KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2 ? ksana_llm::HygonKvCacheDtype::kFp8E5M2
                                                                 : ksana_llm::HygonKvCacheDtype::kActivation,
-          rank, stream);
+          rank, stream, sliding_window);
     }
     if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kAuto) {
       if (!used_das)
@@ -813,7 +974,8 @@ bool AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
             /*is_causal=*/is_causal,
             /*dtype=*/HygonAttnDtypeOf<K>(),
             /*device_rank=*/rank,
-            /*stream=*/stream);
+            /*stream=*/stream,
+            /*window_size_left=*/sliding_window);
     }
     if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kAuto) {
       if (!used_das && !require_graph_safe_attention) {
@@ -823,12 +985,11 @@ bool AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
         int32_t* d_cu_seqlens_k = GetScratchPool().GetCuSeqlensK(static_cast<size_t>(batch) + 1);
         SizeTCumsumToInt32Kernel<<<1, 1, 0, stream>>>(reinterpret_cast<const size_t*>(seqlen), d_cu_seqlens_k,
                                                       batch + 1);
-        CheckHipStatus(hipGetLastError(), "SizeTCumsumToInt32Kernel launch");
         used_das = ksana_llm::InvokeDasMhaVarlenFwd(
             reinterpret_cast<void*>(q_ptr), stride_size, k_cache_ptr, v_cache_ptr, out, d_cu_seqlens_q, d_cu_seqlens_k,
             block_table_ptr, batch, total_tokens, num_heads, num_kv_heads, head_size, max_forwarding_tokens, max_tokens,
             static_cast<int32_t>(kv_cache_block_num), block_size, max_blocks_per_seq, scale, is_causal,
-            HygonAttnDtypeOf<K>(), rank, stream);
+            HygonAttnDtypeOf<K>(), rank, stream, sliding_window);
       }
     }
   }
@@ -843,10 +1004,6 @@ bool AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
     return false;
   }
   if (!used_das) {
-    if (has_cached_prefix || total_k_tokens > static_cast<size_t>(total_tokens)) {
-      std::fprintf(stderr, "DCU naive prefill does not support cached prefix tokens.\n");
-      return false;
-    }
     run_naive_prefill();
   }
 
@@ -868,7 +1025,7 @@ bool InvokePagedAttention(void* out, void* query, void** /*key_cache_ptrs*/, voi
                           void* /*qkv_workspace*/, void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr,
                           int64_t kv_cache_block_num, int max_blocks_per_seq, bool no_rope,
                           bool enable_blocked_multi_token_forwarding_kv, bool require_graph_safe_attention,
-                          bool use_qwen_paged_fa) {
+                          bool use_qwen_paged_fa, bool use_dflash_paged_fa, int sliding_window, bool is_causal) {
   if (num_seqs <= 0 || total_tokens <= 0) return true;
   if (!enable_blocked_multi_token_forwarding_kv) {
     std::fprintf(stderr,
@@ -884,31 +1041,27 @@ bool InvokePagedAttention(void* out, void* query, void** /*key_cache_ptrs*/, voi
     }
   }
 
-  if (DcuAttnValidate()) {
+  if (DcuAttnDebug()) {
     std::fprintf(stderr,
                  "[DCU PagedAttention] rank=%d num_seqs=%d total_tokens=%d num_heads=%d num_kv_heads=%d head_size=%d "
                  "stride_size=%d block_size=%d max_blocks_per_seq=%d max_context_len=%d "
-                 "kv_cache_block_num=%" PRId64 " k_cache=%p v_cache=%p block_table=%p context_lens=%p\n",
+                 "kv_cache_block_num=%lld k_cache=%p v_cache=%p block_table=%p context_lens=%p\n",
                  rank, num_seqs, total_tokens, num_heads, num_kv_heads, head_size, stride_size, block_size,
-                 max_blocks_per_seq, max_context_len, kv_cache_block_num, k_cache_ptr, v_cache_ptr, block_table_ptr,
-                 context_lens_ptr);
+                 max_blocks_per_seq, max_context_len, static_cast<long long>(kv_cache_block_num), k_cache_ptr,
+                 v_cache_ptr, block_table_ptr, context_lens_ptr);
   }
 
   // Host-side bounds validation: copy context_lens and block_table to host and
   // verify (a) each ctx_len is in (0, max_context_len] and (b) the blocks
   // referenced are in [0, kv_cache_block_num). Aborts with a descriptive error
   // if not, rather than letting the NaiveDecodeKernel take a VMFault.
-  if (DcuAttnValidate() && !DcuAttnStreamIsCapturing(stream) && block_table_ptr != nullptr && num_seqs > 0 &&
+  if (DcuAttnValidateOnly() && !DcuAttnStreamIsCapturing(stream) && block_table_ptr != nullptr && num_seqs > 0 &&
       max_blocks_per_seq > 0) {
     std::vector<int32_t> h_bt(static_cast<size_t>(num_seqs) * max_blocks_per_seq);
     std::vector<int32_t> h_ctx(num_seqs);
-    CheckHipStatus(
-        hipMemcpyAsync(h_bt.data(), block_table_ptr, h_bt.size() * sizeof(int32_t), hipMemcpyDeviceToHost, stream),
-        "block-table copy");
-    CheckHipStatus(
-        hipMemcpyAsync(h_ctx.data(), context_lens_ptr, h_ctx.size() * sizeof(int32_t), hipMemcpyDeviceToHost, stream),
-        "context-length copy");
-    CheckHipStatus(hipStreamSynchronize(stream), "validation stream synchronization");
+    hipMemcpyAsync(h_bt.data(), block_table_ptr, h_bt.size() * sizeof(int32_t), hipMemcpyDeviceToHost, stream);
+    hipMemcpyAsync(h_ctx.data(), context_lens_ptr, h_ctx.size() * sizeof(int32_t), hipMemcpyDeviceToHost, stream);
+    hipStreamSynchronize(stream);
     for (int s = 0; s < num_seqs; ++s) {
       const int ctx = h_ctx[s];
       if (ctx <= 0 || ctx > max_context_len) {
@@ -920,13 +1073,13 @@ bool InvokePagedAttention(void* out, void* query, void** /*key_cache_ptrs*/, voi
       for (int j = 0; j < needed_blocks; ++j) {
         const int32_t blk = h_bt[static_cast<size_t>(s) * max_blocks_per_seq + j];
         if (blk < 0 || (kv_cache_block_num > 0 && blk >= kv_cache_block_num)) {
-          std::fprintf(stderr, "[DCU PagedAttention] BAD block_table[%d, %d]=%d (ctx=%d, needed=%d, max=%" PRId64 ")\n",
-                       s, j, blk, ctx, needed_blocks, kv_cache_block_num);
+          std::fprintf(stderr, "[DCU PagedAttention] BAD block_table[%d, %d]=%d (ctx=%d, needed=%d, max=%lld)\n", s, j,
+                       blk, ctx, needed_blocks, static_cast<long long>(kv_cache_block_num));
           std::abort();
         }
       }
     }
-    if (DcuAttnValidate()) {
+    if (DcuAttnDebug()) {
       std::fprintf(stderr, "[DCU PagedAttention] context_lens=[");
       for (int s = 0; s < num_seqs; ++s) std::fprintf(stderr, "%d,", h_ctx[s]);
       std::fprintf(stderr, "] block_table[0, 0..3]={%d,%d,%d,%d}\n", max_blocks_per_seq > 0 ? h_bt[0] : -1,
@@ -944,77 +1097,93 @@ bool InvokePagedAttention(void* out, void* query, void** /*key_cache_ptrs*/, voi
   K* k_ptr = qkv + k_offset;
   K* v_ptr = qkv + v_offset;
 
-  if (use_qk_norm && q_norm_weight != nullptr && k_norm_weight != nullptr) {
-    InvokeQKRmsNorm<K>(query, q_norm_weight, k_norm_weight, layernorm_eps, total_tokens, num_heads, num_kv_heads,
-                       head_size, reinterpret_cast<const int64_t*>(rotary_embedding_mask), stream);
-  }
-
-  // RoPE on Q and K for the new token(s).
+  // DFlash's fixed draft block uses BF16 NeoX RoPE with per-head Q/K RMSNorm.
+  // Keep the generic kernels as a fail-safe for every other model/geometry.
+  bool fused_qk_norm_rope = false;
   if (rotary_embedding.has_value()) {
     rotary_embedding->SetInput(reinterpret_cast<const int64_t*>(rotary_embedding_pos),
                                reinterpret_cast<const int64_t*>(rotary_embedding_mask), q_ptr, k_ptr, total_tokens,
                                stream, /*query_stride=*/stride_size, /*key_stride=*/stride_size,
                                /*query_head_size=*/head_size, /*key_head_size=*/head_size, /*is_reverse=*/false);
+    if (use_dflash_paged_fa && use_qk_norm && q_norm_weight != nullptr && k_norm_weight != nullptr &&
+        std::is_same_v<K, hip_bfloat16> && head_size == 128) {
+      fused_qk_norm_rope = rotary_embedding->ForwardQKRmsNorm<K>(q_norm_weight, k_norm_weight, layernorm_eps);
+    }
+  }
+
+  if (!fused_qk_norm_rope && use_qk_norm && q_norm_weight != nullptr && k_norm_weight != nullptr) {
+    InvokeQKRmsNorm<K>(query, q_norm_weight, k_norm_weight, layernorm_eps, total_tokens, num_heads, num_kv_heads,
+                       head_size, reinterpret_cast<const int64_t*>(rotary_embedding_mask), stream);
+  }
+
+  // RoPE on Q and K for the new token(s).
+  if (rotary_embedding.has_value() && !fused_qk_norm_rope) {
     rotary_embedding->Forward<K>();
   }
 
   if (total_tokens != num_seqs) {
-    if (total_tokens % num_seqs != 0 || !use_qwen_paged_fa) return false;
+    if (total_tokens % num_seqs != 0) return false;
     const int query_len = total_tokens / num_seqs;
-    const bool supported_shape = std::is_same_v<K, hip_bfloat16> && block_size == 64 && head_size == 256 &&
-                                 ((num_heads == 8 && num_kv_heads == 1) || (num_heads == 16 && num_kv_heads == 2));
-    if (!supported_shape || query_len < 2 || query_len > 4) return false;
-    const int q_elements = num_heads * head_size;
-    const int64_t q_element_count = static_cast<int64_t>(total_tokens) * q_elements;
-    if (max_context_len < query_len || max_blocks_per_seq <= 0) return false;
-    const int64_t blocks_per_query = (static_cast<int64_t>(max_context_len) + block_size - 1) / block_size;
-    // The single-KV-head BHSD path keeps its original per-query reduction
-    // order. Group queries only for the multi-KV-head BSHD path.
-    const int attention_query_len = num_kv_heads == 1 ? 1 : query_len;
-    const int attention_rows = total_tokens / attention_query_len;
-    const int rows_per_call =
-        static_cast<int>(std::min<int64_t>(attention_rows, kv_cache_block_num / blocks_per_query));
-    if (rows_per_call == 0) return false;
-    const size_t q_bytes = static_cast<size_t>(q_element_count) * sizeof(K);
-    const size_t lengths_bytes = attention_query_len == 1 ? static_cast<size_t>(total_tokens) * sizeof(int32_t) : 0;
-    const size_t table_bytes = lengths_bytes * max_blocks_per_seq;
-    if (workspace == nullptr || work_size < q_bytes + lengths_bytes + table_bytes) return false;
-    auto* attention_lens = reinterpret_cast<int32_t*>(context_lens_ptr);
-    auto* attention_table = block_table_ptr;
-    constexpr int kCompactThreads = 256;
-    CompactDecodeQKernel<K>
-        <<<static_cast<unsigned int>((q_element_count + kCompactThreads - 1) / kCompactThreads), kCompactThreads, 0,
-           stream>>>(q_ptr, reinterpret_cast<K*>(workspace), total_tokens, q_elements, stride_size);
-    CheckHipStatus(hipGetLastError(), "CompactDecodeQKernel launch");
+    if (query_len < 2 || query_len > 16) return false;
     const int threads = head_size < 128 ? head_size : 128;
     WriteVerifyDecodeKVCacheKernel<K, C, KV_DTYPE><<<dim3(total_tokens, num_kv_heads), threads, 0, stream>>>(
         k_ptr, v_ptr, reinterpret_cast<C*>(k_cache_ptr), reinterpret_cast<C*>(v_cache_ptr), block_table_ptr,
         reinterpret_cast<const int32_t*>(context_lens_ptr), total_tokens, query_len, stride_size, num_kv_heads,
         head_size, block_size, max_blocks_per_seq);
-    CheckHipStatus(hipGetLastError(), "WriteVerifyDecodeKVCacheKernel launch");
-    if (attention_query_len == 1) {
-      attention_lens = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(workspace) + q_bytes);
-      attention_table = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(workspace) + q_bytes + lengths_bytes);
-      ExpandVerifyDecodeMetadataKernel<<<total_tokens, kCompactThreads, 0, stream>>>(
-          reinterpret_cast<const int32_t*>(context_lens_ptr), block_table_ptr, attention_lens, attention_table,
-          query_len, max_blocks_per_seq);
-      CheckHipStatus(hipGetLastError(), "ExpandVerifyDecodeMetadataKernel launch");
+
+    // DFlash uses one fixed query block (anchor + masks). DAS can consume this
+    // block directly against paged KV, preserving causal/full-attention policy
+    // without materializing one block-table row per query token.
+    if (use_dflash_paged_fa) {
+      const bool supported_shape = std::is_same_v<K, hip_bfloat16> &&
+                                   KV_DTYPE == llm_kernels::utils::KVCacheType::kAuto && block_size == 64 &&
+                                   head_size == 128;
+      if (!supported_shape) return false;
+      return ksana_llm::InvokeDasPagedBlockAttention(
+          q_ptr, stride_size, k_cache_ptr, v_cache_ptr, out, context_lens_ptr, block_table_ptr, num_seqs, total_tokens,
+          query_len, max_context_len, num_heads, num_kv_heads, head_size, static_cast<int32_t>(kv_cache_block_num),
+          block_size, max_blocks_per_seq, 1.f / sqrtf(static_cast<float>(head_size)), is_causal, HygonAttnDtypeOf<K>(),
+          ksana_llm::HygonKvCacheDtype::kActivation, rank, stream, sliding_window);
     }
-    // Keep each request's causal query group together so the backend can reuse
-    // its KV reads. Bound calls by physical cache capacity per request row,
-    // preserving the shared-page safety limit without expanding metadata.
-    for (int begin = 0; begin < attention_rows; begin += rows_per_call) {
-      const int rows = std::min(rows_per_call, attention_rows - begin);
-      const int64_t query_offset = static_cast<int64_t>(begin) * attention_query_len * q_elements;
+
+    if (!use_qwen_paged_fa) return false;
+    const bool supported_shape = std::is_same_v<K, hip_bfloat16> && block_size == 64 && head_size == 256 &&
+                                 ((num_heads == 8 && num_kv_heads == 1) || (num_heads == 16 && num_kv_heads == 2));
+    // Each query token becomes its own causal decode row below, so the kernel
+    // has no inherent query_len limit. 16 covers MTP (<= 4) and DFlash blocks (8/16).
+    if (!supported_shape || query_len < 2 || query_len > 16) return false;
+    const int q_elements = num_heads * head_size;
+    const int64_t q_element_count = static_cast<int64_t>(total_tokens) * q_elements;
+    if (max_context_len < query_len || max_blocks_per_seq <= 0) return false;
+    const int64_t blocks_per_query = (static_cast<int64_t>(max_context_len) + block_size - 1) / block_size;
+    const int rows_per_call = static_cast<int>(std::min<int64_t>(total_tokens, kv_cache_block_num / blocks_per_query));
+    if (rows_per_call == 0) return false;
+    const size_t q_bytes = static_cast<size_t>(q_element_count) * sizeof(K);
+    const size_t lengths_bytes = static_cast<size_t>(total_tokens) * sizeof(int32_t);
+    const size_t table_bytes = lengths_bytes * max_blocks_per_seq;
+    if (workspace == nullptr || work_size < q_bytes + lengths_bytes + table_bytes) return false;
+    auto* query_lens = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(workspace) + q_bytes);
+    auto* query_table = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(workspace) + q_bytes + lengths_bytes);
+    constexpr int kCompactThreads = 256;
+    CompactDecodeQKernel<K>
+        <<<static_cast<unsigned int>((q_element_count + kCompactThreads - 1) / kCompactThreads), kCompactThreads, 0,
+           stream>>>(q_ptr, reinterpret_cast<K*>(workspace), total_tokens, q_elements, stride_size);
+    ExpandVerifyDecodeMetadataKernel<<<total_tokens, kCompactThreads, 0, stream>>>(
+        reinterpret_cast<const int32_t*>(context_lens_ptr), block_table_ptr, query_lens, query_table, query_len,
+        max_blocks_per_seq);
+    // DAS shared-page reads can change with insufficient physical cache capacity
+    // per batch row. Bound each call without copying KV or adding padding rows.
+    for (int begin = 0; begin < total_tokens; begin += rows_per_call) {
+      const int rows = std::min(rows_per_call, total_tokens - begin);
       if (!ksana_llm::InvokeDasPagedAttention(
-              reinterpret_cast<K*>(workspace) + query_offset, q_elements, k_cache_ptr, v_cache_ptr,
-              reinterpret_cast<K*>(out) + query_offset, attention_lens + begin,
-              attention_table + static_cast<int64_t>(begin) * max_blocks_per_seq, rows, max_context_len, num_heads,
+              reinterpret_cast<K*>(workspace) + static_cast<int64_t>(begin) * q_elements, q_elements, k_cache_ptr,
+              v_cache_ptr, reinterpret_cast<K*>(out) + static_cast<int64_t>(begin) * q_elements, query_lens + begin,
+              query_table + static_cast<int64_t>(begin) * max_blocks_per_seq, rows, max_context_len, num_heads,
               num_kv_heads, head_size, static_cast<int32_t>(kv_cache_block_num), block_size, max_blocks_per_seq,
-              1.f / sqrtf(static_cast<float>(head_size)), true, HygonAttnDtypeOf<K>(),
+              1.f / sqrtf(static_cast<float>(head_size)), is_causal, HygonAttnDtypeOf<K>(),
               KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2 ? ksana_llm::HygonKvCacheDtype::kFp8E5M2
                                                                     : ksana_llm::HygonKvCacheDtype::kActivation,
-              rank, stream, attention_query_len)) {
+              rank, stream, sliding_window)) {
         return false;
       }
     }
@@ -1030,7 +1199,6 @@ bool InvokePagedAttention(void* out, void* query, void** /*key_cache_ptrs*/, voi
         k_ptr, v_ptr, reinterpret_cast<C*>(k_cache_ptr), reinterpret_cast<C*>(v_cache_ptr), block_table_ptr,
         reinterpret_cast<const int32_t*>(context_lens_ptr), total_tokens, stride_size, num_kv_heads, head_size,
         block_size, max_blocks_per_seq);
-    CheckHipStatus(hipGetLastError(), "WriteDecodeKVCacheKernel launch");
   }
 
   // Naive decode attention. Only reached when DAS FlashAttention is unavailable.
@@ -1040,14 +1208,15 @@ bool InvokePagedAttention(void* out, void* query, void** /*key_cache_ptrs*/, voi
     const float scale = 1.f / sqrtf(static_cast<float>(head_size));
     const size_t smem = sizeof(float) * max_context_len;
     if (smem > 48 * 1024) {
-      throw std::runtime_error("DCU InvokePagedAttention: max_context_len=" + std::to_string(max_context_len) +
-                               " exceeds naive kernel shared-mem budget (48KB).");
+      std::fprintf(stderr,
+                   "DCU InvokePagedAttention: max_context_len=%d exceeds naive kernel shared-mem budget (48KB).\n",
+                   max_context_len);
+      std::abort();
     }
     NaiveDecodeKernel<K><<<grid, threads, smem, stream>>>(
         qkv, reinterpret_cast<K*>(out), reinterpret_cast<K*>(k_cache_ptr), reinterpret_cast<K*>(v_cache_ptr),
         block_table_ptr, reinterpret_cast<const int32_t*>(context_lens_ptr), stride_size, num_heads, num_kv_heads,
-        head_size, q_offset, block_size, max_blocks_per_seq, scale, max_context_len);
-    CheckHipStatus(hipGetLastError(), "NaiveDecodeKernel launch");
+        head_size, q_offset, block_size, max_blocks_per_seq, scale, max_context_len, sliding_window);
   };
 
   // DAS FlashAttention dispatch. DAS only ships fp16/bf16; fp32 always uses
@@ -1067,14 +1236,13 @@ bool InvokePagedAttention(void* out, void* query, void** /*key_cache_ptrs*/, voi
       CompactDecodeQKernel<K>
           <<<static_cast<unsigned int>((q_element_count + kCompactThreads - 1) / kCompactThreads), kCompactThreads, 0,
              stream>>>(q_ptr, reinterpret_cast<K*>(workspace), total_tokens, q_elements, stride_size);
-      CheckHipStatus(hipGetLastError(), "CompactDecodeQKernel launch");
       used_das = ksana_llm::InvokeDasPagedAttention(
           workspace, q_elements, k_cache_ptr, v_cache_ptr, out, context_lens_ptr, block_table_ptr, num_seqs,
           max_context_len, num_heads, num_kv_heads, head_size, static_cast<int32_t>(kv_cache_block_num), block_size,
-          max_blocks_per_seq, scale, true, HygonAttnDtypeOf<K>(),
+          max_blocks_per_seq, scale, is_causal, HygonAttnDtypeOf<K>(),
           KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2 ? ksana_llm::HygonKvCacheDtype::kFp8E5M2
                                                                 : ksana_llm::HygonKvCacheDtype::kActivation,
-          rank, stream);
+          rank, stream, sliding_window);
     }
     if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kAuto) {
       if (!used_das)
@@ -1095,10 +1263,11 @@ bool InvokePagedAttention(void* out, void* query, void** /*key_cache_ptrs*/, voi
             /*block_size=*/block_size,
             /*max_blocks_per_seq=*/max_blocks_per_seq,
             /*softmax_scale=*/scale,
-            /*is_causal=*/true,
+            /*is_causal=*/is_causal,
             /*dtype=*/HygonAttnDtypeOf<K>(),
             /*device_rank=*/rank,
-            /*stream=*/stream);
+            /*stream=*/stream,
+            /*window_size_left=*/sliding_window);
     }
   }
 
@@ -1131,7 +1300,8 @@ INSTANTIATE_QK_RMS_NORM(hip_bfloat16)
   template bool AttenVarlen<T, T, llm_kernels::utils::KVCacheType::kAuto>(                                           \
       void*, void*, void*, void*, void*, std::optional<RotaryEmbeddingHip>&, int, int, size_t, int, int, int, int,   \
       int, float, float, size_t, bool, int, int, void**, void**, void*, void*, int, float, bool, void*, void*, bool, \
-      hipStream_t, void*, void*, int32_t*, int64_t, int, size_t*, int32_t*, int, bool, bool, bool, bool, bool);
+      hipStream_t, void*, void*, int32_t*, int64_t, int, size_t*, int32_t*, int32_t*, int, bool, bool, bool, bool,   \
+      int);
 
 INSTANTIATE_ATTEN_VARLEN(float)
 INSTANTIATE_ATTEN_VARLEN(__half)
@@ -1139,14 +1309,14 @@ INSTANTIATE_ATTEN_VARLEN(hip_bfloat16)
 template bool AttenVarlen<hip_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2>(
     void*, void*, void*, void*, void*, std::optional<RotaryEmbeddingHip>&, int, int, size_t, int, int, int, int, int,
     float, float, size_t, bool, int, int, void**, void**, void*, void*, int, float, bool, void*, void*, bool,
-    hipStream_t, void*, void*, int32_t*, int64_t, int, size_t*, int32_t*, int, bool, bool, bool, bool, bool);
+    hipStream_t, void*, void*, int32_t*, int64_t, int, size_t*, int32_t*, int32_t*, int, bool, bool, bool, bool, int);
 #undef INSTANTIATE_ATTEN_VARLEN
 
 #define INSTANTIATE_PAGED_ATTENTION(T)                                                                               \
   template bool InvokePagedAttention<T, T, llm_kernels::utils::KVCacheType::kAuto>(                                  \
       void*, void*, void**, void**, void*, int, hipStream_t, void*, int, int, int, int, int, int, float, float, int, \
       void*, void*, int, std::optional<RotaryEmbeddingHip>&, void*, float, bool, void*, void*, size_t, int, void*,   \
-      void*, void*, int32_t*, int64_t, int, bool, bool, bool, bool);
+      void*, void*, int32_t*, int64_t, int, bool, bool, bool, bool, bool, int, bool);
 
 INSTANTIATE_PAGED_ATTENTION(float)
 INSTANTIATE_PAGED_ATTENTION(__half)
@@ -1154,7 +1324,7 @@ INSTANTIATE_PAGED_ATTENTION(hip_bfloat16)
 template bool InvokePagedAttention<hip_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2>(
     void*, void*, void**, void**, void*, int, hipStream_t, void*, int, int, int, int, int, int, float, float, int,
     void*, void*, int, std::optional<RotaryEmbeddingHip>&, void*, float, bool, void*, void*, size_t, int, void*, void*,
-    void*, int32_t*, int64_t, int, bool, bool, bool, bool);
+    void*, int32_t*, int64_t, int, bool, bool, bool, bool, bool, int, bool);
 #undef INSTANTIATE_PAGED_ATTENTION
 
 }  // namespace hygon

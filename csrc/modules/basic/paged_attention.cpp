@@ -6,6 +6,7 @@
 #include <algorithm>
 #ifdef ENABLE_DCU
 #  include "device/hygon/graph/graph_executor.h"
+#  include "kernels/hygon/flash_attn_hygon_wrapper.h"
 #endif
 #include "layers/paged_attention_layer.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
@@ -18,8 +19,14 @@ PagedAttention::PagedAttention(bool is_neox, const LayerCreationContext& creatio
       static_cast<size_t>(attn_config.layer_info.head_num_per_tp) * attn_config.layer_info.base_cfg->size_per_head;
   use_draft_kv_pool_ = attn_config.use_draft_kv_pool;
 #ifdef ENABLE_DCU
-  use_qwen_paged_fa_ =
-      attn_config.layer_info.base_cfg->gdn != nullptr && attn_config.layer_info.base_cfg->moe != nullptr;
+  const auto& model_type = attn_config.layer_info.base_cfg->type;
+  const auto quant_method = attn_config.layer_info.quant_method;
+  use_qwen_paged_fa_ = (model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text") &&
+                       (quant_method == QUANT_NONE || quant_method == QUANT_W8A8_DCU);
+  // Draft quantization only changes the linear projections. Their outputs,
+  // Q/K RMSNorm, RoPE and the KV cache remain BF16, so the native DFlash
+  // paged-attention path is valid for both BF16 and W8A8 draft checkpoints.
+  use_dflash_paged_fa_ = model_type == "dflash2" && (quant_method == QUANT_NONE || quant_method == QUANT_W8A8_DCU);
 #endif
   paged_attention_layer_ = std::make_shared<PagedAttentionLayer>();
 
@@ -72,8 +79,26 @@ PagedAttention::PagedAttention(bool is_neox, const LayerCreationContext& creatio
   // aligned with flash attention
   paged_attention_param.push_back(nullptr);
   paged_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
+  paged_attention_param.push_back(attn_config.sliding_window);
+  paged_attention_param.push_back(attn_config.is_causal);
   STATUS_CHECK_FAILURE(paged_attention_layer_->Init(paged_attention_param, creation_context.runtime_config,
                                                     creation_context.context, creation_context.rank));
+#ifdef ENABLE_DCU
+  if (use_qwen_paged_fa_ && attn_config.layer_info.base_cfg->weight_data_type == TYPE_BF16 &&
+      attn_config.layer_info.base_cfg->size_per_head == 256 &&
+      creation_context.runtime_config.attn_backend_config.block_token_num == 64 &&
+      ((attn_config.layer_info.head_num_per_tp == 8 && attn_config.layer_info.num_kv_heads_per_tp == 1) ||
+       (attn_config.layer_info.head_num_per_tp == 16 && attn_config.layer_info.num_kv_heads_per_tp == 2))) {
+    const bool ready = PrewarmDasPagedAttention(
+        attn_config.layer_info.head_num_per_tp, attn_config.layer_info.num_kv_heads_per_tp,
+        attn_config.layer_info.base_cfg->size_per_head,
+        attn_config.layer_info.kv_cache_dtype == TYPE_FP8_E5M2 ? HygonKvCacheDtype::kFp8E5M2
+                                                               : HygonKvCacheDtype::kActivation,
+        creation_context.rank, creation_context.context->device->GetPrimaryComputeStream().Get());
+    KLLM_LOG_INFO << "Qwen BF16 Hygon decode attention: "
+                  << (ready ? "paged_attention" : "hg_prefix_decode_varlen_fwd (fallback)");
+  }
+#endif
   // FlashInfer workspaces will be initialized when SetWorkspaceBuffer is called.
   // Kunlun workspace layout: [Q | K | V | context_len (int32)].
   // context_len array = max_batch * sizeof(int32_t) must be explicitly included, or the
@@ -138,6 +163,8 @@ Status PagedAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
     inputs.allow_paged_fa3 = use_draft_kv_pool_;
 #  ifdef ENABLE_DCU
     inputs.use_qwen_paged_fa = use_qwen_paged_fa_;
+    // FULL graph warmup is active but not yet capturing. Allow that eager pass
+    // to initialize lazy paged-attention state before requiring graph safety.
     inputs.require_graph_safe_attention = GraphCaptureContext::IsCapturing();
 #  endif
     if (multi_bucket) {
@@ -152,6 +179,9 @@ Status PagedAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
       inputs.bucket_token_num = static_cast<int>(input_meta.total_dp_input_ids_len);
       inputs.bucket_offset_tokens = static_cast<int>(bucket_offset_tokens);
     }
+#  ifdef ENABLE_DCU
+    inputs.use_dflash_paged_fa = use_dflash_paged_fa_;
+#  endif
     STATUS_CHECK_RETURN(paged_attention_layer_->Forward(inputs, hidden_buffer_tensors_1));
     bucket_offset_tokens += input_meta.total_dp_input_ids_len;
   }

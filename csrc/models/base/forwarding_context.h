@@ -118,15 +118,23 @@ struct ForwardingBuffers {
 
   void Init(std::shared_ptr<Context> context, const int rank, const RuntimeConfig& runtime_config,
             BufferManager* const buffer_mgr);
+  void InitStandalone(std::shared_ptr<Context> context, const int rank, const RuntimeConfig& runtime_config,
+                      const BaseModelConfig& base_config, BufferManager* const buffer_mgr,
+                      const std::string& buffer_prefix);
 
   void CalculateBuffersShape(std::shared_ptr<Context> context, const size_t batch_size, const size_t max_token_num,
-                             const DataType& weight_type);
+                             const DataType& weight_type, bool include_logits_workspace = true);
 
   const BaseModelConfig* base_cfg = nullptr;
   RuntimeConfig runtime_config;
 
   // Map to record each buffers shape.
   std::unordered_map<std::string, std::vector<size_t>> buffers_shape_map;
+
+ private:
+  void InitWithConfig(std::shared_ptr<Context> context, const int rank, const RuntimeConfig& runtime_config,
+                      const BaseModelConfig& base_config, BufferManager* const buffer_mgr,
+                      const std::string& buffer_prefix, bool include_logits_workspace);
 };
 
 struct ModelBuffers {
@@ -154,6 +162,15 @@ class ForwardingContext {
             const PipelineConfig& pipeline_config, ForwardingBuffers* buffers, BufferManager* buffer_mgr,
             std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
             const ModelInput::AttentionMetaCreatorFactory& creator_factory = {});
+  void InitStandalone(std::shared_ptr<Context> context, int rank, const BaseModelConfig& base_config,
+                      const RuntimeConfig& runtime_config, const PipelineConfig& pipeline_config,
+                      ForwardingBuffers* buffers, BufferManager* buffer_mgr,
+                      std::shared_ptr<BaseModelCacheLayout> block_cache_layout,
+                      std::shared_ptr<ModelCommunicator> shared_communicator = nullptr);
+  // `shared_communicator`: reuse an existing (target) communicator instead of creating one. A second
+  // DCU ModelCommunicator registers fresh AITER IPC buffers after the engine-wide IPC handle exchange,
+  // so its custom collectives would pair this rank's private buffers with the peer's target buffers
+  // and deadlock on the first AITER all-gather/all-reduce.
 
   // 切换当前激活的 ModelInput 槽位（build-ahead 在 0/1 ping-pong，慢路径恒为 0）。
   // 仅切 active_slot_，不做任何 device 操作；后续 GetModelInput() / UpdateBeforeForward 都基于该 slot。

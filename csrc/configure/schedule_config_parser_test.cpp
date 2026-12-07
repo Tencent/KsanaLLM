@@ -710,6 +710,79 @@ class ScheduleConfigParserTest : public ::testing::Test {
     return true;
   }
 
+  std::string CreateDFlashYamlConfig() {
+    const std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    const std::filesystem::path yaml_path =
+        temp_dir / ("schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml");
+    temp_files_.push_back(yaml_path.string());
+
+    const std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+    temp_dirs_.push_back(model_dir.string());
+    std::filesystem::create_directories(model_dir);
+    const std::filesystem::path draft_model_dir = model_dir / "dflash_draft";
+    std::filesystem::create_directory(draft_model_dir);
+
+    std::ofstream checkpoint(draft_model_dir / "config.json");
+    if (!checkpoint.is_open()) {
+      return "";
+    }
+    checkpoint << R"({
+  "architectures": ["DFlash2DraftModel"],
+  "dflash_config": {
+    "block_size": 16,
+    "selector_top_k": 16,
+    "selector_rank": 8,
+    "conv_group_size": 8,
+    "conv_kernel_size": 2,
+    "mask_token_id": 63,
+    "target_layer_ids": [1, 5]
+  },
+  "hidden_size": 32,
+  "intermediate_size": 64,
+  "num_hidden_layers": 2,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "num_target_layers": 8,
+  "head_dim": 8,
+  "vocab_size": 64,
+  "sliding_window": 128,
+  "max_position_embeddings": 4096,
+  "dtype": "bfloat16",
+  "hidden_act": "silu",
+  "rms_norm_eps": 0.000001,
+  "rope_parameters": {"rope_theta": 1000000.0},
+  "layer_types": ["sliding_attention", "full_attention"]
+})";
+    checkpoint.close();
+
+    std::ofstream yaml(yaml_path);
+    if (!yaml.is_open()) {
+      return "";
+    }
+    yaml << "setting:\n";
+    yaml << "  global:\n";
+    yaml << "    tensor_para_size: 1\n";
+    yaml << "    pipeline_para_size: 1\n";
+    yaml << "  batch_scheduler:\n";
+    yaml << "    max_token_len: 4096\n";
+    yaml << "    max_step_tokens: 4096\n";
+    yaml << "    max_batch_size: 8\n";
+    yaml << "    enable_speculative_decoding: true\n";
+    yaml << "    speculative_method: dflash2\n";
+    yaml << "    speculative_config:\n";
+    yaml << "      draft_model_dir: \"" << draft_model_dir.string() << "\"\n";
+    yaml << "      block_size: 8\n";
+    yaml << "      candidate_top_k: 12\n";
+    yaml << "  block_manager:\n";
+    yaml << "    block_token_num: 16\n";
+    yaml << "    reserved_device_memory_ratio: 0.01\n";
+    yaml << "model_spec:\n";
+    yaml << "  base_model:\n";
+    yaml << "    model_dir: \"" << model_dir.string() << "\"\n";
+    yaml.close();
+    return yaml_path.string();
+  }
+
   void CleanupTempFiles() {
     for (const auto &file : temp_files_) {
       try {
@@ -4240,6 +4313,61 @@ TEST_F(ScheduleConfigParserTest, Eagle3StepIsDisabledWithoutDiscoveredDraft) {
   BatchSchedulerConfig batch_config;
   ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
   EXPECT_EQ(batch_config.eagle3_step_num, 0u);
+}
+
+TEST_F(ScheduleConfigParserTest, RejectsMtpWithExplicitSpeculativeMethod) {
+  const std::string yaml_path = CreateTempYamlConfig();
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  YAML::Node root = yaml_reader.root_node_;
+  root["setting"]["batch_scheduler"]["mtp_step_num"] = 3;
+  root["setting"]["batch_scheduler"]["enable_speculative_decoding"] = true;
+  root["setting"]["batch_scheduler"]["speculative_method"] = "dflash2";
+
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_nextn_predict_layers = 1;
+  try {
+    parser_->ParseScheduleConfig(yaml_reader, *model_config);
+    FAIL() << "Expected MTP and DFlash2 configuration to be rejected";
+  } catch (const std::runtime_error &error) {
+    const std::string message = error.what();
+    EXPECT_NE(message.find("mtp_step_num=3"), std::string::npos) << message;
+    EXPECT_NE(message.find("speculative_method='dflash2'"), std::string::npos) << message;
+  }
+}
+
+TEST_F(ScheduleConfigParserTest, DFlashConfigFlowsFromYamlToRuntimeConfig) {
+  const std::string yaml_path = CreateDFlashYamlConfig();
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+
+  BatchSchedulerConfig batch_config;
+  ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+  ASSERT_NE(batch_config.dflash_config, nullptr);
+  EXPECT_TRUE(batch_config.enable_speculative_decoding);
+  EXPECT_EQ(batch_config.speculative_method, "dflash2");
+  EXPECT_EQ(batch_config.speculative_config.at("block_size"), "8");
+  EXPECT_EQ(batch_config.speculative_config.at("candidate_top_k"), "12");
+  EXPECT_EQ(batch_config.dflash_config->block_size, 8u);
+  EXPECT_EQ(batch_config.dflash_config->DraftTokenNum(), 7u);
+  EXPECT_EQ(batch_config.dflash_config->selector_top_k, 12u);
+  EXPECT_EQ(batch_config.dflash_config->hidden_size, 32u);
+  EXPECT_EQ(batch_config.dflash_config->target_layer_ids, (std::vector<size_t>{1, 5}));
+
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_TRUE(runtime_config.enable_speculative_decoding);
+  EXPECT_EQ(runtime_config.speculative_method, "dflash2");
+  EXPECT_EQ(runtime_config.speculative_config, batch_config.speculative_config);
+  EXPECT_EQ(runtime_config.dflash_config, batch_config.dflash_config);
 }
 
 TEST_F(ScheduleConfigParserTest, Eagle3RejectsCpuSpeculativeDecoding) {

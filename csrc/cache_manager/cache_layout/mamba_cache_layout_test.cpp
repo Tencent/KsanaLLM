@@ -8,6 +8,7 @@
 
 #include "cache_manager/cache_layout/cache_layout_factory.h"
 #include "cache_manager/cache_layout/mamba_cache_layout.h"
+#include "configure/dflash_config.h"
 #include "configure/schedule_config_parser.h"
 #include "device/device_types.h"
 #include "models/deepseek_v3/deepseek_v3_config.h"
@@ -126,6 +127,106 @@ TEST(MambaModelCacheLayoutTest, NonHybridModelsUnchanged) {
   auto layout = CacheLayoutFactory::CreateModelCacheLayout(*model_cfg);
   EXPECT_FALSE(layout->IsBlockCacheTypeExist("mamba-state"));
   EXPECT_NE(layout->GetBlockCacheLayout("kv-cache"), nullptr);
+  EXPECT_EQ(layout->GetBlockCacheLayout("kv-cache")->GetKvCacheBlockStrideInPages(), 0u);
+}
+
+TEST(MambaModelCacheLayoutTest, QwenAllocatesKvCacheOnlyForFullAttentionLayers) {
+  auto model_cfg = MakeMambaModelConfig(/*num_layer=*/40);
+  GdnConfig gdn;
+  model_cfg->gdn = &gdn;
+  model_cfg->num_key_value_heads = 2;
+  model_cfg->size_per_head = 256;
+  for (uint32_t layer_idx = 3; layer_idx < model_cfg->num_layer; layer_idx += 4) {
+    gdn.full_attention_layers.insert(layer_idx);
+  }
+  const auto pipeline_cfg = MakePipelineConfig(model_cfg->num_layer);
+  const auto runtime_cfg = MakeRuntimeConfig(/*tp_size=*/2);
+
+  MhaBlockCacheLayout kv_layout(*model_cfg, pipeline_cfg, runtime_cfg);
+  EXPECT_EQ(kv_layout.GetKvCacheBlockStrideInPages(), 20u);
+
+  const size_t per_layer = runtime_cfg.attn_backend_config.block_token_num * (model_cfg->num_key_value_heads / 2) *
+                           model_cfg->size_per_head * GetTypeSize(TYPE_FP16) * 2;
+  EXPECT_EQ(kv_layout.GetBlockCacheSize(), per_layer * 10);
+
+  // GDN layers retain safe placeholder entries, while the ten FA layers are
+  // packed consecutively in the block.
+  EXPECT_EQ(kv_layout.GetKvCacheLayerOffsets(0, "attention").k_offset, 0u);
+  EXPECT_EQ(kv_layout.GetKvCacheLayerOffsets(3, "attention").k_offset, 0u);
+  EXPECT_EQ(kv_layout.GetKvCacheLayerOffsets(3, "attention").v_offset, per_layer / 2);
+  EXPECT_EQ(kv_layout.GetKvCacheLayerOffsets(7, "attention").k_offset, per_layer);
+  EXPECT_EQ(kv_layout.GetKvCacheLayerOffsets(7, "attention").v_offset, per_layer + per_layer / 2);
+  EXPECT_EQ(kv_layout.GetKvCacheLayerOffsets(39, "attention").k_offset, per_layer * 9);
+  EXPECT_EQ(kv_layout.GetKvCacheLayerOffsets(39, "attention").v_offset, per_layer * 9 + per_layer / 2);
+  EXPECT_THROW(kv_layout.GetKvCacheLayerOffsets(40, "attention"), std::runtime_error);
+}
+
+TEST(MambaModelCacheLayoutTest, DFlashKvIsAppendedWithIndependentPageGeometry) {
+  auto model_cfg = MakeMambaModelConfig(/*num_layer=*/40);
+  GdnConfig gdn;
+  model_cfg->gdn = &gdn;
+  model_cfg->num_key_value_heads = 2;
+  model_cfg->size_per_head = 256;
+  for (uint32_t layer_idx = 3; layer_idx < model_cfg->num_layer; layer_idx += 4) {
+    gdn.full_attention_layers.insert(layer_idx);
+  }
+
+  auto runtime_cfg = MakeRuntimeConfig(/*tp_size=*/2);
+  runtime_cfg.attn_backend_config.kv_cache_dtype = TYPE_FP8_E5M2;
+  auto dflash = std::make_shared<DFlashConfig>();
+  dflash->num_hidden_layers = 6;
+  dflash->num_key_value_heads = 8;
+  dflash->head_dim = 128;
+  runtime_cfg.dflash_config = dflash;
+
+  MhaBlockCacheLayout layout(*model_cfg, MakePipelineConfig(model_cfg->num_layer), runtime_cfg);
+
+  // Target page: 16 tokens * 1 local KV head * 256 * 1-byte FP8 = 4096.
+  // Draft page: 16 tokens * 4 local KV heads * 128 * 2-byte BF16 = 16384.
+  // Ten target layers occupy 20 target pages; six draft layers add 12 draft pages.
+  constexpr size_t target_page = 4096;
+  constexpr size_t draft_page = 16384;
+  constexpr size_t draft_base = 20 * target_page;
+  constexpr size_t total_bytes = draft_base + 12 * draft_page;
+  EXPECT_TRUE(layout.HasDFlashKvCache());
+  EXPECT_EQ(layout.GetBlockCacheSize(), total_bytes);
+  EXPECT_EQ(layout.GetKvCacheBlockStrideInPages(), total_bytes / target_page);
+  EXPECT_EQ(layout.GetDFlashKvCachePageSize(), draft_page);
+  EXPECT_EQ(layout.GetDFlashKvCacheBlockStrideInPages(), total_bytes / draft_page);
+
+  const auto first = layout.GetDFlashKvCacheLayerOffsets(0);
+  EXPECT_EQ(first.k_offset, draft_base);
+  EXPECT_EQ(first.v_offset, draft_base + draft_page);
+  const auto last = layout.GetDFlashKvCacheLayerOffsets(5);
+  EXPECT_EQ(last.k_offset, draft_base + 10 * draft_page);
+  EXPECT_EQ(last.v_offset, draft_base + 11 * draft_page);
+  EXPECT_THROW(layout.GetDFlashKvCacheLayerOffsets(6), std::runtime_error);
+}
+
+TEST(MambaModelCacheLayoutTest, QwenUsesGlobalLayerIndicesForPipelineStage) {
+  auto model_cfg = MakeMambaModelConfig(/*num_layer=*/8);
+  GdnConfig gdn;
+  model_cfg->gdn = &gdn;
+  model_cfg->num_key_value_heads = 2;
+  model_cfg->size_per_head = 256;
+  gdn.full_attention_layers = {3, 7};
+
+  auto pipeline_cfg = MakePipelineConfig(model_cfg->num_layer);
+  pipeline_cfg.lower_layer_idx = 2;
+  pipeline_cfg.upper_layer_idx = 5;
+  const auto runtime_cfg = MakeRuntimeConfig(/*tp_size=*/2);
+
+  MhaBlockCacheLayout kv_layout(*model_cfg, pipeline_cfg, runtime_cfg);
+  const size_t per_layer = runtime_cfg.attn_backend_config.block_token_num * (model_cfg->num_key_value_heads / 2) *
+                           model_cfg->size_per_head * GetTypeSize(TYPE_FP16) * 2;
+
+  // Local layer 1 maps to global layer 3 and is the stage's only FA layer.
+  EXPECT_EQ(kv_layout.GetBlockCacheSize(), per_layer);
+  EXPECT_EQ(kv_layout.GetKvCacheBlockStrideInPages(), 2u);
+  EXPECT_EQ(kv_layout.GetKvCacheLayerOffsets(0, "attention").k_offset, 0u);
+  EXPECT_EQ(kv_layout.GetKvCacheLayerOffsets(1, "attention").k_offset, 0u);
+  EXPECT_EQ(kv_layout.GetKvCacheLayerOffsets(1, "attention").v_offset, per_layer / 2);
+  EXPECT_EQ(kv_layout.GetKvCacheLayerOffsets(3, "attention").k_offset, 0u);
 }
 
 // ============================================================

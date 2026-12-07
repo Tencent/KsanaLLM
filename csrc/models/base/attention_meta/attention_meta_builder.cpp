@@ -56,6 +56,17 @@ Status BuildDecodeGroupMergeHost(const std::vector<ForwardRequest>& requests, si
   return Status();
 }
 
+int32_t ConvertKvCacheBlockId(int32_t block_id, size_t source_stride, size_t destination_stride) {
+  if (source_stride == 0 || destination_stride == 0 || source_stride == destination_stride) {
+    return block_id;
+  }
+  if (block_id < 0 || static_cast<size_t>(block_id) % source_stride != 0) {
+    throw std::invalid_argument(
+        fmt::format("KV block ID {} is not aligned to external page stride {}.", block_id, source_stride));
+  }
+  return static_cast<int32_t>(static_cast<size_t>(block_id) / source_stride * destination_stride);
+}
+
 void EnsureBlockTableCapacity(Tensor& backing, size_t& capacity, std::vector<Tensor>& retired, size_t offset,
                               size_t elements, const AttentionBuilderConfig& config, const char* table_name) {
   if (backing.shape.empty()) {
@@ -284,7 +295,10 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
                            "Graph KV table does not cover the complete query");
     }
     for (size_t base_block_idx = 0; base_block_idx < block_ids.size(); ++base_block_idx) {
-      block_table_host[i * max_num_blocks_per_query + base_block_idx] = block_ids[base_block_idx];
+      const int32_t block_id =
+          ConvertKvCacheBlockId(block_ids[base_block_idx], config.external_kv_cache_block_stride_in_pages,
+                                config.kv_cache_block_stride_in_pages);
+      block_table_host[i * max_num_blocks_per_query + base_block_idx] = block_id;
     }
     // Speculative page reads must stay valid even before the true length mask.
     if (padded_decode && !block_ids.empty()) {

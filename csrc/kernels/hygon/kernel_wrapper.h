@@ -79,10 +79,11 @@ void InvokeMulThenAdd(const void* input1, const void* input2, float scale1, floa
 size_t GetArgMaxWorkspaceSize(int32_t max_batch_size);
 
 // Greedy argmax over the last dim.
-// input: [batch, vocab] of type T, output: [batch] uint32.
+// input: [batch, vocab] of type T, output: [batch] uint32. When workspace is
+// non-null, large rows use the multi-block reduction path.
 template <typename T>
 void InvokeArgMax(const void* input, const int32_t batch_size, const int32_t vocab_size, void* output,
-                  hipStream_t stream);
+                  hipStream_t stream, void* workspace = nullptr);
 
 void InvokeCopyElements(float* const* source_ptrs, float* output, int32_t count, hipStream_t stream);
 

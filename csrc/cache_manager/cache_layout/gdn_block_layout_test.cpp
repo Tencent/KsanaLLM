@@ -92,7 +92,7 @@ TEST_F(GdnBlockLayoutTest, GeometryMatchesHandCalc) {
   EXPECT_EQ(pool.ConvSlotBytes(), 72u);
   EXPECT_EQ(pool.RecSlotBytes(), kRecSlotBytes);
   EXPECT_EQ(pool.PerLayerStride(), kLayerStride);
-  EXPECT_EQ(pool.SlotStride(), kSlotStride);  // L * layer_stride
+  EXPECT_EQ(pool.SlotStride(), kSlotStride);      // L * layer_stride
   EXPECT_EQ(pool.ConvSlotStride(), kSlotStride);  // versions==1: conv 行距 = slot_stride
   EXPECT_EQ(pool.RecRowStride(), kSlotStride);
   EXPECT_EQ(pool.TotalBytes(), 5u * kSlotStride);  // S * slot_stride
@@ -205,6 +205,27 @@ TEST_F(GdnBlockLayoutTest, MtpGeometryMatchesHandCalc) {
   // rec 区在 conv 区（全部 S 行）之后。
   EXPECT_EQ(pool.ConvLayerOffset(0), 0u);
   EXPECT_EQ(pool.RecLayerOffset(0), 5u * kMtpConvSlotBytes);
+}
+
+TEST_F(GdnBlockLayoutTest, DFlashDraftTokenNumOverridesMtpStepNum) {
+  auto runtime = MakeLayoutRuntime(/*max_batch=*/4, /*mtp_step_num=*/1);
+  auto dflash_config = std::make_shared<DFlashConfig>();
+  dflash_config->block_size = 4;  // DraftTokenNum() = 3.
+  runtime.dflash_config = std::move(dflash_config);
+
+  GdnBlockLayout pool;
+  pool.Initialize(*MakeLayoutConfig(), MakeLayoutPipeline(), runtime);
+
+  // DFlash must size the GDN state pool from its three draft tokens rather
+  // than the deliberately different mtp_step_num above.
+  EXPECT_EQ(pool.StateVersionNum(), 4);
+  EXPECT_EQ(pool.ConvStateLen(), 6);
+  constexpr size_t kDFlashConvSlotBytes = 12u * 6u * 2u;
+  EXPECT_EQ(pool.ConvSlotBytes(), kDFlashConvSlotBytes);
+
+  const size_t expected_layer_stride = 5u * (kDFlashConvSlotBytes + 4u * kRecSlotBytes);
+  EXPECT_EQ(pool.PerLayerStride(), expected_layer_stride);
+  EXPECT_EQ(pool.TotalBytes(), 2u * expected_layer_stride);
 }
 
 }  // namespace

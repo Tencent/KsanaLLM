@@ -199,16 +199,19 @@ TEST_F(RequestTest, DraftHitTokens) {
     auto ksana_python_output = KsanaPythonOutput(request);
     EXPECT_EQ(ksana_python_output.draft_hit_tokens, 0);
     EXPECT_EQ(ksana_python_output.draft_tokens, 0);
+    EXPECT_EQ(ksana_python_output.draft_verify_ct, 0);
   }
 
   // Test case 2: With draft stats in req_ctx
   {
     (*req_ctx)["mtp_hit_tokens"] = "72";
     (*req_ctx)["mtp_draft_tokens"] = "104";
+    (*req_ctx)["mtp_verify_ct"] = "13";
     std::shared_ptr<Request> request = std::make_shared<Request>(ksana_python_input, req_ctx);
     auto ksana_python_output = KsanaPythonOutput(request);
     EXPECT_EQ(ksana_python_output.draft_hit_tokens, 72);
     EXPECT_EQ(ksana_python_output.draft_tokens, 104);
+    EXPECT_EQ(ksana_python_output.draft_verify_ct, 13);
   }
 
   // Test case 3: req_ctx is nullptr -> defaults to 0
@@ -217,6 +220,7 @@ TEST_F(RequestTest, DraftHitTokens) {
     auto ksana_python_output = KsanaPythonOutput(request);
     EXPECT_EQ(ksana_python_output.draft_hit_tokens, 0);
     EXPECT_EQ(ksana_python_output.draft_tokens, 0);
+    EXPECT_EQ(ksana_python_output.draft_verify_ct, 0);
   }
 }
 

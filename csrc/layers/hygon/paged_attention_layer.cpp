@@ -97,7 +97,7 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   void* skipped_context_query_ptr =
       static_cast<uint8_t*>(query.GetPtr<void>()) + context_tokens * (query.GetTotalBytes() / query.shape[0]);
 
-  const Status attention_status = InvokePagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(
+  const bool attention_succeeded = InvokePagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(
       skipped_context_out_ptr, skipped_context_query_ptr, k_list, v_list, context_lens.GetPtr<void>(), max_tokens,
       this->context_->device->GetPrimaryComputeStream().Get(), cache_offset.GetPtr<void>(), batch_size,
       this->num_heads_, this->head_size_, this->num_kv_heads_, this->stride_size_, this->block_token_num_,
@@ -106,9 +106,12 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
       this->layernorm_eps_, this->use_qk_norm_, inputs.query_layernorm_weight->GetPtr<void>(),
       inputs.key_layernorm_weight->GetPtr<void>(), workspace.GetTotalBytes(), this->rank_, qkv_workspace.GetPtr<void>(),
       k_cache_ptr, v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq, this->no_rope_,
-      this->enable_blocked_multi_token_forwarding_kv_, inputs.require_graph_safe_attention, inputs.use_qwen_paged_fa);
+      this->enable_blocked_multi_token_forwarding_kv_, inputs.require_graph_safe_attention, inputs.use_qwen_paged_fa,
+      inputs.use_dflash_paged_fa, this->sliding_window_, this->is_causal_);
 
-  STATUS_CHECK_RETURN(attention_status);
+  if (!attention_succeeded) {
+    return Status(RET_RUNTIME_FAILED, "DCU paged attention rejected the selected query/KV shape.");
+  }
 
   return Status();
 }

@@ -22,6 +22,8 @@ explicit max_seqlen arguments form part of the graph shape contract.
 
 ==============================================================================*/
 
+#include "kernels/hygon/flash_attn_hygon_wrapper.h"
+
 #include <ATen/ATen.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <ATen/hip/impl/HIPStreamMasqueradingAsCUDA.h>
@@ -30,15 +32,14 @@ explicit max_seqlen arguments form part of the graph shape contract.
 
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-#include "csrc/kernels/hygon/attention/dcu_attention_bridge.h"
 #include "profiler/profile_event.h"
 #include "utils/attention_backend/hygon/hygon_flash_attention_backend.h"
 #include "utils/logger.h"
@@ -46,29 +47,6 @@ explicit max_seqlen arguments form part of the graph shape contract.
 namespace ksana_llm {
 
 namespace {
-
-bool CopyAttentionOutput(void* dst, const void* src, size_t bytes, hipStream_t stream) {
-  const hipError_t status = hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream);
-  if (status == hipSuccess) {
-    return true;
-  }
-  KLLM_LOG_ERROR << "DAS attention output copy failed: " << hipGetErrorString(status);
-  return false;
-}
-
-// When DAS receives an output tensor, only copy if it returned different storage.
-// Calls made with out=None retain their unconditional copy on the caller's stream.
-bool FinalizeAttentionOutput(const std::vector<at::Tensor>& result, void* out_ptr, size_t out_bytes, hipStream_t stream,
-                             const char* operation, bool output_was_provided) {
-  if (result.empty() || !result[0].defined()) {
-    KLLM_LOG_ERROR << "DAS " << operation << " returned empty result";
-    return false;
-  }
-  if (output_was_provided && result[0].data_ptr() == out_ptr) {
-    return true;
-  }
-  return CopyAttentionOutput(out_ptr, result[0].data_ptr(), out_bytes, stream);
-}
 
 // 25-arg DAS prefill signature. See the docstring at the top of this file.
 using DasMhaVarlenFwdFn = std::vector<at::Tensor> (*)(
@@ -80,10 +58,11 @@ using DasMhaVarlenFwdFn = std::vector<at::Tensor> (*)(
     c10::optional<at::Tensor>& q_descale_, c10::optional<at::Tensor>& k_descale_, c10::optional<at::Tensor>& v_descale_,
     c10::optional<at::Generator> gen_, c10::optional<at::Tensor>& attn_mask_);
 
-// HG prefix entry points share the ABI except for the query tensor constness.
-template <typename QueryTensor>
-using DasHgPrefixVarlenFwdFn = std::vector<at::Tensor> (*)(
-    QueryTensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache, c10::optional<at::Tensor>& out_,
+// Graph-safe DAS decode entry point from libflash_attention.so. Unlike
+// mha_fwd_kvcache, it accepts an explicit max_seqlen_k bucket and is the path
+// used by xLLM's DCU full graph executor.
+using DasHgPrefixDecodeVarlenFwdFn = std::vector<at::Tensor> (*)(
+    at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache, c10::optional<at::Tensor>& out_,
     const at::Tensor& cu_seqlens_q, c10::optional<at::Tensor>& cu_seqlens_k_, at::Tensor& seqused_k,
     c10::optional<at::Tensor>& alibi_slopes_, at::Tensor& block_table, int max_seqlen_q, int max_seqlen_k,
     float p_dropout, float softmax_scale, bool zero_tensors, bool is_causal, int window_size_left,
@@ -91,11 +70,16 @@ using DasHgPrefixVarlenFwdFn = std::vector<at::Tensor> (*)(
     c10::optional<at::Tensor> scales_k_, c10::optional<at::Tensor> scales_v_, c10::optional<at::Tensor> s_aux_,
     bool is_bf16_output);
 
-// Graph-safe decode accepts an explicit max_seqlen_k bucket.
-using DasHgPrefixDecodeVarlenFwdFn = DasHgPrefixVarlenFwdFn<at::Tensor>;
-
-// Graph-safe paged-KV prefill takes a const query tensor.
-using DasHgPrefixPrefillVarlenFwdFn = DasHgPrefixVarlenFwdFn<const at::Tensor>;
+// Graph-safe paged-KV prefill entry point. Graph coverage and KV-cache
+// policy are intentionally independent configuration axes.
+using DasHgPrefixPrefillVarlenFwdFn = std::vector<at::Tensor> (*)(
+    const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache, c10::optional<at::Tensor>& out_,
+    const at::Tensor& cu_seqlens_q, c10::optional<at::Tensor>& cu_seqlens_k_, at::Tensor& seqused_k,
+    c10::optional<at::Tensor>& alibi_slopes_, at::Tensor& block_table, int max_seqlen_q, int max_seqlen_k,
+    float p_dropout, float softmax_scale, bool zero_tensors, bool is_causal, int window_size_left,
+    int window_size_right, float softcap, bool return_softmax, int layout, c10::optional<at::Tensor> scales_q_,
+    c10::optional<at::Tensor> scales_k_, c10::optional<at::Tensor> scales_v_, c10::optional<at::Tensor> s_aux_,
+    bool is_bf16_output);
 
 using DasPagedKvToContiguousFn = void (*)(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
                                           at::Tensor&, int, int);
@@ -113,6 +97,11 @@ struct CompactKvScratch {
   at::Tensor k;
   at::Tensor v;
   at::Tensor cu_k;
+  size_t q_capacity = 0;
+  int q_heads = 0;
+  int q_head_size = 0;
+  at::Tensor q;
+  std::vector<at::Tensor> retired;
 
   bool Fits(size_t tokens, int heads, int dim, int batch) const {
     return k.defined() && capacity >= tokens && kv_heads == heads && head_size == dim && cu_k.numel() >= batch + 1;
@@ -123,8 +112,11 @@ struct CompactKvScratch {
 
     const bool kv_shape_changed = !k.defined() || capacity < tokens || kv_heads != heads || head_size != dim;
     if (kv_shape_changed) {
-      // Eager prefill allocates and consumes scratch on the worker's compute stream.
-      // The caching allocator can reuse replaced buffers in stream order.
+      // Old graph instances can retain the old addresses. Keep their owners alive.
+      if (k.defined()) {
+        retired.push_back(k);
+        retired.push_back(v);
+      }
       capacity = capacity < tokens ? std::max(tokens, capacity * 2) : capacity;
       kv_heads = heads;
       head_size = dim;
@@ -133,15 +125,38 @@ struct CompactKvScratch {
       v = at::empty({static_cast<int64_t>(capacity), heads, dim}, bf16);
     }
 
-    // Grow batch metadata independently of the much larger K/V buffers.
+    // Growing the batch metadata must not also double the much larger K/V
+    // buffers. Startup decode capture walks batch sizes in ascending order.
     if (!cu_k.defined() || cu_k.numel() < batch + 1) {
+      if (cu_k.defined()) {
+        retired.push_back(cu_k);
+      }
       cu_k = at::empty({batch + 1}, at::TensorOptions().dtype(at::kInt).device(torch::kCUDA, device));
     }
+  }
+
+  bool QFits(size_t tokens, int heads, int dim) const {
+    return q.defined() && q_capacity >= tokens && q_heads == heads && q_head_size == dim;
+  }
+
+  void ReserveQ(size_t tokens, int heads, int dim, int device) {
+    if (QFits(tokens, heads, dim)) return;
+    if (q.defined()) retired.push_back(q);
+    q_capacity = q_capacity < tokens ? std::max(tokens, q_capacity * 2) : q_capacity;
+    q_heads = heads;
+    q_head_size = dim;
+    const auto bf16 = at::TensorOptions().dtype(at::kBFloat16).device(torch::kCUDA, device);
+    q = at::empty({static_cast<int64_t>(q_capacity), heads, dim}, bf16);
   }
 };
 
 CompactKvScratch& GetCompactKvScratch(int device) {
-  static thread_local std::unordered_map<int, CompactKvScratch> by_device;
+  // Init/prewarm and request execution run on different host threads.  The
+  // scratch owns graph-stable device addresses and therefore must be shared
+  // process-wide rather than hidden in the reserving thread's TLS.  Each
+  // executor process owns one DCU and finishes reservation before workers
+  // start issuing attention calls, so subsequent access is read/stream use.
+  static std::unordered_map<int, CompactKvScratch> by_device;
   return by_device[device];
 }
 
@@ -178,9 +193,6 @@ at::Tensor FromBlob(void* ptr, at::IntArrayRef sizes, HygonAttnDtype dt, int dev
   return torch::from_blob(ptr, sizes, options);
 }
 
-// Strided variant — use when the input is a view into a larger packed buffer
-// (e.g. Q inside a packed QKV block) so the outer stride isn't
-// num_heads*head_size elements but the full packed stride.
 at::Tensor FromKvCacheBlob(void* ptr, at::IntArrayRef sizes, HygonAttnDtype activation_dtype,
                            HygonKvCacheDtype cache_dtype, int device_rank) {
   const at::ScalarType scalar_type =
@@ -189,6 +201,9 @@ at::Tensor FromKvCacheBlob(void* ptr, at::IntArrayRef sizes, HygonAttnDtype acti
   return torch::from_blob(ptr, sizes, options);
 }
 
+// Strided variant — use when the input is a view into a larger packed buffer
+// (e.g. Q inside a packed QKV block) so the outer stride isn't
+// num_heads*head_size elements but the full packed stride.
 at::Tensor FromBlobStrided(void* ptr, at::IntArrayRef sizes, at::IntArrayRef strides, HygonAttnDtype dt,
                            int device_rank) {
   auto options = at::TensorOptions().dtype(ScalarType(dt)).device(torch::kCUDA, device_rank);
@@ -201,6 +216,89 @@ at::Tensor FromBlobInt32(void* ptr, at::IntArrayRef sizes, int device_rank) {
 }
 
 }  // namespace
+
+bool HasDasPagedKvContiguous() {
+  auto* backend = HygonFlashAttentionBackend::GetInstance();
+  return backend != nullptr && backend->pagedkv_to_contiguouskv() != nullptr && backend->mha_varlen_fwd() != nullptr;
+}
+
+bool ReserveDasContiguousKvScratch(size_t token_capacity, int32_t batch_size, int32_t num_kv_heads, int32_t head_size,
+                                   int32_t device_rank, hipStream_t stream) {
+  if (token_capacity == 0 || batch_size <= 0 || num_kv_heads <= 0 || head_size <= 0) return false;
+  auto torch_stream =
+      c10::hip::getStreamFromExternalMasqueradingAsCUDA(stream, static_cast<c10::DeviceIndex>(device_rank));
+  c10::hip::HIPStreamGuardMasqueradingAsCUDA guard(torch_stream);
+  try {
+    GetCompactKvScratch(device_rank).Reserve(token_capacity, num_kv_heads, head_size, batch_size, device_rank);
+    return true;
+  } catch (const std::exception& e) {
+    KLLM_LOG_ERROR << "DAS compact KV scratch reservation failed: " << e.what();
+    return false;
+  }
+}
+
+bool ReserveDasPagedBlockQScratch(size_t token_capacity, int32_t num_heads, int32_t head_size, int32_t device_rank,
+                                  hipStream_t stream) {
+  if (token_capacity == 0 || num_heads <= 0 || head_size <= 0) return false;
+  auto torch_stream =
+      c10::hip::getStreamFromExternalMasqueradingAsCUDA(stream, static_cast<c10::DeviceIndex>(device_rank));
+  c10::hip::HIPStreamGuardMasqueradingAsCUDA guard(torch_stream);
+  try {
+    GetCompactKvScratch(device_rank).ReserveQ(token_capacity, num_heads, head_size, device_rank);
+    return true;
+  } catch (const std::exception& e) {
+    KLLM_LOG_ERROR << "DAS paged block Q scratch reservation failed: " << e.what();
+    return false;
+  }
+}
+
+bool InvokeDasPagedBlockAttention(void* q_ptr, int32_t q_stride_per_token, void* k_cache_ptr, void* v_cache_ptr,
+                                  void* out_ptr, void* seqused_k, void* block_table, int32_t batch_size,
+                                  int32_t total_tokens, int32_t q_len, int32_t max_context_len, int32_t num_heads,
+                                  int32_t num_kv_heads, int32_t head_size, int32_t num_kv_blocks, int32_t block_size,
+                                  int32_t max_blocks_per_seq, float softmax_scale, bool is_causal, HygonAttnDtype dtype,
+                                  HygonKvCacheDtype cache_dtype, int32_t device_rank, hipStream_t stream,
+                                  int32_t window_size_left) {
+  auto* backend = HygonFlashAttentionBackend::GetInstance();
+  if (!backend || !backend->paged_attention() || dtype != HygonAttnDtype::kBf16 || block_size != 64 ||
+      batch_size <= 0 || q_len <= 0 || total_tokens != batch_size * q_len || head_size != 128) {
+    return false;
+  }
+  CompactKvScratch& scratch = GetCompactKvScratch(device_rank);
+  if (!scratch.QFits(total_tokens, num_heads, head_size)) {
+    KLLM_LOG_ERROR << "DAS paged block Q graph scratch is not reserved";
+    return false;
+  }
+  auto torch_stream =
+      c10::hip::getStreamFromExternalMasqueradingAsCUDA(stream, static_cast<c10::DeviceIndex>(device_rank));
+  c10::hip::HIPStreamGuardMasqueradingAsCUDA guard(torch_stream);
+  try {
+    const size_t row_bytes = static_cast<size_t>(num_heads) * head_size * sizeof(uint16_t);
+    const hipError_t copy_status = hipMemcpy2DAsync(scratch.q.data_ptr(), row_bytes, q_ptr,
+                                                    static_cast<size_t>(q_stride_per_token) * sizeof(uint16_t),
+                                                    row_bytes, total_tokens, hipMemcpyDeviceToDevice, stream);
+    if (copy_status != hipSuccess) {
+      KLLM_LOG_ERROR << "DAS paged block Q compaction failed: " << hipGetErrorString(copy_status);
+      return false;
+    }
+    at::Tensor q = scratch.q.narrow(0, 0, total_tokens).view({batch_size, q_len, num_heads, head_size});
+    at::Tensor kc = FromKvCacheBlob(k_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype,
+                                    cache_dtype, device_rank);
+    at::Tensor vc = FromKvCacheBlob(v_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype,
+                                    cache_dtype, device_rank);
+    at::Tensor out = FromBlob(out_ptr, {batch_size, q_len, num_heads, head_size}, dtype, device_rank);
+    at::Tensor lengths = FromBlobInt32(seqused_k, {batch_size}, device_rank);
+    at::Tensor bt = FromBlobInt32(block_table, {batch_size, max_blocks_per_seq}, device_rank);
+    auto* fn = reinterpret_cast<DasPagedAttentionFn>(backend->paged_attention());
+    PROFILE_EVENT_SCOPE(fa_draft, "FA.DFlashDraftPagedForward", device_rank);
+    fn(out, q, kc, vc, softmax_scale, bt, lengths, c10::nullopt, "", c10::nullopt, c10::nullopt, c10::nullopt,
+       max_context_len, c10::nullopt, /*layout=*/2, window_size_left, is_causal ? 0 : -1, is_causal);
+    return true;
+  } catch (const std::exception& e) {
+    KLLM_LOG_ERROR << "DAS paged block attention failed: " << e.what();
+    return false;
+  }
+}
 
 bool PrewarmDasPagedAttention(int32_t num_heads, int32_t num_kv_heads, int32_t head_size, HygonKvCacheDtype cache_dtype,
                               int32_t device_rank, hipStream_t stream) {
@@ -215,13 +313,16 @@ bool PrewarmDasPagedAttention(int32_t num_heads, int32_t num_kv_heads, int32_t h
   const auto bf16 = at::TensorOptions().dtype(at::kBFloat16).device(torch::kCUDA, device_rank);
   const auto i32 = at::TensorOptions().dtype(at::kInt).device(torch::kCUDA, device_rank);
   try {
+    at::Tensor q = at::zeros({1, 1, num_heads, head_size}, bf16);
     at::Tensor k = at::zeros({1, 64, num_kv_heads, head_size}, bf16);
     at::Tensor v = at::zeros_like(k);
     if (cache_dtype == HygonKvCacheDtype::kFp8E5M2) {
       k = k.to(at::kFloat8_e5m2);
       v = v.to(at::kFloat8_e5m2);
     }
+    at::Tensor out = at::empty({1, num_heads, head_size}, bf16);
     at::Tensor bt = at::zeros({1, 1}, i32);
+    at::Tensor lengths = at::ones({1}, i32);
     int layout = 2;
     if (num_kv_heads == 1) {
       k = k.permute({0, 2, 1, 3});
@@ -229,20 +330,12 @@ bool PrewarmDasPagedAttention(int32_t num_heads, int32_t num_kv_heads, int32_t h
       layout = 1;
     }
     auto* fn = reinterpret_cast<DasPagedAttentionFn>(backend->paged_attention());
-    // The multi-KV-head BSHD path groups verify queries; the single-KV-head
-    // path retains ordinary decode. Warm each used grouping before capture.
-    const int max_query_len = num_kv_heads == 1 ? 1 : 4;
-    for (int query_len = 1; query_len <= max_query_len; ++query_len) {
-      at::Tensor q = at::zeros({1, query_len, num_heads, head_size}, bf16);
-      at::Tensor out = at::empty({query_len, num_heads, head_size}, bf16);
-      at::Tensor lengths = at::full({1}, query_len, i32);
-      fn(out, q, k, v, 1.0 / std::sqrt(static_cast<double>(head_size)), bt, lengths, c10::nullopt, "", c10::nullopt,
-         c10::nullopt, c10::nullopt, 64, c10::nullopt, layout, -1, -1, true);
-      const hipError_t status = hipStreamSynchronize(stream);
-      if (status != hipSuccess) {
-        KLLM_LOG_ERROR << "DAS paged_attention prewarm failed: " << hipGetErrorString(status);
-        return false;
-      }
+    fn(out, q, k, v, 1.0 / std::sqrt(static_cast<double>(head_size)), bt, lengths, c10::nullopt, "", c10::nullopt,
+       c10::nullopt, c10::nullopt, 64, c10::nullopt, layout, -1, -1, true);
+    const hipError_t status = hipStreamSynchronize(stream);
+    if (status != hipSuccess) {
+      KLLM_LOG_ERROR << "DAS paged_attention prewarm failed: " << hipGetErrorString(status);
+      return false;
     }
     PagedAttentionWarmKeys().insert(warm_key);
     return true;
@@ -259,21 +352,26 @@ bool InvokeDasPagedKvContiguousVarlenFwd(void* q_ptr, int32_t q_stride_per_token
                                          int32_t max_seqlen_q, int32_t max_seqlen_k, int32_t num_kv_blocks,
                                          int32_t block_size, int32_t max_blocks_per_seq, float softmax_scale,
                                          bool is_causal, bool graph_capture, HygonAttnDtype dtype,
-                                         HygonKvCacheDtype cache_dtype, int32_t device_rank, hipStream_t stream) {
-  // Compact KV scratch is owned by eager prefill; Qwen decode graphs use InvokeDasPagedAttention.
-  if (graph_capture) return false;
+                                         HygonKvCacheDtype cache_dtype, int32_t device_rank, hipStream_t stream,
+                                         int32_t window_size_left) {
   auto* backend = HygonFlashAttentionBackend::GetInstance();
   if (!backend || !backend->pagedkv_to_contiguouskv() || !backend->mha_varlen_fwd()) return false;
-  if (dtype != HygonAttnDtype::kBf16 || block_size != 64 || head_size != 256 || batch_size <= 0 ||
-      total_k_tokens < static_cast<size_t>(total_tokens) || max_seqlen_k > max_blocks_per_seq * block_size)
+  if (dtype != HygonAttnDtype::kBf16 || block_size != 64 || (head_size != 128 && head_size != 256) || batch_size <= 0 ||
+      (!graph_capture && total_k_tokens < static_cast<size_t>(total_tokens)) ||
+      max_seqlen_k > max_blocks_per_seq * block_size)
     return false;
 
   auto torch_stream =
       c10::hip::getStreamFromExternalMasqueradingAsCUDA(stream, static_cast<c10::DeviceIndex>(device_rank));
   c10::hip::HIPStreamGuardMasqueradingAsCUDA guard(torch_stream);
+  const size_t required_capacity = graph_capture ? static_cast<size_t>(batch_size) * max_seqlen_k : total_k_tokens;
   CompactKvScratch& scratch = GetCompactKvScratch(device_rank);
+  if (graph_capture && !scratch.Fits(required_capacity, num_kv_heads, head_size, batch_size)) {
+    KLLM_LOG_ERROR << "DAS compact KV graph scratch is not reserved: need=" << required_capacity;
+    return false;
+  }
   try {
-    scratch.Reserve(total_k_tokens, num_kv_heads, head_size, batch_size, device_rank);
+    if (!graph_capture) scratch.Reserve(required_capacity, num_kv_heads, head_size, batch_size, device_rank);
     at::Tensor q = FromBlobStrided(q_ptr, {total_tokens, num_heads, head_size}, {q_stride_per_token, head_size, 1},
                                    dtype, device_rank);
     at::Tensor kc = FromKvCacheBlob(k_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype,
@@ -298,17 +396,15 @@ bool InvokeDasPagedKvContiguousVarlenFwd(void* q_ptr, int32_t q_stride_per_token
     {
       PROFILE_EVENT_SCOPE(fa_forward, "FA.PrefillForward", device_rank);
       result = forward(q, scratch.k, scratch.v, out_opt, cu_q, cu_k, none, none, none, none, max_seqlen_q, max_seqlen_k,
-                       0.0f, softmax_scale, false, is_causal, -1, is_causal ? 0 : -1, 0.0f, false, none, none, none,
-                       c10::nullopt, none);
+                       0.0f, softmax_scale, false, is_causal, window_size_left, is_causal ? 0 : -1, 0.0f, false, none,
+                       none, none, c10::nullopt, none);
     }
     if (result.empty() || !result[0].defined()) return false;
     if (result[0].data_ptr() != out_ptr) {
       PROFILE_EVENT_SCOPE(D2D_CommunicationStaging_PagedAttentionOutput,
                           "D2D.CommunicationStaging.PagedAttentionOutput", device_rank);
-      if (!CopyAttentionOutput(out_ptr, result[0].data_ptr(),
-                               static_cast<size_t>(total_tokens) * num_heads * head_size * 2, stream)) {
-        return false;
-      }
+      hipMemcpyAsync(out_ptr, result[0].data_ptr(), static_cast<size_t>(total_tokens) * num_heads * head_size * 2,
+                     hipMemcpyDeviceToDevice, stream);
     }
     return true;
   } catch (const std::exception& e) {
@@ -322,10 +418,10 @@ bool InvokeDasPagedAttention(void* q_ptr, int32_t q_stride_per_token, void* k_ca
                              int32_t max_context_len, int32_t num_heads, int32_t num_kv_heads, int32_t head_size,
                              int32_t num_kv_blocks, int32_t block_size, int32_t max_blocks_per_seq, float softmax_scale,
                              bool is_causal, HygonAttnDtype dtype, HygonKvCacheDtype cache_dtype, int32_t device_rank,
-                             hipStream_t stream, int32_t query_len) {
+                             hipStream_t stream, int32_t window_size_left) {
   auto* backend = HygonFlashAttentionBackend::GetInstance();
   if (!backend || !backend->paged_attention() || dtype != HygonAttnDtype::kBf16 || block_size != 64 ||
-      head_size != 256 || batch_size <= 0 || query_len < 1 || query_len > 4 || max_context_len < query_len)
+      head_size != 256 || batch_size <= 0)
     return false;
   {
     std::lock_guard<std::mutex> lock(PagedAttentionWarmupMutex());
@@ -335,19 +431,18 @@ bool InvokeDasPagedAttention(void* q_ptr, int32_t q_stride_per_token, void* k_ca
       c10::hip::getStreamFromExternalMasqueradingAsCUDA(stream, static_cast<c10::DeviceIndex>(device_rank));
   c10::hip::HIPStreamGuardMasqueradingAsCUDA guard(torch_stream);
   try {
-    const int64_t total_queries = static_cast<int64_t>(batch_size) * query_len;
-    at::Tensor q = FromBlobStrided(q_ptr, {total_queries, num_heads, head_size}, {q_stride_per_token, head_size, 1},
-                                   dtype, device_rank);
+    at::Tensor q = FromBlobStrided(q_ptr, {batch_size, num_heads, head_size}, {q_stride_per_token, head_size, 1}, dtype,
+                                   device_rank);
     if (!q.is_contiguous()) {
       KLLM_LOG_ERROR << "DAS paged_attention requires pre-compacted Q for graph-safe decode.";
       return false;
     }
-    q = q.view({batch_size, query_len, num_heads, head_size});
+    q = q.view({batch_size, 1, num_heads, head_size});
     at::Tensor kc = FromKvCacheBlob(k_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype,
                                     cache_dtype, device_rank);
     at::Tensor vc = FromKvCacheBlob(v_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype,
                                     cache_dtype, device_rank);
-    at::Tensor out = FromBlob(out_ptr, {total_queries, num_heads, head_size}, dtype, device_rank);
+    at::Tensor out = FromBlob(out_ptr, {batch_size, num_heads, head_size}, dtype, device_rank);
     at::Tensor lengths = FromBlobInt32(cache_seqlens, {batch_size}, device_rank);
     at::Tensor bt = FromBlobInt32(block_table, {batch_size, max_blocks_per_seq}, device_rank);
     int layout = 2;
@@ -360,7 +455,7 @@ bool InvokeDasPagedAttention(void* q_ptr, int32_t q_stride_per_token, void* k_ca
     {
       PROFILE_EVENT_SCOPE(fa_decode, "FA.DecodeForward", device_rank);
       fn(out, q, kc, vc, softmax_scale, bt, lengths, c10::nullopt, "", c10::nullopt, c10::nullopt, c10::nullopt,
-         max_context_len, c10::nullopt, layout, -1, -1, is_causal);
+         max_context_len, c10::nullopt, layout, window_size_left, -1, is_causal);
     }
     return true;
   } catch (const std::exception& e) {
@@ -372,9 +467,10 @@ bool InvokeDasPagedAttention(void* q_ptr, int32_t q_stride_per_token, void* k_ca
 bool InvokeDasDenseMhaVarlenFwd(void* q_ptr, void* k_ptr, void* v_ptr, int32_t qkv_stride_per_token, void* out_ptr,
                                 void* cu_seqlens, int32_t batch_size, int32_t total_tokens, int32_t num_heads,
                                 int32_t num_kv_heads, int32_t head_size, int32_t max_seqlen, float softmax_scale,
-                                bool is_causal, HygonAttnDtype dtype, int32_t device_rank, hipStream_t stream) {
+                                bool is_causal, HygonAttnDtype dtype, int32_t device_rank, hipStream_t stream,
+                                int32_t window_size_left) {
   auto* backend = HygonFlashAttentionBackend::GetInstance();
-  void* raw = backend && backend->Ready() ? backend->mha_varlen_fwd() : nullptr;
+  void* raw = backend ? backend->mha_varlen_fwd() : nullptr;
   if (raw == nullptr) return false;
   auto* fn = reinterpret_cast<DasMhaVarlenFwdFn>(raw);
 
@@ -404,6 +500,7 @@ bool InvokeDasDenseMhaVarlenFwd(void* q_ptr, void* k_ptr, void* v_ptr, int32_t q
   c10::optional<at::Tensor> none_opt;
   std::vector<at::Tensor> result;
   try {
+    PROFILE_EVENT_SCOPE(fa_forward, "FA.DensePrefillForward", device_rank);
     result = fn(q, k, v,
                 /*out*/ out_opt, cu, cu,
                 /*seqused_k*/ none_opt,
@@ -412,7 +509,7 @@ bool InvokeDasDenseMhaVarlenFwd(void* q_ptr, void* k_ptr, void* v_ptr, int32_t q
                 /*alibi_slopes*/ none_opt, max_seqlen, max_seqlen,
                 /*p_dropout*/ 0.0f, softmax_scale,
                 /*zero_tensors*/ false, is_causal,
-                /*window_size_left*/ -1,
+                /*window_size_left*/ window_size_left,
                 /*window_size_right*/ is_causal ? 0 : -1,
                 /*softcap*/ 0.0f,
                 /*return_softmax*/ false,
@@ -426,9 +523,19 @@ bool InvokeDasDenseMhaVarlenFwd(void* q_ptr, void* k_ptr, void* v_ptr, int32_t q
     return false;
   }
 
-  const size_t out_bytes = static_cast<size_t>(total_tokens) * num_heads * head_size * 2;  // fp16/bf16
-  return FinalizeAttentionOutput(result, out_ptr, out_bytes, stream, "dense mha_varlen_fwd",
-                                 /*output_was_provided=*/true);
+  if (result.empty() || !result[0].defined()) {
+    KLLM_LOG_ERROR << "DAS dense mha_varlen_fwd returned empty result";
+    return false;
+  }
+  // Older DAS builds may ignore a caller-provided output tensor. Preserve
+  // compatibility without charging the copy on builds that honor it.
+  if (result[0].data_ptr() != out_ptr) {
+    const size_t out_bytes = static_cast<size_t>(total_tokens) * num_heads * head_size * 2;
+    PROFILE_EVENT_SCOPE(D2D_CommunicationStaging_DenseAttentionOutput, "D2D.CommunicationStaging.DenseAttentionOutput",
+                        device_rank);
+    hipMemcpyAsync(out_ptr, result[0].data_ptr(), out_bytes, hipMemcpyDeviceToDevice, stream);
+  }
+  return true;
 }
 
 bool InvokeDasHgPrefixPrefillVarlenFwd(void* q_ptr, int32_t q_stride_per_token, void* k_cache_ptr, void* v_cache_ptr,
@@ -437,12 +544,13 @@ bool InvokeDasHgPrefixPrefillVarlenFwd(void* q_ptr, int32_t q_stride_per_token, 
                                        int32_t num_kv_heads, int32_t head_size, int32_t max_seqlen_q,
                                        int32_t max_seqlen_k, int32_t num_kv_blocks, int32_t block_size,
                                        int32_t max_blocks_per_seq, float softmax_scale, bool is_causal,
-                                       HygonAttnDtype dtype, int32_t device_rank, hipStream_t stream) {
+                                       HygonAttnDtype dtype, int32_t device_rank, hipStream_t stream,
+                                       int32_t window_size_left) {
   // Match DAS's public dispatcher: short-query prefill uses its decode path,
   // and 256-wide heads use varlen_fwd_unified instead of the HG prefix kernel.
   if (max_seqlen_q < 16 || head_size == 256) return false;
   auto* backend = HygonFlashAttentionBackend::GetInstance();
-  void* raw = backend && backend->Ready() ? backend->hg_prefix_prefill_varlen_fwd() : nullptr;
+  void* raw = backend ? backend->hg_prefix_prefill_varlen_fwd() : nullptr;
   if (raw == nullptr) return false;
   auto* fn = reinterpret_cast<DasHgPrefixPrefillVarlenFwdFn>(raw);
 
@@ -473,7 +581,7 @@ bool InvokeDasHgPrefixPrefillVarlenFwd(void* q_ptr, int32_t q_stride_per_token, 
                 /*block_table*/ bt, max_seqlen_q, max_seqlen_k,
                 /*p_dropout*/ 0.0f, softmax_scale,
                 /*zero_tensors*/ false, is_causal,
-                /*window_size_left*/ -1,
+                /*window_size_left*/ window_size_left,
                 /*window_size_right*/ -1,
                 /*softcap*/ 0.0f,
                 /*return_softmax*/ false,
@@ -488,9 +596,17 @@ bool InvokeDasHgPrefixPrefillVarlenFwd(void* q_ptr, int32_t q_stride_per_token, 
     return false;
   }
 
-  const size_t out_bytes = static_cast<size_t>(total_tokens) * num_heads * head_size * 2;  // fp16/bf16
-  return FinalizeAttentionOutput(result, out_ptr, out_bytes, stream, "hg_prefix_prefill_varlen_fwd",
-                                 /*output_was_provided=*/true);
+  if (result.empty() || !result[0].defined()) {
+    KLLM_LOG_ERROR << "DAS hg_prefix_prefill_varlen_fwd returned empty result";
+    return false;
+  }
+  if (result[0].data_ptr() != out_ptr) {
+    const size_t out_bytes = static_cast<size_t>(total_tokens) * num_heads * head_size * 2;
+    PROFILE_EVENT_SCOPE(D2D_CommunicationStaging_PrefixPrefillAttentionOutput,
+                        "D2D.CommunicationStaging.PrefixPrefillAttentionOutput", device_rank);
+    hipMemcpyAsync(out_ptr, result[0].data_ptr(), out_bytes, hipMemcpyDeviceToDevice, stream);
+  }
+  return true;
 }
 
 bool InvokeDasMhaVarlenFwd(void* q_ptr, int32_t q_stride_per_token, void* k_cache_ptr, void* v_cache_ptr, void* out_ptr,
@@ -498,9 +614,9 @@ bool InvokeDasMhaVarlenFwd(void* q_ptr, int32_t q_stride_per_token, void* k_cach
                            int32_t total_tokens, int32_t num_heads, int32_t num_kv_heads, int32_t head_size,
                            int32_t max_seqlen_q, int32_t max_seqlen_k, int32_t num_kv_blocks, int32_t block_size,
                            int32_t max_blocks_per_seq, float softmax_scale, bool is_causal, HygonAttnDtype dtype,
-                           int32_t device_rank, hipStream_t stream) {
+                           int32_t device_rank, hipStream_t stream, int32_t window_size_left) {
   auto* backend = HygonFlashAttentionBackend::GetInstance();
-  void* raw = backend && backend->Ready() ? backend->mha_varlen_fwd() : nullptr;
+  void* raw = backend ? backend->mha_varlen_fwd() : nullptr;
   if (raw == nullptr) return false;
   auto* fn = reinterpret_cast<DasMhaVarlenFwdFn>(raw);
 
@@ -543,7 +659,7 @@ bool InvokeDasMhaVarlenFwd(void* q_ptr, int32_t q_stride_per_token, void* k_cach
                 /*alibi_slopes*/ none_opt, max_seqlen_q, max_seqlen_k,
                 /*p_dropout*/ 0.0f, softmax_scale,
                 /*zero_tensors*/ false, is_causal,
-                /*window_size_left*/ -1,
+                /*window_size_left*/ window_size_left,
                 /*window_size_right*/ -1,
                 /*softcap*/ 0.0f,
                 /*return_softmax*/ false,
@@ -557,18 +673,27 @@ bool InvokeDasMhaVarlenFwd(void* q_ptr, int32_t q_stride_per_token, void* k_cach
     return false;
   }
 
+  if (result.empty() || !result[0].defined()) {
+    KLLM_LOG_ERROR << "DAS mha_varlen_fwd returned empty result";
+    return false;
+  }
+  // result[0] is [total_tokens, num_heads, head_size] contiguous; the caller's
+  // out_ptr treats the same memory as [total_tokens, num_heads*head_size].
   const size_t out_bytes = static_cast<size_t>(total_tokens) * num_heads * head_size * 2;  // fp16/bf16
-  return FinalizeAttentionOutput(result, out_ptr, out_bytes, stream, "mha_varlen_fwd",
-                                 /*output_was_provided=*/false);
+  PROFILE_EVENT_SCOPE(D2D_CommunicationStaging_VarlenAttentionOutput, "D2D.CommunicationStaging.VarlenAttentionOutput",
+                      device_rank);
+  hipMemcpyAsync(out_ptr, result[0].data_ptr(), out_bytes, hipMemcpyDeviceToDevice, stream);
+  return true;
 }
 
 bool InvokeDasMhaFwdKvcache(void* q_ptr, int32_t q_stride_per_token, void* k_cache_ptr, void* v_cache_ptr,
                             void* out_ptr, void* cache_seqlens, void* block_table, int32_t batch_size,
                             int32_t max_context_len, int32_t num_heads, int32_t num_kv_heads, int32_t head_size,
                             int32_t num_kv_blocks, int32_t block_size, int32_t max_blocks_per_seq, float softmax_scale,
-                            bool is_causal, HygonAttnDtype dtype, int32_t device_rank, hipStream_t stream) {
+                            bool is_causal, HygonAttnDtype dtype, int32_t device_rank, hipStream_t stream,
+                            int32_t window_size_left) {
   auto* backend = HygonFlashAttentionBackend::GetInstance();
-  void* raw = backend && backend->Ready() ? backend->hg_prefix_decode_varlen_fwd() : nullptr;
+  void* raw = backend ? backend->hg_prefix_decode_varlen_fwd() : nullptr;
   if (raw == nullptr) return false;
   auto* fn = reinterpret_cast<DasHgPrefixDecodeVarlenFwdFn>(raw);
 
@@ -591,6 +716,8 @@ bool InvokeDasMhaFwdKvcache(void* q_ptr, int32_t q_stride_per_token, void* k_cac
   at::Tensor cu_q =
       torch::arange(0, batch_size + 1, at::TensorOptions().dtype(at::kInt).device(torch::kCUDA, device_rank));
 
+  // Passing out=None and copying the result back matches xLLM's DCU DAS path
+  // and keeps KsanaLLM's preallocated output pointer stable across replay.
   c10::optional<at::Tensor> out_opt;
   c10::optional<at::Tensor> none_opt;
 
@@ -605,9 +732,9 @@ bool InvokeDasMhaFwdKvcache(void* q_ptr, int32_t q_stride_per_token, void* k_cac
                 /*max_seqlen_k*/ max_context_len,
                 /*p_dropout*/ 0.0f, softmax_scale,
                 /*zero_tensors*/ false, is_causal,
-                /*window_size_left*/ -1,
+                /*window_size_left*/ window_size_left,
                 // DAS prefix-decode treats (-1, -1) as non-causal. Use right=0 for
-                // unbounded causal decode.
+                // unbounded causal decode, matching the xLLM integration.
                 /*window_size_right*/ is_causal ? 0 : -1,
                 /*softcap*/ 0.0f,
                 /*return_softmax*/ false,
@@ -622,9 +749,20 @@ bool InvokeDasMhaFwdKvcache(void* q_ptr, int32_t q_stride_per_token, void* k_cac
     return false;
   }
 
-  const size_t out_bytes = static_cast<size_t>(batch_size) * num_heads * head_size * 2;  // fp16/bf16
-  return FinalizeAttentionOutput(result, out_ptr, out_bytes, stream, "hg_prefix_decode_varlen_fwd",
-                                 /*output_was_provided=*/false);
+  if (result.empty() || !result[0].defined()) {
+    KLLM_LOG_ERROR << "DAS hg_prefix_decode_varlen_fwd returned empty result";
+    return false;
+  }
+  // result[0] is the attention output with shape [batch, num_heads, head_size],
+  // contiguous. Copy into the caller's buffer (which is also contiguous with the
+  // same element count) via memcpyAsync on the same HIP stream.
+  const size_t out_bytes = static_cast<size_t>(batch_size) * num_heads * head_size *
+                           (dtype == HygonAttnDtype::kFp16 ? 2 : 2);  // fp16/bf16 both 2 bytes
+  PROFILE_EVENT_SCOPE(D2D_CommunicationStaging_PrefixDecodeAttentionOutput,
+                      "D2D.CommunicationStaging.PrefixDecodeAttentionOutput", device_rank);
+  hipMemcpyAsync(out_ptr, result[0].data_ptr(), out_bytes, hipMemcpyDeviceToDevice, stream);
+
+  return true;
 }
 
 }  // namespace ksana_llm

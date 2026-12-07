@@ -37,6 +37,10 @@ class MtpStateGuard {
   MtpStateGuard(MtpStateGuard&&) = delete;
   MtpStateGuard& operator=(MtpStateGuard&&) = delete;
 
+  // Preserve the completed draft sampling state while still restoring the
+  // target forwarding/KV state on destruction.
+  void MarkComplete() noexcept { complete_ = true; }
+
  private:
   struct SavedState {
     std::vector<int> forwarding_tokens;
@@ -44,12 +48,14 @@ class MtpStateGuard {
     size_t prefix_cache_len = 0;
     size_t forwarding_tokens_draft_num = 0;
     size_t sampling_token_num = 0;
+    std::vector<int> sampling_result_tokens;
   };
 
   // req_id -> saved state
   std::unordered_map<int64_t, SavedState> saved_states_;
   // Pointer to the reqs vector for restoration (non-owning)
   std::vector<std::shared_ptr<ExecutorInferRequest>>* reqs_;
+  bool complete_ = false;
 };
 
 }  // namespace ksana_llm
