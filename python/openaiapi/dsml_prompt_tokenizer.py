@@ -19,6 +19,8 @@ import json
 import re
 from typing import Any, List, Optional, Tuple
 
+from openaiapi.plain_span_token_cache import PlainSpanCacheConfig, PlainSpanTokenCache
+
 # deepseek-recipe ASSISTANT_SPECIAL_TOKENS: grounding tokens stay special in assistant content and reasoning.
 GROUNDING_TOKENS = ("<｜ref｜>", "<｜/ref｜>", "<｜box｜>", "<｜/box｜>", "<｜point｜>", "<｜/point｜>", "<｜polygon｜>",
                     "<｜/polygon｜>")
@@ -28,7 +30,7 @@ _PLACEHOLDER_BASE = 0xF0000   # Unicode plane 15 private use
 
 class DsmlPromptTokenizer:
 
-    def __init__(self, tokenizer):
+    def __init__(self, tokenizer, cache_config: Optional[PlainSpanCacheConfig] = None):
         import tokenizers  # pylint: disable=import-outside-toplevel
         spec = json.loads(tokenizer.backend_tokenizer.to_str())
         spec["added_tokens"] = []
@@ -43,6 +45,7 @@ class DsmlPromptTokenizer:
         self._placeholders = re.compile(
             f"[{chr(_PLACEHOLDER_BASE)}-{chr(_PLACEHOLDER_BASE + len(spellings) - 1)}]"
             if spellings else r"(?!)")
+        self._cache = PlainSpanTokenCache(cache_config)
 
     @staticmethod
     def get(tokenizer) -> Optional["DsmlPromptTokenizer"]:
@@ -76,24 +79,53 @@ class DsmlPromptTokenizer:
     def restore(self, prompt: str) -> str:
         return self._placeholders.sub(lambda m: self._spelling[m.group()], prompt)
 
+    def _encode_plain(self, text: str) -> List[int]:
+        """Encode a plain-text span that has already been restored."""
+        return self._plain.encode(text, add_special_tokens=False).ids if text else []
+
+    def _encode_plain_batch(self, texts: List[str]) -> List[List[int]]:
+        """Encode independent plain-text spans in batch without merging across special tokens."""
+        return [entry.ids for entry in self._plain.encode_batch(texts, add_special_tokens=False)]
+
     def encode(self, prompt: str) -> List[int]:
         return self.encode_with_text(prompt)[0]
 
     def encode_with_text(self, prompt: str) -> Tuple[List[int], str]:
         """Encode an escaped prompt and restore its text without a second full-text scan."""
-        ids, parts, pos = [], [], 0
+        parts: List[str] = []
+        # Each fragment is (is_special, value): a token id when special, else an index into plain_texts.
+        fragments: List[Tuple[bool, int]] = []
+        plain_texts: List[str] = []
+        pos = 0
+
         for match in self._special.finditer(prompt):
             text = self.restore(prompt[pos:match.start()])
             if text:
-                ids.extend(self._plain.encode(text, add_special_tokens=False).ids)
+                fragments.append((False, len(plain_texts)))
+                plain_texts.append(text)
             marker = match.group()
-            ids.append(self._ids[marker])
+            fragments.append((True, self._ids[marker]))
             parts.extend((text, marker))
             pos = match.end()
+
         text = self.restore(prompt[pos:])
         if text:
-            ids.extend(self._plain.encode(text, add_special_tokens=False).ids)
+            fragments.append((False, len(plain_texts)))
+            plain_texts.append(text)
         parts.append(text)
+
+        encoded_spans = self._cache.encode_spans(
+            plain_texts,
+            encode_single=self._encode_plain,
+            encode_batch=self._encode_plain_batch,
+        )
+
+        ids: List[int] = []
+        for is_special, value in fragments:
+            if is_special:
+                ids.append(value)
+            else:
+                ids.extend(encoded_spans[value])
         return ids, "".join(parts)
 
 
