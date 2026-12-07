@@ -129,6 +129,8 @@ Status Eagle3Decoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferRe
     }
   }
 
+  // Keep the generated draft tokens and final sampling state.
+  state_guard.MarkComplete();
   return Status();
 }
 

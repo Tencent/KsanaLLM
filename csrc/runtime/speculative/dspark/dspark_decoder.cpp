@@ -154,6 +154,9 @@ Status DSparkDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferRe
       KLLM_CHECK_WITH_INFO(scores != nullptr, "Adaptive DSpark requires confidence scores from the model");
       DraftPruner::PruneDraftsOnly(reqs, *scores, *DSparkCostTableStore::Get());
     }
+
+    // Keep the generated draft tokens and final sampling state.
+    state_guard.MarkComplete();
   }
 
   // Publish the actual verification width after restoration, while still
