@@ -691,8 +691,8 @@ Status DeepSeekV41Model::CreateLayers(LayerCreationContext& creation_context,
   }
 
 #ifdef ENABLE_KUNLUN
-  // P800 SP4 gains from 128 tokens per step.
-  constexpr size_t kSpMinTokens = 128;
+  // Keep very small token batches on TP to avoid SP collective overhead.
+  constexpr size_t kSpMinTokens = 32;
   sp_communicator_ = std::make_unique<SpCommunicator>(creation_context.runtime_config, *creation_context.base_cfg->mhc,
                                                       creation_context.context, kSpMinTokens);
   STATUS_CHECK_RETURN(
@@ -978,12 +978,12 @@ Status DeepSeekV41Model::BeginSequenceParallel(Tensor& full, ForwardingContext& 
   return Status();
 }
 
-// Gather the residual and matching mHC pre coefficients in full token order, then leave SP.
-Status DeepSeekV41Model::MaterializeSequenceParallel(Tensor& full) {
+// Gather the residual (or folded hidden) and matching mHC pre coefficients in full token order, then leave SP.
+Status DeepSeekV41Model::MaterializeSequenceParallel(Tensor& full, bool folded) {
   auto& sp = *sp_communicator_;
   if (!sp.IsActive()) return Status();
   const size_t hc_mult = base_model_config_->mhc->hc_mult;
-  STATUS_CHECK_RETURN(sp.AllGather(sp.InputBuffer(), full));
+  STATUS_CHECK_RETURN(sp.AllGather(folded ? sp.OutputBuffer() : sp.InputBuffer(), full));
   CREATE_BUFFER_SCOPE(pre, mhc_buffers_.h_pre_buffer);
   Tensor local_pre = pre[0].GetView({sp.ShardRows(), hc_mult});
   Tensor full_pre = pre[0].GetView({sp.Rows(), hc_mult});
@@ -1045,8 +1045,8 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
       if (sp.IsActive()) {
         std::vector<Tensor> local_residual{sp.InputBuffer().GetView({sp.ValidRows(), residual_buffer[0].shape[1]})};
         STATUS_CHECK_RETURN(engram_module_.ApplyLayer(layer_idx, local_residual, forwarding_context, input_ids,
-                                                      v41_config_->image_token_id,
-                                                      std::min(sp.RowOffset(), sp.Rows()), &sp));
+                                                      v41_config_->image_token_id, std::min(sp.RowOffset(), sp.Rows()),
+                                                      &sp));
       } else {
 #endif
         STATUS_CHECK_RETURN(engram_module_.ApplyLayer(layer_idx, residual_buffer, forwarding_context, input_ids,
@@ -1082,13 +1082,28 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
     }
 #endif
     STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context,
-                                                    apply_prev_post, defer_post, before_ffn,
-                                                    skip_vl_correction_bias));
+                                                    apply_prev_post, defer_post, before_ffn, skip_vl_correction_bias));
     apply_prev_post = defer_post;
   }
 
 #ifdef ENABLE_KUNLUN
-  STATUS_CHECK_RETURN(MaterializeSequenceParallel(residual_buffer[0]));
+  auto& sp = *sp_communicator_;
+  if (sp.IsActive() && context_->global->IsSamplingNode() && !runtime_config_.is_profile_mode &&
+      !forwarding_context.GetForwardingBuffers()->HasExternalNextStepHiddenBuffer() && !input.has_request_target &&
+      (input.logits_idx_uint64_tensor.GetElementNumber() != 0 || !input.prompt_score_logits_idx_list.empty())) {
+    // Fold and norm local HC streams before gathering; the head receives all normed token rows.
+    const size_t hidden_units = base_model_config_->hidden_units;
+    std::vector<Tensor> local_residual{sp.InputBuffer().GetView({sp.ValidRows(), residual_buffer[0].shape[1]})};
+    std::vector<Tensor> local_hidden{sp.OutputBuffer().GetView({sp.ValidRows(), hidden_units})};
+    if (sp.ValidRows()) {
+      STATUS_CHECK_RETURN(nextn_final_shift_mhc_->FinalShiftForward(local_residual, local_hidden));
+      if (lm_head_prenorm_) STATUS_CHECK_RETURN(lm_head_prenorm_->Forward(local_hidden[0], local_hidden[0]));
+    }
+    residual_buffer[0].shape = {sp.Rows(), hidden_units};
+    STATUS_CHECK_RETURN(MaterializeSequenceParallel(residual_buffer[0], /*folded=*/true));
+  } else {
+    STATUS_CHECK_RETURN(MaterializeSequenceParallel(residual_buffer[0]));
+  }
 #endif
   dspark_slot_out = dspark_slot;
   return Status();
@@ -1118,8 +1133,11 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
     ~TailViewGuard() {
       input.SetLateLayerTailView(full_ids, full_context_tokens, full_prefix_tokens, nullptr, nullptr, nullptr);
       input.attn_dp_group_offsets_ = full_attn_dp_group_offsets;
+      // Keep the folded residual for the head; restore the full pre view and any unfolded residual.
       ForEachLateLayerTailBuffer(residual, model.mhc_buffers_.h_pre_buffer, full_buffers,
-                                 [](Tensor& active, const Tensor& full) { active = full; });
+                                 [&](Tensor& active, const Tensor& full) {
+                                   if (&active != &residual || active.shape[1] == full.shape[1]) active = full;
+                                 });
     }
   };
   std::optional<TailViewGuard> view_guard;
@@ -1233,9 +1251,14 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
   return Status();
 }
 
-void DeepSeekV41Model::FoldHiddenBeforeLmHead(std::vector<Tensor>& input_tensors,
+bool DeepSeekV41Model::FoldHiddenBeforeLmHead(std::vector<Tensor>& input_tensors,
                                               std::vector<Tensor>& workspace_tensors, const RunMode run_mode) {
+#ifdef ENABLE_KUNLUN
+  // The SP main path folds and norms before its final gather. Draft stages still need their own norm.
+  if (input_tensors[0].shape[1] == base_model_config_->hidden_units) return run_mode == RunMode::kMain;
+#endif
   nextn_final_shift_mhc_->FinalShiftForward(input_tensors, input_tensors, &workspace_tensors[0]);
+  return false;
 }
 
 Status DeepSeekV41Model::LmHead(ForwardingContext& forwarding_context, std::shared_ptr<BaseWeight>& base_weight,

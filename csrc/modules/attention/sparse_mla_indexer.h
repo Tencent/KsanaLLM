@@ -35,11 +35,6 @@ class SparseMlaIndexer {
   //                      if not, only need to store K into the KV cache of indexer
   // Outputs:
   //   - topk_indices: top-k indices [batch, seq_len, n_heads, index_topk].
-  // Test hook: how many gate rows the last forward handed to the k-pool compress gate. In a mixed batch only the
-  // context rows may be scored, so a case can assert this is dp_context_tokens and not the whole batch. Zero when
-  // the forward did not take the k-pool branch.
-  int64_t LastGateRows() const { return last_gate_rows_; }
-
   // PCP-only param:
   //   - cp_full_rotary_pos: full-sequence, per-request-relative rotary positions covering exactly
   //     the flash (prefill) rows of `x`. Must be passed whenever the caller hands this module the CP
@@ -109,7 +104,7 @@ class SparseMlaIndexer {
   size_t head_dim_;             // index head dimension
   size_t index_topk_ = 0;       // top-k value (0 when DSA indexer disabled at construction, never used then)
   uint32_t index_kpool_ = 1;    // k-pool compression
-  int64_t last_gate_rows_ = 0;  // rows handed to the k-pool gate by the last forward (see LastGateRows)
+  int64_t last_gate_rows_ = 0;  // rows handed to the k-pool gate by the last forward
   size_t block_size_;           // block size for quantization
 
   // Layers

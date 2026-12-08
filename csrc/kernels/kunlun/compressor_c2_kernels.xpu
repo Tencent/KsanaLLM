@@ -1,0 +1,331 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+// Adapted from xflashinfer's kunlun3cpp/compress/fused_save_compress_norm.xpu.
+// C2 input and ring rows are [kv(512) | score(512)] in BF16 or FP32.
+// Pooling and RMSNorm stay in FP32; weights and published latents are BF16.
+#include "xpu/kernel/cluster.h"
+#include "xpu/kernel/cluster_primitive.h"
+#include "xpu/kernel/cluster_primitive_template.h"
+#include "xpu/kernel/cluster_simd.h"
+#include "xpu/kernel/xtdk_math.h"
+#include "xpu/kernel/xtdk_simd.h"
+
+namespace {
+constexpr int FSCN_DIM = 512;
+constexpr int FSCN_CHUNK = 128;
+constexpr int FSCN_STATE_ROW = 1024;
+constexpr int FSCN_SM_TOKEN2 = 8192;
+constexpr int FSCN_MAX_REQS = 4096;
+
+template <typename TX>
+static __device__ inline void LoadValues(const TX* ptr, float32x16_t& lo, float32x16_t& hi) {
+  if constexpr (sizeof(TX) == sizeof(uint16_t)) {
+    vload2_lm(reinterpret_cast<const bfloat16*>(ptr), lo, hi);
+  } else {
+    vload2_lm(ptr, lo, hi);
+  }
+}
+
+template <typename TID>
+static __device__ inline void LoadShared(const _global_ptr_ TID* src, _shared_ptr_ TID* dst, int count, int cid,
+                                         int cores) {
+  constexpr int unit = 2048 / sizeof(TID);
+  for (int i = cid; i * unit < count; i += cores) {
+    const int size = min(unit, count - i * unit);
+    GM2SM_ASYNC(src + i * unit, dst + i * unit, size * sizeof(TID));
+  }
+}
+
+static __device__ inline float vsum_float32x16(float32x16_t value) {
+  for (int shift = 256; shift > 16; shift >>= 1) {
+    value = vvadd_float32x16(value, vsrlp_float32x16(shift, value));
+  }
+  float result;
+  __asm__ __volatile__("vextract.f %0, %1{%2}" : "=&r"(result) : "v"(value), "M"(1));
+  return result;
+}
+
+static __device__ inline float32x16_t simd_exp16(float32x16_t value, __local__ float* scratch) {
+  mfence_lm();
+  float lane_value;
+  lane_value = value[0];
+  scratch[0] = exp(lane_value);
+  lane_value = value[1];
+  scratch[1] = exp(lane_value);
+  lane_value = value[2];
+  scratch[2] = exp(lane_value);
+  lane_value = value[3];
+  scratch[3] = exp(lane_value);
+  lane_value = value[4];
+  scratch[4] = exp(lane_value);
+  lane_value = value[5];
+  scratch[5] = exp(lane_value);
+  lane_value = value[6];
+  scratch[6] = exp(lane_value);
+  lane_value = value[7];
+  scratch[7] = exp(lane_value);
+  lane_value = value[8];
+  scratch[8] = exp(lane_value);
+  lane_value = value[9];
+  scratch[9] = exp(lane_value);
+  lane_value = value[10];
+  scratch[10] = exp(lane_value);
+  lane_value = value[11];
+  scratch[11] = exp(lane_value);
+  lane_value = value[12];
+  scratch[12] = exp(lane_value);
+  lane_value = value[13];
+  scratch[13] = exp(lane_value);
+  lane_value = value[14];
+  scratch[14] = exp(lane_value);
+  lane_value = value[15];
+  scratch[15] = exp(lane_value);
+  mfence_lm();
+  auto result = vload_lm_float32x16(scratch);
+  mfence_lm();
+  return result;
+}
+
+static __device__ inline float32x16_t simd_div16(float32x16_t a, float32x16_t b, __local__ float* scratch) {
+  mfence_lm();
+  scratch[0] = a[0] / b[0];
+  scratch[1] = a[1] / b[1];
+  scratch[2] = a[2] / b[2];
+  scratch[3] = a[3] / b[3];
+  scratch[4] = a[4] / b[4];
+  scratch[5] = a[5] / b[5];
+  scratch[6] = a[6] / b[6];
+  scratch[7] = a[7] / b[7];
+  scratch[8] = a[8] / b[8];
+  scratch[9] = a[9] / b[9];
+  scratch[10] = a[10] / b[10];
+  scratch[11] = a[11] / b[11];
+  scratch[12] = a[12] / b[12];
+  scratch[13] = a[13] / b[13];
+  scratch[14] = a[14] / b[14];
+  scratch[15] = a[15] / b[15];
+  mfence_lm();
+  auto result = vload_lm_float32x16(scratch);
+  mfence_lm();
+  return result;
+}
+
+template <typename TX>
+static __device__ inline void fscn_pool_two_rows(const _global_ptr_ TX* r0, int64_t o0, const _global_ptr_ TX* r1,
+                                                 int64_t o1, float* pooled_lm, TX* lm_pair) {
+  __local__ float lm_tmp[16];
+  DoublePtr<FSCN_CHUNK, LmPtr<TX>> v0(lm_pair + FSCN_CHUNK * 2 * 0);
+  DoublePtr<FSCN_CHUNK, LmPtr<TX>> s0(lm_pair + FSCN_CHUNK * 2 * 1);
+  DoublePtr<FSCN_CHUNK, LmPtr<TX>> v1(lm_pair + FSCN_CHUNK * 2 * 2);
+  DoublePtr<FSCN_CHUNK, LmPtr<TX>> s1(lm_pair + FSCN_CHUNK * 2 * 3);
+  v1.gm_load_async(r1 + o1, FSCN_CHUNK);
+  s1.gm_load_async(r1 + (o1 + FSCN_DIM), FSCN_CHUNK);
+  v0.gm_load_async(r0 + o0, FSCN_CHUNK);
+  s0.gm_load(r0 + (o0 + FSCN_DIM), FSCN_CHUNK);
+  for (int d = 0; d < FSCN_DIM; d += FSCN_CHUNK) {
+    int dn = d + FSCN_CHUNK;
+    if (dn < FSCN_DIM) {
+      v1.next().gm_load_async(r1 + (o1 + dn), FSCN_CHUNK);
+      s1.next().gm_load_async(r1 + (o1 + FSCN_DIM + dn), FSCN_CHUNK);
+      v0.next().gm_load_async(r0 + (o0 + dn), FSCN_CHUNK);
+      s0.next().gm_load_async(r0 + (o0 + FSCN_DIM + dn), FSCN_CHUNK);
+    }
+    for (int j = 0; j < FSCN_CHUNK; j += 32) {
+      float32x16_t s0l, s0h, s1l, s1h;
+      float32x16_t v0l, v0h, v1l, v1h;
+      LoadValues(s0.ptr + j, s0l, s0h);
+      LoadValues(s1.ptr + j, s1l, s1h);
+      LoadValues(v0.ptr + j, v0l, v0h);
+      LoadValues(v1.ptr + j, v1l, v1h);
+      float32x16_t ml = vvmax_float32x16(s0l, s1l);
+      float32x16_t mh = vvmax_float32x16(s0h, s1h);
+      float32x16_t e0l = simd_exp16(vvsub_float32x16(s0l, ml), lm_tmp);
+      float32x16_t e0h = simd_exp16(vvsub_float32x16(s0h, mh), lm_tmp);
+      float32x16_t e1l = simd_exp16(vvsub_float32x16(s1l, ml), lm_tmp);
+      float32x16_t e1h = simd_exp16(vvsub_float32x16(s1h, mh), lm_tmp);
+      float32x16_t denl = vvadd_float32x16(e0l, e1l);
+      float32x16_t denh = vvadd_float32x16(e0h, e1h);
+      float32x16_t p0l = simd_div16(e0l, denl, lm_tmp);
+      float32x16_t p0h = simd_div16(e0h, denh, lm_tmp);
+      float32x16_t p1l = simd_div16(e1l, denl, lm_tmp);
+      float32x16_t p1h = simd_div16(e1h, denh, lm_tmp);
+      float32x16_t ol = vvmac_float32x16(p1l, v1l, vvmul_float32x16(p0l, v0l));
+      float32x16_t oh = vvmac_float32x16(p1h, v1h, vvmul_float32x16(p0h, v0h));
+      vstore2_lm(pooled_lm + d + j, ol, oh);
+    }
+    mfence_lm();
+    v0.toggle();
+    s0.toggle();
+    v1.toggle();
+    s1.toggle();
+  }
+}
+static __device__ inline void fscn_rmsnorm_scale(const float* in, _shared_ptr_ const float* w_sm, float eps,
+                                                 uint16_t* out) {
+  constexpr float inv_dim = 1.0f / (float)FSCN_DIM;
+  float32x16_t vacc = vset_zero();
+  for (int d = 0; d < FSCN_DIM; d += 64) {
+    float32x16_t al, ah, bl, bh;
+    vload2_lm(in + d, al, ah);
+    vload2_lm(in + d + 32, bl, bh);
+    vacc = vvmac_float32x16(al, al, vacc);
+    vacc = vvmac_float32x16(ah, ah, vacc);
+    vacc = vvmac_float32x16(bl, bl, vacc);
+    vacc = vvmac_float32x16(bh, bh, vacc);
+  }
+  float inv = 1.0f / sqrt(vsum_float32x16(vacc) * inv_dim + eps);
+  for (int d = 0; d < FSCN_DIM; d += 64) {
+    float32x16_t al, ah, bl, bh;
+    float32x16_t sl, sh, tl, th;
+    vload2_lm(in + d, al, ah);
+    vload2_lm(in + d + 32, bl, bh);
+    vload2_sm(w_sm + d, sl, sh);
+    vload2_sm(w_sm + d + 32, tl, th);
+    al = vvmul_float32x16(svmul_float32x16(inv, al), sl);
+    ah = vvmul_float32x16(svmul_float32x16(inv, ah), sh);
+    bl = vvmul_float32x16(svmul_float32x16(inv, bl), tl);
+    bh = vvmul_float32x16(svmul_float32x16(inv, bh), th);
+    vstore2_lm(reinterpret_cast<bfloat16*>(out + d), al, ah);
+    vstore2_lm(reinterpret_cast<bfloat16*>(out + d + 32), bl, bh);
+  }
+}
+static __device__ inline void fscn_load_weight_fp32_sm(const _global_ptr_ uint16_t* norm_weight,
+                                                       _shared_ptr_ float* w_sm) {
+  GM2SM(norm_weight, w_sm, FSCN_DIM * sizeof(uint16_t));
+  auto* w_bf = reinterpret_cast<_shared_ptr_ bfloat16*>(w_sm);
+  for (int d = FSCN_DIM - 32; d >= 0; d -= 32) {
+    float32x16_t sl, sh;
+    vload2_sm(w_bf + d, sl, sh);
+    vstore2_sm(w_sm + d, sl, sh);
+  }
+}
+
+}  // namespace
+
+// Internal pairs are independent; each request reads its old ring before parking its tail.
+template <typename TX>
+__global__ void compressor_c2_save_compress_norm_kernel(const TX* raw, const int64_t* positions, TX* state,
+                                                        const int64_t* slot_mapping, const int32_t* query_start_loc,
+                                                        const int32_t* req_ids, const uint16_t* norm_weight,
+                                                        uint16_t* latent, float eps, int32_t num_tokens,
+                                                        int32_t num_reqs, int32_t raw_stride, int32_t state_stride,
+                                                        int32_t state_row_stride, int32_t state_block) {
+  int cid = core_id();
+  int thread_id = core_id() * cluster_num() + cluster_id();
+  int nthreads = core_num() * cluster_num();
+  __shared__ float w_sm[FSCN_DIM];
+  __shared__ int64_t pos_sm[FSCN_SM_TOKEN2];
+  __shared__ int64_t slot_sm[FSCN_SM_TOKEN2];
+  __shared__ int32_t req_sm[FSCN_SM_TOKEN2];
+  __shared__ int32_t qsl_sm[FSCN_MAX_REQS];
+  __simd__ float pooled_lm[FSCN_DIM];
+  // Pooling's four double buffers and a full state row share this scratch.
+  // BF16 needs fewer bytes; the FP32 allocation also holds the largest ring row.
+  __simd__ float lm_pair[FSCN_CHUNK * 2 * 4];
+  auto* lm_out = reinterpret_cast<uint16_t*>(lm_pair);
+  auto* row_scratch = reinterpret_cast<TX*>(lm_pair);
+  if (cid == 0) {
+    fscn_load_weight_fp32_sm(norm_weight, w_sm);
+  }
+  if (cid == 63) {
+    GM2SM_ASYNC(query_start_loc, qsl_sm, (num_reqs + 1) * sizeof(int32_t));
+  }
+  // Even-sized blocks keep each candidate token pair in the same shared-memory slice.
+  for (int64_t chunk = 0; chunk < num_tokens; chunk += FSCN_SM_TOKEN2) {
+    int clen = (int)min((int64_t)FSCN_SM_TOKEN2, (int64_t)num_tokens - chunk);
+    LoadShared<int64_t>(positions + chunk, pos_sm, clen, cid, core_num());
+    LoadShared<int64_t>(slot_mapping + chunk, slot_sm, clen, cid, core_num());
+    LoadShared<int32_t>(req_ids + chunk, req_sm, clen, cid, core_num());
+    mfence_sm();
+    sync_all();
+    for (int64_t lp = thread_id; lp * 2 < clen; lp += nthreads) {
+      int64_t rel_b = lp * 2;
+      int64_t off = ((int64_t)pos_sm[rel_b] + 1) % 2;
+      int64_t t = chunk + rel_b + off;
+      if (t >= num_tokens) {
+        continue;
+      }
+      int64_t rel = rel_b + off;
+      if ((int64_t)slot_sm[rel] < 0) {
+        continue;
+      }
+      int64_t req = (int64_t)req_sm[rel];
+      if (t == (int64_t)qsl_sm[req]) {
+        // Request starts that complete a pair need the previous forward's ring row.
+        continue;
+      }
+      fscn_pool_two_rows(raw, (t - 1) * raw_stride, raw, t * raw_stride, pooled_lm, row_scratch);
+      fscn_rmsnorm_scale(pooled_lm, w_sm, eps, lm_out);
+      mfence_lm();
+      LM2GM(lm_out, latent + t * (int64_t)FSCN_DIM, (int64_t)FSCN_DIM * sizeof(uint16_t));
+    }
+    mfence();
+    sync_all();
+  }
+  // The final shared-memory slice stays resident; earlier requests fall back to GM loads.
+  int64_t sm_base = num_tokens > 0 ? ((int64_t)(num_tokens - 1) / FSCN_SM_TOKEN2) * FSCN_SM_TOKEN2 : 0;
+  for (int64_t pid = thread_id; pid < num_reqs; pid += nthreads) {
+    int64_t start = (int64_t)qsl_sm[pid];
+    int64_t end = (int64_t)qsl_sm[pid + 1];
+    if (start >= end) {
+      continue;
+    }
+    int64_t state_slot;
+    int64_t position;
+    if (start >= sm_base) {
+      int64_t si = start - sm_base;
+      if ((int64_t)slot_sm[si] < 0) {
+        continue;
+      }
+      state_slot = (int64_t)slot_sm[si];
+      position = (int64_t)pos_sm[si];
+    } else {
+      int64_t s_slot;
+      int64_t s_pos;
+      GM2LM(slot_mapping + start, &s_slot, sizeof(int64_t));
+      if (s_slot < 0) {
+        continue;
+      }
+      GM2LM(positions + start, &s_pos, sizeof(int64_t));
+      state_slot = (int64_t)s_slot;
+      position = (int64_t)s_pos;
+    }
+    // Read the old predecessor before this request overwrites its ring, including long chunks.
+    if (((position + 1) % 2) == 0) {
+      int64_t block = state_slot / state_block;
+      int64_t prev_row = (position - 1) % state_block;
+      int64_t o0 = block * state_stride + prev_row * state_row_stride;
+      int64_t o1 = start * raw_stride;
+      fscn_pool_two_rows(state, o0, raw, o1, pooled_lm, row_scratch);
+      fscn_rmsnorm_scale(pooled_lm, w_sm, eps, lm_out);
+      mfence_lm();
+      LM2GM(lm_out, latent + start * (int64_t)FSCN_DIM, (int64_t)FSCN_DIM * sizeof(uint16_t));
+    }
+    int64_t num_rows = (end - start) < state_block ? (end - start) : (int64_t)state_block;
+    for (int64_t k = 0; k < num_rows; ++k) {
+      int64_t token = end - num_rows + k;
+      int64_t slot;
+      if (token >= sm_base) {
+        slot = (int64_t)slot_sm[token - sm_base];
+      } else {
+        int64_t s_tslot;
+        GM2LM(slot_mapping + token, &s_tslot, sizeof(int64_t));
+        slot = (int64_t)s_tslot;
+      }
+      if (slot >= 0) {
+        int64_t row_off = (slot / state_block) * state_stride + (slot % state_block) * state_row_stride;
+        GM2LM(raw + token * raw_stride, row_scratch, FSCN_STATE_ROW * sizeof(TX));
+        LM2GM(row_scratch, state + row_off, FSCN_STATE_ROW * sizeof(TX));
+      }
+    }
+  }
+}
+
+#define INSTANTIATE_C2(TX)                                                                                        \
+  template __global__ void compressor_c2_save_compress_norm_kernel<TX>(                                           \
+      const TX*, const int64_t*, TX*, const int64_t*, const int32_t*, const int32_t*, const uint16_t*, uint16_t*, \
+      float, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+INSTANTIATE_C2(float)
+INSTANTIATE_C2(uint16_t)
+#undef INSTANTIATE_C2

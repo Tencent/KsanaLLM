@@ -47,7 +47,6 @@ class ContinuousBatchingBackend : public ScheduleBackendInterface {
   void ArmPrefillDecodeInterval(const ScheduleContext& context, const PlanningBatch& planning_batch,
                                 bool interval_held);
 
-
   // pd_v2 下，preprocessing_reqs 可能包含正在等待对端 PrefillComplete 的请求。
   // 这类请求被客户端取消时，只标记 pending_stop，不立即发 kStopRequest，避免 RDMA 尚未完成时释放 KV。
   // PdV2DecodeHook 收到 OnPrefillComplete 后再统一 FailAndEnd。
@@ -62,6 +61,7 @@ class ContinuousBatchingBackend : public ScheduleBackendInterface {
 
  private:
   RuntimeConfig runtime_config_;
+  const SpecSchedulingInfo scheduling_info_;
   std::atomic<bool> stopped_{false};
   // 最近一次 admit 了 prefill 的 schedule step；为空表示当前不处于 prefill_decode_interval 窗口内。
   std::optional<size_t> last_prefill_schedule_step_;

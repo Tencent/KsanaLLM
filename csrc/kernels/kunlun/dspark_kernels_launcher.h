@@ -14,6 +14,9 @@ extern "C" int launch_dspark_capture_mean_reduce(void* dst, const void* src, int
 extern "C" int launch_dspark_logits_add(const void* logits, const void* bias, float* out, int batch_size,
                                         int vocab_size, void* stream);
 
-// BF16 inputs and weight; sigmoid of the projection outputs FP32 confidence.
-extern "C" int launch_dspark_confidence(float* out, const void* hidden, const void* markov_embed, const void* weight,
-                                       int batch_size, int hidden_dim, int markov_rank, int out_stride, void* stream);
+// Fused BF16 Markov lookup + confidence. Also writes exact lookup rows [B, R]
+// for the downstream GEMM. Token IDs must be in [0, vocab_size).
+extern "C" int launch_dspark_embed_confidence(void* embed_out, float* out, const uint32_t* token_ids,
+                                              const void* hidden, const void* emb_table, const void* weight,
+                                              int batch_size, int hidden_dim, int markov_rank, int vocab_size,
+                                              int out_stride, void* stream);

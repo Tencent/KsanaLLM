@@ -386,6 +386,7 @@ TEST_F(Dsv4PagedIndexerLayerTest, LaunchLimitIsSharedAcrossLayersWithinEachForwa
     ratio.max_seq_kv = kv_len;
     ratio.seq_lens_host = meta.request_seq_lens_host;
     ratio.seq_lens_tensor = meta.request_seq_lens_tensor;
+    Dsv4IndexerShardMeta{}.Prepare(meta, ratio);
     meta.layer_kv_cache_ptr_tensor = Tensor(LOCATION_HOST, TYPE_INT64, {5});
     meta.layer_kv_cache_ptr_tensor.GetPtr<int64_t>()[0] = cache_pages;
     meta.layer_kv_cache_ptr_tensor.GetPtr<void*>()[1] = cache.GetPtr<void>();

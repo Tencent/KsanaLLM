@@ -1330,7 +1330,7 @@ TEST_F(LayerTest, MatMulLayerSmallNBf16FastPathTest) {
     // Exercise non-capturing lazy EnsureSmallNGemmSemaphores(compute_stream, /*async_memset=*/true) path
     // and MATMUL_LAYER_USE_WORKSPACE=1 branch in Init/GetWorkspaceSize.
     {
-      cap_layer->ResetSmallNSemaphoresForTesting();
+      cap_layer->small_n_gemm_semaphores_.reset();
       EXPECT_TRUE(cap_layer->Forward(&cap_in, &weight, &cap_out).OK());
       ASSERT_EQ(cudaStreamSynchronize(cap_stream), cudaSuccess);
 
@@ -1343,7 +1343,7 @@ TEST_F(LayerTest, MatMulLayerSmallNBf16FastPathTest) {
 
     // Exercise the !small_n_gemm_semaphores_ capture-guard branch: Forward must skip lazy cudaMalloc
     // inside cudaStreamIsCapturing and fall back cleanly to cuBLAS.
-    cap_layer->ResetSmallNSemaphoresForTesting();
+    cap_layer->small_n_gemm_semaphores_.reset();
     cudaGraph_t fallback_graph = nullptr;
     cudaGraphExec_t fallback_exec = nullptr;
     ASSERT_EQ(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);

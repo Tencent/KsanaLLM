@@ -4,6 +4,7 @@
 #include "layers/kunlun/dsv4_indexer_shard_meta.h"
 
 #include <algorithm>
+#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -12,40 +13,42 @@
 
 namespace ksana_llm {
 
-bool Dsv4IndexerShardMeta::SupportsSharding(const RuntimeConfig& runtime_config, uint32_t compress_ratio) {
+bool Dsv4IndexerShardMeta::SupportsSharding(const RuntimeConfig& runtime_config) {
   const auto& parallel = runtime_config.parallel_basic_config;
-  // DCP only changes decode. Prefill sharding uses the full TP communicator.
   return !runtime_config.enable_cuda_graph && parallel.tensor_parallel_size >= 4 &&
          parallel.attn_data_parallel_size == 1 && parallel.attn_cp_size == 1 &&
-         runtime_config.max_step_token_num >= kMinRows &&
-         runtime_config.max_seq_len / compress_ratio >= static_cast<size_t>(kMinKv);
+         static_cast<size_t>(runtime_config.max_batch_size) >= parallel.tensor_parallel_size &&
+         runtime_config.max_step_token_num >= kMinRows;
 }
 
 void Dsv4IndexerShardMeta::Init(const RuntimeConfig& runtime_config, int rank) {
   *this = {};
   world_size_ = runtime_config.parallel_basic_config.tensor_parallel_size;
   rank_ = rank;
-  // C1 has the lowest capacity requirement; buffer sizing checks each ratio.
-  enabled_ = SupportsSharding(runtime_config, /*compress_ratio=*/1);
+  enabled_ = SupportsSharding(runtime_config);
   if (enabled_) {
     KLLM_CHECK(rank >= 0 && static_cast<size_t>(rank) < world_size_);
   }
 }
 
-size_t Dsv4IndexerShardMeta::GetGatherBufferSize(const RuntimeConfig& runtime_config, uint32_t compress_ratio,
-                                                 int index_topk) {
-  if (!SupportsSharding(runtime_config, compress_ratio)) return 0;
-  const size_t world = runtime_config.parallel_basic_config.tensor_parallel_size;
-  const size_t padded = (runtime_config.max_step_token_num + world - 1) / world;
-  return world * padded * index_topk * sizeof(int32_t);
-}
-
 void Dsv4IndexerShardMeta::Prepare(const Dsv4IndexerBatchMeta& batch, Dsv4IndexerRatioMeta& ratio) const {
   auto& shard = ratio.shard;
-  shard = {};
-  if (!enabled_ || batch.type != Dsv4IndexerBatchMeta::Type::kPrefill || batch.token_num < kMinRows ||
-      ratio.max_seq_kv < kMinKv)
-    return;
+  shard = {.token_num = batch.token_num};
+  if (!enabled_) return;
+  if (batch.type == Dsv4IndexerBatchMeta::Type::kDecode) {
+    const int64_t work =
+        std::accumulate(ratio.seq_lens_host.begin(), ratio.seq_lens_host.end(), static_cast<int64_t>(0));
+    if (ratio.max_seq_kv < kMinDecodeKv || work < kMinDecodeWork) return;
+  } else {
+    KLLM_CHECK(batch.type == Dsv4IndexerBatchMeta::Type::kPrefill);
+    if (batch.token_num < kMinRows) return;
+    // KV gathering can dominate skewed prefill even when summed causal lengths are small.
+    if (ratio.max_seq_kv < kMinPrefillKv) {
+      const int64_t work =
+          std::accumulate(ratio.seq_lens_host.begin(), ratio.seq_lens_host.end(), static_cast<int64_t>(0));
+      if (work < kMinPrefillWork) return;
+    }
+  }
   PrepareLayout(batch, ratio);
 }
 
@@ -54,7 +57,25 @@ void Dsv4IndexerShardMeta::PrepareLayout(const Dsv4IndexerBatchMeta& batch, Dsv4
   shard.enabled = true;
   shard.padded_rows = (batch.token_num + world_size_ - 1) / world_size_;
   shard.token_begin = std::min(batch.token_num, static_cast<size_t>(rank_) * shard.padded_rows);
-  const size_t token_end = shard.token_begin + shard.padded_rows;
+  const size_t token_end = std::min(batch.token_num, shard.token_begin + shard.padded_rows);
+  shard.token_num = token_end - shard.token_begin;
+  if (batch.type == Dsv4IndexerBatchMeta::Type::kDecode) {
+    if (ratio.compress_ratio != 1) return;  // C2 already has one causal KV length per query.
+    const auto& q_lod = batch.query_lod_host;
+    shard.request_begin = std::upper_bound(q_lod.begin(), q_lod.end(), shard.token_begin) - q_lod.begin() - 1;
+    const size_t request_end = std::lower_bound(q_lod.begin(), q_lod.end(), token_end) - q_lod.begin();
+    shard.request_num = request_end - shard.request_begin;
+    // Pack local Q LOD followed by one visible KV endpoint per request fragment.
+    ratio.chunk_lod_host.assign(2 * shard.request_num + 1, 0);
+    for (size_t i = 0; i < shard.request_num; ++i) {
+      const size_t end = std::min(token_end, static_cast<size_t>(q_lod[shard.request_begin + i + 1]));
+      ratio.chunk_lod_host[i + 1] = end - shard.token_begin;
+      // Right-aligned MQA must end at the fragment's last query, not at the full MTP request's end.
+      ratio.chunk_lod_host[shard.request_num + 1 + i] = ratio.seq_lens_host[end - 1];
+    }
+    ratio.chunk_lod_tensor.shape = {ratio.chunk_lod_host.size()};
+    return;
+  }
   const size_t lod_array_count = ratio.compress_ratio == 2 ? 3 : 2;
   std::vector<Dsv4IndexerChunkMeta> chunks;
   std::vector<int32_t> lods;

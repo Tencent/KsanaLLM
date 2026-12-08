@@ -15,26 +15,33 @@ struct Dsv4IndexerRatioMeta;
 // Initialized with the model's runtime config; prepares each batch/ratio once.
 class Dsv4IndexerShardMeta {
  public:
-  // The ratio's chunks and LOD tensors describe the selected layout; layer
-  // calls only need whether to shard, the output offset and the gather size.
+  // Both paths use equal-width token ranges; C1 decode also keeps the
+  // requests intersecting that range for its local Q LOD and KV endpoints.
   struct Layout {
     bool enabled = false;
+    // Describe the full batch when sharding is disabled.
     size_t token_begin = 0;
     size_t padded_rows = 0;
+    size_t token_num = 0;
+    size_t request_begin = 0;
+    size_t request_num = 0;
   };
 
   void Init(const RuntimeConfig& runtime_config, int rank);
-  static size_t GetGatherBufferSize(const RuntimeConfig& runtime_config, uint32_t compress_ratio, int index_topk);
+  static bool SupportsSharding(const RuntimeConfig& runtime_config);
+  bool Enabled() const { return enabled_; }
 
   void Prepare(const Dsv4IndexerBatchMeta& batch, Dsv4IndexerRatioMeta& ratio) const;
 
  private:
-  static bool SupportsSharding(const RuntimeConfig& runtime_config, uint32_t compress_ratio);
   void PrepareLayout(const Dsv4IndexerBatchMeta& batch, Dsv4IndexerRatioMeta& ratio) const;
 
-  // Sharding thresholds were selected through offline performance tests on 4 P800 devices.
+  // Prefill thresholds selected through offline performance tests on 4 P800 devices.
   static constexpr size_t kMinRows = 512;
-  static constexpr int kMinKv = 2048;
+  static constexpr int kMinPrefillKv = 2048;
+  static constexpr int64_t kMinPrefillWork = 262144;
+  static constexpr int kMinDecodeKv = 4096;
+  static constexpr int64_t kMinDecodeWork = 1048576;
 
   size_t world_size_ = 1;
   int rank_ = 0;

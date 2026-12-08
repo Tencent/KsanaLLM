@@ -88,7 +88,8 @@ class IndexerInput {
     pages_ = (max_seq / spec.ratio + kBlock - 1) / kBlock;
     RuntimeConfig config;
     config.inter_data_type = TYPE_BF16;
-    config.max_batch_size = spec.query_lens.size();
+    config.max_batch_size =
+        std::max(spec.query_lens.size(), static_cast<size_t>(context->global->GetTensorParallelSize()));
     config.max_step_token_num = std::max(rows_, static_cast<size_t>(spec.max_rows));
     config.max_seq_len = std::max(max_seq + 2, rows_ * spec.ratio);
     config.max_chunked_kv_tokens = spec.query_lens.size() * config.max_seq_len;
@@ -122,12 +123,6 @@ class IndexerInput {
                                     uint32_t{0}};
     CheckStatus(baseline_.Init(params, config, context, rank));
     CheckStatus(sharded_.Init(params, config, context, rank));
-    if (mode == ShardingMode::kForced) {
-      // Exercise tiny and empty shards without the production workload thresholds.
-      const size_t world = context->global->GetTensorParallelSize();
-      const size_t padded = (config.max_step_token_num + world - 1) / world;
-      sharded_.ws_.gather_bytes = world * padded * kTopk * sizeof(int32_t);
-    }
     for (auto* layer : {&baseline_, &sharded_}) {
       auto ws = std::make_shared<Tensor>(LOCATION_DEVICE, TYPE_BYTES, std::vector<size_t>{layer->GetWorkspaceSize()});
       CheckStatus(layer->SetWorkspaceBuffer(ws));
@@ -201,8 +196,10 @@ class IndexerInput {
     weights_host_.assign(rows_ * kHeads, 1.f);
     q_ = Upload(query_, TYPE_BF16, {rows_, static_cast<size_t>(kHeads), kDim});
     weights_ = Upload(weights_host_, TYPE_FP32, {rows_, static_cast<size_t>(kHeads)});
-    guarded_ = Upload(std::vector<int32_t>(rows_ * kTopk + 2, -2), TYPE_INT32);
-    output_ = guarded_.GetView({rows_, kTopk}, 1);
+    const size_t world = context->global->GetTensorParallelSize();
+    const size_t gather_rows = (rows_ + world - 1) / world * world;
+    guarded_ = Upload(std::vector<int32_t>(gather_rows * kTopk + 2, -2), TYPE_INT32);
+    output_ = guarded_.GetView({gather_rows, kTopk}, 1);
     params_.q = &q_;
     params_.weights = &weights_;
     params_.indexer_meta = &meta_;
@@ -212,10 +209,8 @@ class IndexerInput {
     auto& stream = context_->device->GetPrimaryComputeStream();
     MemcpyAsync(q_.GetPtr<void>(), query_.data(), q_.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
     MemcpyAsync(weights_.GetPtr<void>(), weights_host_.data(), weights_.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
-    if (HasShardBuffers()) {
-      // Poison the whole scratch so missing writes cannot reuse a previous result.
-      MemsetAsync(GatherBuffer().GetPtr<void>(), 0x5a, sharded_.ws_.gather_bytes, stream);
-    }
+    // Poison every output row so missing writes cannot reuse a previous result.
+    MemsetAsync(output_.GetPtr<void>(), 0x5a, (guarded_.GetElementNumber() - 2) * sizeof(int32_t), stream);
     StreamSynchronize(stream);
   }
 
@@ -225,14 +220,14 @@ class IndexerInput {
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
   }
 
-  std::vector<int32_t> Read() { return ReadOutput(guarded_); }
+  std::vector<int32_t> Read() { return ReadOutput(guarded_, rows_); }
 
-  static std::vector<int32_t> ReadOutput(const Tensor& guarded) {
+  static std::vector<int32_t> ReadOutput(const Tensor& guarded, size_t rows) {
     std::vector<int32_t> data(guarded.GetTotalBytes() / sizeof(int32_t));
     Memcpy(data.data(), guarded.GetPtr<void>(), guarded.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
     EXPECT_EQ(data.front(), -2);
     EXPECT_EQ(data.back(), -2);
-    return {data.begin() + 1, data.end() - 1};
+    return {data.begin() + 1, data.begin() + 1 + rows * kTopk};
   }
 
   void CheckBothPaths(Barrier& barrier) {
@@ -265,19 +260,11 @@ class IndexerInput {
   }
 
   bool WillShard() const { return meta_.ratio_metas[spec_.ratio - 1].shard.enabled; }
-  bool HasShardBuffers() const { return sharded_.ws_.gather_bytes != 0; }
-
-  Tensor GatherBuffer() const {
-    const auto& ws = sharded_.ws_;
-    auto* base = sharded_.workspace_buffer_->GetPtr<uint8_t>();
-    return Tensor(LOCATION_DEVICE, TYPE_INT32, {ws.gather_bytes / sizeof(int32_t)},
-                  base + ws.k_bytes + ws.logits_bytes);
-  }
 
   Tensor LocalShardOutput() const {
     const size_t world = context_->global->GetTensorParallelSize();
     const size_t padded = (rows_ + world - 1) / world;
-    return GatherBuffer().GetView({padded, kTopk}, sharded_.rank_ * padded * kTopk);
+    return output_.GetView({padded, kTopk}, sharded_.rank_ * padded * kTopk);
   }
 
   void CheckPadding() const {
@@ -349,26 +336,103 @@ TEST(Dsv4IndexerTokenParallel, SupportedParallelConfigurations) {
     size_t dp;
     size_t cp;
     bool cuda_graph;
-    size_t gather_rows;
+    bool supported;
   };
-  for (const auto& spec : std::vector<ConfigCase>{{"TP2", 2, 1, 1, false, 0},
-                                                  {"TP4", 4, 1, 1, false, 516},
-                                                  {"TP8", 8, 1, 1, false, 520},
-                                                  {"attention DP", 4, 2, 1, false, 0},
-                                                  {"prefill CP", 4, 1, 2, false, 0},
-                                                  {"CUDA graph", 4, 1, 1, true, 0}}) {
+  for (const auto& spec : std::vector<ConfigCase>{{"TP2", 2, 1, 1, false, false},
+                                                  {"TP4", 4, 1, 1, false, true},
+                                                  {"TP8", 8, 1, 1, false, true},
+                                                  {"attention DP", 4, 2, 1, false, false},
+                                                  {"prefill CP", 4, 1, 2, false, false},
+                                                  {"CUDA graph", 4, 1, 1, true, false}}) {
     SCOPED_TRACE(spec.name);
     RuntimeConfig config;
     config.parallel_basic_config.tensor_parallel_size = spec.tp;
     config.parallel_basic_config.attn_data_parallel_size = spec.dp;
     config.parallel_basic_config.attn_cp_size = spec.cp;
     config.enable_cuda_graph = spec.cuda_graph;
+    config.max_batch_size = spec.tp;
     config.max_step_token_num = 513;
     config.max_seq_len = 4096;
+    EXPECT_EQ(Dsv4IndexerShardMeta::SupportsSharding(config), spec.supported);
+  }
+}
+
+TEST(Dsv4IndexerTokenParallel, DecodeAllowsEmptyShards) {
+  for (size_t world : {4u, 8u}) {
+    RuntimeConfig config;
+    config.parallel_basic_config.tensor_parallel_size = world;
+    config.max_batch_size = world;
+    config.max_step_token_num = 512;
+    config.max_seq_len = 262144;
+    Dsv4IndexerBatchMeta batch;
+    batch.type = Dsv4IndexerBatchMeta::Type::kDecode;
+    batch.token_num = 9;
+    batch.query_lod_host = {0, 3, 9};
     for (uint32_t ratio : {1u, 2u}) {
-      EXPECT_EQ(Dsv4IndexerShardMeta::SupportsSharding(config, ratio), spec.gather_rows > 0);
-      const size_t bytes = Dsv4IndexerShardMeta::GetGatherBufferSize(config, ratio, kTopk);
-      EXPECT_EQ(bytes, spec.gather_rows * kTopk * sizeof(int32_t));
+      for (size_t rank = 0; rank < world; ++rank) {
+        SCOPED_TRACE(testing::Message() << "TP=" << world << " C=" << ratio << " rank=" << rank);
+        Dsv4IndexerShardMeta sharding;
+        sharding.Init(config, rank);
+        Dsv4IndexerRatioMeta local;
+        local.compress_ratio = ratio;
+        local.max_seq_kv = 262144 / ratio;
+        local.seq_lens_host.assign(batch.token_num, local.max_seq_kv);
+        sharding.Prepare(batch, local);
+        const size_t padded = (batch.token_num + world - 1) / world;
+        const size_t begin = std::min(batch.token_num, rank * padded);
+        EXPECT_TRUE(local.shard.enabled);
+        EXPECT_EQ(local.shard.padded_rows, padded);
+        EXPECT_EQ(local.shard.token_begin, begin);
+        EXPECT_EQ(local.shard.token_num, std::min(padded, batch.token_num - begin));
+        if (ratio == 1 && begin == batch.token_num) {
+          EXPECT_EQ(local.shard.request_begin, 2);
+          EXPECT_EQ(local.shard.request_num, 0);
+          EXPECT_EQ(local.chunk_lod_host, std::vector<int32_t>{0});
+        }
+      }
+    }
+  }
+}
+
+TEST(Dsv4IndexerTokenParallel, PrefillWorkThresholds) {
+  struct Case {
+    size_t rows;
+    int max_kv, short_kv;
+    size_t long_rows;
+    bool enabled;
+  };
+  RuntimeConfig config;
+  config.parallel_basic_config.tensor_parallel_size = 4;
+  config.max_batch_size = 512;
+  config.max_step_token_num = 2048;
+  config.max_seq_len = 65536;
+  Dsv4IndexerShardMeta sharding;
+  sharding.Init(config, 0);
+  for (uint32_t ratio : {1u, 2u}) {
+    for (const auto& spec : std::vector<Case>{{511, 32768, 32768, 0, false},
+                                              {512, 1536, 511, 0, false},
+                                              {512, 1536, 512, 0, true},
+                                              {512, 2048, 2047, 0, true},
+                                              {512, 2048, 2048, 0, true},
+                                              {512, 32768, 0, 4, true},
+                                              {512, 32768, 0, 31, true},
+                                              {512, 32768, 0, 32, true},
+                                              {512, 32768, 1024, 64, true},
+                                              {512, 32768, 8192, 256, true},
+                                              {1024, 768, 768, 0, true},
+                                              {1024, 1024, 1024, 0, true},
+                                              {2048, 768, 768, 0, true}}) {
+      SCOPED_TRACE(testing::Message() << "C=" << ratio << " rows=" << spec.rows << " long=" << spec.long_rows
+                                      << " short KV=" << spec.short_kv);
+      Dsv4IndexerBatchMeta batch;
+      batch.token_num = spec.rows;
+      Dsv4IndexerRatioMeta local;
+      local.compress_ratio = ratio;
+      local.max_seq_kv = spec.max_kv;
+      local.seq_lens_host.assign(spec.rows, spec.short_kv);
+      std::fill_n(local.seq_lens_host.begin(), spec.long_rows, spec.max_kv);
+      sharding.Prepare(batch, local);
+      EXPECT_EQ(local.shard.enabled, spec.enabled);
     }
   }
 }
@@ -378,6 +442,7 @@ TEST(Dsv4IndexerTokenParallel, Tp8ShardsPreserveCausalEndpoints) {
   constexpr int endpoint = 16003;
   RuntimeConfig config;
   config.parallel_basic_config.tensor_parallel_size = world;
+  config.max_batch_size = world;
   config.max_step_token_num = rows;
   config.max_seq_len = endpoint;
   Dsv4IndexerBatchMeta batch;
@@ -424,11 +489,11 @@ TEST(Dsv4IndexerTokenParallel, CausalTopkMatchesReplicatedOutput) {
           {ratio, {257, 256}, {static_cast<int>(ratio * 2048 + 1), static_cast<int>(ratio * 2304 + 1)}, 64},
           // The first three ranks exclude the long request and use a narrower logits stride.
           {ratio, {511, 1}, {static_cast<int>(ratio * 640), static_cast<int>(ratio * 8192 + 1)}},
-          // A mixed batch still shards when its longest request meets the KV threshold.
+          // Retain short rows beside long requests in the forced layout.
           {ratio, {3, 510}, {static_cast<int>(ratio * 3), static_cast<int>(ratio * 2048 + 1)}, 64}};
       for (const auto& spec : cases) {
         SCOPED_TRACE(testing::Message() << "rank=" << rank << " C=" << ratio << " requests=" << spec.query_lens.size());
-        IndexerInput input(context, rank, spec);
+        IndexerInput input(context, rank, spec, ShardingMode::kForced);
         EXPECT_TRUE(input.WillShard());
         const auto& ratio_meta = input.meta_.ratio_metas[ratio - 1];
         for (const auto& chunk : ratio_meta.chunks) {
@@ -467,7 +532,8 @@ TEST(Dsv4IndexerTokenParallel, SharedWorkspaceCanBeReusedAcrossLayers) {
     auto& stream = context->device->GetPrimaryComputeStream();
     for (uint32_t ratio : {1u, 2u}) {
       // Allocate for a larger configured batch; AllGather must use the actual 513 rows.
-      IndexerInput input(context, rank, {ratio, {513}, {static_cast<int>(ratio * 2048)}, 0, 8193});
+      IndexerInput input(context, rank, {ratio, {513}, {static_cast<int>(ratio * 2048)}, 0, 8193},
+                         ShardingMode::kForced);
       EXPECT_TRUE(input.WillShard());
       const size_t bytes = input.sharded_.GetWorkspaceSize();
       EXPECT_EQ(bytes, input.baseline_.GetWorkspaceSize());
@@ -478,8 +544,8 @@ TEST(Dsv4IndexerTokenParallel, SharedWorkspaceCanBeReusedAcrossLayers) {
       CheckStatus(input.sharded_.SetWorkspaceBuffer(workspace));
       Tensor next_q = Upload(input.query_, TYPE_BF16, input.q_.shape);
       Tensor next_weights = Upload(input.weights_host_, TYPE_FP32, input.weights_.shape);
-      Tensor next_guarded = Upload(std::vector<int32_t>(input.rows_ * kTopk + 2, -2), TYPE_INT32);
-      Tensor next_output = next_guarded.GetView({input.rows_, kTopk}, 1);
+      Tensor next_guarded = Upload(std::vector<int32_t>(input.guarded_.GetElementNumber(), -2), TYPE_INT32);
+      Tensor next_output = next_guarded.GetView(input.output_.shape, 1);
       auto next_params = input.params_;
       next_params.q = &next_q;
       next_params.weights = &next_weights;
@@ -497,13 +563,38 @@ TEST(Dsv4IndexerTokenParallel, SharedWorkspaceCanBeReusedAcrossLayers) {
         CheckStatus(input.baseline_.Forward(next_params, &next_output));
         StreamSynchronize(stream);
         input.CheckExpected(input.Read());
-        input.CheckExpected(IndexerInput::ReadOutput(next_guarded));
+        input.CheckExpected(IndexerInput::ReadOutput(next_guarded, input.rows_));
         std::vector<uint8_t> guards(32);
         Memcpy(guards.data(), storage->GetPtr<void>(), 16, MEMCPY_DEVICE_TO_HOST);
         Memcpy(guards.data() + 16, storage->GetPtr<uint8_t>() + 16 + bytes, 16, MEMCPY_DEVICE_TO_HOST);
         EXPECT_TRUE(std::all_of(guards.begin(), guards.end(), [](uint8_t value) { return value == 0x5a; }));
         barrier.Wait();
       }
+    }
+  });
+}
+
+TEST(Dsv4IndexerTokenParallel, GathersIntoOutputViewWithNonzeroOffset) {
+  WithRanks(4, [&](std::shared_ptr<Context> context, int rank, Barrier& barrier) {
+    for (uint32_t ratio : {1u, 2u}) {
+      IndexerInput input(context, rank, {ratio, {513}, {static_cast<int>(ratio * 2048)}}, ShardingMode::kForced);
+      ASSERT_TRUE(input.WillShard());
+      const size_t gather_rows = 4 * input.meta_.ratio_metas[ratio - 1].shard.padded_rows;
+      const size_t gather_count = gather_rows * kTopk;
+      Tensor guarded = Upload(std::vector<int32_t>(gather_count + 2 * kTopk, -2), TYPE_INT32);
+      Tensor output = guarded.GetView({gather_rows, kTopk}, kTopk);
+      auto params = input.params_;
+      params.indexer_meta = &input.meta_;
+      input.Reset();
+      barrier.Wait();
+      CheckStatus(input.sharded_.Forward(params, &output));
+      StreamSynchronize(context->device->GetPrimaryComputeStream());
+      std::vector<int32_t> actual(guarded.GetElementNumber());
+      Memcpy(actual.data(), guarded.GetPtr<void>(), guarded.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+      EXPECT_TRUE(std::all_of(actual.begin(), actual.begin() + kTopk, [](int32_t value) { return value == -2; }));
+      EXPECT_TRUE(std::all_of(actual.end() - kTopk, actual.end(), [](int32_t value) { return value == -2; }));
+      input.CheckExpected({actual.begin() + kTopk, actual.begin() + kTopk + input.rows_ * kTopk});
+      barrier.Wait();
     }
   });
 }
@@ -517,12 +608,11 @@ int main(int argc, char** argv) {
   Py_Initialize();
   // C++ XMLIR kernels bypass Torch's lazy initialization of the scratch allocator.
   // Load the driver by the same soname Torch uses; libxpucuda may be a separate DSO.
-  if (PyRun_SimpleString(
-          "import ctypes\n"
-          "import torch\n"
-          "if ctypes.CDLL('libcuda.so.1').cuInit(0) != 0:\n"
-          "    raise RuntimeError('Failed to initialize XPU CUDA compatibility driver')\n"
-          "torch.cuda.init()\n") != 0) {
+  if (PyRun_SimpleString("import ctypes\n"
+                         "import torch\n"
+                         "if ctypes.CDLL('libcuda.so.1').cuInit(0) != 0:\n"
+                         "    raise RuntimeError('Failed to initialize XPU CUDA compatibility driver')\n"
+                         "torch.cuda.init()\n") != 0) {
     return 1;
   }
   testing::InitGoogleTest(&argc, argv);

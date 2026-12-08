@@ -192,7 +192,7 @@ class DeepSeekV41Model : public CommonModel {
 
   // DeepSeek-V4.1 has no hc_head weights: fold with the pre coefficients that the last
   // FFN sublayer published (Mhc::FinalShiftForward) instead of the learned hc_head.
-  void FoldHiddenBeforeLmHead(std::vector<Tensor>& input_tensors, std::vector<Tensor>& workspace_tensors,
+  bool FoldHiddenBeforeLmHead(std::vector<Tensor>& input_tensors, std::vector<Tensor>& workspace_tensors,
                               const RunMode run_mode) override;
 
   Status LmHead(ForwardingContext& forwarding_context, std::shared_ptr<BaseWeight>& base_weight,
@@ -204,7 +204,7 @@ class DeepSeekV41Model : public CommonModel {
                               bool is_multi_token_forward, size_t& dspark_slot_out);
 #ifdef ENABLE_KUNLUN
   Status BeginSequenceParallel(Tensor& full_residual, ForwardingContext& forwarding_context, bool seed_pre);
-  Status MaterializeSequenceParallel(Tensor& full_residual);
+  Status MaterializeSequenceParallel(Tensor& full_residual, bool folded = false);
 #endif
 
   std::unordered_map<int, std::shared_ptr<DeepSeekV41DecoderLayer>> layers_;

@@ -26,6 +26,7 @@
 #include "layers/position_encoding.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 
@@ -41,7 +42,7 @@ size_t GetIndexerWorkspaceSize(size_t tokens, int max_seq_len, Workspace& worksp
   workspace.logits_bytes = RoundUp(tokens * max_seq_len * sizeof(float), kWorkspaceAlignment);
   if constexpr (std::is_same_v<Workspace, FlashWorkspace>) {
     workspace.k_bytes = RoundUp(gathered_k_bytes, kWorkspaceAlignment);
-    return workspace.k_bytes + workspace.logits_bytes + workspace.gather_bytes;
+    return workspace.k_bytes + workspace.logits_bytes;
   } else {
     return workspace.logits_bytes;
   }
@@ -54,9 +55,6 @@ void BindIndexerWorkspace(Workspace& workspace, uint8_t* base) {
     base += workspace.k_bytes;
   }
   workspace.logits_ptr = reinterpret_cast<float*>(base);
-  if constexpr (std::is_same_v<Workspace, FlashWorkspace>) {
-    workspace.gather_ptr = workspace.gather_bytes ? reinterpret_cast<int32_t*>(base + workspace.logits_bytes) : nullptr;
-  }
 }
 
 Status ApplyQueryRotaryEmbedding(xdnn::Context* xctx, const Tensor* q, const Tensor* positions,
@@ -135,8 +133,7 @@ Status ComputeMqaLogits(xdnn::Context* xctx, const xbfloat16_t* q, const float* 
 }
 
 Status ComputePagedMqaLogits(xdnn::Context* xctx, const Tensor* q, const float* weights, const xbfloat16_t* kv_cache,
-                             const Tensor& block_table, const Tensor* cu_seq_len_end,
-                             const std::vector<int32_t>& cu_seq_len_end_host, int max_kv_len,
+                             const Tensor& block_table, const xdnn::VectorParam<int32_t>& seq_lens, int max_kv_len,
                              const PagedWorkspace& workspace, int n_heads, int head_dim, int block_size,
                              int64_t block_stride, int max_seq_q, const xdnn::VectorParam<int32_t>& q_lod,
                              int64_t& cached_launch_batch_limit, const char* what) {
@@ -161,8 +158,7 @@ Status ComputePagedMqaLogits(xdnn::Context* xctx, const Tensor* q, const float* 
       // snapshots small LODs into launch parameters or performs a blocking copy.
       launch_lod = {launch_q_lod.data(), static_cast<int>(count + 1), nullptr};
     }
-    xdnn::VectorParam<int32_t> context_lens = {const_cast<int32_t*>(cu_seq_len_end_host.data()) + first,
-                                               static_cast<int>(count), cu_seq_len_end->GetPtr<int32_t>() + first};
+    xdnn::VectorParam<int32_t> context_lens{seq_lens.cpu + first, static_cast<int>(count), seq_lens.xpu + first};
     const int ret = xfa::dsa_paged_mqa_logits_strided<xbfloat16_t, float, xbfloat16_t, float, int32_t>(
         xctx, q->GetPtr<xbfloat16_t>() + q_start * n_heads * head_dim, weights + q_start * n_heads, kv_cache,
         /*k_cache_scale=*/nullptr, workspace.logits_ptr + q_start * max_kv_len, count, max_seq_q,
@@ -313,9 +309,7 @@ Status InitDsv4Indexer(Layer& layer, const std::vector<std::any>& parameters, co
 Status FlashDsv4IndexerLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                    std::shared_ptr<Context> context, int rank) {
   STATUS_CHECK_RETURN(InitDsv4Indexer(*this, parameters, runtime_config, context, rank, "FlashDsv4IndexerLayer"));
-  ws_.gather_bytes = RoundUp(Dsv4IndexerShardMeta::GetGatherBufferSize(runtime_config, compress_ratio_, index_topk_),
-                             kWorkspaceAlignment);
-  if (ws_.gather_bytes > 0) {
+  if (Dsv4IndexerShardMeta::SupportsSharding(runtime_config)) {
     // Row partitions and in-place AllGather offsets must use the node BKCL layout.
     const auto& bkcl = context_->device->ext->GetBKCLParam();
     KLLM_CHECK_WITH_INFO(
@@ -362,6 +356,19 @@ Status FlashDsv4IndexerLayer::Forward(const FlashSparseMlaIndexerParams& p, Tens
                                   index_topk_, block_size_, page_bits_, block_stride_, meta.attn_head_dim, what,
                                   meta.batch_indices_tensor.GetPtr<int32_t>());
   }
+  const auto& shard = ratio_meta.shard;
+  Tensor local_output;
+  if (shard.enabled) {
+    const size_t send_count = shard.padded_rows * index_topk_;
+    // BKCL in-place AllGather requires this rank's input at rank * send_count
+    // within the complete receive region, using this batch's padded row count.
+    local_output = Tensor(LOCATION_DEVICE, TYPE_INT32, {shard.padded_rows, static_cast<size_t>(index_topk_)},
+                          output->GetPtr<int32_t>() + rank_ * send_count);
+    // Top-k writes long rows; mapping synthesizes short rows. Gather padding
+    // follows all real rows and is ignored by downstream consumers.
+  } else {
+    local_output = *output;
+  }
   BindIndexerWorkspace(ws_, workspace_buffer_->GetPtr<uint8_t>());
   auto* xctx = static_cast<xdnn::Context*>(
       context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
@@ -379,23 +386,7 @@ Status FlashDsv4IndexerLayer::Forward(const FlashSparseMlaIndexerParams& p, Tens
 
   // Step 4: Gather KV and compute MQA logits in Q/KV-bounded chunks using each request's Q/K spans.
   const size_t pages = meta.block_table_tensor.shape[1];
-  const auto& shard = ratio_meta.shard;
   auto& stream = context_->device->GetPrimaryComputeStream();
-  Tensor local_output;
-  if (shard.enabled) {
-    const auto& bkcl = context_->device->ext->GetBKCLParam();
-    const size_t send_count = shard.padded_rows * index_topk_;
-    KLLM_CHECK_WITH_INFO(ws_.gather_ptr && bkcl.world_size * send_count * sizeof(int32_t) <= ws_.gather_bytes,
-                         "Indexer TP gather exceeds workspace capacity");
-    // BKCL in-place AllGather requires this rank's input at rank * send_count
-    // within the complete receive region, using this batch's padded row count.
-    local_output = Tensor(LOCATION_DEVICE, TYPE_INT32, {shard.padded_rows, static_cast<size_t>(index_topk_)},
-                          ws_.gather_ptr + rank_ * send_count);
-    // Top-k writes long rows; mapping synthesizes short rows. Gather padding
-    // follows all real rows and is discarded when copying the gathered output.
-  } else {
-    local_output = *output;
-  }
   for (const auto& chunk : ratio_meta.chunks) {
     const size_t q_start = chunk.token_offset;
     const size_t q_rows = chunk.token_num;
@@ -426,7 +417,7 @@ Status FlashDsv4IndexerLayer::Forward(const FlashSparseMlaIndexerParams& p, Tens
     // the local rows once using their global request indices.
     STATUS_CHECK_RETURN(SelectTopK(xctx, &lengths, q_rows, width, ws_, index_topk_, &output_chunk, what));
   }
-  const size_t local_rows = shard.enabled ? std::min(shard.padded_rows, rows - shard.token_begin) : rows;
+  const size_t local_rows = shard.token_num;
   if (local_rows > 0) {
     Tensor lengths = ratio_meta.seq_lens_tensor.GetView({local_rows}, shard.token_begin);
     STATUS_CHECK_RETURN(TransformIndexerOutput(context_.get(), meta.block_table_tensor, &lengths, &local_output,
@@ -435,16 +426,8 @@ Status FlashDsv4IndexerLayer::Forward(const FlashSparseMlaIndexerParams& p, Tens
                                                meta.batch_indices_tensor.GetPtr<int32_t>() + shard.token_begin));
   }
   if (shard.enabled) {
-    const auto ret = bkcl_all_gather(context_->device->ext->GetBKCLParam().bkcl_comm, local_output.GetPtr<int32_t>(),
-                                     shard.padded_rows * index_topk_, ws_.gather_ptr, BKCL_INT32, stream.Get());
-    if (ret != BKCL_SUCCESS) return Status(RET_INFER_FAILED, fmt::format("Indexer TP AllGather failed: {}", ret));
-    // Use CopyLayer's in-stream kernel to copy the real gathered rows without
-    // a host synchronization.
-    auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(context_->device->ext->GetXpuKernelContext(stream.Get()));
-    const int copy_ret = XpuCopy<int32_t>(xpuctx, ws_.gather_ptr, output->GetPtr<int32_t>(), rows * index_topk_);
-    if (copy_ret != 0) {
-      return Status(RET_INFER_FAILED, fmt::format("Indexer TP gather copy failed: {}", copy_ret));
-    }
+    BKCL_CHECK(bkcl_all_gather(context_->device->ext->GetBKCLParam().bkcl_comm, local_output.GetPtr<int32_t>(),
+                               shard.padded_rows * index_topk_, output->GetPtr<int32_t>(), BKCL_INT32, stream.Get()));
   }
   return Status();
 }
@@ -471,7 +454,7 @@ Status PagedDsv4IndexerLayer::Forward(const PagedSparseMlaIndexerParams& p, Tens
   KLLM_CHECK_WITH_INFO(compress_ratio_ >= 1 && compress_ratio_ <= meta.ratio_metas.size(),
                        fmt::format("{}: compress_ratio {} exceeds supported metadata ratios [1, {}]", what,
                                    compress_ratio_, meta.ratio_metas.size()));
-  const int64_t rows = static_cast<int64_t>(p.q->shape[0]);
+  const size_t rows = p.q->shape[0];
   if (rows == 0) return Status();
   const auto& ratio_meta = meta.ratio_metas[compress_ratio_ - 1];
   KLLM_CHECK(static_cast<size_t>(rows) == meta.token_num);
@@ -480,7 +463,7 @@ Status PagedDsv4IndexerLayer::Forward(const PagedSparseMlaIndexerParams& p, Tens
   // All visible tokens fit; map the original request table directly.
   const int max_kv_len = ratio_meta.max_seq_kv;
   if (max_kv_len == 0) {
-    MemsetAsync(output->GetPtr<int32_t>(), 0xff, static_cast<size_t>(rows) * index_topk_ * sizeof(int32_t),
+    MemsetAsync(output->GetPtr<int32_t>(), 0xff, rows * index_topk_ * sizeof(int32_t),
                 context_->device->GetPrimaryComputeStream());
     return Status();
   } else if (max_kv_len <= index_topk_) {
@@ -488,44 +471,76 @@ Status PagedDsv4IndexerLayer::Forward(const PagedSparseMlaIndexerParams& p, Tens
                                   index_topk_, block_size_, page_bits_, block_stride_, meta.attn_head_dim, what,
                                   meta.batch_indices_tensor.GetPtr<int32_t>());
   }
-  // One request-major bucket covers all decode widths. C1 keeps multi-query KV
-  // reuse through Q LODs; C2 supplies every query's compressed causal boundary.
+  const auto& shard = ratio_meta.shard;
+  Tensor local_output;
+  if (shard.enabled) {
+    const size_t send_count = shard.padded_rows * index_topk_;
+    local_output = Tensor(LOCATION_DEVICE, TYPE_INT32, {shard.padded_rows, static_cast<size_t>(index_topk_)},
+                          output->GetPtr<int32_t>() + rank_ * send_count);
+  } else {
+    local_output = *output;
+  }
+  // Equal-width token shards may split MTP requests. C1 uses fragment Q LODs
+  // and clipped KV endpoints; C2 keeps each query's compressed causal boundary.
   const bool merge = compress_ratio_ == 1;
-  const Tensor* table = merge ? &meta.block_table_tensor : &meta.expanded_block_table_tensor;
-  const Tensor* scoring_lens = merge ? &meta.request_seq_lens_tensor : &ratio_meta.seq_lens_tensor;
-  const auto& scoring_lens_host = merge ? meta.request_seq_lens_host : ratio_meta.seq_lens_host;
+  const size_t begin = shard.token_begin;
+  const size_t local_rows = shard.token_num;
+  Tensor local_q = p.q->GetView({local_rows, static_cast<size_t>(n_heads_), static_cast<size_t>(head_dim_)},
+                                begin * n_heads_ * head_dim_);
+  Tensor local_weights = p.weights->GetView({local_rows, static_cast<size_t>(n_heads_)}, begin * n_heads_);
+  Tensor local_positions = meta.positions_tensor.GetView({local_rows}, begin);
+  Tensor local_lens = ratio_meta.seq_lens_tensor.GetView({local_rows}, begin);
+  const size_t first = merge ? shard.request_begin : begin;
+  const size_t count = merge ? (shard.enabled ? shard.request_num : meta.block_table_tensor.shape[0]) : local_rows;
+  const auto& full_table = merge ? meta.block_table_tensor : meta.expanded_block_table_tensor;
+  Tensor local_table = full_table.GetView({count, full_table.shape[1]}, first * full_table.shape[1]);
   BindIndexerWorkspace(ws_, workspace_buffer_->GetPtr<uint8_t>());
-  auto* xctx = static_cast<xdnn::Context*>(
-      context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
+  auto& stream = context_->device->GetPrimaryComputeStream();
+  auto* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream.Get()));
 
   // Step 1: Apply RoPE and convert Q to XBF16 in place.
-  STATUS_CHECK_RETURN(ApplyQueryRotaryEmbedding(xctx, p.q, &meta.positions_tensor, *rotary_embedding_klx_, n_heads_,
-                                                head_dim_, max_position_embeddings_, what));
+  if (local_rows > 0) {
+    STATUS_CHECK_RETURN(ApplyQueryRotaryEmbedding(xctx, &local_q, &local_positions, *rotary_embedding_klx_, n_heads_,
+                                                  head_dim_, max_position_embeddings_, what));
 
-  // Step 2: Scale the FP32 projection output in place for MQA logits.
-  STATUS_CHECK_RETURN(
-      ScaleHeadWeights(context_.get(), p.weights, rows, n_heads_, softmax_scale_ * n_heads_inv_sqrt_, what));
+    // Step 2: Scale the FP32 projection output in place for MQA logits.
+    STATUS_CHECK_RETURN(ScaleHeadWeights(context_.get(), &local_weights, local_rows, n_heads_,
+                                         softmax_scale_ * n_heads_inv_sqrt_, what));
 
-  // Step 3: Resolve the strided XBF16 index-K cache.
-  const auto* kv_cache =
-      meta.layer_kv_cache_ptr_tensor.GetPtr<xbfloat16_t*>()[1 + static_cast<size_t>(layer_index_) * 2];
+    // Step 3: Resolve the strided XBF16 index-K cache.
+    const auto* kv_cache =
+        meta.layer_kv_cache_ptr_tensor.GetPtr<xbfloat16_t*>()[1 + static_cast<size_t>(layer_index_) * 2];
 
-  // Step 4: Reuse this Forward's per-ratio launch batch learned by earlier layers.
-  const xdnn::VectorParam<int32_t> q_lod =
-      merge ? xdnn::VectorParam<int32_t>{const_cast<int32_t*>(meta.query_lod_host.data()),
-                                         static_cast<int>(meta.query_lod_host.size()),
-                                         meta.query_lod_tensor.GetPtr<int32_t>()}
-            : xdnn::VectorParam<int32_t>{nullptr, 0, nullptr};
-  STATUS_CHECK_RETURN(ComputePagedMqaLogits(xctx, p.q, p.weights->GetPtr<float>(), kv_cache, *table, scoring_lens,
-                                            scoring_lens_host, max_kv_len, ws_, n_heads_, head_dim_, block_size_,
-                                            block_stride_, merge ? static_cast<int>(meta.extend_len) : 1, q_lod,
-                                            ratio_meta.launch_batch_limit, what));
+    // Step 4: Reuse this Forward's per-ratio launch batch learned by earlier layers.
+    const auto& lod_host = shard.enabled ? ratio_meta.chunk_lod_host : meta.query_lod_host;
+    const auto& lod_tensor = shard.enabled ? ratio_meta.chunk_lod_tensor : meta.query_lod_tensor;
+    const xdnn::VectorParam<int32_t> q_lod =
+        merge ? xdnn::VectorParam<int32_t>{const_cast<int32_t*>(lod_host.data()),
+                                           static_cast<int>(shard.enabled ? shard.request_num + 1 : lod_host.size()),
+                                           lod_tensor.GetPtr<int32_t>()}
+              : xdnn::VectorParam<int32_t>{nullptr, 0, nullptr};
+    const auto& full_lens = merge ? meta.request_seq_lens_tensor : ratio_meta.seq_lens_tensor;
+    const auto& full_lens_host = merge ? meta.request_seq_lens_host : ratio_meta.seq_lens_host;
+    const xdnn::VectorParam<int32_t> scoring_lens =
+        merge && shard.enabled
+            ? xdnn::VectorParam<int32_t>{q_lod.cpu + q_lod.len, static_cast<int>(count), q_lod.xpu + q_lod.len}
+            : xdnn::VectorParam<int32_t>{const_cast<int32_t*>(full_lens_host.data()) + first, static_cast<int>(count),
+                                         full_lens.GetPtr<int32_t>() + first};
+    STATUS_CHECK_RETURN(ComputePagedMqaLogits(xctx, &local_q, local_weights.GetPtr<float>(), kv_cache, local_table,
+                                              scoring_lens, max_kv_len, ws_, n_heads_, head_dim_, block_size_,
+                                              block_stride_, merge ? static_cast<int>(meta.extend_len) : 1, q_lod,
+                                              ratio_meta.launch_batch_limit, what));
 
-  // Step 5: Select logical tokens, then map them directly into the attention cache.
-  STATUS_CHECK_RETURN(SelectTopK(xctx, &ratio_meta.seq_lens_tensor, rows, max_kv_len, ws_, index_topk_, output, what));
-  STATUS_CHECK_RETURN(TransformIndexerOutput(context_.get(), meta.block_table_tensor, &ratio_meta.seq_lens_tensor,
-                                             output, rows, index_topk_, block_size_, page_bits_, block_stride_,
-                                             meta.attn_head_dim, what, meta.batch_indices_tensor.GetPtr<int32_t>()));
+    // Step 5: Select logical tokens and map local rows to physical cache slots.
+    STATUS_CHECK_RETURN(SelectTopK(xctx, &local_lens, local_rows, max_kv_len, ws_, index_topk_, &local_output, what));
+    STATUS_CHECK_RETURN(TransformIndexerOutput(
+        context_.get(), meta.block_table_tensor, &local_lens, &local_output, local_rows, index_topk_, block_size_,
+        page_bits_, block_stride_, meta.attn_head_dim, what, meta.batch_indices_tensor.GetPtr<int32_t>() + begin));
+  }
+  if (shard.enabled) {
+    BKCL_CHECK(bkcl_all_gather(context_->device->ext->GetBKCLParam().bkcl_comm, local_output.GetPtr<int32_t>(),
+                               shard.padded_rows * index_topk_, output->GetPtr<int32_t>(), BKCL_INT32, stream.Get()));
+  }
   return Status();
 }
 

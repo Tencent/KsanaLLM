@@ -36,12 +36,6 @@
 
 namespace ksana_llm {
 
-const std::deque<llm_kernels::nvidia::humming::KernelMeta>* HummingFusedWfp4A16MoeLayer::GetJitKernelTable() {
-  auto& compiler = GetHummingFp4JitCompiler();
-  if (!compiler) return nullptr;
-  return &compiler->GetKernelTable();
-}
-
 // Minimum moe_block_size for workspace pre-allocation (fallback when no JIT kernels compiled).
 // The actual max block_m is determined at runtime by iterating the JIT kernel table in
 #if (defined(HAS_SM120) || defined(HAS_SM120A))

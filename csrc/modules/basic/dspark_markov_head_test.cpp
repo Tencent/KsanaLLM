@@ -230,6 +230,31 @@ TEST_P(DSparkMarkovHeadTest, RejectsMismatchedVocabBeforeDeviceAccess) {
   EXPECT_THROW(head.Forward(nullptr, 1, logits, output, scratch), std::runtime_error);
 }
 
+TEST_P(DSparkMarkovHeadTest, RejectsNonBf16ScratchBeforeDeviceAccess) {
+  const size_t V = model_config->vocab_size, R = 16;
+  auto weights = std::make_shared<FakeWeight>(0);
+  weights->CreateWeight("w1", {V, R}, TYPE_BF16, LOCATION_DEVICE);
+#ifdef ENABLE_KUNLUN
+  weights->CreateWeight("w2", {V, R}, TYPE_BF16, LOCATION_DEVICE);
+#else
+  weights->CreateWeight("w2", {R, V}, TYPE_BF16, LOCATION_DEVICE);
+#endif
+  LayerCreationContext creation;
+  creation.Init(weights, context, 0, pipeline_config, runtime_config, &buffer_mgr);
+  DSparkMarkovHead head("w1", "w2", "confidence", creation, DEFAULT_LINEAR_BACKEND);
+  // The embedding view inherits scratch.dtype; sufficient capacity does not make FP16 bytes BF16.
+  Tensor logits, output, scratch;
+  logits.shape = {1, V};
+  scratch.dtype = TYPE_FP16;
+  scratch.shape = {1, R + V};
+  try {
+    head.Forward(nullptr, 1, logits, output, scratch);
+    FAIL() << "FP16 embedding scratch must be rejected before device access";
+  } catch (const std::runtime_error& error) {
+    EXPECT_THAT(error.what(), testing::HasSubstr("require BF16 scratch"));
+  }
+}
+
 #ifdef ENABLE_KUNLUN
 TEST_P(DSparkMarkovHeadTest, ConfidenceUsesPreviousTokenEmbedding) {
   runtime_config.enable_adaptive_mtp = true;
@@ -270,6 +295,64 @@ TEST_P(DSparkMarkovHeadTest, ConfidenceUsesPreviousTokenEmbedding) {
 #endif
 
 #ifdef ENABLE_KUNLUN
+TEST_P(DSparkMarkovHeadTest, AdaptiveConfidencePreservesDownstreamMarkovBias) {
+  constexpr size_t H = 5120, R = 256, K = 5;
+  model_config->hidden_units = H;
+  runtime_config.enable_adaptive_mtp = true;
+  runtime_config.max_step_token_num = 1024;
+  Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_ = runtime_config;
+  const size_t V = model_config->vocab_size;
+  auto weights = std::make_shared<FakeWeight>(0);
+  weights->CreateWeight("w1", {V, R}, TYPE_BF16, LOCATION_DEVICE);
+  weights->CreateWeight("w2", {V, R}, TYPE_BF16, LOCATION_DEVICE);
+  weights->CreateWeight("confidence", {H + R, 1}, TYPE_BF16, LOCATION_DEVICE);
+  std::vector<float> w1(V * R), w2(V * R, 0.f), projection(H + R, 0.015625f);
+  for (size_t v = 0; v < V; ++v) {
+    for (size_t r = 0; r < R; ++r) w1[v * R + r] = (static_cast<int>(v) - 8) * 0.03125f + (r % 7) * 0.015625f;
+    w2[v * R + v] = 1.f;
+  }
+  Tensor w1_tensor = weights->GetModelWeights("w1"), w2_tensor = weights->GetModelWeights("w2");
+  Tensor proj_tensor = weights->GetModelWeights("confidence");
+  FillDevice<bfloat16>(w1_tensor, w1);
+  FillDevice<bfloat16>(w2_tensor, w2);
+  FillDevice<bfloat16>(proj_tensor, projection);
+  LayerCreationContext creation;
+  creation.Init(weights, context, 0, pipeline_config, runtime_config, &buffer_mgr);
+  DSparkMarkovHead head("w1", "w2", "confidence", creation, DEFAULT_LINEAR_BACKEND);
+  // Include multi-wave execution and batches beyond the original sweep range.
+  for (size_t batch : {3u, 193u, 511u, 512u, 769u, 1024u}) {
+    SCOPED_TRACE(batch);
+    std::vector<uint32_t> ids(batch);
+    for (size_t b = 0; b < batch; ++b) ids[b] = b % V;
+    Tensor tokens(LOCATION_DEVICE, TYPE_UINT32, {batch});
+    Memcpy(tokens.GetPtr<void>(), ids.data(), tokens.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    Tensor hidden(LOCATION_DEVICE, TYPE_BF16, {batch, H}), logits(LOCATION_DEVICE, TYPE_BF16, {batch, V});
+    FillDevice<bfloat16>(hidden, std::vector<float>(batch * H, 0.125f));
+    FillDevice<bfloat16>(logits, std::vector<float>(batch * V, 0.125f));
+    Tensor scratch(LOCATION_DEVICE, TYPE_BF16, {batch, R + V}), out(LOCATION_DEVICE, TYPE_FP32, {batch, V});
+    Tensor confidence(LOCATION_DEVICE, TYPE_FP32, {batch, K});
+    const std::vector<float> guard(batch * K, -7.f);
+    Memcpy(confidence.GetPtr<void>(), guard.data(), confidence.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    auto column = confidence.GetView({batch}, 2);
+    ASSERT_TRUE(head.Forward(tokens.GetPtr<uint32_t>(), batch, logits, out, scratch, hidden, column, K).OK());
+    StreamSynchronize(context->device->GetPrimaryComputeStream());
+    std::vector<float> actual(batch * V), scores(batch * K);
+    Memcpy(actual.data(), out.GetPtr<void>(), out.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(scores.data(), confidence.GetPtr<void>(), confidence.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    for (size_t b = 0; b < batch; ++b) {
+      double dot = H * 0.125 * 0.015625;
+      for (size_t r = 0; r < R; ++r) dot += w1[ids[b] * R + r] * 0.015625;
+      EXPECT_NEAR(scores[b * K + 2], 1. / (1. + std::exp(-dot)), 2e-5);
+      for (size_t k = 0; k < K; ++k) {
+        if (k != 2) {
+          EXPECT_EQ(scores[b * K + k], -7.f);
+        }
+      }
+      for (size_t v = 0; v < V; ++v) EXPECT_EQ(actual[b * V + v], 0.125f + w1[ids[b] * R + v]);
+    }
+  }
+}
+
 TEST_P(DSparkMarkovHeadTest, RejectsNonBf16EmbeddingWeights) {
   auto weights = std::make_shared<FakeWeight>(0);
   weights->CreateWeight("w1", {32, 16}, TYPE_FP16, MemoryLocation::LOCATION_DEVICE);
@@ -283,7 +366,8 @@ TEST_P(DSparkMarkovHeadTest, RejectsNonBf16EmbeddingWeights) {
 TEST_P(DSparkMarkovHeadTest, EmptyLookupDoesNotDereferencePointers) {
   DSparkLayer layer;
   ASSERT_TRUE(layer.Init({}, runtime_config, context, 0).OK());
-  EXPECT_TRUE(layer.ForwardMarkovEmbedLookup(nullptr, nullptr, nullptr, 0, 256, 32).OK());
+  EXPECT_TRUE(
+      layer.ForwardMarkovEmbedConfidence(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 256, 32, 1).OK());
 }
 #endif
 

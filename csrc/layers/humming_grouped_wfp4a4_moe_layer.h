@@ -71,9 +71,6 @@ class HummingGroupedWfp4A4MoeLayer : public BaseMoeLayer {
   // Attach a profiling stats output (nullptr = disabled, default).
   void SetPerfStats(MoePerfStats* stats) { perf_stats_ = stats; }
 
-  // Test-only: defer per-Forward perf flush to a single FlushPerfStats call.
-  void SetDeferPerfFlush(bool defer) { defer_perf_flush_ = defer; }
-
   // Read the last Forward's event markers and scale by `iterations`.
   void FlushPerfStats(size_t iterations);
 

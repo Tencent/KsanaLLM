@@ -14,7 +14,7 @@
 | `TW` | 权重类型 (weight) | GEMM/FC 权重、rmsnorm 权重；常默认 `= float` | basic, attention |
 | `TGEMM` | GEMM 内部量化 / 中间累加类型 | FC 内部量化路径，默认 `= int16_t` | basic |
 | `TID` | 索引 / ID 类型 | token id、position、topk_index、gather/scatter 下标；int32/int64 | basic, attention, moe |
-| `TX` / `TY` | 输入 / 输出张量类型 | in/out 不同类型时使用（如 cast、量化 GEMM） | basic |
+| `TX` / `TY` | 输入 / 输出张量类型 | in/out 不同类型时使用（如 cast、量化 GEMM）；C2 kernel 的 `TX` 同时控制输入和 ring state，输出固定 BF16 | basic, compressor |
 | `TACC` | 累加 / 标量类型 (accumulator) | 如 arange 的 begin/step，默认 `= int64_t` | basic |
 | `TCACHE` | KV cache 存储类型 | paged / flash attention 的 KV cache | attention |
 | `TR` | rotary_pos_emb 类型 (rotary) | RoPE 旋转位置编码张量 | attention |

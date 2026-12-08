@@ -3,6 +3,8 @@
 ==============================================================================*/
 #include "runtime/speculative/dspark/dspark_decoder.h"
 
+#include <algorithm>
+
 #include "configure/environment.h"
 #include "executor/model_builder.h"
 #include "executor/model_executor.h"
@@ -118,6 +120,16 @@ Status DSparkDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferRe
 
     // Per-step head-only sampling: ForwardHead corrects logits via markov bias, then sample.
     const size_t batch_size = reqs.size();
+    const auto sampler = model_sampler->GetSampler();
+    // No intermediate CPU tokens are needed without repetition penalty. Reserve row 0
+    // for the final ordinary sampling; retain earlier steps in the existing host buffer.
+    // Scoring requests and insufficient capacity keep the original per-step finalize.
+    const bool defer_sampling_sync =
+        dspark_block_size_ > 1 && dspark_block_size_ <= sampler->GetOutputTokensCapacity() / batch_size &&
+        std::all_of(reqs.begin(), reqs.end(), [](const auto& req) {
+          return req->sampling_config.repetition_penalty == 1.0f && req->logits_custom_length == 0 &&
+                 req->request_target.count("logits") == 0;
+        });
     const uint32_t* prev_step_tokens_dev = nullptr;
     for (size_t step_index = 0; step_index < dspark_block_size_; ++step_index) {
       KLLM_LOG_DEBUG << "DSpark step: " << step_index;
@@ -134,11 +146,24 @@ Status DSparkDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferRe
 
       // Sample one token per request from this step's [batch_size, V] logits row.
       auto sampling_output = std::make_shared<SamplingOutput>();
+      if (defer_sampling_sync && step_index + 1 < dspark_block_size_) {
+        model_output->sampling_output = std::move(sampling_output);
+        STATUS_CHECK_RETURN(model_sampler->LaunchSampling(model_output, (step_index + 1) * batch_size));
+        prev_step_tokens_dev = sampler->GetDeviceOutputTokensPtr(model_output->slot_index);
+        continue;
+      }
       STATUS_CHECK_RETURN(model_sampler->Sampling(model_output, sampling_output));
-      prev_step_tokens_dev = model_sampler->GetSampler()->GetDeviceOutputTokensPtr(model_output->slot_index);
+      prev_step_tokens_dev = sampler->GetDeviceOutputTokensPtr(model_output->slot_index);
 
       // Collect the generated draft token and update state for the next step.
-      for (auto& infer_req : reqs) {
+      for (size_t i = 0; i < batch_size; ++i) {
+        auto& infer_req = reqs[i];
+        if (defer_sampling_sync) {
+          const uint32_t* host_tokens = sampler->GetHostOutputTokensPtr();
+          for (size_t step = 0; step + 1 < dspark_block_size_; ++step) {
+            infer_req->spec_state.draft_tokens.mtp.emplace_back(host_tokens[(step + 1) * batch_size + i]);
+          }
+        }
         infer_req->spec_state.draft_tokens.mtp.emplace_back(infer_req->sampling_result_tokens.back());
         if (step_index < dspark_block_size_ - 1) {
           // Replace the noise token at the corresponding position in forwarding_tokens.

@@ -1162,7 +1162,7 @@ Status Sampler::FinalizePromptScores(std::vector<SamplingRequest>& sampling_reqs
 
 Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
                                std::vector<std::vector<float>>& probs_output, size_t slot, RunMode run_mode,
-                               size_t prompt_score_host_slot) {
+                               size_t prompt_score_host_slot, size_t host_token_offset) {
   PROFILE_EVENT_SCOPE(launch_sampling, "Exec.Sampler.LaunchSampling", rank_);
   const size_t score_request_count =
       token_id_compact_enabled_
@@ -1220,6 +1220,10 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
   } else {
     STATUS_CHECK_RETURN(PrepareDeviceLogitsAndParameter(sampling_reqs, sampling_device_parameter, device_logits, stream,
                                                         slot, run_mode));
+  }
+  if (host_token_offset > GetOutputTokensCapacity() ||
+      sampling_device_parameter.bs > GetOutputTokensCapacity() - host_token_offset) {
+    return Status(RET_INVALID_ARGUMENT, "Sampling host token range exceeds capacity.");
   }
   STATUS_CHECK_RETURN(
       SamplingAndCalcLogprobs(sampling_reqs, device_logits, sampling_device_parameter, stream, slot, run_mode));
@@ -1321,10 +1325,11 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
   Stream& d2h_stream = context_->device->GetD2HStream();
   StreamWaitEvent(d2h_stream, sampling_tokens_ready_event_);
   if (sampling_device_parameter.do_sampling) {
-    MemcpyAsync(host_output_tokens_, GetDeviceOutputTokens(slot), sizeof(uint32_t) * sampling_device_parameter.bs,
-                MEMCPY_DEVICE_TO_HOST, d2h_stream);
+    MemcpyAsync(host_output_tokens_ + host_token_offset, GetDeviceOutputTokens(slot),
+                sizeof(uint32_t) * sampling_device_parameter.bs, MEMCPY_DEVICE_TO_HOST, d2h_stream);
   } else {
-    std::fill(host_output_tokens_, host_output_tokens_ + sampling_device_parameter.bs, 0);
+    std::fill(host_output_tokens_ + host_token_offset,
+              host_output_tokens_ + host_token_offset + sampling_device_parameter.bs, 0);
   }
 #if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   if (selected_probability_count > 0) {
@@ -1338,6 +1343,11 @@ Status Sampler::LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stre
   }
 #endif
   EventRecord(sampling_d2h_done_event_, d2h_stream);
+  if (host_token_offset != 0) {
+    // Deferred DSpark steps reuse the same device output. Protect the in-flight D2H
+    // before the next head/sampling launch, without blocking the host thread.
+    StreamWaitEvent(stream, sampling_d2h_done_event_);
+  }
 
   return Status();
 }

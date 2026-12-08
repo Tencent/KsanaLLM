@@ -51,11 +51,6 @@ class MatMulLayer : public MatMulBaseLayer {
   }
 #endif
 
-#ifdef ENABLE_CUDA
-  // Test hook to exercise the !small_n_gemm_semaphores_ capture-guard fallback path in ForwardT.
-  void ResetSmallNSemaphoresForTesting() { small_n_gemm_semaphores_.reset(); }
-#endif
-
  private:
 #ifdef ENABLE_CUDA
   void EnsureSmallNGemmSemaphores(cudaStream_t stream, bool async_memset);

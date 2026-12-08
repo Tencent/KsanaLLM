@@ -464,8 +464,9 @@ CommonModel::HiddenStateSaveConfig CommonModel::GetHiddenStateSaveConfig(Forward
   auto* buffers = forwarding_context.GetForwardingBuffers();
   if (!buffers->HasExternalNextStepHiddenBuffer()) return {};
   HiddenStateSaveConfig config{&buffers->GetNextStepHiddenBuffer()[0],
-                              model_run_config_.return_hidden_states_before_norm ? HiddenStateSaveStage::kBeforeHeadFold
-                                                                                : HiddenStateSaveStage::kAfterHeadNorm};
+                               model_run_config_.return_hidden_states_before_norm
+                                   ? HiddenStateSaveStage::kBeforeHeadFold
+                                   : HiddenStateSaveStage::kAfterHeadNorm};
 #ifdef ENABLE_KUNLUN
   if (config.stage == HiddenStateSaveStage::kAfterHeadNorm) {
     config.row_offset = forwarding_context.GetModelInput()->mtp_hidden_row_offset;
@@ -496,7 +497,7 @@ Status CommonModel::CopyHiddenState(const HiddenStateSaveConfig& config, const T
     if (copy_rc != 0) {
       // A failed copy would feed the NextN draft stale or uninitialized hidden rows.
       return Status(RET_RUNTIME_FAILED, fmt::format("NextN hidden copy failed, ret={}, elems={}, row_offset={}",
-                                                   copy_rc, elems, config.row_offset));
+                                                    copy_rc, elems, config.row_offset));
     }
     return Status();
   }
@@ -1106,7 +1107,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
   // Squeeze residual_buffer from [t, hc, d] to [t, d].
   // Model-specific: the default is the learned hc_head fold, DeepSeek-V4.1 reuses the
   // shift-mHC coefficients because its checkpoint ships no hc_head weights.
-  FoldHiddenBeforeLmHead(input_tensors, hidden_buffer_tensors_1, run_mode);
+  const bool head_norm_applied = FoldHiddenBeforeLmHead(input_tensors, hidden_buffer_tensors_1, run_mode);
 
   if (hidden_save.stage == HiddenStateSaveStage::kBeforeHeadNorm) {
     STATUS_CHECK_RETURN(
@@ -1125,10 +1126,10 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
   // final norm
   // Only pre norm model performs final norm.
   // Both input and output are in `residual_buffer`.
-  if (run_mode != RunMode::kMain && nextn_shared_head_norm_) {
+  if (!head_norm_applied && run_mode != RunMode::kMain && nextn_shared_head_norm_) {
     // Use spec-specific shared_head.norm for non-main run modes (MTP/DSpark).
     nextn_shared_head_norm_->Forward(input_tensors[0], input_tensors[0]);
-  } else if (lm_head_prenorm_) {
+  } else if (!head_norm_applied && lm_head_prenorm_) {
     STATUS_CHECK_RETURN(lm_head_prenorm_->Forward(input_tensors[0], input_tensors[0]));
   }
 
@@ -1283,9 +1284,8 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
 #if defined(ENABLE_KUNLUN)
   // Keep the host wait for split sub-forwards; mixed forward is ordered with sampling on the stream.
   // GLM MTP keeps the host wait so CPU scheduling does not over-queue Prefill/Verify steps ahead of XPU.
-  const bool split_sub_forwards =
-      !runtime_config_.enable_kunlun_mixed_forward ||
-      (base_model_config_->type == "glm5_next" && runtime_config_.mtp_step_num > 0);
+  const bool split_sub_forwards = !runtime_config_.enable_kunlun_mixed_forward ||
+                                  (base_model_config_->type == "glm5_next" && runtime_config_.mtp_step_num > 0);
   if (split_sub_forwards && !forwarding_context.IsGraphCapturing()) {
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
   }

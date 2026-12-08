@@ -27,16 +27,12 @@ class DSparkMarkovHead {
   ~DSparkMarkovHead() = default;
 
   // Full markov bias correction: embed lookup -> w2 matmul -> out = cast<float>(logits) + bias.
+  // scratch must use the same BF16 dtype as markov_w1; both lookup-only and fused confidence write BF16.
   Status Forward(const uint32_t* token_ids_dev, size_t batch_size, const Tensor& logits_row, Tensor& out_logits_row,
                  Tensor& scratch, const Tensor& head_hidden = Tensor(), const Tensor& confidence_out = Tensor(),
                  size_t out_stride = 1);
 
  private:
-  // markov_w1 lookup
-  Status ForwardEmbed(const uint32_t* token_ids_dev, size_t batch_size, Tensor& embed_out);
-
-  std::shared_ptr<Context> context_;
-
   Tensor markov_w1_weight_;
   Tensor markov_w2_weight_;
   Tensor confidence_weight_;

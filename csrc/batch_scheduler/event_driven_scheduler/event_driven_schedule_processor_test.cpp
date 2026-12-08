@@ -280,8 +280,7 @@ class EventDrivenScheduleProcessorWhiteBox : public testing::Test {
   }
 
   void ResetProcessor(size_t max_pp_batch_num, size_t pipeline_stage_count = 1) {
-    ResetProcessorWithBuildAhead(max_pp_batch_num, pipeline_stage_count,
-                                 max_pp_batch_num == pipeline_stage_count + 1);
+    ResetProcessorWithBuildAhead(max_pp_batch_num, pipeline_stage_count, max_pp_batch_num == pipeline_stage_count + 1);
   }
 
   void ResetProcessorWithBuildAhead(size_t max_pp_batch_num, size_t pipeline_stage_count,
@@ -1380,6 +1379,95 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, RunScheduleNoEvents) {
   EXPECT_EQ(backend_->schedule_calls, 1);
 }
 
+TEST_F(EventDrivenScheduleProcessorWhiteBox, RunScheduleWithoutPendingPullKeepsPlan) {
+  auto req = MakeReq(1);
+  RegisterReq(req);
+  backend_->launch_req = req;
+
+  RunSched();
+
+  EXPECT_EQ(backend_->schedule_calls, 1);
+  EXPECT_EQ(PopResult(), nullptr);
+  EXPECT_TRUE(Planning()[0]->dp_batches[0].IsInBatch(req->req_id));
+  RunSched();
+  EXPECT_EQ(backend_->schedule_calls, 2);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, RunSchedulePipelineFullKeepsPlanAndResumesSecondPass) {
+  auto inflight = MakeReq(1);
+  auto planned = MakeReq(2, /*token_num=*/3);
+  auto followup = MakeReq(3, /*token_num=*/4);
+  for (const auto& req : {inflight, planned, followup}) {
+    RegisterReq(req);
+  }
+  Planning()[0]->AddRunningReq(0, inflight);
+  ASSERT_TRUE(TryBuild());
+  ASSERT_NE(PopResult(), nullptr);
+  SetSchedulerCursor(/*logical_step=*/1);
+  backend_->launch_req = planned;
+  OnGetResult();
+
+  // M=1 can create a launchable plan while its only execution slot is full.
+  // Neither this call nor another poll may enter pass 1 or consume the plan.
+  for (int poll = 0; poll < 2; ++poll) {
+    RunSched();
+
+    EXPECT_EQ(backend_->schedule_calls, poll + 1);
+    EXPECT_EQ(PopResult(), nullptr);
+    EXPECT_TRUE(Pending());
+    EXPECT_EQ(PipelineDepth(), 1u);
+    EXPECT_TRUE(InflightSlots()[0]);
+    EXPECT_EQ(LogicalScheduleStep(), 1u);
+    EXPECT_EQ(NextExecutionSlotId(), 0u);
+    ASSERT_EQ(Planning()[0]->GetRunningReqNum(), 1u);
+    EXPECT_TRUE(Planning()[0]->dp_batches[0].IsInBatch(planned->req_id));
+    EXPECT_TRUE(Planning()[0]->IsLaunchable(/*max_depth=*/1));
+    EXPECT_EQ(Planning()[0]->running_step_token_num, 3u);
+    EXPECT_TRUE(planned->HasPlanningTask());
+    EXPECT_EQ(planned->GetPlanningTask().workload.prefill_token_num, 3u);
+    EXPECT_EQ(planned->GetInflightCount(), 0u);
+    EXPECT_FALSE(followup->HasPlanningTask());
+  }
+
+  // FakeBackend does not retire tasks, so retire the completed task explicitly.
+  inflight->ResetInflightTask();
+  auto info = std::make_shared<EventUpdateAfterGenerationInfo>();
+  info->gen_results.multi_batch_id = 0;
+  OnUpdate(info);
+  ASSERT_EQ(PipelineDepth(), 0u);
+  backend_->followup_req = followup;
+
+  RunSched();
+
+  auto result = PopResult();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->schedule_output->running_reqs, std::vector<std::shared_ptr<InferRequest>>({planned}));
+  EXPECT_EQ(PopResult(), nullptr);
+  EXPECT_FALSE(Pending());
+  EXPECT_EQ(PipelineDepth(), 1u);
+  EXPECT_EQ(LogicalScheduleStep(), 2u);
+  EXPECT_EQ(backend_->observed_schedule_steps, std::vector<size_t>({1, 1, 1, 2}));
+  EXPECT_FALSE(planned->HasPlanningTask());
+  EXPECT_EQ(planned->GetInflightCount(), 1u);
+  ASSERT_EQ(Planning()[0]->GetRunningReqNum(), 1u);
+  EXPECT_TRUE(Planning()[0]->dp_batches[0].IsInBatch(followup->req_id));
+  EXPECT_EQ(Planning()[0]->running_step_token_num, 4u);
+
+  // The second-pass plan also progresses when the next pull and slot arrive.
+  planned->ResetInflightTask();
+  OnUpdate(info);
+  backend_->followup_req.reset();
+  OnGetResult();
+  RunSched();
+
+  result = PopResult();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->schedule_output->running_reqs, std::vector<std::shared_ptr<InferRequest>>({followup}));
+  EXPECT_EQ(PopResult(), nullptr);
+  EXPECT_EQ(LogicalScheduleStep(), 3u);
+  EXPECT_EQ(Planning()[0]->GetRunningReqNum(), 0u);
+}
+
 TEST_F(EventDrivenScheduleProcessorWhiteBox, ExpertParallelMockRequestReusesAfterCompletion) {
   proc_->SetExpertParallelKeepAlive(2, 16);
   Pending() = true;
@@ -1490,10 +1578,11 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, M1LookaheadSchedulesFollowupWithout
   EXPECT_EQ(PopResult(), nullptr);
 
   const int calls_after_launch = backend_->schedule_calls;
+  EXPECT_EQ(calls_after_launch, 2);
   backend_->followup_req = followup;
   RunSched();
 
-  EXPECT_GT(backend_->schedule_calls, calls_after_launch);
+  EXPECT_EQ(backend_->schedule_calls, calls_after_launch + 1);
   EXPECT_EQ(PopResult(), nullptr);
   EXPECT_EQ(PipelineDepth(), 1u);
   EXPECT_TRUE(Planning()[0]->dp_batches[0].IsInBatch(followup->req_id));

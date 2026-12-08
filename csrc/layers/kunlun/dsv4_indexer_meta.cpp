@@ -173,6 +173,9 @@ void Dsv4IndexerMeta::BindBatchViews(const std::vector<ForwardRequest*>& request
     if (type == Dsv4IndexerBatchMeta::Type::kDecode) {
       if (i == 0) {
         meta.query_lod_tensor = view(storage.chunk_lod_tensor, chunk_lod_elements, {requests.size() + 1});
+        if (shard_meta_.Enabled()) {
+          ratio_meta.chunk_lod_tensor = view(storage.chunk_lod_tensor, chunk_lod_elements, {2 * requests.size() + 1});
+        }
       }
       continue;
     }

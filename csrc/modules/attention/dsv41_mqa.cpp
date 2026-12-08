@@ -11,6 +11,9 @@
 
 #include "configure/environment.h"
 #include "device/device_utils.h"
+#ifdef ENABLE_KUNLUN
+#  include "layers/kunlun/dsv4_indexer_shard_meta.h"
+#endif
 #include "models/communicator/sp_communicator.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
 #include "pd_v2/prefill/pd_v2_layer_event_tracker.h"
@@ -252,8 +255,15 @@ Status Dsv41Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreatio
       "dsv41_attn_buffer.kv_compressed_output_buffer", {kv_compressed_capacity}, weight_type);
 
   // 2-D [rows, index_topk]: consumers read shape[1] as the top-k width (flat 1-D made it 0).
-  dsv41_attn_buffer.topk_indices_buffer = buffer_mgr->CreateBufferTensor(
-      "dsv41_attn_buffer.topk_indices_buffer", {std::max(max_token_num, cp_full_tokens), index_topk}, TYPE_INT32);
+  size_t topk_capacity = std::max(max_token_num, cp_full_tokens);
+#ifdef ENABLE_KUNLUN
+  // A shifted decode view can gather up to TP-1 extra rows beyond the step's last real row.
+  if (Dsv4IndexerShardMeta::SupportsSharding(runtime_config)) {
+    topk_capacity += runtime_config.parallel_basic_config.tensor_parallel_size - 1;
+  }
+#endif
+  dsv41_attn_buffer.topk_indices_buffer =
+      buffer_mgr->CreateBufferTensor("dsv41_attn_buffer.topk_indices_buffer", {topk_capacity, index_topk}, TYPE_INT32);
 
   // SparseMlaIndexer's Q scratch (see Dsv41AttnBuffer::q_indexer_buffer). index_n_heads is NOT
   // TP-sharded -- SparseMlaIndexer reads it straight from dsa->index_n_heads -- so size by the full head count.
@@ -700,8 +710,7 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
       STATUS_CHECK_RETURN(RunDsv4Attention(flash_dsv4_attention_layer_.get(), flash_meta, flash_mqa_v41, q_tensors[0],
                                            kv_a_tensor, attn_output, topk_indices_tensor, dp_context_tokens,
                                            /*token_offset*/ 0, /*topk_offset*/ 0, q_stride, kv_stride,
-                                           &layer_kv_cache_ptr,
-                                           &mqa_v41_shared.layer_swa_kv_cache_ptr_tensor));
+                                           &layer_kv_cache_ptr, &mqa_v41_shared.layer_swa_kv_cache_ptr_tensor));
     }
   }
 
@@ -1046,11 +1055,11 @@ Status Dsv41Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communica
 
 // Explicit template instantiations
 template Status Dsv41Mqa::RunDsv4Attention<FlashDsv4AttentionLayer, MqaV41AttentionMeta>(
-    FlashDsv4AttentionLayer*, StandardAttentionMeta&, MqaV41AttentionMeta&, Tensor&, Tensor&, Tensor&, Tensor&,
-    size_t, size_t, size_t, size_t, size_t, Tensor*, Tensor*);
+    FlashDsv4AttentionLayer*, StandardAttentionMeta&, MqaV41AttentionMeta&, Tensor&, Tensor&, Tensor&, Tensor&, size_t,
+    size_t, size_t, size_t, size_t, Tensor*, Tensor*);
 template Status Dsv41Mqa::RunDsv4Attention<PagedDsv4AttentionLayer, MqaV41AttentionMeta>(
-    PagedDsv4AttentionLayer*, StandardAttentionMeta&, MqaV41AttentionMeta&, Tensor&, Tensor&, Tensor&, Tensor&,
-    size_t, size_t, size_t, size_t, size_t, Tensor*, Tensor*);
+    PagedDsv4AttentionLayer*, StandardAttentionMeta&, MqaV41AttentionMeta&, Tensor&, Tensor&, Tensor&, Tensor&, size_t,
+    size_t, size_t, size_t, size_t, Tensor*, Tensor*);
 #endif  // ENABLE_KUNLUN
 
 }  // namespace ksana_llm

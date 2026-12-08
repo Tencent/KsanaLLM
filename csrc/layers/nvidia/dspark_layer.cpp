@@ -54,16 +54,6 @@ Status DSparkLayer::ForwardInjectKV(void* kv_in, const void* kv_norm_weight, voi
 }
 
 // =============================================================================
-// MarkovEmbedLookup
-// =============================================================================
-Status DSparkLayer::ForwardMarkovEmbedLookup(void* output, const uint32_t* token_ids, const void* emb_table,
-                                             int batch_size, int hidden_dim, int /*vocab_size*/) {
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkMarkovEmbedLookup<bfloat16>(
-      output, token_ids, emb_table, batch_size, hidden_dim, context_->device->GetPrimaryComputeStream().Get()));
-  return Status();
-}
-
-// =============================================================================
 // LogitsAdd (cast<float>(BF16 logits) + cast<float>(BF16 bias) -> fp32 out)
 // =============================================================================
 Status DSparkLayer::ForwardLogitsAdd(const void* logits, const void* bias, float* out, int batch_size, int vocab_size) {
@@ -72,11 +62,17 @@ Status DSparkLayer::ForwardLogitsAdd(const void* logits, const void* bias, float
   return Status();
 }
 
-Status DSparkLayer::ForwardConfidence(float* out, const void* hidden, const void* markov_embed, const void* weight,
-                                      int batch_size, int hidden_dim, int markov_rank, int out_stride) {
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkConfidence(out, hidden, markov_embed, weight, batch_size,
-                                                                    hidden_dim, markov_rank, 1, out_stride,
-                                                                    context_->device->GetPrimaryComputeStream().Get()));
+Status DSparkLayer::ForwardMarkovEmbedConfidence(void* embed_out, float* out, const uint32_t* token_ids,
+                                                 const void* hidden, const void* emb_table, const void* weight,
+                                                 int batch_size, int hidden_dim, int markov_rank, int vocab_size,
+                                                 int out_stride) {
+  auto stream = context_->device->GetPrimaryComputeStream().Get();
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkMarkovEmbedLookup<bfloat16>(embed_out, token_ids, emb_table,
+                                                                                     batch_size, markov_rank, stream));
+  if (out != nullptr) {
+    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkConfidence(out, hidden, embed_out, weight, batch_size,
+                                                                      hidden_dim, markov_rank, 1, out_stride, stream));
+  }
   return Status();
 }
 

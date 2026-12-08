@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <set>
+#include <tuple>
 #include <vector>
 
 #include "cache_manager/cache_layout/deepseek_v41_cache_layout.h"
@@ -274,11 +275,12 @@ TEST_F(CompressorMetaTest, PcpC2ShardIncludesCrossRankPairAndReplicatesOnlyLates
   EXPECT_EQ(Download<int64_t>(batch_.pcp_state_copies), expected_copies);
 }
 
-using CompressorRatioParams = testing::WithParamInterface<std::vector<uint32_t>>;
+using CompressorRatioParams = testing::WithParamInterface<std::tuple<std::vector<uint32_t>, DataType>>;
 class CompressorStateRingMappingTest : public CompressorMetaTest, public CompressorRatioParams {};
 
 TEST_P(CompressorStateRingMappingTest, EverySlotLayerAndRingRowHasUniqueInBoundsAddress) {
-  v4_.compress_ratios = GetParam();
+  v4_.compress_ratios = std::get<0>(GetParam());
+  runtime_.compressor_config.state_dtype = std::get<1>(GetParam());
   model_.num_layer = v4_.compress_ratios.size();
   v41_.kv_source_layer_ids.clear();
   std::vector<size_t> c2_layers;
@@ -292,7 +294,7 @@ TEST_P(CompressorStateRingMappingTest, EverySlotLayerAndRingRowHasUniqueInBounds
   CompressorCacheLayout layout(model_, runtime_);
   meta_.Init(runtime_, model_, model_.num_layer, 0, layout);
   const size_t capacity = runtime_.SlotPoolCapacity();
-  const size_t row_bytes = 2 * model_.size_per_head * GetTypeSize(TYPE_FP32);
+  const size_t row_bytes = 2 * model_.size_per_head * GetTypeSize(runtime_.compressor_config.state_dtype);
   const size_t pool_rows = capacity * c2_layers.size() * ring;
   const size_t pool_bytes = pool_rows * row_bytes;
   std::set<uintptr_t> addresses;
@@ -337,8 +339,10 @@ TEST_P(CompressorStateRingMappingTest, EverySlotLayerAndRingRowHasUniqueInBounds
 }
 
 INSTANTIATE_TEST_SUITE_P(C2LayerCounts, CompressorStateRingMappingTest,
-                         testing::Values(std::vector<uint32_t>{2}, std::vector<uint32_t>{2, 2},
-                                         std::vector<uint32_t>{1, 2, 1, 2}, std::vector<uint32_t>{2, 2, 2}));
+                         testing::Combine(testing::Values(std::vector<uint32_t>{2}, std::vector<uint32_t>{2, 2},
+                                                          std::vector<uint32_t>{1, 2, 1, 2},
+                                                          std::vector<uint32_t>{2, 2, 2}),
+                                          testing::Values(TYPE_BF16, TYPE_FP32)));
 
 }  // namespace
 }  // namespace ksana_llm

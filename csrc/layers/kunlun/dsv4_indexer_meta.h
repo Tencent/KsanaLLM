@@ -40,7 +40,8 @@ struct Dsv4IndexerRatioMeta {
   std::vector<Dsv4IndexerChunkMeta> chunks;
 
   Tensor seq_lens_tensor;
-  // Per chunk: Q LOD, compressed K LOD, then uncompressed K LOD for C2.
+  // Prefill: per-chunk Q/K LODs (plus uncompressed K for C2).
+  // Sharded C1 decode: rank-local Q LOD followed by visible KV endpoints.
   Tensor chunk_lod_tensor;
 
   std::vector<int32_t> seq_lens_host;

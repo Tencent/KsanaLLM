@@ -184,6 +184,74 @@ TEST_F(DSparkDecoderTest, MtpStateGuardRestoresDuringStackUnwinding) {
   EXPECT_EQ(req_->sampling_token_num, orig_sampling_token_num);
 }
 
+TEST_F(DSparkDecoderTest, MtpStateGuardPreservesReservedCapacityOnCompletion) {
+  req_->forwarding_tokens.reserve(64);
+  const auto orig_tokens = req_->forwarding_tokens;
+  const size_t orig_capacity = req_->forwarding_tokens.capacity();
+  std::vector<std::shared_ptr<ExecutorInferRequest>> guard_reqs = {req_};
+  {
+    MtpStateGuard guard(guard_reqs);
+    req_->forwarding_tokens.resize(orig_tokens.size() + kBlockSize, kNoiseTokenId);
+    req_->spec_state.draft_tokens.mtp = {200, 201};
+    req_->sampling_result_tokens = {201};
+    req_->sampling_token_num = 3;
+    guard.MarkComplete();
+  }
+
+  EXPECT_EQ(req_->forwarding_tokens, orig_tokens);
+  EXPECT_GE(req_->forwarding_tokens.capacity(), orig_capacity);
+  EXPECT_EQ(req_->spec_state.draft_tokens.mtp, (std::vector<int>{200, 201}));
+  EXPECT_EQ(req_->sampling_result_tokens, (std::vector<int>{201}));
+  EXPECT_EQ(req_->sampling_token_num, 3u);
+  const int* restored_data = req_->forwarding_tokens.data();
+  req_->forwarding_tokens.push_back(202);
+  EXPECT_EQ(req_->forwarding_tokens.data(), restored_data);
+}
+
+TEST_F(DSparkDecoderTest, MtpStateGuardPreservesCapacityGrownDuringDraft) {
+  const auto orig_tokens = req_->forwarding_tokens;
+  const size_t orig_capacity = req_->forwarding_tokens.capacity();
+  size_t grown_capacity = 0;
+  std::vector<std::shared_ptr<ExecutorInferRequest>> guard_reqs = {req_};
+  {
+    MtpStateGuard guard(guard_reqs);
+    req_->forwarding_tokens.resize(orig_capacity + kBlockSize, kNoiseTokenId);
+    grown_capacity = req_->forwarding_tokens.capacity();
+    guard.MarkComplete();
+  }
+
+  EXPECT_EQ(req_->forwarding_tokens, orig_tokens);
+  EXPECT_GT(grown_capacity, orig_capacity);
+  EXPECT_GE(req_->forwarding_tokens.capacity(), grown_capacity);
+  const int* restored_data = req_->forwarding_tokens.data();
+  req_->forwarding_tokens.resize(orig_capacity + kBlockSize, kNoiseTokenId);
+  EXPECT_EQ(req_->forwarding_tokens.data(), restored_data);
+}
+
+TEST_F(DSparkDecoderTest, MtpStateGuardPreservesCapacityAndRollsBackOnException) {
+  req_->forwarding_tokens.reserve(64);
+  req_->sampling_result_tokens = {100};
+  const auto orig_tokens = req_->forwarding_tokens;
+  const size_t orig_capacity = req_->forwarding_tokens.capacity();
+  const size_t orig_sampling_token_num = req_->sampling_token_num;
+  std::vector<std::shared_ptr<ExecutorInferRequest>> guard_reqs = {req_};
+  auto mutate_and_throw = [&]() {
+    MtpStateGuard guard(guard_reqs);
+    req_->forwarding_tokens.resize(orig_tokens.size() + kBlockSize, kNoiseTokenId);
+    req_->sampling_result_tokens = {201};
+    req_->sampling_token_num = 3;
+    req_->spec_state.draft_tokens.mtp = {200, 201};
+    throw std::runtime_error("abort speculative forward");
+  };
+  EXPECT_THROW(mutate_and_throw(), std::runtime_error);
+
+  EXPECT_EQ(req_->forwarding_tokens, orig_tokens);
+  EXPECT_GE(req_->forwarding_tokens.capacity(), orig_capacity);
+  EXPECT_EQ(req_->sampling_result_tokens, (std::vector<int>{100}));
+  EXPECT_EQ(req_->sampling_token_num, orig_sampling_token_num);
+  EXPECT_EQ(req_->spec_state.draft_tokens.size(), 0u);
+}
+
 TEST_F(DSparkDecoderTest, SamplingTokenNumSetToBlockSize) {
   // Verify that DSpark sets sampling_token_num to block_size after padding.
   req_->spec_state.draft_tokens.clear();

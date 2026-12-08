@@ -19,6 +19,7 @@
 #include <tuple>
 #include <vector>
 
+#include "layers/nvidia/humming_jit_cache.h"
 #include "wfp4_moe_layer_test_config.h"
 #include "wfp4_moe_layer_test_perf.h"
 
@@ -215,7 +216,7 @@ void PrintExpertRoutingSummary(const std::string& config_name, const Fp4MoeTestC
 // Called once per config, after the performance tables.
 // ===========================================================================
 void PrintJitKernelTable(const std::string& config_name, const Fp4MoeTestConfig& cfg) {
-  const auto* table = HummingFusedWfp4A16MoeLayer::GetJitKernelTable();
+  const auto* table = GetJitKernelTable();
   if (table == nullptr || table->empty()) {
     std::cout << "\n=== " << config_name << " JIT Kernel Table: EMPTY (no JIT compiler) ===" << std::endl;
     return;

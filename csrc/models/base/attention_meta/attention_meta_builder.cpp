@@ -136,11 +136,8 @@ void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMe
               config.context->device->GetH2DStream());
 
   const int total_block_num = kv_cache_offset_host.back();
-  const bool host_fill_all_layers =
 #ifdef ENABLE_CUDA
-      config.model_config.use_linear_attn;
-#else
-      true;  // ASCEND already fills all layers on host.
+  const bool host_fill_all_layers = config.model_config.use_linear_attn;
 #endif
   for (const auto& kv_cache_type : config.kv_cache_types) {
     if (kv_cache_type != "attention") {
@@ -269,6 +266,13 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
     }
     shared_meta.layer_kv_cache_ptr_initialized = true;
   }
+
+#ifdef ENABLE_KUNLUN
+  // V4.1 uses its own indexer block table and physical SWA indices, but still needs the cache bases above.
+  if (config.model_config.dsv41_attn != nullptr) {
+    return;
+  }
+#endif
 
   size_t max_num_blocks_per_query = 0;
   for (const auto& req : reqs) {

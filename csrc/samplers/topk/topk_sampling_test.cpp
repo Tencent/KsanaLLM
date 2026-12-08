@@ -95,6 +95,72 @@ class TopkSamplingTest : public testing::Test {
   std::vector<SamplingRequest> requests_;
 };
 
+TEST_F(TopkSamplingTest, DeferredDSparkTokensSurviveDeviceBufferReuse) {
+  constexpr size_t kSteps = 3;
+  constexpr size_t kBatch = 2;
+  ASSERT_GE(sampler_->GetOutputTokensCapacity(), kSteps * kBatch);
+  Tensor step_logits(LOCATION_DEVICE, TYPE_FP32, {kSteps, kBatch, static_cast<size_t>(vocab_size_)});
+  std::vector<float> logits(kSteps * kBatch * vocab_size_, -std::numeric_limits<float>::infinity());
+  for (size_t row = 0; row < kSteps * kBatch; ++row) {
+    logits[row * vocab_size_ + row + 1] = 0.0f;
+  }
+
+  for (int topk : {1, 2}) {
+    configs_[0].topk = topk;
+    configs_[0].topp = topk > 1 ? 0.9f : 1.0f;
+    configs_[0].temperature = topk > 1 ? 0.7f : 1.0f;
+    MemcpyAsync(step_logits.GetPtr<float>(), logits.data(), logits.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetH2DStream());
+    StreamSynchronize(context_->device->GetH2DStream());
+    std::vector<std::vector<int>> results(kBatch);
+    std::vector<SamplingRequest> sample_reqs(kBatch, requests_.front());
+    for (size_t i = 0; i < kBatch; ++i) {
+      sample_reqs[i].req_id = i;
+      sample_reqs[i].logits_offset = i;
+      sample_reqs[i].sampling_result_tokens = &results[i];
+      sample_reqs[i].enable_mtp_sampler = true;
+    }
+
+    std::vector<std::vector<float>> probs_output;
+    for (size_t step = 0; step < kSteps; ++step) {
+      for (auto& req : sample_reqs) req.logits_buf = step_logits.GetPtr<float>() + step * kBatch * vocab_size_;
+      if (step + 1 < kSteps) {
+        ASSERT_TRUE(sampler_
+                        ->LaunchSampling(sample_reqs, context_->device->GetPrimaryComputeStream(), probs_output, 0,
+                                         RunMode::kDSpark, 0, (step + 1) * kBatch)
+                        .OK());
+        for (const auto& result : results) EXPECT_TRUE(result.empty());
+      } else {
+        ASSERT_TRUE(
+            sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream(), 0, RunMode::kDSpark).OK());
+      }
+    }
+    // One final wait must cover every earlier D2H, even though later launches
+    // overwrite the device token buffer and re-record the completion event.
+    const auto* host_tokens = sampler_->GetHostOutputTokensPtr();
+    for (size_t i = 0; i < kBatch; ++i) {
+      ASSERT_EQ(results[i].size(), 1u);
+      EXPECT_EQ(results[i].back(), (kSteps - 1) * kBatch + i + 1);
+      for (size_t step = 0; step + 1 < kSteps; ++step) {
+        EXPECT_EQ(host_tokens[(step + 1) * kBatch + i], step * kBatch + i + 1);
+      }
+    }
+  }
+}
+
+TEST_F(TopkSamplingTest, DeferredSamplingRejectsHostRangePastCapacity) {
+  std::vector<float> logits(vocab_size_, 0.0f);
+  Memcpy(logits_, logits.data(), logits.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE);
+  std::vector<SamplingRequest> sample_reqs = {requests_.front()};
+  sample_reqs[0].enable_mtp_sampler = true;
+  std::vector<std::vector<float>> probs_output;
+  EXPECT_FALSE(sampler_
+                   ->LaunchSampling(sample_reqs, context_->device->GetPrimaryComputeStream(), probs_output, 0,
+                                    RunMode::kDSpark, 0, sampler_->GetOutputTokensCapacity())
+                   .OK());
+  EXPECT_TRUE(sample_reqs[0].sampling_result_tokens->empty());
+}
+
 TEST_F(TopkSamplingTest, GreedyAndMixedTopk) {
   const std::array<float, 3> logits{std::log(0.6f), std::log(0.3f), std::log(0.1f)};
   Sample(logits);
@@ -390,10 +456,62 @@ TEST_F(TopkSamplingTest, RepetitionPenaltyPrecedesTemperatureAndProbabilityGathe
 class TopkSamplingLargeVocabTest : public TopkSamplingTest {
  protected:
   void SetUp() override {
-    vocab_size_ = 131072;
+    vocab_size_ = 129280;
     TopkSamplingTest::SetUp();
   }
 };
+
+TEST_F(TopkSamplingLargeVocabTest, GreedyPreservesFirstIndexAcrossVocabularyAndStreams) {
+  // Cover both sides of the batch 36 threshold, including SDK fallback at 48/60.
+  const auto all_requests = requests_;
+  for (size_t batch : {1u, 6u, 35u, 36u, 37u, 48u, 60u, 64u}) {
+    SCOPED_TRACE(batch);
+    requests_.assign(all_requests.begin(), all_requests.begin() + batch);
+    std::vector<float> logits(batch * vocab_size_, -std::numeric_limits<float>::infinity());
+    std::vector<int> expected(batch);
+    for (size_t row = 0; row < batch; ++row) {
+      auto* values = logits.data() + row * vocab_size_;
+      switch (row % 4) {
+        case 0:
+          // Equal winners in different cores, including the end of the vocabulary.
+          values[17] = values[vocab_size_ - 1] = 3.0f;
+          expected[row] = 17;
+          break;
+        case 1:
+          values[32] = values[vocab_size_ - 9] = std::numeric_limits<float>::infinity();
+          expected[row] = 32;
+          break;
+        case 2:
+          // All -inf must still choose the first real vocabulary column.
+          expected[row] = 0;
+          break;
+        case 3:
+          std::fill(values, values + vocab_size_, -0.0f);
+          values[vocab_size_ - 1] = 0.0f;
+          expected[row] = 0;
+          break;
+      }
+    }
+    for (bool secondary : {false, true, false}) {
+      SCOPED_TRACE(secondary);
+      if (batch == 6) {
+        // Switch between random sampling and greedy on the same stream.
+        for (size_t row = 0; row < batch; ++row) {
+          configs_[row].topk = 2;
+          configs_[row].topp = 0.5f;
+        }
+        ASSERT_NO_FATAL_FAILURE(Sample({2.0f, 1.0f, 0.0f}, secondary));
+        for (size_t row = 0; row < batch; ++row) {
+          EXPECT_EQ(tokens_[row], std::vector<int>{4});
+          configs_[row].topk = 1;
+          configs_[row].topp = 1.0f;
+        }
+      }
+      ASSERT_NO_FATAL_FAILURE(SampleLogits(logits, secondary));
+      for (size_t row = 0; row < batch; ++row) EXPECT_EQ(tokens_[row], std::vector<int>{expected[row]});
+    }
+  }
+}
 
 TEST_F(TopkSamplingLargeVocabTest, SupportsLargeVocabularyAndMaximumTopk) {
   for (auto& config : configs_) {

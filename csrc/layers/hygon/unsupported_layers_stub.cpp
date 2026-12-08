@@ -267,18 +267,15 @@ Status DSparkLayer::ForwardInjectKV(void* kv_in, const void* kv_norm_weight, voi
   KLLM_THROW("DSparkLayer::ForwardInjectKV is not implemented on DCU.");
 }
 
-Status DSparkLayer::ForwardMarkovEmbedLookup(void* output, const uint32_t* token_ids, const void* emb_table,
-                                             int batch_size, int hidden_dim, int vocab_size) {
-  KLLM_THROW("DSparkLayer::ForwardMarkovEmbedLookup is not implemented on DCU.");
-}
-
 Status DSparkLayer::ForwardLogitsAdd(const void* logits, const void* bias, float* out, int batch_size, int vocab_size) {
   KLLM_THROW("DSparkLayer::ForwardLogitsAdd is not implemented on DCU.");
 }
 
-Status DSparkLayer::ForwardConfidence(float* out, const void* hidden, const void* markov_embed, const void* weight,
-                                      int batch_size, int hidden_dim, int markov_rank, int out_stride) {
-  KLLM_THROW("DSparkLayer::ForwardConfidence is not implemented on DCU.");
+Status DSparkLayer::ForwardMarkovEmbedConfidence(void* embed_out, float* out, const uint32_t* token_ids,
+                                                 const void* hidden, const void* emb_table, const void* weight,
+                                                 int batch_size, int hidden_dim, int markov_rank, int vocab_size,
+                                                 int out_stride) {
+  KLLM_THROW("DSparkLayer::ForwardMarkovEmbedConfidence is not implemented on DCU.");
 }
 
 Status MhcLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,

@@ -1280,6 +1280,8 @@ TEST_P(SparseMlaIndexerKunlunTest, ForwardV41PrefillAndDecodeSharesSourceCache) 
   auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(
       model_->forwarding_context_->GetModelInput()->GetSharedAttentionMeta());
   const void* cache_ptr = nullptr;
+  EXPECT_EQ(shared.block_table.GetPtr<void>(false), nullptr);
+  EXPECT_EQ(shared.block_table_capacity, 0u);
   EXPECT_FALSE(shared.layer_kv_cache_ptr_initialized);
   std::vector<int> storage(kHierPrefillTokens, 233);
   std::vector<FlexibleCachedCopyTask> flex;
@@ -1299,6 +1301,16 @@ TEST_P(SparseMlaIndexerKunlunTest, ForwardV41PrefillAndDecodeSharesSourceCache) 
     EXPECT_EQ(pointers.GetPtr<void>(), cache_ptr);
     const auto& flash =
         static_cast<const DeepSeekV41FlashAttentionMeta&>(model_->forwarding_context_->GetModelInput()->GetFlashMeta());
+    EXPECT_TRUE(flash.block_table_host.empty());
+    EXPECT_EQ(flash.block_table.GetElementNumber(), 0u);
+    for (const auto& page : model_->forwarding_context_->GetModelInput()->page_metas) {
+      EXPECT_TRUE(page->block_table_host.empty());
+      EXPECT_EQ(page->block_table.GetElementNumber(), 0u);
+      EXPECT_GT(static_cast<const DeepSeekV41PagedAttentionMeta&>(*page).indexer.block_table_tensor.GetElementNumber(),
+                0u);
+    }
+    EXPECT_EQ(shared.block_table.GetElementNumber(), 0u);
+    EXPECT_EQ(shared.block_table.GetPtr<void>(false), nullptr);
     EXPECT_EQ(pointers.GetPtr<void>(), flash.indexer.layer_kv_cache_ptr_tensor.GetPtr<void>());
     EXPECT_GT(pointers.GetPtr<int64_t>()[0], 0);
     EXPECT_TRUE(shared.layer_kv_cache_ptr_initialized);
@@ -1572,8 +1584,8 @@ TEST_F(SparseMlaIndexerTest, MixedFlashAndPagedUseOnlyFlashGateRows) {
   EXPECT_EQ(input->GetFlashMeta().total_dp_input_ids_len, 16);
   // The case is named for the gate rows, so assert them: the flash stage must be fed the 16 context rows, not the
   // whole 17-token batch. Token counts alone would still pass if the view covered every row.
-  EXPECT_EQ(model->indexer_->LastGateRows(), static_cast<int64_t>(input->dp_context_tokens));
-  EXPECT_LT(model->indexer_->LastGateRows(), static_cast<int64_t>(input->dp_context_tokens + input->dp_decode_tokens));
+  EXPECT_EQ(model->indexer_->last_gate_rows_, static_cast<int64_t>(input->dp_context_tokens));
+  EXPECT_LT(model->indexer_->last_gate_rows_, static_cast<int64_t>(input->dp_context_tokens + input->dp_decode_tokens));
 }
 
 TEST_F(SparseMlaIndexerTest, NextNMixedExtendBucketsKeepRelativeSourceRowsAndKdaUnchanged) {

@@ -35,12 +35,21 @@ class Sampler {
                   RunMode run_mode = RunMode::kMain);
   Status LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
                         std::vector<std::vector<float>>& probs_output, size_t slot = 0,
-                        RunMode run_mode = RunMode::kMain, size_t prompt_score_host_slot = 0);
+                        RunMode run_mode = RunMode::kMain, size_t prompt_score_host_slot = 0,
+                        size_t host_token_offset = 0);
   Status FinalizeSampling(std::vector<SamplingRequest>& sampling_reqs, std::vector<std::vector<float>>& probs_output,
                           const std::function<void()>& output_ready_callback = {}, size_t prompt_score_host_slot = 0);
   Status SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_reqs, float* device_logits,
                                  SamplingDeviceParameter& sampling_device_parameter, Stream& stream, size_t slot = 0,
                                  RunMode run_mode = RunMode::kMain);
+
+  // DSpark can retain intermediate D2H results at nonzero offsets without host Finalize.
+  // LaunchSampling protects device-buffer reuse with a stream wait; the final ordinary
+  // Sampling/Finalize must complete before reading these retained host tokens.
+  size_t GetOutputTokensCapacity() const {
+    return batch_schedule_config_.max_batch_size * batch_schedule_config_.max_decode_tokens_per_req;
+  }
+  const uint32_t* GetHostOutputTokensPtr() const { return host_output_tokens_; }
 
   bool IsCompactPromptScoreBatch(const std::vector<SamplingRequest>& sampling_reqs) const;
   // Prompt-score host slots are independent of the ModelInput/build-ahead slot.

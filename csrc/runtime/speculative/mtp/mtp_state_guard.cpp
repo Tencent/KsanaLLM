@@ -12,6 +12,8 @@ MtpStateGuard::MtpStateGuard(std::vector<std::shared_ptr<ExecutorInferRequest>>&
   saved_states_.reserve(reqs.size());
   for (const auto& req : reqs) {
     SavedState state;
+    // Keep reserved space when the snapshot is swapped back after the draft pass.
+    state.forwarding_tokens.reserve(req->forwarding_tokens.capacity());
     state.forwarding_tokens = req->forwarding_tokens;
     state.kv_cached_token_num = req->kv_cached_token_num;
     state.prefix_cache_len = req->prefix_cache_len;
@@ -32,7 +34,12 @@ MtpStateGuard::~MtpStateGuard() noexcept {
       continue;
     }
     auto& saved = it->second;
-    req->forwarding_tokens.swap(saved.forwarding_tokens);
+    if (req->forwarding_tokens.capacity() > saved.forwarding_tokens.capacity()) {
+      // Preserve capacity grown by the draft pass; the saved tokens fit without allocating.
+      req->forwarding_tokens = saved.forwarding_tokens;
+    } else {
+      req->forwarding_tokens.swap(saved.forwarding_tokens);
+    }
     req->kv_cached_token_num = saved.kv_cached_token_num;
     req->prefix_cache_len = saved.prefix_cache_len;
     req->spec_state.forwarding_tokens_draft_num = saved.forwarding_tokens_draft_num;

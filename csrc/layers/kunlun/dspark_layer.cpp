@@ -65,24 +65,6 @@ Status DSparkLayer::ForwardInjectKV(void* kv_in, const void* kv_norm_weight, voi
   return Status();
 }
 
-Status DSparkLayer::ForwardMarkovEmbedLookup(void* output, const uint32_t* token_ids, const void* emb_table,
-                                             int batch_size, int hidden_dim, int vocab_size) {
-  if (batch_size == 0) return Status();
-  KLLM_CHECK_WITH_INFO(batch_size > 0 && hidden_dim > 0 && vocab_size > 0,
-                       "DSparkMarkovEmbedLookup requires positive dimensions");
-  auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(
-      context_->device->ext->GetXpuKernelContext(context_->device->GetPrimaryComputeStream().Get()));
-  // Valid token IDs are below the positive int32 vocab_size, so uint32 and int32
-  // have identical bits here. The SDK supports int32 indices without a cast buffer.
-  const int ret = XpuEmbeddingLookup<bfloat16>(xpuctx, reinterpret_cast<const int32_t*>(token_ids),
-                                               static_cast<const bfloat16*>(emb_table), static_cast<bfloat16*>(output),
-                                               batch_size, hidden_dim, vocab_size);
-  if (ret != 0) {
-    return Status(RET_RUNTIME_FAILED, fmt::format("DSparkMarkovEmbedLookup failed on Kunlun, ret={}", ret));
-  }
-  return Status();
-}
-
 Status DSparkLayer::ForwardLogitsAdd(const void* logits, const void* bias, float* out, int batch_size, int vocab_size) {
   if (batch_size == 0) return Status();
   KLLM_CHECK_WITH_INFO(batch_size > 0 && vocab_size > 0, "DSparkLogitsAdd requires positive dimensions");
@@ -94,15 +76,27 @@ Status DSparkLayer::ForwardLogitsAdd(const void* logits, const void* bias, float
   return Status();
 }
 
-Status DSparkLayer::ForwardConfidence(float* out, const void* hidden, const void* markov_embed, const void* weight,
-                                      int batch_size, int hidden_dim, int markov_rank, int out_stride) {
+Status DSparkLayer::ForwardMarkovEmbedConfidence(void* embed_out, float* out, const uint32_t* token_ids,
+                                                 const void* hidden, const void* emb_table, const void* weight,
+                                                 int batch_size, int hidden_dim, int markov_rank, int vocab_size,
+                                                 int out_stride) {
   if (batch_size == 0) return Status();
-  KLLM_CHECK_WITH_INFO(batch_size > 0 && hidden_dim > 0 && markov_rank > 0 && out_stride > 0,
-                       "DSpark confidence requires positive dimensions and output stride");
-  const int ret = launch_dspark_confidence(out, hidden, markov_embed, weight, batch_size, hidden_dim, markov_rank,
-                                          out_stride, context_->device->GetPrimaryComputeStream().Get());
-  if (ret != 0) {
-    return Status(RET_RUNTIME_FAILED, fmt::format("DSpark confidence failed on Kunlun, ret={}", ret));
+  auto& stream = context_->device->GetPrimaryComputeStream();
+  if (out != nullptr) {
+    const int ret = launch_dspark_embed_confidence(embed_out, out, token_ids, hidden, emb_table, weight, batch_size,
+                                                   hidden_dim, markov_rank, vocab_size, out_stride, stream.Get());
+    if (ret != 0) {
+      return Status(RET_RUNTIME_FAILED, fmt::format("DSpark fused embedding/confidence failed on Kunlun, ret={}", ret));
+    }
+  } else {
+    auto* xpuctx = static_cast<xpytorch::xpu::api::Context*>(context_->device->ext->GetXpuKernelContext(stream.Get()));
+    // Valid uint32 token IDs have the same bits as the SDK's int32 indices.
+    const int ret = XpuEmbeddingLookup<bfloat16>(
+        xpuctx, reinterpret_cast<const int32_t*>(token_ids), static_cast<const bfloat16*>(emb_table),
+        static_cast<bfloat16*>(embed_out), batch_size, markov_rank, vocab_size);
+    if (ret != 0) {
+      return Status(RET_RUNTIME_FAILED, fmt::format("DSpark Markov embedding lookup failed on Kunlun, ret={}", ret));
+    }
   }
   return Status();
 }

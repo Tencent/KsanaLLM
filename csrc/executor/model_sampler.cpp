@@ -166,7 +166,7 @@ Status ModelSampler::GenerateAndApplyBitmask(std::vector<std::shared_ptr<Executo
   return Status();
 }
 
-Status ModelSampler::LaunchSampling(std::shared_ptr<NewModelOutput> model_output) {
+Status ModelSampler::LaunchSampling(std::shared_ptr<NewModelOutput> model_output, size_t host_token_offset) {
   if (model_output->sampling_output == nullptr) {
     model_output->sampling_output = std::make_shared<SamplingOutput>();
   }
@@ -213,7 +213,7 @@ Status ModelSampler::LaunchSampling(std::shared_ptr<NewModelOutput> model_output
 
   return sampler_->LaunchSampling(sampling_output->sampling_reqs, context_->device->GetPrimaryComputeStream(),
                                   model_output->sampling_probs_output, model_output->slot_index, model_output->run_mode,
-                                  model_output->prompt_score_host_slot);
+                                  model_output->prompt_score_host_slot, host_token_offset);
 }
 
 Status ModelSampler::FinalizeSampling(std::shared_ptr<NewModelOutput> model_output) {

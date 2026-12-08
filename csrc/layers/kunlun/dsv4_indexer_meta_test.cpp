@@ -776,18 +776,26 @@ TEST_F(Dsv4IndexerMetaTest, LongContextFullBatchStaysWithinMetadataMemoryBudget)
 
 TEST_F(Dsv4IndexerMetaTest, ShardingSelectsEachRatioAndPreservesCausalEndpoints) {
   ConfigureSharding(1);
-  for (const auto& [rows, seq] : std::vector<std::pair<int, int>>{{511, 8192},
-                                                                  {512, 2047},
-                                                                  {512, 2048},
-                                                                  {512, 4095},
-                                                                  {512, 4096},
-                                                                  {513, 2047},
-                                                                  {513, 2048},
-                                                                  {513, 4095},
-                                                                  {513, 4096},
-                                                                  {1024, 2048},
-                                                                  {1024, 4096},
-                                                                  {513, 65536}}) {
+  struct Case {
+    int rows, seq;
+    bool c1, c2;
+  };
+  for (const auto& [rows, seq, c1, c2] : std::vector<Case>{{511, 8192, false, false},
+                                                           {512, 1024, true, false},
+                                                           {512, 1279, true, false},
+                                                           {512, 1280, true, true},
+                                                           {512, 2047, true, true},
+                                                           {512, 2048, true, true},
+                                                           {512, 4095, true, true},
+                                                           {512, 4096, true, true},
+                                                           {513, 2047, true, true},
+                                                           {513, 2048, true, true},
+                                                           {513, 4095, true, true},
+                                                           {513, 4096, true, true},
+                                                           {1024, 1536, true, true},
+                                                           {1024, 2048, true, true},
+                                                           {1024, 4096, true, true},
+                                                           {513, 65536, true, true}}) {
     SCOPED_TRACE(testing::Message() << "Q=" << rows << "seq=" << seq);
     // Use exact configured capacities to exercise the shared support decision.
     runtime_.max_step_token_num = rows;
@@ -798,15 +806,16 @@ TEST_F(Dsv4IndexerMetaTest, ShardingSelectsEachRatioAndPreservesCausalEndpoints)
     owner_.BindBatchViews({&request}, Dsv4IndexerBatchMeta::Type::kPrefill, meta);
     Prepare(meta);
     for (const auto& ratio : meta.ratio_metas) {
-      const bool expected = rows >= 512 && seq / ratio.compress_ratio >= 2048;
+      const bool expected = ratio.compress_ratio == 1 ? c1 : c2;
       EXPECT_EQ(ratio.shard.enabled, expected);
       if (ratio.shard.enabled) {
-        EXPECT_GT(Dsv4IndexerShardMeta::GetGatherBufferSize(runtime_, ratio.compress_ratio, 512), 0u);
+        EXPECT_TRUE(Dsv4IndexerShardMeta::SupportsSharding(runtime_));
       }
       EXPECT_EQ(Read<int32_t>(ratio.chunk_lod_tensor), ratio.chunk_lod_host);
       EXPECT_EQ(ratio.seq_lens_host.size(), static_cast<size_t>(rows));
       const size_t padded = expected ? (rows + 3) / 4 : rows;
       EXPECT_EQ(ratio.shard.token_begin, expected ? padded : 0);
+      EXPECT_EQ(ratio.shard.token_num, padded);
       size_t covered = 0;
       for (const auto& chunk : ratio.chunks) {
         covered += chunk.token_num;
@@ -943,7 +952,7 @@ TEST_F(Dsv4IndexerMetaTest, TailInitUsesExplicitRankWithIndependentReplayBuffers
   }
 }
 
-TEST_F(Dsv4IndexerMetaTest, DecodeAndEmptyBucketsDoNotRetainSharding) {
+TEST_F(Dsv4IndexerMetaTest, ReusedBatchClearsLayoutsAndUploadsDecodeFragments) {
   ConfigureSharding(1);
   auto request = Request(32000, 512);
   Dsv4IndexerBatchMeta meta;
@@ -955,15 +964,39 @@ TEST_F(Dsv4IndexerMetaTest, DecodeAndEmptyBucketsDoNotRetainSharding) {
   Prepare(meta);
   for (const auto& ratio : meta.ratio_metas) {
     EXPECT_FALSE(ratio.shard.enabled);
+    EXPECT_EQ(ratio.shard.token_begin, 0u);
+    EXPECT_EQ(ratio.shard.token_num, 0u);
     EXPECT_TRUE(ratio.chunks.empty());
   }
-  // Meet the workload gates to isolate the decode-type guard.
+  // A single wide MTP request now meets the decode workload gates and spans ranks.
   request = Request(65024, 512);
   owner_.BindBatchViews({&request}, Dsv4IndexerBatchMeta::Type::kDecode, meta);
   Prepare(meta);
   for (const auto& ratio : meta.ratio_metas) {
-    EXPECT_FALSE(ratio.shard.enabled);
+    EXPECT_TRUE(ratio.shard.enabled);
+    EXPECT_EQ(ratio.shard.token_begin, 128u);
+    EXPECT_EQ(ratio.shard.token_num, 128u);
     EXPECT_TRUE(ratio.chunks.empty());
+  }
+  EXPECT_EQ(meta.query_lod_host, (std::vector<int32_t>{0, 512}));
+  EXPECT_EQ(Read<int32_t>(meta.query_lod_tensor), meta.query_lod_host);
+  const auto& c1 = meta.ratio_metas[0];
+  EXPECT_EQ(c1.chunk_lod_host, (std::vector<int32_t>{0, 128, 65280}));
+  EXPECT_EQ(Read<int32_t>(c1.chunk_lod_tensor), c1.chunk_lod_host);
+  EXPECT_TRUE(meta.ratio_metas[1].chunk_lod_host.empty());
+
+  // Rebind the same batch for a small decode step; no shard or local LOD may leak through.
+  owner_.ResetCursor();
+  request = Request(65024, 1);
+  owner_.BindBatchViews({&request}, Dsv4IndexerBatchMeta::Type::kDecode, meta);
+  Prepare(meta);
+  EXPECT_EQ(Read<int32_t>(meta.query_lod_tensor), (std::vector<int32_t>{0, 1}));
+  for (const auto& ratio : meta.ratio_metas) {
+    EXPECT_FALSE(ratio.shard.enabled);
+    EXPECT_EQ(ratio.shard.token_begin, 0u);
+    EXPECT_EQ(ratio.shard.token_num, meta.token_num);
+    EXPECT_TRUE(ratio.chunks.empty());
+    EXPECT_TRUE(ratio.chunk_lod_host.empty());
   }
 }
 

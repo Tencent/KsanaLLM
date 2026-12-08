@@ -21,7 +21,7 @@ class ModelSampler {
   ~ModelSampler();
 
   Status Sampling(std::shared_ptr<NewModelOutput> model_output, std::shared_ptr<SamplingOutput> sampling_output);
-  Status LaunchSampling(std::shared_ptr<NewModelOutput> model_output);
+  Status LaunchSampling(std::shared_ptr<NewModelOutput> model_output, size_t host_token_offset = 0);
   Status FinalizeSampling(std::shared_ptr<NewModelOutput> model_output);
 
   // 暴露 Sampler 实例，供 build-ahead 同步路径使用（ModelRunner::HandleExecute 取上一步 ring slot 的 device 指针）。

@@ -59,23 +59,34 @@ void AttentionMetaCreator::InitStandardSharedAttentionMeta(StandardSharedAttenti
     shared_meta.decode_group_token_capacity = max_token_num;
   }
   shared_meta.decode_rotary_mask_ones_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
-  size_t block_table_capacity =
-      attention_meta_builder_detail::GetStandardBlockTableCapacity(config_.model_config, runtime_config);
-#ifdef ENABLE_DCU
-  if (config_.context && config_.context->global) {
-    block_table_capacity =
-        GetDcuBlockTableCapacity(config_.model_config, runtime_config, config_.context->global->IsStandalone());
-  }
+#ifdef ENABLE_KUNLUN
+  const bool use_standard_block_table = config_.model_config.dsv41_attn == nullptr;
+#else
+  constexpr bool use_standard_block_table = true;
 #endif
-  shared_meta.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {block_table_capacity});
-  shared_meta.block_table_capacity = shared_meta.block_table.GetElementNumber();
+  size_t block_table_capacity = 0;
+  if (use_standard_block_table) {
+    block_table_capacity =
+        attention_meta_builder_detail::GetStandardBlockTableCapacity(config_.model_config, runtime_config);
+#ifdef ENABLE_DCU
+    if (config_.context && config_.context->global) {
+      block_table_capacity =
+          GetDcuBlockTableCapacity(config_.model_config, runtime_config, config_.context->global->IsStandalone());
+    }
+#endif
+    shared_meta.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {block_table_capacity});
+    shared_meta.block_table_capacity = shared_meta.block_table.GetElementNumber();
+  }
   if (config_.runtime_config.eagle3_step_num > 0) {
     // Draft-local cache index is always zero, so both pointer tables contain
     // one physical layer regardless of its logical execution index.
     shared_meta.eagle3_draft_kv_list =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER, {1, max_table_block_num, 2});
-    shared_meta.eagle3_draft_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {block_table_capacity});
-    shared_meta.eagle3_draft_block_table_capacity = shared_meta.eagle3_draft_block_table.GetElementNumber();
+    if (use_standard_block_table) {
+      shared_meta.eagle3_draft_block_table =
+          Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {block_table_capacity});
+      shared_meta.eagle3_draft_block_table_capacity = shared_meta.eagle3_draft_block_table.GetElementNumber();
+    }
     shared_meta.eagle3_draft_layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {3});
   }
 

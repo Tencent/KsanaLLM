@@ -8,8 +8,7 @@ namespace ksana_llm {
 
 DSparkMarkovHead::DSparkMarkovHead(const std::string& w1_weight_name, const std::string& w2_weight_name,
                                    const std::string& confidence_weight_name, LayerCreationContext& creation_context,
-                                   const LinearComputeBackend& linear_compute_backend)
-    : context_(creation_context.context) {
+                                   const LinearComputeBackend& linear_compute_backend) {
   markov_w1_weight_ = creation_context.base_weight->GetModelWeights(w1_weight_name);
   KLLM_CHECK_WITH_INFO(markov_w1_weight_.dtype == TYPE_BF16, "DSpark markov_w1 embedding requires BF16 weights");
   markov_w2_weight_ = creation_context.base_weight->GetModelWeights(w2_weight_name);
@@ -43,17 +42,19 @@ Status DSparkMarkovHead::Forward(const uint32_t* token_ids_dev, size_t batch_siz
 
   // Carve the scratch into non-overlapping embed [B, R] and bias [B, V] regions; keeping the
   // GEMM input and output apart matters because both live in the same buffer.
+  // Both fused confidence and lookup-only paths write BF16. The embed view inherits scratch.dtype,
+  // which must match the BF16 markov_w1 dtype checked at construction.
+  KLLM_CHECK_WITH_INFO(scratch.dtype == TYPE_BF16, "DSpark markov embedding and bias require BF16 scratch");
   Tensor embed = scratch.GetView({batch_size, markov_w1_weight_.shape[1]}, 0);
   Tensor bias = scratch.GetView({batch_size, vocab_size}, batch_size * markov_w1_weight_.shape[1]);
 
-  // markov_w1 lookup (full [V, R] replicated) -> embed: [B, R].
-  STATUS_CHECK_RETURN(ForwardEmbed(token_ids_dev, batch_size, embed));
-
-  if (confidence_out.GetPtr<void>() != nullptr && head_hidden.GetPtr<void>() != nullptr) {
-    STATUS_CHECK_RETURN(dspark_layer_->ForwardConfidence(
-        confidence_out.GetPtr<float>(), head_hidden.GetPtr<void>(), embed.GetPtr<void>(),
-        confidence_weight_.GetPtr<void>(), batch_size, head_hidden.shape[1], markov_w1_weight_.shape[1], out_stride));
-  }
+  const bool compute_confidence = confidence_out.GetPtr<void>() != nullptr && head_hidden.GetPtr<void>() != nullptr;
+  STATUS_CHECK_RETURN(dspark_layer_->ForwardMarkovEmbedConfidence(
+      embed.GetPtr<void>(), compute_confidence ? confidence_out.GetPtr<float>() : nullptr, token_ids_dev,
+      compute_confidence ? head_hidden.GetPtr<void>() : nullptr, markov_w1_weight_.GetPtr<void>(),
+      compute_confidence ? confidence_weight_.GetPtr<void>() : nullptr, batch_size,
+      compute_confidence ? head_hidden.shape[1] : 0, markov_w1_weight_.shape[1], markov_w1_weight_.shape[0],
+      out_stride));
 
   // markov_w2 matmul (replicated [V, R] on Kunlun, [R, V] on CUDA) -> bias: [B, V].
   STATUS_CHECK_RETURN(markov_w2_->Forward(embed, bias));
@@ -61,18 +62,6 @@ Status DSparkMarkovHead::Forward(const uint32_t* token_ids_dev, size_t batch_siz
   // out (fp32) = cast<float>(logits bf16) + cast<float>(bias).
   return dspark_layer_->ForwardLogitsAdd(logits_row.GetPtr<void>(), bias.GetPtr<void>(), out_logits_row.GetPtr<float>(),
                                          logits_row.shape[0], logits_row.shape[1]);
-}
-
-Status DSparkMarkovHead::ForwardEmbed(const uint32_t* token_ids_dev, size_t batch_size, Tensor& embed_out) {
-  const size_t markov_rank = markov_w1_weight_.shape[1];
-
-  STATUS_CHECK_RETURN(dspark_layer_->ForwardMarkovEmbedLookup(embed_out.GetPtr<void>(), token_ids_dev,
-                                                              markov_w1_weight_.GetPtr<void>(), batch_size, markov_rank,
-                                                              markov_w1_weight_.shape[0]));
-
-  embed_out.shape = {batch_size, markov_rank};
-  embed_out.dtype = markov_w1_weight_.dtype;
-  return Status();
 }
 
 }  // namespace ksana_llm

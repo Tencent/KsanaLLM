@@ -122,7 +122,6 @@ class KdaAttentionLayer : public BaseLayer {
   // stream while Fused-A / gate projections execute on the compute stream.
   void PrefetchVerifyConvState(void* conv_state, int conv_state_slot_stride, const Tensor* state_indices,
                                size_t tokens_per_sequence, size_t state_group_size, void* compute_stream);
-  bool LastVerifyUsedPrefetch() const { return last_verify_used_prefetch_; }
 #endif
 
  private:

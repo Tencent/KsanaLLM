@@ -438,8 +438,7 @@ size_t EventDrivenScheduleProcessor::LookupScheduleStateRowIndex(int64_t req_id,
 }
 
 void EventDrivenScheduleProcessor::HandlePdV2DecodeRestart(const std::shared_ptr<InferRequest>& req, size_t dp_idx) {
-  const size_t schedule_state_row_index =
-      LookupScheduleStateRowIndex(req->req_id, "HandlePdV2DecodeRestart");
+  const size_t schedule_state_row_index = LookupScheduleStateRowIndex(req->req_id, "HandlePdV2DecodeRestart");
   DpScheduleState& dp_state = schedule_state_.schedule_states[schedule_state_row_index][dp_idx];
 
   // (a) Release the local KV blocks held by this Decode-side request and tell
@@ -509,8 +508,7 @@ bool EventDrivenScheduleProcessor::ApplyBackendEventsToState(const std::vector<S
   bool has_resource_released = false;
   KLLM_LOG_SCHEDULER << "ApplyBackendEventsToState: " << backend_events.size() << " events";
   auto remove_from_state_and_batches = [this](size_t dp_idx, int64_t req_id) {
-    const size_t schedule_state_row_index =
-        LookupScheduleStateRowIndex(req_id, "remove_from_state_and_batches");
+    const size_t schedule_state_row_index = LookupScheduleStateRowIndex(req_id, "remove_from_state_and_batches");
     DpScheduleState& dp_state = schedule_state_.schedule_states[schedule_state_row_index][dp_idx];
     dp_state.preprocessing_reqs.erase(req_id);
     RemoveReqByIdFromQueue(dp_state.prefilling_reqs, req_id);
@@ -642,8 +640,7 @@ bool EventDrivenScheduleProcessor::ProcessDelayedBackendEvents() {
 }
 
 EventDrivenScheduleProcessor::EventDrivenScheduleProcessor(size_t dp_num, size_t pipeline_stage_count,
-                                                           size_t max_pp_batch_num,
-                                                           bool enable_executor_build_ahead)
+                                                           size_t max_pp_batch_num, bool enable_executor_build_ahead)
     : pipeline_stage_count_(pipeline_stage_count),
       max_pp_batch_num_(max_pp_batch_num),
       enable_executor_build_ahead_(enable_executor_build_ahead),
@@ -827,8 +824,7 @@ void EventDrivenScheduleProcessor::UpdateAfterAsyncTaskFinished(const EventAsync
     const size_t dp_idx = static_cast<size_t>(req_ptr->attn_dp_group_id);
 
     // Locate the whole schedule-state row containing this request's queues.
-    const size_t schedule_state_row_index =
-        LookupScheduleStateRowIndex(req_id, "UpdateAfterAsyncTaskFinished");
+    const size_t schedule_state_row_index = LookupScheduleStateRowIndex(req_id, "UpdateAfterAsyncTaskFinished");
     DpScheduleState& dp_state = schedule_state_.schedule_states[schedule_state_row_index][dp_idx];
 
     KLLM_LOG_DEBUG << "UpdateAfterAsyncTaskFinished: req_id=" << req_id << " action=" << static_cast<int>(step.action)
@@ -857,8 +853,8 @@ void EventDrivenScheduleProcessor::UpdateAfterAsyncTaskFinished(const EventAsync
           }
         } else {
           KLLM_LOG_ERROR << "UpdateAfterAsyncTaskFinished: req_id=" << req_id
-                         << " kContinue but NOT in preprocessing_reqs! ORPHANED." << " dp_idx=" << dp_idx
-                         << " preprocessing=" << dp_state.preprocessing_reqs.size()
+                         << " kContinue but NOT in preprocessing_reqs! ORPHANED."
+                         << " dp_idx=" << dp_idx << " preprocessing=" << dp_state.preprocessing_reqs.size()
                          << " prefilling=" << dp_state.prefilling_reqs.size()
                          << " decoding=" << dp_state.decoding_reqs.size()
                          << " req_id_to_req_ptr=" << schedule_state_.req_id_to_req_ptr.size();
@@ -923,9 +919,8 @@ void EventDrivenScheduleProcessor::AsyncSchedulerLoop() {
         global_cache_put_tracker_ != nullptr && global_cache_put_tracker_->HasPendingCompletions();
     {
       PROFILE_EVENT_SCOPE(sched_loop_wait, "Engine.AsyncSchedulerLoop.Wait");
-      event = (pending_get_schedule_result_ || put_has_pending_completions)
-                  ? event_queue_.Get(kPendingSchedulePollMs)
-                  : event_queue_.Get();
+      event = (pending_get_schedule_result_ || put_has_pending_completions) ? event_queue_.Get(kPendingSchedulePollMs)
+                                                                            : event_queue_.Get();
     }
     if (terminated_) {
       break;
@@ -1288,8 +1283,7 @@ void EventDrivenScheduleProcessor::RunBucketedSchedule() {
 }
 
 bool EventDrivenScheduleProcessor::InjectMockRequest(size_t execution_slot) {
-  if (mock_input_length_ == 0 || !pending_get_schedule_result_ ||
-      pipeline_depth_ >= max_pp_batch_num_ || terminated_ ||
+  if (mock_input_length_ == 0 || !pending_get_schedule_result_ || pipeline_depth_ >= max_pp_batch_num_ || terminated_ ||
       planning_batches_.at(execution_slot)->GetRunningReqNum() != 0) {
     return false;
   }
@@ -1377,7 +1371,7 @@ void EventDrivenScheduleProcessor::RunScheduleForBatches() {
   for (size_t pass = 0; pass < 2 && (pipeline_depth_ < max_pp_batch_num_ || max_pp_batch_num_ == 1); ++pass) {
     PlanningBatch* planning_batch = planning_batches_[next_execution_slot_id_].get();
 
-    bool plan_created = false;
+    bool batch_launched = false;
     const size_t max_steps_to_evaluate = IsBuildAheadEnabled() ? pipeline_stage_count_ : 1;
     for (size_t offset = 0; offset < max_steps_to_evaluate; ++offset) {
       const size_t candidate_schedule_step = schedule_step_ + offset;
@@ -1406,18 +1400,17 @@ void EventDrivenScheduleProcessor::RunScheduleForBatches() {
       if (planning_batch->GetRunningReqNum() == 0) {
         continue;
       }
-      plan_created = true;
       if (pending_get_schedule_result_ && TryBuildAndLaunchScheduleResult(schedule_context_)) {
+        batch_launched = true;
         schedule_step_ = candidate_schedule_step + 1;
         if (pipeline_depth_ < max_pp_batch_num_) {
-          next_execution_slot_id_ =
-              FindAvailableExecutionSlot((next_execution_slot_id_ + 1) % max_pp_batch_num_);
+          next_execution_slot_id_ = FindAvailableExecutionSlot((next_execution_slot_id_ + 1) % max_pp_batch_num_);
         }
       }
       break;
     }
 
-    if (!plan_created || pending_get_schedule_result_) {
+    if (!batch_launched) {
       break;
     }
   }
@@ -1596,8 +1589,7 @@ bool EventDrivenScheduleProcessor::TryBuildAndLaunchScheduleResult(ScheduleConte
       const bool is_middle_prefill =
           workload.prefill_token_num > 0 &&
           workload.prefill_start_offset + workload.prefill_token_num < req->GetPrefillingTokens().size();
-      req->SetNextEligibleScheduleStep(ctx.GetScheduleStep() +
-                                       (is_middle_prefill ? 1 : pipeline_stage_count_));
+      req->SetNextEligibleScheduleStep(ctx.GetScheduleStep() + (is_middle_prefill ? 1 : pipeline_stage_count_));
       HoldReleaseIfNeeded(req);
     }
   }

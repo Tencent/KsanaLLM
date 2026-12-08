@@ -55,24 +55,11 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
   // Non-virtual — HummingFusedWfp4A16MoeLayer owns this API directly.
   void SetPerfStats(MoePerfStats* stats) { perf_stats_ = stats; }
 
-  // Test-only: when true, Forward records profiling events but defers the
-  // cudaEventSynchronize + ElapsedMs read to a single FlushPerfStats() call after
-  // the benchmark loop. Eliminates the per-Forward sync bubble. Production callers
-  // (perf_stats_==nullptr) are unaffected; non-test callers that attach perf_stats_
-  // without setting this keep the legacy per-Forward flush.
-  void SetDeferPerfFlush(bool defer) { defer_perf_flush_ = defer; }
-
   // Read the last Forward's event markers and scale by `iterations` to populate
   // perf_stats_ as an accumulated sum (matching the legacy contract). No-op if
   // perf_stats_ is null or defer_perf_flush_ is false. Called by the test driver
   // after its own cudaEventSynchronize(end).
   void FlushPerfStats(size_t iterations);
-
-  // Expose the JIT compiler's kernel table for test/inspection (nullptr if no compiler).
-  // The table contains all JIT-compiled kernel variants for all shapes/dtypes compiled
-  // by any HummingFusedWfp4A16MoeLayer instance (compiler is the process-global singleton
-  // from humming_jit_cache.h, shared across instances).
-  static const std::deque<llm_kernels::nvidia::humming::KernelMeta>* GetJitKernelTable();
 
  private:
 #  if defined(HAS_SM120) || defined(HAS_SM120A)

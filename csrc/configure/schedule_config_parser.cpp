@@ -354,14 +354,14 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     if (ParseDecodeFastMoeValue(raw_yaml_fast, parsed_max_tokens, &clamped)) {
       runtime_config_.decode_fast_moe_max_tokens = parsed_max_tokens;
       if (clamped) {
-        KLLM_LOG_WARNING << fmt::format(
-            "setting.moe.decode_fast_moe='{}' exceeds max {} tokens, clamping to {}",
-            raw_yaml_fast, kMaxDecodeFastMoeTokens, runtime_config_.decode_fast_moe_max_tokens);
+        KLLM_LOG_WARNING << fmt::format("setting.moe.decode_fast_moe='{}' exceeds max {} tokens, clamping to {}",
+                                        raw_yaml_fast, kMaxDecodeFastMoeTokens,
+                                        runtime_config_.decode_fast_moe_max_tokens);
       }
     } else {
       runtime_config_.decode_fast_moe_max_tokens = 0;
-      KLLM_LOG_WARNING << fmt::format(
-          "Ignoring invalid setting.moe.decode_fast_moe='{}', falling back to 0 (off)", raw_yaml_fast);
+      KLLM_LOG_WARNING << fmt::format("Ignoring invalid setting.moe.decode_fast_moe='{}', falling back to 0 (off)",
+                                      raw_yaml_fast);
     }
 
     int32_t env_max_tokens = runtime_config_.decode_fast_moe_max_tokens;
@@ -370,17 +370,16 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     if (ParseDecodeFastMoeEnv(env_max_tokens, &env_clamped)) {
       runtime_config_.decode_fast_moe_max_tokens = env_max_tokens;
       if (env_clamped) {
-        KLLM_LOG_WARNING << fmt::format(
-            "KSANA_HUMMING_DECODE_MAX_M='{}' exceeds max {} tokens, clamping to {}",
-            raw_env_fast, kMaxDecodeFastMoeTokens, runtime_config_.decode_fast_moe_max_tokens);
+        KLLM_LOG_WARNING << fmt::format("KSANA_HUMMING_DECODE_MAX_M='{}' exceeds max {} tokens, clamping to {}",
+                                        raw_env_fast, kMaxDecodeFastMoeTokens,
+                                        runtime_config_.decode_fast_moe_max_tokens);
       }
-      KLLM_LOG_INFO << fmt::format(
-          "KSANA_HUMMING_DECODE_MAX_M={} overrides decode_fast_moe_max_tokens -> {}",
-          raw_env_fast, runtime_config_.decode_fast_moe_max_tokens);
+      KLLM_LOG_INFO << fmt::format("KSANA_HUMMING_DECODE_MAX_M={} overrides decode_fast_moe_max_tokens -> {}",
+                                   raw_env_fast, runtime_config_.decode_fast_moe_max_tokens);
     } else if (raw_env_fast != nullptr && raw_env_fast[0] != '\0') {
       KLLM_LOG_WARNING << fmt::format(
-          "Ignoring invalid KSANA_HUMMING_DECODE_MAX_M='{}', keeping decode_fast_moe_max_tokens={}",
-          raw_env_fast, runtime_config_.decode_fast_moe_max_tokens);
+          "Ignoring invalid KSANA_HUMMING_DECODE_MAX_M='{}', keeping decode_fast_moe_max_tokens={}", raw_env_fast,
+          runtime_config_.decode_fast_moe_max_tokens);
     }
   }
   runtime_config_.enable_decode_shared_expert_absorption = yaml_reader.GetScalar<bool>(
@@ -391,8 +390,8 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     if (ParseDecodeSharedExpertAbsorptionEnv(env_enabled)) {
       runtime_config_.enable_decode_shared_expert_absorption = env_enabled;
       KLLM_LOG_INFO << fmt::format(
-          "KSANA_ENABLE_DECODE_SHARED_ABSORPTION={} overrides enable_decode_shared_expert_absorption -> {}",
-          raw_env, runtime_config_.enable_decode_shared_expert_absorption);
+          "KSANA_ENABLE_DECODE_SHARED_ABSORPTION={} overrides enable_decode_shared_expert_absorption -> {}", raw_env,
+          runtime_config_.enable_decode_shared_expert_absorption);
     } else if (raw_env != nullptr && raw_env[0] != '\0') {
       KLLM_LOG_WARNING << fmt::format(
           "Ignoring invalid KSANA_ENABLE_DECODE_SHARED_ABSORPTION='{}', "
@@ -400,16 +399,16 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
           raw_env, runtime_config_.enable_decode_shared_expert_absorption);
     }
   }
-  runtime_config_.enable_decode_moe_residual_fusion = yaml_reader.GetScalar<bool>(
-      yaml_reader.GetRootNode(), "setting.moe.enable_decode_moe_residual_fusion", false);
+  runtime_config_.enable_decode_moe_residual_fusion =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.moe.enable_decode_moe_residual_fusion", false);
   {
     bool env_enabled = runtime_config_.enable_decode_moe_residual_fusion;
     const char *raw_env = std::getenv("KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION");
     if (ParseDecodeMoeResidualFusionEnv(env_enabled)) {
       runtime_config_.enable_decode_moe_residual_fusion = env_enabled;
       KLLM_LOG_INFO << fmt::format(
-          "KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION={} overrides enable_decode_moe_residual_fusion -> {}",
-          raw_env, runtime_config_.enable_decode_moe_residual_fusion);
+          "KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION={} overrides enable_decode_moe_residual_fusion -> {}", raw_env,
+          runtime_config_.enable_decode_moe_residual_fusion);
     } else if (raw_env != nullptr && raw_env[0] != '\0') {
       KLLM_LOG_WARNING << fmt::format(
           "Ignoring invalid KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION='{}', "
@@ -1575,17 +1574,12 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModel
 
   // Update state_dtype of compressor
   if (model_config.dsv4_attn != nullptr) {
-#ifdef ENABLE_KUNLUN
-    // Kunlun must use FP32
-    runtime_config_.compressor_config.state_dtype = TYPE_FP32;
-#else
     // Use BF16 by default
     if (std::getenv("KLLM_USE_FP32_COMPRESSOR")) {
       runtime_config_.compressor_config.state_dtype = TYPE_FP32;
     } else {
       runtime_config_.compressor_config.state_dtype = TYPE_BF16;
     }
-#endif
     KLLM_LOG_INFO << "Automatically adjust state.dtype of compressor to "
                   << GetTypeString(runtime_config_.compressor_config.state_dtype);
   }
@@ -2377,9 +2371,9 @@ void ScheduleConfigParser::InitializeKVCacheConfigs(const BaseModelConfig &model
         }
       }
     }
-    block_manager_config_.int8_sidecar_block_size =
-        (dsa_layers + draft_dsa_layers) * runtime_config_.attn_backend_config.block_token_num *
-        Glm5Int8MixedTokenBytes(model_config.mla->kv_lora_rank);
+    block_manager_config_.int8_sidecar_block_size = (dsa_layers + draft_dsa_layers) *
+                                                    runtime_config_.attn_backend_config.block_token_num *
+                                                    Glm5Int8MixedTokenBytes(model_config.mla->kv_lora_rank);
   }
 #endif
 }
@@ -2594,8 +2588,7 @@ Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t dev
     effective_block_size += sidecar_block_size;
     KLLM_LOG_INFO << "GLM5 int8 sidecar enabled: main_block_size="
                   << block_manager_config_.device_allocator_config.block_size
-                  << ", sidecar_block_size=" << sidecar_block_size
-                  << ", effective_block_size=" << effective_block_size;
+                  << ", sidecar_block_size=" << sidecar_block_size << ", effective_block_size=" << effective_block_size;
   }
 #endif
   if (draft_block_size > 0) {

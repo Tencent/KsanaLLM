@@ -94,8 +94,8 @@ Status TopkSampling::RunSampling(float* logits, uint32_t* output_token, const Sa
     ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token, stream,
            nullptr, atb_executors_ptr_);
 #  elif defined(ENABLE_KUNLUN)
-    ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token, stream,
-           sampling_device_parameter.device_ctx);
+    return ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token,
+                  stream, sampling_device_parameter.device_ctx);
 #  else
     ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token, stream);
 #  endif

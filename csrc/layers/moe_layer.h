@@ -49,9 +49,6 @@ class MoeLayer : public BaseMoeLayer {
                          const Tensor* e_score_bias = nullptr, const Tensor* input_ids = nullptr,
                          const LayerExecContext& exec_ctx = {}) override;
 
-  // Test-only observability: true iff Init picked the sqrt+softplus gate.
-  bool IsUsingTopkSoftplusSqrt() const { return use_topk_softplus_sqrt_; }
-
  private:
   // Whether the hpc-ops fused MoE is the branch this layer actually runs, for a bf16 activation
   // type. Shared by three places that must agree: the Init log, the GetWorkspaceSizeT trimming, and

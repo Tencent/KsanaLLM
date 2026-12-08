@@ -307,7 +307,8 @@ class CommonModel : public BaseModel, public ModelDelegate {
   // The default implementation is the original learned hc_head fold: nextn_final_mhc_
   // for speculative run modes (MTP/DSpark), otherwise final_mhc_. Models whose
   // checkpoint has no hc_head weights override this instead of duplicating LmHead().
-  virtual void FoldHiddenBeforeLmHead(std::vector<Tensor>& input_tensors, std::vector<Tensor>& workspace_tensors,
+  // Returns true when the input was also normed ahead of the head.
+  virtual bool FoldHiddenBeforeLmHead(std::vector<Tensor>& input_tensors, std::vector<Tensor>& workspace_tensors,
                                       const RunMode run_mode) {
     if (run_mode != RunMode::kMain && nextn_final_mhc_) {
       // Use spec-specific hc_head for non-main run modes (MTP/DSpark).
@@ -315,6 +316,7 @@ class CommonModel : public BaseModel, public ModelDelegate {
     } else if (final_mhc_) {
       final_mhc_->FinalForward(input_tensors, input_tensors, &workspace_tensors[0]);
     }
+    return false;
   }
 
   // emb_output is the embedding output tensor, owned by the caller (residual_buffer, or the

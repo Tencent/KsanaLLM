@@ -23,9 +23,9 @@
 using namespace ksana_llm;
 
 namespace {
-PrefixCacheManager* NewPrefixCacheManager(
-    const CacheManagerConfig& cfg, std::shared_ptr<BlockAllocatorGroupInterface> fa,
-    std::shared_ptr<BlockAllocatorGroupInterface> swa = nullptr) {
+PrefixCacheManager* NewPrefixCacheManager(const CacheManagerConfig& cfg,
+                                          std::shared_ptr<BlockAllocatorGroupInterface> fa,
+                                          std::shared_ptr<BlockAllocatorGroupInterface> swa = nullptr) {
   return new DefaultPrefixCacheManager(cfg, fa, swa);
 }
 
@@ -123,9 +123,7 @@ class PrefixCacheManagerTest : public testing::Test {
   size_t attn_data_parallel_size = 1;
 
   // Dummy pages (if any) are withheld from the free list; ask the instance.
-  size_t UsableDeviceBlocks() const {
-    return device_block_num - cache_manager->GetDummyReservedBlockNumber();
-  }
+  size_t UsableDeviceBlocks() const { return device_block_num - cache_manager->GetDummyReservedBlockNumber(); }
 };
 
 TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
@@ -356,12 +354,10 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   std::vector<int> swa_req_block_ids_6;
   std::vector<size_t> swa_block_idx_offset_6;
   int mamba_kv_cache_block_id_6 = -1;
-  status =
-      cache_manager->AllocateRequestBlocks(req_id_6, 2, req_block_ids_6, swa_req_block_ids_6, swa_block_idx_offset_6,
-                                           mamba_kv_cache_block_id_6);
+  status = cache_manager->AllocateRequestBlocks(req_id_6, 2, req_block_ids_6, swa_req_block_ids_6,
+                                                swa_block_idx_offset_6, mamba_kv_cache_block_id_6);
   EXPECT_EQ(req_block_ids_6.size(), 7);
 }
-
 
 TEST_F(PrefixCacheManagerTest, KunlunDummyBlockNumReservesLeadingPages) {
   delete cache_manager;
@@ -1086,9 +1082,20 @@ TEST_F(PrefixCacheManagerSWATest, SWAWindowSlides) {
 
   // Simulate filling 6 blocks (96 tokens).
   // swa_left_block = (96 - 32) / 16 = 4 → blocks 2 and 3 also slide out.
+  cache_manager_->BeginSwaPutHold(req_id);
   status = cache_manager_->UpdateRequestTokens(req_id, token_ids, 96, req_block_ids, block_merged, swa_req_block_ids,
                                                swa_block_idx_offset);
   EXPECT_TRUE(status.OK());
+  // The put still reads blocks 2 and 3, so keep them until completion.
+  EXPECT_EQ(swa_req_block_ids.size(), 4u);
+  EXPECT_EQ(swa_block_idx_offset, (std::vector<size_t>{2, 3, 4, 5}));
+  cache_manager_->EndSwaPutHold(req_id);
+  EXPECT_EQ(cache_manager_->cached_requests_[req_id]->swa_window_block_idxs, (std::vector<size_t>{4, 5}));
+  // Refresh the caller's output arrays after the deferred window trim.
+  ASSERT_TRUE(cache_manager_
+                  ->UpdateRequestTokens(req_id, token_ids, 96, req_block_ids, block_merged, swa_req_block_ids,
+                                        swa_block_idx_offset)
+                  .OK());
   // Window now covers blocks 4-5; blocks 0-3 have slid out.
   EXPECT_EQ(swa_req_block_ids.size(), 2u);
   EXPECT_EQ(swa_block_idx_offset[0], 4u);
@@ -1101,6 +1108,57 @@ TEST_F(PrefixCacheManagerSWATest, SWAWindowSlides) {
   }
 
   cache_manager_->DestroyFinishedRequest(req_id);
+}
+
+TEST_F(PrefixCacheManagerSWATest, SWAWindowSlidesWithFewerBlockIndicesThanIds) {
+  for (size_t idx_count : {3u, 0u, 5u}) {
+    SCOPED_TRACE(testing::Message() << "idx_count=" << idx_count);
+    const int64_t req_id = 100 + idx_count;
+    std::vector<int> token_ids;
+    faked_token_generator_->GeneratePromptTokens({{static_cast<int>(req_id), 96}}, token_ids);
+    size_t shared_block_num = 0, unique_block_num = 0, shared_token_num = 0;
+    cache_manager_->GetRequestPrefixBlockNumber(req_id, token_ids, token_ids.size(), shared_block_num, unique_block_num,
+                                                shared_token_num);
+    ScopedPrefixTestRequest request_guard(cache_manager_, req_id);
+    ASSERT_EQ(unique_block_num, 6u);
+
+    std::vector<int> req_block_ids, swa_req_block_ids;
+    std::vector<size_t> swa_block_idx_offsets;
+    int mamba_kv_cache_block_id = -1;
+    ASSERT_TRUE(cache_manager_
+                    ->AllocateRequestBlocks(req_id, unique_block_num, req_block_ids, swa_req_block_ids,
+                                            swa_block_idx_offsets, mamba_kv_cache_block_id)
+                    .OK());
+    auto* request = cache_manager_->cached_requests_.at(req_id).get();
+    const auto original_ids = request->swa_window_fa_block_ids;
+    const auto original_idxs = request->swa_window_block_idxs;
+    ASSERT_EQ(original_ids.size(), 6u);
+    ASSERT_EQ(original_idxs, (std::vector<size_t>{0, 1, 2, 3, 4, 5}));
+    // Give the shorter array its own allocation so stale capacity cannot hide an out-of-bounds read.
+    std::vector<size_t>(original_idxs.begin(), original_idxs.begin() + idx_count).swap(request->swa_window_block_idxs);
+    const size_t available_before = cache_manager_->swa_cache_manager_->GetAvailableBlockCount();
+
+    bool block_merged = false;
+    ASSERT_TRUE(cache_manager_
+                    ->UpdateRequestTokens(req_id, token_ids, token_ids.size(), req_block_ids, block_merged,
+                                          swa_req_block_ids, swa_block_idx_offsets)
+                    .OK());
+
+    // At 96 tokens the left boundary is block 4. Release only expired entries with known indices;
+    // unmatched IDs stay held, and only complete pairs may appear in the rebuilt output arrays.
+    const size_t released = std::min(idx_count, size_t{4});
+    const std::vector<size_t> expected_ids(original_ids.begin() + released, original_ids.end());
+    const std::vector<size_t> expected_idxs(original_idxs.begin() + released, original_idxs.begin() + idx_count);
+    EXPECT_EQ(request->swa_window_fa_block_ids, expected_ids);
+    EXPECT_EQ(request->swa_window_block_idxs, expected_idxs);
+    EXPECT_EQ(swa_block_idx_offsets, expected_idxs);
+    std::vector<int> expected_memory_ids;
+    for (size_t i = 0; i < expected_idxs.size(); ++i) {
+      expected_memory_ids.push_back(cache_manager_->swa_cache_manager_->GetSWAMemoryBlockId(req_id, expected_ids[i]));
+    }
+    EXPECT_EQ(swa_req_block_ids, expected_memory_ids);
+    EXPECT_EQ(cache_manager_->swa_cache_manager_->GetAvailableBlockCount(), available_before + released);
+  }
 }
 
 // Test: DestroyFinishedRequest marks all SWA window blocks as reclaimable.
@@ -1201,8 +1259,7 @@ TEST_F(PrefixCacheManagerSWATest, SWABlockFreedOnFABlockMerge) {
     EXPECT_NE(cache_manager_->cached_requests_[req_id_b]->cached_blocks[total_blocks - 1], blocks_a[total_blocks - 1]);
 
     // Phase 2 窗口 2 个 block；Allocate 为第 4 个 FA block 再追加 1 个 SWA → 共 3 个。
-    EXPECT_EQ(cache_manager_->cached_requests_[req_id_b]->swa_window_fa_block_ids.size(),
-              sliding_window_blocks + 1);
+    EXPECT_EQ(cache_manager_->cached_requests_[req_id_b]->swa_window_fa_block_ids.size(), sliding_window_blocks + 1);
     EXPECT_EQ(cache_manager_->cached_requests_[req_id_b]->swa_window_block_idxs.front(),
               expected_shared - sliding_window_blocks);
 
@@ -1475,9 +1532,8 @@ TEST_F(PrefixCacheManagerSWATest, SWADisabledWhenNoAllocatorGroup) {
   std::vector<int> swa_req_block_ids;
   std::vector<size_t> swa_block_idx_offset;
   int mamba_kv_cache_block_id = -1;
-  Status status =
-      no_swa_mgr->AllocateRequestBlocks(req_id, ub, req_block_ids, swa_req_block_ids, swa_block_idx_offset,
-                                        mamba_kv_cache_block_id);
+  Status status = no_swa_mgr->AllocateRequestBlocks(req_id, ub, req_block_ids, swa_req_block_ids, swa_block_idx_offset,
+                                                    mamba_kv_cache_block_id);
   EXPECT_TRUE(status.OK());
 
   // No SWA blocks should be allocated.
@@ -1955,9 +2011,8 @@ TEST_F(PrefixCacheManagerRemoteCacheTest, AllocateRequestBlocks_BehaviorUnchange
   std::vector<int> swa_req_block_ids;
   std::vector<size_t> swa_block_idx_offset;
   int mamba_kv_cache_block_id = -1;
-  Status s =
-      cache_manager_->AllocateRequestBlocks(req_id, ub, req_block_ids, swa_req_block_ids, swa_block_idx_offset,
-                                            mamba_kv_cache_block_id);
+  Status s = cache_manager_->AllocateRequestBlocks(req_id, ub, req_block_ids, swa_req_block_ids, swa_block_idx_offset,
+                                                   mamba_kv_cache_block_id);
   ASSERT_TRUE(s.OK());
 
   // 5 FA blocks allocated.
@@ -4082,9 +4137,8 @@ TEST_F(PrefixCacheManagerSWATest, SwaPoolDrainedRebindFailsWithoutLeakingHolders
     int a_mamba = -1;
     ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_a, ub, a_blocks, a_swa, a_off, a_mamba).OK());
     bool merged = false;
-    ASSERT_TRUE(cache_manager_
-                    ->UpdateRequestTokens(req_a, token_ids, token_ids.size(), a_blocks, merged, a_swa, a_off)
-                    .OK());
+    ASSERT_TRUE(
+        cache_manager_->UpdateRequestTokens(req_a, token_ids, token_ids.size(), a_blocks, merged, a_swa, a_off).OK());
     cache_manager_->DestroyFinishedRequest(req_a);
   }
 
@@ -4390,8 +4444,7 @@ TEST_F(PrefixCacheManagerTest, NextnBoundaryCowSkippedForDspark) {
   std::vector<int> swa_ids;
   std::vector<size_t> swa_offsets;
   int mamba = -1;
-  ASSERT_TRUE(
-      cache_manager->AllocateRequestBlocks(producer, unique, producer_ids, swa_ids, swa_offsets, mamba).OK());
+  ASSERT_TRUE(cache_manager->AllocateRequestBlocks(producer, unique, producer_ids, swa_ids, swa_offsets, mamba).OK());
   bool merged = false;
   ASSERT_TRUE(
       cache_manager->UpdateRequestTokens(producer, prompt, block_token_num, producer_ids, merged, swa_ids, swa_offsets)

@@ -105,7 +105,9 @@ size_t CountLiveCompressorSlotHolders(const ScheduleContext& context, size_t dp_
 
 ContinuousBatchingBackend::ContinuousBatchingBackend(const BatchSchedulerConfig& batch_scheduler_config,
                                                      const RuntimeConfig& runtime_config)
-    : ScheduleBackendInterface(batch_scheduler_config), runtime_config_(runtime_config) {
+    : ScheduleBackendInterface(batch_scheduler_config),
+      runtime_config_(runtime_config),
+      scheduling_info_(GetAggregatedSchedulingInfo()) {
   KLLM_CHECK(batch_scheduler_config.max_pp_batch_num > 0);
 }
 
@@ -211,7 +213,6 @@ void ContinuousBatchingBackend::ArmPrefillDecodeInterval(const ScheduleContext& 
     }
   }
 }
-
 
 void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id,
                                                            const GenerationOutputGroup& generation_output,
@@ -484,7 +485,7 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
         }
       }
 
-      EstimateRequestPlanningWorkload(req, GetAggregatedSchedulingInfo().workload_multiplier);
+      EstimateRequestPlanningWorkload(req, scheduling_info_.workload_multiplier);
 
       agg.has_schedulable_req = true;
       // pd_v2: 允许 kv_from_remote 也就是正在进行decode的请求成为抢占候选。Decode 侧请求都会带 kv_from_remote=true，
@@ -493,10 +494,8 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
       }
 
       // admission 用本步 query token 数，不能用整段序列长度（decode 累计会误拒）。
-      const size_t max_required_token_num =
-          GetMaxRequiredTokenNum(req->GetPlanningSequenceLen(), GetAggregatedSchedulingInfo());
-      const size_t step_query_token_num =
-          GetMaxRequiredTokenNum(req->GetPlanningQueryLen(), GetAggregatedSchedulingInfo());
+      const size_t max_required_token_num = GetMaxRequiredTokenNum(req->GetPlanningSequenceLen(), scheduling_info_);
+      const size_t step_query_token_num = GetMaxRequiredTokenNum(req->GetPlanningQueryLen(), scheduling_info_);
       // decode 一步只算 per-step query (sampling + draft ≈ 3 token), 全局与 per-dp 检查同单位,
       // 故两个参数都传 step_query_token_num。
       const bool request_acceptable = workload_balancer_->IsRequestAcceptable(
@@ -618,7 +617,7 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
     Status last_failed_status;
   };
   std::unordered_map<size_t, PrefillDpAggregate> agg_by_dp;
-  size_t live_slot_holders = CountLiveCompressorSlotHolders(context, planning_batch.dp_batches.size());
+  std::optional<size_t> live_slot_holders;
   // 与 CompressorSlotResource::Init 的容量一致。
   const size_t slot_capacity = static_cast<size_t>(batch_scheduler_config_.max_batch_size) *
                                static_cast<size_t>(batch_scheduler_config_.max_pp_batch_num);
@@ -702,7 +701,7 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         continue;
       }
 
-      EstimateRequestPlanningWorkload(req, GetAggregatedSchedulingInfo().workload_multiplier);
+      EstimateRequestPlanningWorkload(req, scheduling_info_.workload_multiplier);
       agg.has_schedulable_req = true;
 
       bool is_first_prefill_step = true;
@@ -796,10 +795,15 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
 
       // 与准入同一时点：此处 kv 仍是 alloc 前状态。alloc 之后取会把新 prefill 判成续块。
       const bool consume_slot = !IsEdsSplitFuseSlotHolder(*req);
-      if (consume_slot && live_slot_holders >= slot_capacity) {
-        KLLM_LOG_SCHEDULER << "Skip prefilling req_id=" << req->req_id << ", dp_idx=" << dp_idx
-                           << ": compressor slots held=" << live_slot_holders << ", slot_capacity=" << slot_capacity;
-        continue;
+      if (consume_slot) {
+        if (!live_slot_holders.has_value()) {
+          live_slot_holders = CountLiveCompressorSlotHolders(context, planning_batch.dp_batches.size());
+        }
+        if (*live_slot_holders >= slot_capacity) {
+          KLLM_LOG_SCHEDULER << "Skip prefilling req_id=" << req->req_id << ", dp_idx=" << dp_idx
+                             << ": compressor slots held=" << *live_slot_holders << ", slot_capacity=" << slot_capacity;
+          continue;
+        }
       }
 
       const size_t dp_max_logits_num =
@@ -813,9 +817,9 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << ". seq_token_num:" << seq_token_num
                          << ", shared_token_num:" << shared_token_num
                          << ", draft_tokens:" << req->draft_tokens.spec.size()
-                         << ", extra_kv_tokens:" << GetAggregatedSchedulingInfo().extra_kv_tokens;
+                         << ", extra_kv_tokens:" << scheduling_info_.extra_kv_tokens;
       req_step_block_num = cache_manager->GetRequestStepBlockNumber(
-          req->req_id, seq_token_num + req->draft_tokens.spec.size(), GetAggregatedSchedulingInfo().extra_kv_tokens);
+          req->req_id, seq_token_num + req->draft_tokens.spec.size(), scheduling_info_.extra_kv_tokens);
 
       const size_t launch_block_threshold =
           static_cast<size_t>(std::ceil(dp_batch.running_reqs.size() * batch_scheduler_config_.launch_block_threshold));
@@ -834,8 +838,7 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       if (req->encoder_replay_split_prefill) {
         status = cache_manager->ExtendSwaForEncoderReplay(
             req->req_id, shared_token_num, seq_token_num + req->draft_tokens.spec.size(),
-            GetAggregatedSchedulingInfo().extra_kv_tokens, req->swa_kv_cache_blocks,
-            req->swa_kv_cache_block_idx_offsets);
+            scheduling_info_.extra_kv_tokens, req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets);
       }
       if (status.OK()) {
         status = cache_manager->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks,
@@ -891,7 +894,7 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       req->is_last_prefill_step = is_last_prefill_step;
       planning_batch.AddRunningReq(dp_idx, req);
       if (consume_slot) {
-        ++live_slot_holders;
+        ++*live_slot_holders;
       }
       // T4 (aggregate/prefill path): first entry into the running batch = scheduled.
       StampOnce(req->scheduled_time_us);

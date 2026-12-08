@@ -135,7 +135,7 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   if (index_kpool_compress_gate_) index_kpool_compress_gate_->DisableFastBfp16Fc();
 #endif
 
-  // Initialize flash and paged indexer layers with local layer index
+    // Initialize flash and paged indexer layers with local layer index
 #ifdef ENABLE_KUNLUN
   // The V4.1 layers validate a compress ratio of {1, 2}; models without a V4.1 config (GLM5) use the
   // kpool path of the base layers instead.
@@ -202,8 +202,8 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
 
 Status SparseMlaIndexer::ForwardProjections(const Tensor& x, const Tensor& qr, const Tensor& workspace,
                                             const bool context_use_dsa, ForwardingContext& forwarding_context,
-                                            const Tensor* latent, Tensor* q_indexer_out,
-                                            const Tensor* projected_input, PreparedForward* out) {
+                                            const Tensor* latent, Tensor* q_indexer_out, const Tensor* projected_input,
+                                            PreparedForward* out) {
 #ifdef ENABLE_KUNLUN
   KLLM_CHECK_WITH_INFO(qr.dtype != TYPE_INT8 || context_use_dsa, "Pre-quantized indexer Q requires context_use_dsa");
 #endif

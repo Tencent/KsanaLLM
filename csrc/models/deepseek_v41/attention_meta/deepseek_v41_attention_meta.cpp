@@ -341,8 +341,14 @@ void DeepSeekV41TailAttentionMetadata::Init(const RuntimeConfig& runtime_config,
   trunk_token_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity});
   token_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity});
   input_ids = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity});
+  size_t topk_capacity = token_capacity;
+#  ifdef ENABLE_KUNLUN
+  if (Dsv4IndexerShardMeta::SupportsSharding(tail_runtime)) {
+    topk_capacity += runtime_config.parallel_basic_config.tensor_parallel_size - 1;
+  }
+#  endif
   tail_topk_indices =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity, model_config.dsa->index_topk});
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {topk_capacity, model_config.dsa->index_topk});
   if (model_config.dsv41_attn->IsHierarchicalIndexerEnabled()) {
     shared->dsa.hierarchical_candidate_blocks = Tensor(
         MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {token_capacity, model_config.dsv41_attn->candidate_topk_blocks});
@@ -441,8 +447,8 @@ Status BuildGlobalTrunkLayout(const std::vector<ForwardRequest>& reqs, size_t wi
     layout.tail_lens.push_back(static_cast<int32_t>(tail_len));
     for (size_t i = 0; i < tail_len; ++i) {
       layout.token_indices.push_back(static_cast<int32_t>(token_start + i));
-      layout.input_ids.push_back(ClampEmbeddingTokenId(
-          (*req.forwarding_tokens)[pos_start + i], clamp_config.vocab_size, clamp_config.mm_prefix_image_token_id));
+      layout.input_ids.push_back(ClampEmbeddingTokenId((*req.forwarding_tokens)[pos_start + i], clamp_config.vocab_size,
+                                                       clamp_config.mm_prefix_image_token_id));
     }
     if (req.own_logits_row_num > tail_len) {
       return Status(RET_INVALID_ARGUMENT, "Requested logits rows fall outside the global decoder tail");

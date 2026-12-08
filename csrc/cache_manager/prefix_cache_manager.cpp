@@ -809,7 +809,7 @@ void PrefixCacheManager::FreeCachedBlockRecursively(PrefixCachedBlock* cached_bl
   }
 
   // First process all children.
-  for (auto pair : cached_block->children) {
+  for (const auto& pair : cached_block->children) {
     FreeCachedBlockRecursively(pair.second, free_blocks, free_num);
   }
 
@@ -1002,10 +1002,11 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(
     needed_blocks = fa_block_num - free_cached_blocks_.size();
   }
 
-  const std::vector<PrefixCachedBlock*> reserved_blocks =
+  const std::vector<PrefixCachedBlock*> empty_reserved_blocks;
+  const std::vector<PrefixCachedBlock*>& reserved_blocks =
       (cached_request->req_state == RequestState::kWaiting || cached_request->req_state == RequestState::kRunning)
           ? cached_request->cached_blocks
-          : std::vector<PrefixCachedBlock*>();
+          : empty_reserved_blocks;
 
   size_t free_block_num = 0;
   bool free_ok = true;
@@ -1019,9 +1020,9 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(
     size_t reusable_truly_free = 0;
     size_t reusable_in_reserved = 0;
     size_t evictable_reserved = 0;
+    const std::unordered_set<PrefixCachedBlock*> reserved_set(reserved_blocks.begin(), reserved_blocks.end());
     for (PrefixCachedBlock* cb : reusable_cached_blocks_) {
-      const bool in_reserved = !reserved_blocks.empty() &&
-                               std::find(reserved_blocks.begin(), reserved_blocks.end(), cb) != reserved_blocks.end();
+      const bool in_reserved = reserved_set.count(cb) != 0;
       if (in_reserved) {
         ++reusable_in_reserved;
         evictable_reserved += evictable_cached_leaves_.count(cb);
@@ -1419,9 +1420,8 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
           : 0;
   // swa_window_block_idxs stores FA block indices; cur_swa_end is therefore derived directly from
   // its last entry before comparing against new_fa_total.
-  const size_t cur_swa_end = cached_request->swa_window_block_idxs.empty()
-                                 ? 0
-                                 : cached_request->swa_window_block_idxs.back() + 1;
+  const size_t cur_swa_end =
+      cached_request->swa_window_block_idxs.empty() ? 0 : cached_request->swa_window_block_idxs.back() + 1;
   const size_t new_fa_total = cached_request->cached_blocks.size() + block_num;
   const size_t swa_gap = (new_fa_total > cur_swa_end) ? (new_fa_total - cur_swa_end) : 0;
   // The tail window must include the logical checkpoint before speculative FA reservations.
@@ -2105,8 +2105,8 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
       // Locate the entry by searching swa_window_block_idxs for virtual_block_index.
       if (dst_mem_id < 0) {
         // Transfer a newly published checkpoint into an existing FA node without a snapshot.
-        const bool transferred = swa_cache_manager_->Transfer(cached_request->req_id, src_fa_block_id,
-                                                               dst_fa_block_id, virtual_block_index);
+        const bool transferred =
+            swa_cache_manager_->Transfer(cached_request->req_id, src_fa_block_id, dst_fa_block_id, virtual_block_index);
         KLLM_CHECK_WITH_INFO(transferred, FormatStr("Transfer SWA block from fa_block_id %zu to %zu failed on merge.",
                                                     src_fa_block_id, dst_fa_block_id));
         if (!sparse_snapshots || snapshot_ready) {
@@ -2286,17 +2286,19 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
     // swa_kv_cache_blocks / offsets。摘掉后 DSv4（W≈1）只剩尾部不满块，满块选点为空。
     // 也不 SetReclaimable，避免异步 D2H 读到被回收的显存。真正的滑窗回收放到 EndSwaPutHold。
     if (!put_hold) {
-      while (!ids.empty() && idxs.front() < swa_left_block) {
-        swa_cache_manager_->SetReclaimable(req_id, ids.front());
-        ids.erase(ids.begin());
-        idxs.erase(idxs.begin());
+      size_t released = 0;
+      while (released < ids.size() && released < idxs.size() && idxs[released] < swa_left_block) {
+        swa_cache_manager_->SetReclaimable(req_id, ids[released]);
+        ++released;
       }
+      ids.erase(ids.begin(), ids.begin() + released);
+      idxs.erase(idxs.begin(), idxs.begin() + released);
     }
 
     // Rebuild swa_req_block_ids and swa_block_idx_offsets from the per-block index arrays.
     swa_req_block_ids.clear();
     swa_block_idx_offsets.clear();
-    for (size_t i = 0; i < ids.size(); ++i) {
+    for (size_t i = 0; i < ids.size() && i < idxs.size(); ++i) {
       int mem_id = swa_cache_manager_->GetSWAMemoryBlockId(req_id, ids[i]);
       if (mem_id >= 0) {
         swa_req_block_ids.push_back(mem_id);
@@ -2423,12 +2425,12 @@ void PrefixCacheManager::EndSwaPutHold(int64_t req_id) {
   auto& ids = cached_request->swa_window_fa_block_ids;
   auto& idxs = cached_request->swa_window_block_idxs;
   size_t released = 0;
-  while (!ids.empty() && !idxs.empty() && idxs.front() < swa_left_block) {
-    swa_cache_manager_->SetReclaimable(req_id, ids.front());
-    ids.erase(ids.begin());
-    idxs.erase(idxs.begin());
+  while (released < ids.size() && released < idxs.size() && idxs[released] < swa_left_block) {
+    swa_cache_manager_->SetReclaimable(req_id, ids[released]);
     ++released;
   }
+  ids.erase(ids.begin(), ids.begin() + released);
+  idxs.erase(idxs.begin(), idxs.begin() + released);
 
   // 兼容旧路径：若仍有显式寄存列表，一并回收。
   auto& held = cached_request->swa_put_held_fa_block_ids;

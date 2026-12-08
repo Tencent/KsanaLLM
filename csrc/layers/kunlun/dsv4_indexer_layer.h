@@ -48,8 +48,6 @@ class FlashDsv4IndexerLayer : public FlashSparseMlaIndexerLayer {
   struct FlashWorkspace : PagedDsv4IndexerLayer::PagedWorkspace {
     size_t k_bytes = 0;
     uint8_t* k_ptr = nullptr;
-    size_t gather_bytes = 0;
-    int32_t* gather_ptr = nullptr;
   };
 
  private:

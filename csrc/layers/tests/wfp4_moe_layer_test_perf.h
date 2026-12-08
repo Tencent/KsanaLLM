@@ -480,7 +480,7 @@ std::pair<std::vector<BenchResult>, std::vector<torch::Tensor>> RunBenchmark(
     if constexpr (IsHummingFp4MoeLayerV<LayerT>) {
       // Deferred flush: Forward records events but skips per-call sync; we read the
       // last iteration's markers once here, scaling by kBenchIters.
-      layer->SetDeferPerfFlush(true);
+      layer->defer_perf_flush_ = true;
       auto flush_fn = [layer](size_t iters) { layer->FlushPerfStats(iters); };
       BenchResult br = MeasureMoeCudaExecutionTime(forward, &perf_stats, stream, kWarmupIters, kBenchIters, flush_fn);
       br.moe_block_size_1 = perf_stats.last_moe_block_size_1;

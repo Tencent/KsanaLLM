@@ -591,6 +591,26 @@ TEST(Dsv41IndexerScratchTest, AllocatesDedicatedQForLocalAndCpProfiles) {
       EXPECT_NE(q.GetPtr<void>(false), buffers.cp_full_x_buffer->PeekTensor().GetPtr<void>(false));
     }
   }
+#ifdef ENABLE_KUNLUN
+  attention.layer_info.cp_size = 1;
+  runtime.max_step_token_num = 512;
+  runtime.max_seq_len = 8192;
+  for (size_t world : {size_t{4}, size_t{8}}) {
+    SCOPED_TRACE(world);
+    runtime.parallel_basic_config.tensor_parallel_size = world;
+    runtime.max_batch_size = world;
+    BufferManager manager;
+    manager.SetRank(0);
+    Dsv41AttnBuffer buffers{};
+    ASSERT_TRUE(Dsv41Mqa::CreateBuffers(&manager, attention, runtime, buffers).OK());
+    // One prefill row precedes a decode bucket that fills the remaining step budget.
+    const size_t first = 1;
+    const size_t decode_rows = runtime.max_step_token_num - first;
+    const size_t gather_rows = (decode_rows + world - 1) / world * world;
+    const Tensor& topk = buffers.topk_indices_buffer->PeekTensor();
+    EXPECT_LE(first + gather_rows, topk.shape[0]);
+  }
+#endif
 }
 
 void Dsv41MqaTest::CheckPrefillDecode(uint32_t ratio, DataType state_dtype, bool int8_queries) {

@@ -2176,7 +2176,6 @@ TEST_F(ScheduleConfigParserTest, PrefillDecodeIntervalAcceptsWithoutBucketedPpBa
   EXPECT_NO_THROW(parser_->SetPipelineConfig(pipeline_config));
 }
 
-
 TEST_F(ScheduleConfigParserTest, ConnectorRoleNoneSkipsConnectorParsing) {
   std::string yaml_path = CreateConnectorYamlConfig("none", "localhost:8080");
   ASSERT_FALSE(yaml_path.empty());
@@ -3558,8 +3557,8 @@ TEST_F(ScheduleConfigParserTest, MaxStepTokenNumResetToMaxTokenLen) {
   run(0, 4096, false, 4096u);    // max_step >= max_token → stays
 }
 
-// DSv4 compressor state is FP32 on Kunlun. Other platforms default to BF16
-// unless KLLM_USE_FP32_COMPRESSOR is set. Non-DSv4 models keep the BF16 default.
+// DSv4 compressor state defaults to BF16 unless KLLM_USE_FP32_COMPRESSOR is set.
+// Non-DSv4 models keep the BF16 default.
 TEST_F(ScheduleConfigParserTest, CompressorStateDtypeConfig) {
   EnvGuard compressor_env("KLLM_USE_FP32_COMPRESSOR");
   auto run = [this](bool use_dsv4_attn, bool use_fp32_compressor, DataType expected) {
@@ -3590,11 +3589,7 @@ TEST_F(ScheduleConfigParserTest, CompressorStateDtypeConfig) {
     EXPECT_EQ(runtime_config.compressor_config.state_dtype, expected);
   };
 
-#ifdef ENABLE_KUNLUN
-  run(true, false, TYPE_FP32);
-#else
   run(true, false, TYPE_BF16);
-#endif
   run(true, true, TYPE_FP32);
   run(false, false, TYPE_BF16);
   run(false, true, TYPE_BF16);
@@ -4146,14 +4141,13 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphWithPrefixCaching) {
 
 TEST_F(ScheduleConfigParserTest, EnableCudaGraphDisabledForSplitFuseOrSpeculative) {
   EnvGuard g_graph("XMLIR_FORCE_USE_XPU_GRAPH");
-  for (const auto& config : std::vector<std::tuple<bool, size_t, bool>>{{false, 16, false}, {true, 16, false},
-                                                                      {false, 0, true}, {true, 0, true}}) {
+  for (const auto &config : std::vector<std::tuple<bool, size_t, bool>>{
+           {false, 16, false}, {true, 16, false}, {false, 0, true}, {true, 0, true}}) {
     unsetenv("XMLIR_FORCE_USE_XPU_GRAPH");
     const auto [prefix, split_fuse, speculative] = config;
     SCOPED_TRACE("prefix=" + std::to_string(prefix) + " split_fuse=" + std::to_string(split_fuse) +
                  " speculative=" + std::to_string(speculative));
-    std::string yaml_path =
-        CreateTempYamlConfigWithKunlunPerf(true, nullptr, prefix, 0, split_fuse, speculative);
+    std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(true, nullptr, prefix, 0, split_fuse, speculative);
     ASSERT_FALSE(yaml_path.empty());
     YamlReader yaml_reader;
     ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -5120,7 +5114,7 @@ KimiLinearAttnConfig MakeKdaGuardConfig() {
 // state 会静默算错）；GDN 不受影响。
 TEST_F(ScheduleConfigParserTest, KdaEagle3DisablesPrefixCache) {
   std::string yaml_path = CreateLinearAttnSpecYamlConfig(/*enable_prefix_caching=*/true, /*mtp_step_num=*/0,
-                                                        /*min_flexible_cache_num=*/0, /*eagle3_step_num=*/2);
+                                                         /*min_flexible_cache_num=*/0, /*eagle3_step_num=*/2);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -5159,7 +5153,7 @@ TEST_F(ScheduleConfigParserTest, KdaEagle3DisablesPrefixCache) {
 // KDA + PTP：PTP 会插入占位 token，链式行序不成立，必须连 PC 一起关（与 EAGLE3 同一条门控的另一半）。
 TEST_F(ScheduleConfigParserTest, KdaPtpDisablesPrefixCache) {
   std::string yaml_path = CreateLinearAttnSpecYamlConfig(/*enable_prefix_caching=*/true, /*mtp_step_num=*/0,
-                                                        /*min_flexible_cache_num=*/0);
+                                                         /*min_flexible_cache_num=*/0);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -5191,7 +5185,7 @@ TEST_F(ScheduleConfigParserTest, KdaPtpDisablesPrefixCache) {
 // 快照仍按块边界工作（块大小是 kernel chunk 64 的整数倍），所以 PC 不该被关掉。
 TEST_F(ScheduleConfigParserTest, KdaWithoutMlaRaisesBlockTo256AndKeepsPrefixCache) {
   std::string yaml_path = CreateLinearAttnSpecYamlConfig(/*enable_prefix_caching=*/true, /*mtp_step_num=*/1,
-                                                        /*min_flexible_cache_num=*/0);
+                                                         /*min_flexible_cache_num=*/0);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -5256,7 +5250,7 @@ TEST_F(ScheduleConfigParserTest, Glm5PrefixCacheDropsLegacyMambaPool) {
 // KDA + 链式 MTP：PC 必须保持开启（状态快照按 version 行逐条发布），快照开关也随之成立。
 TEST_F(ScheduleConfigParserTest, KdaMtpKeepsPrefixCache) {
   std::string yaml_path = CreateLinearAttnSpecYamlConfig(/*enable_prefix_caching=*/true, /*mtp_step_num=*/1,
-                                                        /*min_flexible_cache_num=*/0);
+                                                         /*min_flexible_cache_num=*/0);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -5265,10 +5259,10 @@ TEST_F(ScheduleConfigParserTest, KdaMtpKeepsPrefixCache) {
   ASSERT_FALSE(model_dir.empty());
 
   auto model_config = LoadModelConfig(model_dir, false);
-  model_config->num_key_value_heads = 1;              // 绕开 tp 整除检查
-  model_config->num_nextn_predict_layers = 1;         // 否则 mtp_step_num 会被清零
+  model_config->num_key_value_heads = 1;       // 绕开 tp 整除检查
+  model_config->num_nextn_predict_layers = 1;  // 否则 mtp_step_num 会被清零
   model_config->use_linear_attn = true;
-  model_config->mla = &model_config->mla_config;      // KDA 家族是 MLA 混合模型（paged 走 flash_mla）
+  model_config->mla = &model_config->mla_config;  // KDA 家族是 MLA 混合模型（paged 走 flash_mla）
   // Process lifetime: model_config / parser_ are kept past this function, so a stack config would dangle.
   static KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
   model_config->kimi_linear = &kda_cfg;
@@ -5287,7 +5281,7 @@ TEST_F(ScheduleConfigParserTest, KdaMtpKeepsPrefixCache) {
 // 隔离性：linear-attn 但不是 KDA（kimi_linear 为空，即 GDN）时，MTP 不影响 PC。
 TEST_F(ScheduleConfigParserTest, GdnMtpKeepsPrefixCache) {
   std::string yaml_path = CreateLinearAttnSpecYamlConfig(/*enable_prefix_caching=*/true, /*mtp_step_num=*/1,
-                                                        /*min_flexible_cache_num=*/0);
+                                                         /*min_flexible_cache_num=*/0);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -5312,7 +5306,7 @@ TEST_F(ScheduleConfigParserTest, GdnMtpKeepsPrefixCache) {
 // linear-attn + flexible cache：命中会让 skip 非 64 对齐 ⇒ 必须被置 0 并告警。
 TEST_F(ScheduleConfigParserTest, LinearAttnDisablesFlexibleCache) {
   std::string yaml_path = CreateLinearAttnSpecYamlConfig(/*enable_prefix_caching=*/true, /*mtp_step_num=*/0,
-                                                        /*min_flexible_cache_num=*/8);
+                                                         /*min_flexible_cache_num=*/8);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -5323,7 +5317,7 @@ TEST_F(ScheduleConfigParserTest, LinearAttnDisablesFlexibleCache) {
   auto model_config = LoadModelConfig(model_dir, false);
   model_config->num_key_value_heads = 1;
   model_config->use_linear_attn = true;
-  model_config->mla = &model_config->mla_config;      // KDA 家族是 MLA 混合模型
+  model_config->mla = &model_config->mla_config;  // KDA 家族是 MLA 混合模型
   // Process lifetime: model_config / parser_ are kept past this function, so a stack config would dangle.
   static KimiLinearAttnConfig kda_cfg = MakeKdaGuardConfig();
   model_config->kimi_linear = &kda_cfg;
@@ -5845,10 +5839,10 @@ TEST_F(ScheduleConfigParserTest, Nvfp4CodecGeometry) {
   const auto yaml_path = CreateTempYamlConfig();
   for (const auto &[heads, dtype, has_dsv4, should_pass] :
        std::vector<std::tuple<size_t, DataType, bool, bool>>{{8, TYPE_BF16, true, true},
-                                                            {16, TYPE_BF16, true, true},
-                                                            {4, TYPE_BF16, true, false},
-                                                            {8, TYPE_FP16, true, false},
-                                                            {8, TYPE_BF16, false, false}}) {
+                                                             {16, TYPE_BF16, true, true},
+                                                             {4, TYPE_BF16, true, false},
+                                                             {8, TYPE_FP16, true, false},
+                                                             {8, TYPE_BF16, false, false}}) {
     SCOPED_TRACE(fmt::format("heads={}, dtype={}, has_dsv4={}", heads, static_cast<int>(dtype), has_dsv4));
     parser_->Reset();
     YamlReader reader;
@@ -5960,8 +5954,7 @@ TEST_F(ScheduleConfigParserTest, DecodeMoeSwitchesDefaultYamlAndEnv) {
   const std::string yaml_path = CreateTempYamlConfig();
   ASSERT_FALSE(yaml_path.empty());
 
-  auto parse_with = [&](const char *yaml_fast, const char *env_fast,
-                        const char *yaml_absorb, const char *env_absorb,
+  auto parse_with = [&](const char *yaml_fast, const char *env_fast, const char *yaml_absorb, const char *env_absorb,
                         const char *yaml_residual, const char *env_residual) {
     parser_->Reset();
     YamlReader reader;
@@ -6137,7 +6130,7 @@ TEST_F(ScheduleConfigParserTest, SmallNBf16GemmSwitchDefaultAndYaml) {
   const std::string yaml_path = CreateTempYamlConfig();
   ASSERT_FALSE(yaml_path.empty());
 
-  auto parse_small_n = [&](const char* yaml_val) {
+  auto parse_small_n = [&](const char *yaml_val) {
     parser_->Reset();
     YamlReader reader;
     EXPECT_TRUE(reader.LoadFile(yaml_path).OK());

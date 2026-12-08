@@ -279,7 +279,7 @@ TEST_F(LayerTest, LayerDecodeVsBaselineAndCrossoverBoundary) {
       rc_default.moe_all_to_all_mode = MoeAllToAllMode::DISABLED;
       auto default_base = CreateLayer(Fp4Backend::kHummingW4A8, params, rc_default, context_, 0);
       auto* default_layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(default_base.get());
-      EXPECT_EQ(default_layer->GetDecodeMaxM(), 0);
+      EXPECT_EQ(default_layer->decode_max_m_, 0);
     }
 
     RuntimeConfig rc = runtime_config;
@@ -292,7 +292,7 @@ TEST_F(LayerTest, LayerDecodeVsBaselineAndCrossoverBoundary) {
     auto* layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(layer_base.get());
 
     // Verify auto-calibration ran cleanly
-    int32_t cal_max_m = layer->GetDecodeMaxM();
+    int32_t cal_max_m = layer->decode_max_m_;
     EXPECT_GE(cal_max_m, 0);
     EXPECT_LE(cal_max_m, kDecodeMoeMaxTokens);
     KLLM_LOG_INFO << fmt::format("Test {} auto-calibrated decode_max_m={}", cfg.name, cal_max_m);
@@ -333,12 +333,14 @@ TEST_F(LayerTest, LayerDecodeVsBaselineAndCrossoverBoundary) {
       Tensor eplb, ws;
 
       // Force Decode for <= 256 vs Humming Baseline (0)
-      layer->SetDecodeMaxM(256);
+      layer->decode_max_m_ = 256;
+      layer->decode_max_m_overridden_ = true;
       ASSERT_TRUE(layer->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &out_dec, &ws,
                                  e_bias.defined() ? &e_bias_t : nullptr)
                       .OK());
 
-      layer->SetDecodeMaxM(0);
+      layer->decode_max_m_ = 0;
+      layer->decode_max_m_overridden_ = true;
       ASSERT_TRUE(layer->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &out_hum, &ws,
                                  e_bias.defined() ? &e_bias_t : nullptr)
                       .OK());
@@ -359,7 +361,8 @@ TEST_F(LayerTest, LayerDecodeVsBaselineAndCrossoverBoundary) {
 
     // Verify M=1 hits Decode path (last_gemm1_meta == nullptr) when decode_max_m > 0
     if (cal_max_m >= 1) {
-      layer->SetDecodeMaxM(cal_max_m);
+      layer->decode_max_m_ = cal_max_m;
+      layer->decode_max_m_overridden_ = true;
       MoePerfStats stats;
       layer->SetPerfStats(&stats);
       Tensor h1(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1, K}, hs.data_ptr());
@@ -395,7 +398,8 @@ TEST_F(LayerTest, FusedGateLargeTokenRangeAndMulSumResidualFusion) {
 
   auto layer_base = CreateLayer(Fp4Backend::kHummingW4A8, params, rc, context_, 0);
   auto* layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(layer_base.get());
-  layer->SetDecodeMaxM(kDecodeMoeMaxTokens);
+  layer->decode_max_m_ = kDecodeMoeMaxTokens;
+  layer->decode_max_m_overridden_ = true;
 
   cudaStream_t stream = GetStream(context_);
   torch::manual_seed(909);
@@ -557,7 +561,8 @@ TEST_F(LayerTest, FusedGateLargeTokenRangeAndMulSumResidualFusion) {
     auto dparams = BuildMoeParams(dspark_tp4, 32);
     auto dlayer_base = CreateLayer(Fp4Backend::kHummingW4A8, dparams, drc, context_, 0);
     auto* dlayer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(dlayer_base.get());
-    dlayer->SetDecodeMaxM(kDecodeMoeMaxTokens);
+    dlayer->decode_max_m_ = kDecodeMoeMaxTokens;
+    dlayer->decode_max_m_overridden_ = true;
 
     torch::manual_seed(777);
     torch::cuda::manual_seed(777);
@@ -660,10 +665,11 @@ TEST_F(LayerTest, DISABLED_DecodeVsHummingPhaseBreakdown) {
       Tensor eplb, ws;
 
       auto measure_mode = [&](int32_t max_m) {
-        layer->SetDecodeMaxM(max_m);
+        layer->decode_max_m_ = max_m;
+        layer->decode_max_m_overridden_ = true;
         MoePerfStats stats;
         layer->SetPerfStats(&stats);
-        layer->SetDeferPerfFlush(false);
+        layer->defer_perf_flush_ = false;
         constexpr int kWarm = 5;
         constexpr int kIters = 20;
         for (int i = 0; i < kWarm; ++i) {
@@ -804,10 +810,11 @@ TEST_F(LayerTest, DISABLED_DecodeOpt3Ablation) {
       Tensor out_hum(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, K});
       Tensor eplb, ws;
 
-      layer->SetDecodeMaxM(0);
+      layer->decode_max_m_ = 0;
+      layer->decode_max_m_overridden_ = true;
       MoePerfStats hstats;
       layer->SetPerfStats(&hstats);
-      layer->SetDeferPerfFlush(false);
+      layer->defer_perf_flush_ = false;
       for (int i = 0; i < 4; ++i) {
         cudaMemsetAsync(l2_flush.data_ptr(), i, 128ULL * 1024 * 1024, stream);
         layer->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &out_hum, &ws, &e_bias_t);
@@ -1077,7 +1084,8 @@ TEST_F(LayerTest, AbsorbSharedExpertQuantKernelLayerAndFallback) {
   auto params = BuildMoeParams(cfg, kMaxTok);
   auto layer_base = CreateLayer(Fp4Backend::kHummingW4A8, params, rc, context_, 0);
   auto* layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(layer_base.get());
-  layer->SetDecodeMaxM(128);
+  layer->decode_max_m_ = 128;
+  layer->decode_max_m_overridden_ = true;
 
   torch::Tensor hs = torch::randn({static_cast<int64_t>(kMaxTok), static_cast<int64_t>(K)}, bf16);
   torch::Tensor gate = torch::randn({static_cast<int64_t>(kMaxTok), static_cast<int64_t>(E)}, bf16);
@@ -1101,7 +1109,8 @@ TEST_F(LayerTest, AbsorbSharedExpertQuantKernelLayerAndFallback) {
     }
     auto silu_base = CreateLayer(Fp4Backend::kHummingW4A8, silu_params, rc, context_, 0);
     auto* silu_layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(silu_base.get());
-    silu_layer->SetDecodeMaxM(128);
+    silu_layer->decode_max_m_ = 128;
+    silu_layer->decode_max_m_overridden_ = true;
     EXPECT_TRUE(silu_layer->SupportsAbsorbSharedExpert(&h_dec, &pw_abs.w1, &pw_abs.w2));
 
     auto situ_params = BuildMoeParams(cfg, kMaxTok);
@@ -1112,16 +1121,19 @@ TEST_F(LayerTest, AbsorbSharedExpertQuantKernelLayerAndFallback) {
     }
     auto situ_base = CreateLayer(Fp4Backend::kHummingW4A8, situ_params, rc, context_, 0);
     auto* situ_layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(situ_base.get());
-    situ_layer->SetDecodeMaxM(128);
+    situ_layer->decode_max_m_ = 128;
+    situ_layer->decode_max_m_overridden_ = true;
     EXPECT_FALSE(situ_layer->SupportsAbsorbSharedExpert(&h_dec, &pw_abs.w1, &pw_abs.w2));
 
     // Also verify kDecodeAbsorbSharedMaxTokens (= 192) crossover cap even when decode_max_m_ = 512.
     Tensor h_cap_ok(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {192, K}, hs.data_ptr());
     Tensor h_cap_over(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {193, K}, hs.data_ptr());
-    layer->SetDecodeMaxM(512);
+    layer->decode_max_m_ = 512;
+    layer->decode_max_m_overridden_ = true;
     EXPECT_TRUE(layer->SupportsAbsorbSharedExpert(&h_cap_ok, &pw_abs.w1, &pw_abs.w2));
     EXPECT_FALSE(layer->SupportsAbsorbSharedExpert(&h_cap_over, &pw_abs.w1, &pw_abs.w2));
-    layer->SetDecodeMaxM(128);
+    layer->decode_max_m_ = 128;
+    layer->decode_max_m_overridden_ = true;
   }
 
   // Compute both exact FP8 reference and quantized MXFP4 weight reference (verifying DecodeMoE execution vs FP4 ref).
@@ -1264,7 +1276,8 @@ TEST_F(LayerTest, AbsorbSharedExpertQuantKernelLayerAndFallback) {
     rc_off.enable_decode_shared_expert_absorption = false;
     auto off_base = CreateLayer(Fp4Backend::kHummingW4A8, params, rc_off, context_, 0);
     auto* off_layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(off_base.get());
-    off_layer->SetDecodeMaxM(128);
+    off_layer->decode_max_m_ = 128;
+    off_layer->decode_max_m_overridden_ = true;
     EXPECT_FALSE(off_layer->SupportsAbsorbSharedExpert(&h_dec, &pw_abs.w1, &pw_abs.w2));
     LayerExecContext ctx_abs;
     ctx_abs.absorb_shared_expert = true;
@@ -1278,7 +1291,8 @@ TEST_F(LayerTest, AbsorbSharedExpertQuantKernelLayerAndFallback) {
     setenv("KSANA_ENABLE_DECODE_SHARED_ABSORPTION", "0", 1);
     auto env_off_base = CreateLayer(Fp4Backend::kHummingW4A8, params, rc, context_, 0);
     auto* env_off_layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(env_off_base.get());
-    env_off_layer->SetDecodeMaxM(128);
+    env_off_layer->decode_max_m_ = 128;
+    env_off_layer->decode_max_m_overridden_ = true;
     EXPECT_FALSE(env_off_layer->SupportsAbsorbSharedExpert(&h_dec, &pw_abs.w1, &pw_abs.w2));
   }
 }
@@ -1523,20 +1537,22 @@ TEST_F(LayerTest, DecodeScratchBoundsAndEplbGuardTest) {
     auto params = BuildMoeParams(cfg, 64);
     auto base_no_eplb = CreateLayer(Fp4Backend::kHummingW4A8, params, rc_no_eplb, context_, 0);
     auto* layer_no_eplb = static_cast<HummingFusedWfp4Afp8MoeLayer*>(base_no_eplb.get());
-    layer_no_eplb->SetDecodeMaxM(128);
+    layer_no_eplb->decode_max_m_ = 128;
+    layer_no_eplb->decode_max_m_overridden_ = true;
     auto ws_mgr = std::make_shared<LayerWorkspaceManager>(0);
     layer_no_eplb->SetWorkspaceBuffer(ws_mgr->GetWorkspace(layer_no_eplb->GetWorkspaceSize()));
-    EXPECT_TRUE(layer_no_eplb->CanUseDecodePathForTesting(8, K, /*absorb_shared_expert=*/false,
-                                                          /*check_global_scales=*/false));
+    EXPECT_TRUE(layer_no_eplb->CanUseDecodePath(8, K, /*absorb_shared_expert=*/false,
+                                                /*check_global_scales=*/false));
 
     RuntimeConfig rc_eplb = rc_no_eplb;
     rc_eplb.enable_load_eplb_config = true;
     auto base_eplb = CreateLayer(Fp4Backend::kHummingW4A8, params, rc_eplb, context_, 0);
     auto* layer_eplb = static_cast<HummingFusedWfp4Afp8MoeLayer*>(base_eplb.get());
-    layer_eplb->SetDecodeMaxM(128);
+    layer_eplb->decode_max_m_ = 128;
+    layer_eplb->decode_max_m_overridden_ = true;
     layer_eplb->SetWorkspaceBuffer(ws_mgr->GetWorkspace(layer_eplb->GetWorkspaceSize()));
-    EXPECT_FALSE(layer_eplb->CanUseDecodePathForTesting(8, K, /*absorb_shared_expert=*/false,
-                                                        /*check_global_scales=*/false));
+    EXPECT_FALSE(layer_eplb->CanUseDecodePath(8, K, /*absorb_shared_expert=*/false,
+                                              /*check_global_scales=*/false));
   }
 }
 
@@ -1703,18 +1719,18 @@ TEST_F(LayerTest, DecodeCrossoverCalibrationAndGuardEdges) {
     auto* layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(base.get());
 
     setenv("HUMMING_SEARCH_REGENERATE", "1", 1);
-    const int32_t calibrated_bf16 = layer->CalibrateDecodeMaxMForTesting();
+    const int32_t calibrated_bf16 = layer->CalibrateDecodeMaxM();
     EXPECT_GE(calibrated_bf16, 0);
     EXPECT_LE(calibrated_bf16, kDecodeMoeMaxTokens);
 
     unsetenv("HUMMING_SEARCH_REGENERATE");
-    const int32_t cached_mem = layer->CalibrateDecodeMaxMForTesting();
+    const int32_t cached_mem = layer->CalibrateDecodeMaxM();
     EXPECT_EQ(cached_mem, calibrated_bf16);
 
     // Null workspace guard + PreprocessWeights global-scale binding + incompatible residual location guard.
     auto saved_ws = std::make_shared<LayerWorkspaceManager>(0)->GetWorkspace(layer->GetWorkspaceSize());
     ASSERT_TRUE(layer->SetWorkspaceBuffer(nullptr).OK());
-    EXPECT_FALSE(layer->CanUseDecodePathForTesting(1, kV41TP4.hidden_size(), false, false));
+    EXPECT_FALSE(layer->CanUseDecodePath(1, kV41TP4.hidden_size(), false, false));
     ASSERT_TRUE(layer->SetWorkspaceBuffer(saved_ws).OK());
 
     cudaStream_t stream = GetStream(context_);
@@ -1722,7 +1738,7 @@ TEST_F(LayerTest, DecodeCrossoverCalibrationAndGuardEdges) {
     auto pw = ProcessWeightsHummingW4A8(base_w, kV41TP4, stream);
     auto inputs = SetupPersistentInputs(pw, Fp4Backend::kHummingW4A8, stream);
     ASSERT_TRUE(layer->PreprocessWeights(&inputs[2], &inputs[3]).OK());
-    EXPECT_TRUE(layer->CanUseDecodePathForTesting(1, kV41TP4.hidden_size(), false, true));
+    EXPECT_TRUE(layer->CanUseDecodePath(1, kV41TP4.hidden_size(), false, true));
 
     // Host residual tensor triggers !is_compatible_location (residual_fused must stay false).
     auto bf16 = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBFloat16);
@@ -1740,7 +1756,8 @@ TEST_F(LayerTest, DecodeCrossoverCalibrationAndGuardEdges) {
     LayerExecContext ctx;
     ctx.residual_input = &host_res;
     ctx.residual_fused_out = &fused;
-    layer->SetDecodeMaxM(128);
+    layer->decode_max_m_ = 128;
+    layer->decode_max_m_overridden_ = true;
     ASSERT_TRUE(layer->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &out_t, &ws, &e_bias_t, nullptr, ctx).OK());
     EXPECT_FALSE(fused);
   }
@@ -1758,7 +1775,7 @@ TEST_F(LayerTest, DecodeCrossoverCalibrationAndGuardEdges) {
     auto base = CreateLayer(Fp4Backend::kHummingW4A8, params, rc, context_, 0);
     auto* layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(base.get());
     setenv("HUMMING_SEARCH_REGENERATE", "1", 1);
-    const int32_t calibrated_ep = layer->CalibrateDecodeMaxMForTesting();
+    const int32_t calibrated_ep = layer->CalibrateDecodeMaxM();
     EXPECT_GE(calibrated_ep, 0);
     EXPECT_LE(calibrated_ep, kDecodeMoeMaxTokens);
   }
@@ -1776,7 +1793,7 @@ TEST_F(LayerTest, DecodeCrossoverCalibrationAndGuardEdges) {
     auto base = CreateLayer(Fp4Backend::kHummingW4A8, params, rc, context_, 0);
     auto* layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(base.get());
     setenv("HUMMING_SEARCH_REGENERATE", "1", 1);
-    const int32_t calibrated_no_bias = layer->CalibrateDecodeMaxMForTesting();
+    const int32_t calibrated_no_bias = layer->CalibrateDecodeMaxM();
     EXPECT_GE(calibrated_no_bias, 0);
     EXPECT_LE(calibrated_no_bias, kDecodeMoeMaxTokens);
   }

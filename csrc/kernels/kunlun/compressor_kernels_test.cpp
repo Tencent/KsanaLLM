@@ -1,7 +1,6 @@
 /* Copyright 2026 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include <infer_ops.h>
 #include <infer_ops_rope.h>
 #include <xpu/runtime.h>
 #include <xpu/xdnn.h>
@@ -16,6 +15,7 @@
 #include "device/kunlun/xpu_utils.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
 #include "kernels/kunlun/compressor_kernels_launcher.h"
+#include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 
 namespace ksana_llm {
 
@@ -47,18 +47,19 @@ class CompressorKernelTest : public testing::Test {
 
     xdnn::ctx_guard guard(ctx_);
     auto* input = guard.alloc_l3_or_gm<Bf16>(num_tokens * kHeadDim);
-    auto* scratch = guard.alloc_l3_or_gm<Bf16>(num_tokens * kHeadDim);
+    auto* scratch = guard.alloc_l3_or_gm<float>(num_tokens * kHeadDim);
     auto* cos_sin = guard.alloc_l3_or_gm<float>(kMaxPosition * kRopeDim);
     auto* positions = guard.alloc_l3_or_gm<int64_t>(num_tokens);
     auto* ref_positions = guard.alloc_l3_or_gm<int64_t>(num_tokens);
     auto* slots = guard.alloc_l3_or_gm<int64_t>(num_tokens);
     auto* cache = guard.alloc_l3_or_gm<xbfloat16_t>(cache_elements);
-    auto* ref_cache = guard.alloc_l3_or_gm<xbfloat16_t>(cache_elements);
-    ASSERT_TRUE(input && scratch && cos_sin && positions && ref_positions && slots && cache && ref_cache);
+    ASSERT_TRUE(input && scratch && cos_sin && positions && ref_positions && slots && cache);
 
     std::vector<Bf16> host_input(num_tokens * kHeadDim), input_after(host_input.size());
+    std::vector<float> host_scratch(host_input.size());
     for (size_t i = 0; i < host_input.size(); ++i) {
       host_input[i] = Bf16(std::sin(i * 1.718f) * std::ldexp(1.0f, static_cast<int>(i % 9) - 4));
+      host_scratch[i] = static_cast<float>(host_input[i]);
     }
     std::vector<float> host_cos_sin(kMaxPosition * kRopeDim);
     for (int p = 0; p < kMaxPosition; ++p) {
@@ -74,7 +75,8 @@ class CompressorKernelTest : public testing::Test {
       aligned_positions[t] = host_positions[t] - host_positions[t] % compress_ratio;
       host_slots[t] = all_slots_invalid || t % 3 == 1 ? -1 : t + kSlotOffset;
     }
-    std::vector<uint16_t> initial_cache(cache_elements, 0x1234), actual(cache_elements), expected(initial_cache);
+    std::vector<uint16_t> initial_cache(cache_elements, 0x1234), actual(cache_elements);
+    std::vector<bool> written_rows(cache_elements / kHeadDim, false);
     ASSERT_EQ(xpu_memcpy(input, host_input.data(), input_bytes, XPU_HOST_TO_DEVICE), 0);
     ASSERT_EQ(xpu_memcpy(cos_sin, host_cos_sin.data(), host_cos_sin.size() * sizeof(float), XPU_HOST_TO_DEVICE), 0);
     ASSERT_EQ(xpu_memcpy(positions, host_positions.data(), num_tokens * sizeof(int64_t), XPU_HOST_TO_DEVICE), 0);
@@ -84,26 +86,42 @@ class CompressorKernelTest : public testing::Test {
     if (!all_slots_invalid) {
       ASSERT_EQ(xpu_memcpy(ref_positions, aligned_positions.data(), num_tokens * sizeof(int64_t), XPU_HOST_TO_DEVICE),
                 0);
-      ASSERT_EQ(xpu_memcpy(ref_cache, initial_cache.data(), cache_bytes, XPU_HOST_TO_DEVICE), 0);
-      ASSERT_EQ((xdnn::copy<Bf16>(ctx_, input, scratch, num_tokens * kHeadDim)), 0);
-      ASSERT_EQ((infer_ops::rotary_embedding<Bf16, int64_t, float>(
+      // Expand the actual BF16 latent, then keep RoPE in FP32 until the final XB conversion.
+      ASSERT_EQ(xpu_memcpy(scratch, host_scratch.data(), host_scratch.size() * sizeof(float), XPU_HOST_TO_DEVICE), 0);
+      ASSERT_EQ((infer_ops::rotary_embedding<float, int64_t, float>(
                     ctx_, ref_positions, scratch, nullptr, cos_sin, kRopeDim, kHeadDim, 0, kHeadDim, 1, 0, kHeadDim,
                     num_tokens, kMaxPosition, false, kHeadDim - kRopeDim, false, false)),
-                0);
-      ASSERT_EQ((infer_ops::reshape_and_cache_cast<Bf16, xbfloat16_t, int64_t>(
-                    ctx_, scratch, nullptr, ref_cache, nullptr, slots, num_tokens, num_pages, 1, kHeadDim, kHeadDim,
-                    kPageSize, kPageStrideElements)),
                 0);
     }
     ASSERT_EQ(launch_compressor_rope_kv_insert(input, cos_sin, positions, slots, cache, num_tokens, kPageSize,
                                                kPageStrideBytes, compress_ratio, ctx_->ncluster(), stream_),
               0);
     ASSERT_EQ(xpu_wait(stream_), 0);
-    if (!all_slots_invalid) {
-      ASSERT_EQ(xpu_memcpy(expected.data(), ref_cache, cache_bytes, XPU_DEVICE_TO_HOST), 0);
-    }
     ASSERT_EQ(xpu_memcpy(actual.data(), cache, cache_bytes, XPU_DEVICE_TO_HOST), 0);
-    EXPECT_EQ(actual, expected);  // Exact XB cache bits, including skipped slots and page padding.
+    if (!all_slots_invalid) {
+      ASSERT_EQ(xpu_memcpy(host_scratch.data(), scratch, host_scratch.size() * sizeof(float), XPU_DEVICE_TO_HOST), 0);
+      for (int t = 0; t < num_tokens; ++t) {
+        if (host_slots[t] < 0) continue;
+        const int64_t offset = host_slots[t] / kPageSize * kPageStrideElements + host_slots[t] % kPageSize * kHeadDim;
+        written_rows[offset / kHeadDim] = true;
+        for (int h = 0; h < kHeadDim; ++h) {
+          const float expected = host_scratch[t * kHeadDim + h];
+          // Final XB (FP16 layout) rounding plus FP32 arithmetic error. SDK and kernel
+          // can fall on opposite sides of a half-ULP boundary; no intermediate BF16 rounding is allowed.
+          ASSERT_NEAR(kunlun_host::HalfToFp32<float16>(actual[offset + h]), expected,
+                      2e-6f + std::abs(expected) * 0.0005f)
+              << "token=" << t << " dim=" << h;
+        }
+      }
+    }
+    // Keep exact guards for skipped slots and page padding.
+    for (size_t row = 0; row < written_rows.size(); ++row) {
+      if (written_rows[row]) continue;
+      for (int h = 0; h < kHeadDim; ++h) {
+        const size_t offset = row * kHeadDim + h;
+        ASSERT_EQ(actual[offset], initial_cache[offset]) << "offset=" << offset;
+      }
+    }
     ASSERT_EQ(xpu_memcpy(input_after.data(), input, input_bytes, XPU_DEVICE_TO_HOST), 0);
     EXPECT_EQ(std::memcmp(input_after.data(), host_input.data(), input_bytes), 0);  // Preserve the pre-RoPE latent.
   }
@@ -121,7 +139,7 @@ TEST_F(CompressorKernelTest, EmptyInputIsNoOp) {
             0);
 }
 
-TEST_F(CompressorKernelTest, RopeKvInsertMatchesSdk) {
+TEST_F(CompressorKernelTest, RopeKvInsertMatchesFp32Sdk) {
   const int small_limit = ctx_->ncluster() * 64;
   // Single token, both sides of dispatch, and the 32-row index batch boundary in prefill.
   for (int num_tokens : {1, small_limit, small_limit + 1, small_limit * 32 + 1}) {

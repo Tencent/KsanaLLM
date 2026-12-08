@@ -578,7 +578,7 @@ TEST_F(KdaAttentionLayerTest, PrefetchVerifyConvStateMatchesPlainVerify) {
 
     *out_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kTokens, kHeads, kHeadDim});
     ASSERT_TRUE(layer.ForwardVerify(inputs, out_tensor).OK());
-    EXPECT_EQ(layer.LastVerifyUsedPrefetch(), with_prefetch);
+    EXPECT_EQ(layer.last_verify_used_prefetch_, with_prefetch);
     if (with_prefetch) layer.JoinDeferredVerifyPublish(stream);
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
   };
@@ -645,7 +645,7 @@ TEST_F(KdaAttentionLayerTest, PrefetchVerifyConvStateMatchesPlainVerify) {
     inputs.commit_dst_indices_host_count = commit_dst.size();
     Tensor out_mismatch(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kTokens, kHeads, kHeadDim});
     ASSERT_TRUE(layer.ForwardVerify(inputs, &out_mismatch).OK());
-    EXPECT_FALSE(layer.LastVerifyUsedPrefetch());
+    EXPECT_FALSE(layer.last_verify_used_prefetch_);
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
     compare(out_plain, out_mismatch);
 
@@ -668,7 +668,7 @@ TEST_F(KdaAttentionLayerTest, PrefetchVerifyConvStateMatchesPlainVerify) {
     Tensor dout(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kBatch, kHeads, kHeadDim});
     ASSERT_TRUE(layer.ForwardDecode(din, &dout).OK());
     ASSERT_TRUE(layer.ForwardVerify(inputs, &out_mismatch).OK());
-    EXPECT_FALSE(layer.LastVerifyUsedPrefetch());
+    EXPECT_FALSE(layer.last_verify_used_prefetch_);
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
   }
 }

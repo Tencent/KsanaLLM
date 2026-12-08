@@ -218,13 +218,17 @@ inline uint64_t GetCurrentTimeInMs() {
       .count();
 }
 
-#define KLLM_CHECK(val) CheckAssert(val, __FILE__, __LINE__, "Assertion failed")
-#define KLLM_CHECK_WITH_INFO(val, info)                                                           \
-  do {                                                                                            \
-    bool is_valid_val = (val);                                                                    \
-    if (!is_valid_val) {                                                                          \
-      CheckAssert(is_valid_val, __FILE__, __LINE__, fmt::format("Assertion failed: {}", (info))); \
-    }                                                                                             \
+#define KLLM_CHECK(val)                                           \
+  do {                                                            \
+    if (!(val)) {                                                 \
+      CheckAssert(false, __FILE__, __LINE__, "Assertion failed"); \
+    }                                                             \
+  } while (0)
+#define KLLM_CHECK_WITH_INFO(val, info)                                                    \
+  do {                                                                                   \
+    if (!(val)) {                                                                        \
+      CheckAssert(false, __FILE__, __LINE__, fmt::format("Assertion failed: {}", (info))); \
+    }                                                                                    \
   } while (0)
 
 #define KLLM_THROW(info) ThrowRuntimeError(__FILE__, __LINE__, info)

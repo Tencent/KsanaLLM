@@ -62,13 +62,6 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
   // Non-virtual — HummingFusedWfp4Afp8MoeLayer owns this API directly.
   void SetPerfStats(MoePerfStats* stats) { perf_stats_ = stats; }
 
-  // Test-only: when true, Forward records profiling events but defers the
-  // cudaEventSynchronize + ElapsedMs read to a single FlushPerfStats() call after
-  // the benchmark loop. Eliminates the per-Forward sync bubble. Production callers
-  // (perf_stats_==nullptr) are unaffected; non-test callers that attach perf_stats_
-  // without setting this keep the legacy per-Forward flush.
-  void SetDeferPerfFlush(bool defer) { defer_perf_flush_ = defer; }
-
   // Read the last Forward's event markers and scale by `iterations` to populate
   // perf_stats_ as an accumulated sum (matching the legacy contract). No-op if
   // perf_stats_ is null or defer_perf_flush_ is false. Called by the test driver
@@ -358,20 +351,6 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
 
   bool defer_perf_flush_ = false;
 
- public:
-  // Decode MoE fast-path threshold control (used for auto-calibration override & testing).
-  void SetDecodeMaxM(int32_t decode_max_m) {
-    decode_max_m_ = decode_max_m;
-    decode_max_m_overridden_ = true;
-  }
-  int32_t GetDecodeMaxM() const { return decode_max_m_; }
-  bool CanUseDecodePathForTesting(size_t total_tokens, size_t hidden_size, bool absorb_shared_expert = false,
-                                  bool check_global_scales = true) const {
-    return CanUseDecodePath(total_tokens, hidden_size, absorb_shared_expert, check_global_scales);
-  }
-  int32_t CalibrateDecodeMaxMForTesting() { return CalibrateDecodeMaxM(); }
-
- private:
   bool CanUseDecodePath(size_t total_tokens, size_t hidden_size, bool absorb_shared_expert = false,
                         bool check_global_scales = true) const;
 

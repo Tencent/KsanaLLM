@@ -222,18 +222,21 @@ Status CompressorV41::ForwardPcp(const Tensor& projected, const Tensor& projecti
 
   const auto& prefill = meta.pcp_prefill;
   const auto& decode = meta.pcp_decode;
-  // workspace must be a 2-byte dtype: local_latent below inherits it and is all-gathered into
-  // `compressed` (hardcoded BF16), while the scores view is a byte reservation for CastLayer's
-  // fixed-FP32 output — both invariants silently break for any other width (cf. compressor.cpp).
+  // local_latent inherits the workspace dtype and is gathered into the BF16 compressed output.
   KLLM_CHECK_WITH_INFO(workspace.dtype == TYPE_BF16,
                        "CompressorV41 PCP scratch workspace must be BF16 to match the compressed output");
-  const size_t cast_elements =
-      std::max(prefill.count, decode.count) * 2 * width * sizeof(float) / workspace.GetDTypeSize();
+  const size_t cast_elements = compressor_dtype_ == TYPE_FP32
+                                   ? std::max(prefill.count, decode.count) * 2 * width * sizeof(float) /
+                                         workspace.GetDTypeSize()
+                                   : 0;
   auto pool = [&](const C2PcpRange& range, Tensor& latent) -> Status {
     if (range.count == 0) return Status();
     const Tensor input = full_projection.GetView({range.count, 2 * width}, range.begin * 2 * width);
-    Tensor scores = workspace.GetView({cast_elements});
-    STATUS_CHECK_RETURN(cast_layer_->Forward(&input, 0, 1, 1, &scores));
+    Tensor scores = input;
+    if (compressor_dtype_ == TYPE_FP32) {
+      scores = workspace.GetView({cast_elements});
+      STATUS_CHECK_RETURN(cast_layer_->Forward(&input, 0, 1, 1, &scores));
+    }
     return compressor_layer_->PoolC2(scores, norm_weight_, meta, latent, &range);
   };
   Tensor local_latent = workspace.GetView({prefill.count, width}, cast_elements);

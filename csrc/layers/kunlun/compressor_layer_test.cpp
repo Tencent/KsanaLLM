@@ -58,7 +58,7 @@ class CompressorLayerTest : public testing::Test {
     context_->global = std::make_shared<GlobalContext>(1, 1, 1, nullptr);
   }
 
-  void Init(uint32_t ratio, int layer_idx = 0) {
+  void Init(uint32_t ratio, int layer_idx = 0, DataType state_dtype = TYPE_BF16) {
     RuntimeConfig config;
     config.inter_data_type = TYPE_BF16;
     cos_sin_ = Tensor(LOCATION_DEVICE, TYPE_FP32, {kMaxPosition, kRopeDim});
@@ -80,7 +80,7 @@ class CompressorLayerTest : public testing::Test {
                                           kBlockSize,
                                           int64_t{kBlockStride * sizeof(uint16_t)},
                                           TYPE_BF16,
-                                          TYPE_FP32};
+                                          state_dtype};
     ASSERT_TRUE(layer_.Init(params, config, context_, 0).OK());
 
     // Even positions rotate by pi/2; odd positions are identity. The indexer uses -pi/2.
@@ -117,15 +117,49 @@ class CompressorLayerTest : public testing::Test {
     return values;
   }
 
+  Tensor UploadState(const std::vector<float>& values, DataType dtype, const std::vector<size_t>& shape) {
+    return dtype == TYPE_FP32 ? Upload(values, dtype, shape) : Upload(ToBf16(values), dtype, shape);
+  }
+
+  std::vector<float> DownloadState(const Tensor& tensor) {
+    if (tensor.dtype == TYPE_FP32) return Download<float>(tensor);
+    const auto bits = Download<uint16_t>(tensor);
+    std::vector<float> values(bits.size());
+    for (size_t i = 0; i < bits.size(); ++i) values[i] = kunlun_host::HalfToFp32<bfloat16>(bits[i]);
+    return values;
+  }
+
+  void WriteState(const Tensor& tensor, const std::vector<float>& values) {
+    if (tensor.dtype == TYPE_FP32) {
+      Memcpy(tensor.GetPtr<void>(), values.data(), tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    } else {
+      const auto bits = ToBf16(values);
+      Memcpy(tensor.GetPtr<void>(), bits.data(), tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    }
+  }
+
   void ExpectCache(const std::vector<float>& rotated, int slot, int page_size) {
     const size_t offset = slot / page_size * kBlockStride + slot % page_size * rotated.size();
     std::vector<uint16_t> expected(kBlocks * kBlockStride, 0);
     for (size_t h = 0; h < rotated.size(); ++h) {
-      // Kunlun's XBF16 cache uses the FP16 bit layout after BF16 rounding.
-      expected[offset + h] = kunlun_host::Fp32ToHalf<float16>(
-          kunlun_host::HalfToFp32<bfloat16>(kunlun_host::Fp32ToBf16Rounded(rotated[h])));
+      // Convert the FP32 RoPE result directly to Kunlun's XBF16 cache (FP16 bit layout).
+      expected[offset + h] = kunlun_host::Fp32ToHalf<float16>(rotated[h]);
     }
     EXPECT_EQ(Download<uint16_t>(cache_), expected);
+  }
+
+  void ExpectIndexerCacheFp32(const std::vector<float>& rotated, int slot, int page_size) {
+    const size_t offset = slot / page_size * kBlockStride + slot % page_size * rotated.size();
+    const auto cache = Download<uint16_t>(cache_);
+    for (size_t i = 0; i < cache.size(); ++i) {
+      if (i >= offset && i < offset + rotated.size()) {
+        const float expected = rotated[i - offset];
+        // The FP32 indexer converts directly to XBF16's FP16 layout at the final store.
+        EXPECT_NEAR(kunlun_host::HalfToFp32<float16>(cache[i]), expected, 2e-6f + std::abs(expected) * 0.0005f);
+      } else {
+        EXPECT_EQ(cache[i], 0);
+      }
+    }
   }
 
   std::shared_ptr<Context> context_;
@@ -148,19 +182,23 @@ TEST_F(CompressorLayerTest, C1KeepsNormalizedLatentAndStoresRotatedKv) {
   ASSERT_TRUE(layer_.ForwardC1(&kv, &norm_, &positions, &cache_ptr_, &slots, &output).OK());
   EXPECT_EQ(output.shape, (std::vector<size_t>{1, kHeadDim}));
   EXPECT_EQ(Download<uint16_t>(output), ToBf16(expected));
-  ExpectCache(RotateTail(expected), 5, kBlockSize);
+  // RoPE consumes the BF16 normalized latent, with no extra BF16 rounding after rotation.
+  ExpectCache(RotateTail(DownloadState(output)), 5, kBlockSize);
 }
 
-TEST_F(CompressorLayerTest, C2PreparedMetaCompletesPairAcrossForwardSteps) {
+class CompressorC2LayerTest : public CompressorLayerTest, public testing::WithParamInterface<DataType> {};
+
+TEST_P(CompressorC2LayerTest, PreparedMetaCompletesPairAcrossForwardSteps) {
+  const DataType dtype = GetParam();
   // Layer 1 reuses KV; layer 2 is the second C2 source, so its state offset is nonzero.
   constexpr int kLayerIdx = 2, kSourceLayers = 2;
-  ASSERT_NO_FATAL_FAILURE(Init(2, kLayerIdx));
+  ASSERT_NO_FATAL_FAILURE(Init(2, kLayerIdx, dtype));
   RuntimeConfig runtime;
   runtime.max_batch_size = 1;
   runtime.max_step_token_num = 1;
   runtime.max_pp_batch_num = 2;
   runtime.attn_backend_config.block_token_num = kBlockSize;
-  runtime.compressor_config.state_dtype = TYPE_FP32;
+  runtime.compressor_config.state_dtype = dtype;
   BaseModelConfig model;
   model.num_layer = 3;
   model.size_per_head = kHeadDim;
@@ -197,7 +235,11 @@ TEST_F(CompressorLayerTest, C2PreparedMetaCompletesPairAcrossForwardSteps) {
     SCOPED_TRACE(step);
     std::vector<float> input(2 * kHeadDim, step == 0 ? 0.0f : std::log(3.0f));
     for (int h = 0; h < kHeadDim; ++h) input[h] = (h + step) % 2 ? 3.0f : 1.0f;
-    Tensor kv_score = Upload(input, TYPE_FP32, {1, 2 * kHeadDim});
+    Tensor kv_score = UploadState(input, dtype, {1, 2 * kHeadDim});
+    if (dtype == TYPE_BF16) {
+      const auto bits = ToBf16(input);
+      for (size_t i = 0; i < input.size(); ++i) input[i] = kunlun_host::HalfToFp32<bfloat16>(bits[i]);
+    }
     requests[0].forwarding_tokens = std::make_shared<std::vector<int>>(3 + step, 1);
     requests[0].kv_cached_token_num = 2 + step;
     meta.ResetCursor();
@@ -213,17 +255,17 @@ TEST_F(CompressorLayerTest, C2PreparedMetaCompletesPairAcrossForwardSteps) {
     EXPECT_EQ(Download<int64_t>(batch.c2_out_loc_tensor), (std::vector<int64_t>{step == 0 ? -1 : 3}));
     EXPECT_EQ(Download<int32_t>(batch.query_start_loc_tensor), (std::vector<int32_t>{0, 1}));
     EXPECT_EQ(Download<int32_t>(batch.token_to_req_tensor), (std::vector<int32_t>{0}));
-    auto* base = batch.layer_state_ptr_tensor.GetPtr<float*>()[0];
-    auto* layer_base = batch.layer_state_ptr_tensor.GetPtr<float*>()[kLayerIdx];
-    ASSERT_EQ(state_layout->GetBlockCacheSize(), kSourceLayers * 2 * kHeadDim * sizeof(float));
-    ASSERT_EQ(layer_base - base, batch.ring_size * 2 * kHeadDim);
+    auto* base = static_cast<uint8_t*>(batch.layer_state_ptr_tensor.GetPtr<void*>()[0]);
+    auto* layer_base = static_cast<uint8_t*>(batch.layer_state_ptr_tensor.GetPtr<void*>()[kLayerIdx]);
+    ASSERT_EQ(state_layout->GetBlockCacheSize(), kSourceLayers * 2 * kHeadDim * GetTypeSize(dtype));
+    ASSERT_EQ(layer_base - base, batch.ring_size * 2 * kHeadDim * GetTypeSize(dtype));
     if (step == 0) {
-      state = Tensor(LOCATION_DEVICE, TYPE_FP32,
-                     {static_cast<size_t>(batch.state_blocks), batch.ring_size, 2 * kHeadDim}, base);
+      state = Tensor(LOCATION_DEVICE, dtype, {static_cast<size_t>(batch.state_blocks), batch.ring_size, 2 * kHeadDim},
+                     base);
       expected_state.assign(state.GetElementNumber(), -123.0f);
-      Memcpy(base, expected_state.data(), state.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+      WriteState(state, expected_state);
     } else {
-      ASSERT_EQ(base, state.GetPtr<float>());
+      ASSERT_EQ(base, state.GetPtr<uint8_t>());
     }
     ASSERT_TRUE(layer_.ForwardC2Decode(&kv_score, &norm_, &cache_ptr_, batch, &output).OK());
     if (step == 0) {
@@ -232,20 +274,27 @@ TEST_F(CompressorLayerTest, C2PreparedMetaCompletesPairAcrossForwardSteps) {
     // Only this request's second source layer may change; all other rows retain sentinels.
     const size_t row = (slot * kSourceLayers + 1) * batch.ring_size + (2 + step) % batch.ring_size;
     std::copy(input.begin(), input.end(), expected_state.begin() + row * 2 * kHeadDim);
-    EXPECT_EQ(Download<float>(state), expected_state);
+    EXPECT_EQ(DownloadState(state), expected_state);
   }
 
-  // Scores 0 and log(3) give pooling weights 1/4 and 3/4, followed by weighted RMSNorm.
+  // Reference uses the selected storage dtype, including BF16 rounding of the gate score.
+  const float gate = dtype == TYPE_FP32
+                         ? std::log(3.0f)
+                         : kunlun_host::HalfToFp32<bfloat16>(kunlun_host::Fp32ToBf16Rounded(std::log(3.0f)));
+  const float weight1 = std::exp(gate) / (1.0f + std::exp(gate));
+  const float even = 1.0f + 2.0f * weight1, odd = 3.0f - 2.0f * weight1;
+  const float inv = 1.0f / std::sqrt((even * even + odd * odd) / 2.0f + kEps);
   std::vector<float> expected(kHeadDim);
-  for (int h = 0; h < kHeadDim; ++h) expected[h] = (h % 2 ? 0.75f : 2.5f) / std::sqrt(4.25f + kEps);
+  for (int h = 0; h < kHeadDim; ++h) expected[h] = (h % 2 ? odd * 0.5f : even) * inv;
   EXPECT_EQ(output.shape, (std::vector<size_t>{1, kHeadDim}));
   EXPECT_EQ(Download<uint16_t>(output), ToBf16(expected));
   // Position 3 must use the pair's starting position 2 for RoPE.
-  ExpectCache(RotateTail(expected), 3, kBlockSize / 2);
+  ExpectCache(RotateTail(DownloadState(output)), 3, kBlockSize / 2);
 }
 
-TEST_F(CompressorLayerTest, C2PcpPoolingAndRestoredRingMatchFullPrefill) {
-  ASSERT_NO_FATAL_FAILURE(Init(2));
+TEST_P(CompressorC2LayerTest, PcpPoolingAndRestoredRingMatchFullPrefill) {
+  const DataType dtype = GetParam();
+  ASSERT_NO_FATAL_FAILURE(Init(2, 0, dtype));
   constexpr size_t kRows = 6;
   constexpr size_t kWidth = 2 * kHeadDim;
   std::vector<float> input(kRows * kWidth, 0.0f);
@@ -255,16 +304,16 @@ TEST_F(CompressorLayerTest, C2PcpPoolingAndRestoredRingMatchFullPrefill) {
       input[row * kWidth + kHeadDim + d] = 0.125f * static_cast<float>(row);
     }
   }
-  Tensor scores = Upload(input, TYPE_FP32, {kRows, kWidth});
+  Tensor scores = UploadState(input, dtype, {kRows, kWidth});
   Tensor projected = Upload(ToBf16(input), TYPE_BF16, {kRows, kWidth});
   const std::vector<float> initial_state(2 * kWidth, -123.0f);
-  Tensor state = Upload(initial_state, TYPE_FP32, {2, kWidth});
+  Tensor state = UploadState(initial_state, dtype, {2, kWidth});
   CompressorBatchMeta meta;
   meta.token_num = kRows;
   meta.ring_size = 2;
   meta.state_blocks = 1;
   meta.layer_state_ptr_tensor = Tensor(LOCATION_HOST, TYPE_INT64, {1});
-  meta.layer_state_ptr_tensor.GetPtr<float*>()[0] = state.GetPtr<float>();
+  meta.layer_state_ptr_tensor.GetPtr<void*>()[0] = state.GetPtr<void>();
   meta.positions_tensor = Upload<int64_t>({0, 1, 2, 3, 4, 5}, TYPE_INT64, {kRows});
   meta.state_slot_tensor = Upload<int64_t>({0, 1, 0, 1, 0, 1}, TYPE_INT64, {kRows});
   meta.query_start_loc_tensor = Upload<int32_t>({0, kRows}, TYPE_INT32, {2});
@@ -273,11 +322,11 @@ TEST_F(CompressorLayerTest, C2PcpPoolingAndRestoredRingMatchFullPrefill) {
   Tensor reference(LOCATION_DEVICE, TYPE_BF16, {kRows, kHeadDim});
   ASSERT_TRUE(layer_.PoolC2(scores, norm_, meta, reference).OK());
   const auto reference_output = Download<uint16_t>(reference);
-  const auto reference_state = Download<float>(state);
+  const auto reference_state = DownloadState(state);
 
   for (size_t rank = 0; rank < 2; ++rank) {
     SCOPED_TRACE(rank);
-    Memcpy(state.GetPtr<void>(), initial_state.data(), state.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    WriteState(state, initial_state);
     C2PcpRange range;
     range.begin = rank == 0 ? 0 : 2;
     range.count = rank == 0 ? 3 : 4;
@@ -293,24 +342,25 @@ TEST_F(CompressorLayerTest, C2PcpPoolingAndRestoredRingMatchFullPrefill) {
       const auto expected = reference_output.begin() + row * kHeadDim;
       EXPECT_TRUE(std::equal(expected, expected + kHeadDim, local.begin() + (row - range.begin) * kHeadDim));
     }
-    EXPECT_EQ(Download<float>(state), reference_state);
+    EXPECT_EQ(DownloadState(state), reference_state);
   }
 }
 
-TEST_F(CompressorLayerTest, C2MixedBatchMatchesSeparateRequests) {
-  ASSERT_NO_FATAL_FAILURE(Init(2));
+TEST_P(CompressorC2LayerTest, MixedBatchMatchesSeparateRequests) {
+  const DataType dtype = GetParam();
+  ASSERT_NO_FATAL_FAILURE(Init(2, 0, dtype));
   // Request 0 prefills positions 0..3 (wrapping the ring); request 1 decodes a parked pair at 3.
   // Two source layers per request: this invocation reads only layer 0's ring.
   std::vector<float> initial_state(2 * 2 * 2 * 2 * kHeadDim, 0.0f);
   std::fill_n(initial_state.begin() + 8 * kHeadDim, kHeadDim, 2.0f);
-  Tensor state = Upload(initial_state, TYPE_FP32, {2, 2, 2, 2 * kHeadDim});
+  Tensor state = UploadState(initial_state, dtype, {2, 2, 2, 2 * kHeadDim});
   Tensor state_ptr(LOCATION_HOST, TYPE_INT64, {1});
   state_ptr.GetPtr<void*>()[0] = state.GetPtr<void>();
   std::vector<float> input(5 * 2 * kHeadDim, 0.0f);
   for (int t = 0; t < 5; ++t) {
     for (int h = 0; h < kHeadDim; ++h) input[t * 2 * kHeadDim + h] = (h % 2 ? 1.0f : 2.0f) + t;
   }
-  Tensor scores = Upload(input, TYPE_FP32, {5, 2 * kHeadDim});
+  Tensor scores = UploadState(input, dtype, {5, 2 * kHeadDim});
   Tensor output(LOCATION_DEVICE, TYPE_BF16, {5, kHeadDim});
   CompressorBatchMeta batch;
   batch.positions_tensor = Upload<int64_t>({0, 1, 2, 3, 3}, TYPE_INT64, {5});
@@ -323,10 +373,10 @@ TEST_F(CompressorLayerTest, C2MixedBatchMatchesSeparateRequests) {
   batch.token_num = 5;
   ASSERT_TRUE(layer_.ForwardC2Decode(&scores, &norm_, &cache_ptr_, batch, &output).OK());
   const auto mixed_output = Download<uint16_t>(output);
-  const auto mixed_state = Download<float>(state);
+  const auto mixed_state = DownloadState(state);
   const auto mixed_cache = Download<uint16_t>(cache_);
 
-  Memcpy(state.GetPtr<void>(), initial_state.data(), state.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+  WriteState(state, initial_state);
   const std::vector<uint16_t> empty_cache(kBlocks * kBlockStride, 0);
   Memcpy(cache_.GetPtr<void>(), empty_cache.data(), cache_.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
   for (int req = 0; req < 2; ++req) {
@@ -350,9 +400,11 @@ TEST_F(CompressorLayerTest, C2MixedBatchMatchesSeparateRequests) {
         std::vector<uint16_t>(mixed_output.begin() + t * kHeadDim, mixed_output.begin() + (t + 1) * kHeadDim),
         std::vector<uint16_t>(separate_output.begin() + t * kHeadDim, separate_output.begin() + (t + 1) * kHeadDim));
   }
-  EXPECT_EQ(mixed_state, Download<float>(state));
+  EXPECT_EQ(mixed_state, DownloadState(state));
   EXPECT_EQ(mixed_cache, Download<uint16_t>(cache_));
 }
+
+INSTANTIATE_TEST_SUITE_P(StateDtypes, CompressorC2LayerTest, testing::Values(TYPE_BF16, TYPE_FP32));
 
 TEST_F(CompressorLayerTest, IndexerStoreUsesIndexerRopeInPlace) {
   ASSERT_NO_FATAL_FAILURE(Init(1));
@@ -370,7 +422,40 @@ TEST_F(CompressorLayerTest, IndexerStoreUsesIndexerRopeInPlace) {
   ASSERT_TRUE(layer_.ForwardIndexerStore(&key, &norm, kEps, &positions, &cache_ptr_, &slots).OK());
   expected = RotateTail(expected, /*inverse=*/true);
   EXPECT_EQ(Download<uint16_t>(key), ToBf16(expected));
-  ExpectCache(expected, 5, kBlockSize);
+  ExpectIndexerCacheFp32(expected, 5, kBlockSize);
+}
+
+TEST_F(CompressorLayerTest, IndexerStoreC2KeepsNegativeSlotScratchAndLayerOffset) {
+  ASSERT_NO_FATAL_FAILURE(Init(2, /*layer_idx=*/1));
+  constexpr int kIndexHeadDim = 128;
+  std::vector<float> input(2 * kIndexHeadDim), expected(input.size());
+  for (size_t h = 0; h < input.size(); ++h) {
+    input[h] = h % 2 ? -4.f : 2.f;
+    expected[h] = (h % 2 ? -2.f : 2.f) / std::sqrt(10.f + kEps);
+  }
+  Tensor key = Upload(ToBf16(input), TYPE_BF16, {2, kIndexHeadDim});
+  Tensor norm = norm_.GetView({kIndexHeadDim});
+  Tensor positions = Upload<int64_t>({0, 2}, TYPE_INT64, {2});
+  Tensor slots = Upload<int64_t>({-1, 3}, TYPE_INT64, {2});
+  ASSERT_TRUE(layer_.ForwardIndexerStore(&key, &norm, kEps, &positions, &cache_ptr_, &slots).OK());
+  std::vector<float> rotated;
+  for (int t = 0; t < 2; ++t) {
+    std::vector<float> row(expected.begin() + t * kIndexHeadDim, expected.begin() + (t + 1) * kIndexHeadDim);
+    row = RotateTail(row, /*inverse=*/true);
+    rotated.insert(rotated.end(), row.begin(), row.end());
+  }
+  EXPECT_EQ(Download<uint16_t>(key), ToBf16(rotated));
+  ExpectIndexerCacheFp32(std::vector<float>(rotated.begin() + kIndexHeadDim, rotated.end()), 3, kBlockSize / 2);
+}
+
+TEST_F(CompressorLayerTest, IndexerStoreEmptyBatchKeepsCache) {
+  ASSERT_NO_FATAL_FAILURE(Init(1));
+  Tensor key(LOCATION_DEVICE, TYPE_BF16, {0, 128});
+  Tensor positions(LOCATION_DEVICE, TYPE_INT64, {0});
+  Tensor slots(LOCATION_DEVICE, TYPE_INT64, {0});
+  Tensor norm = norm_.GetView({128});
+  ASSERT_TRUE(layer_.ForwardIndexerStore(&key, &norm, kEps, &positions, &cache_ptr_, &slots).OK());
+  EXPECT_EQ(Download<uint16_t>(cache_), std::vector<uint16_t>(kBlocks * kBlockStride, 0));
 }
 
 }  // namespace

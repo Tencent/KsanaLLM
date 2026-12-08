@@ -1,0 +1,204 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+// Requires exactly 64 cores per cluster: core 0 merges partial results while
+// the other 63 = 64 - 1 cores scan vocabulary shards and prefetch the next row.
+// The core permutation and shared reduction buffers use this fixed layout.
+
+#include <climits>
+
+#include "xpu/kernel/xtdk.h"
+#include "xpu/kernel/xtdk_simd.h"
+
+namespace {
+
+constexpr int kGreedyArgMaxCoresPerCluster = 64;
+constexpr int kGreedyArgMaxScanCores = kGreedyArgMaxCoresPerCluster - 1;
+static_assert(kGreedyArgMaxCoresPerCluster == 64, "Kunlun greedy argmax requires exactly 64 cores per cluster");
+
+__device__ inline int32x16_t LaneIndices() { return {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}; }
+
+// Signed, monotonic keys preserve IEEE ordering even when the XPU floating
+// comparison treats subnormals as zero. Both zero signs map to zero.
+__device__ inline int32x16_t OrderedKey(float32x16_t value) {
+  const auto bits = reinterpret_cast<int32x16_t>(value);
+  const int negative = vvlt_int32x16(bits, int32x16_t{});
+  return svsub_int32x16_mh(INT_MIN, bits, bits, negative);
+}
+
+template <bool Full, bool Positive>
+__device__ __attribute__((always_inline)) inline void Update(float32x16_t value, int first, int valid, int32x16_t& best,
+                                                             int32x16_t& indices) {
+  int better;
+  int32x16_t key;
+  if constexpr (Positive) {
+    // Once the core has a positive normal maximum, smaller lane candidates
+    // cannot win the core reduction. Positive normal keys are the float bits.
+    key = reinterpret_cast<int32x16_t>(value);
+    better = vvlt_float32x16(reinterpret_cast<float32x16_t>(best), value);
+  } else {
+    key = OrderedKey(value);
+    better = vvlt_int32x16(best, key) & vveq_float32x16(value, value);
+  }
+  if constexpr (!Full) better &= valid;
+  best = vvadd_int32x16_mh(key, int32x16_t{}, best, better);
+  // Each lane visits increasing columns; ties retain the first block base.
+  indices = svadd_int32x16_mh(first, int32x16_t{}, indices, better);
+}
+
+// Partitions arrive in vocabulary order; equal values retain the earlier one.
+__device__ inline void Merge(int32x16_t value, int32x16_t columns, int32x16_t& best, int32x16_t& indices) {
+  const int better = vvlt_int32x16(best, value);
+  best = vvadd_int32x16_mh(value, int32x16_t{}, best, better);
+  indices = vvadd_int32x16_mh(columns, int32x16_t{}, indices, better);
+}
+
+__device__ inline void Fold(int32x16_t best, int32x16_t indices, int& value, int& index) {
+  value = vrmax_int32x16(best);
+  const int winners = sveq_int32x16(value, best);
+  const auto candidates = vvadd_int32x16_mh(indices, int32x16_t{}, int32x16_t(0x7fffffff), winners);
+  index = -vrmax_int32x16(svmul_int32x16(-1, candidates));
+}
+
+template <typename T, bool Half, bool Full, bool Positive>
+__device__ __attribute__((always_inline)) inline void ScanBlock(const T* input, int first, int count, int32x16_t& best,
+                                                                int32x16_t& indices) {
+  float32x16_t lo, hi;
+  if constexpr (sizeof(T) == 4) {
+    lo = vload_lm_float32x16(input);
+    hi = vload_lm_float32x16(input + 16);
+  } else {
+    const auto bits = vload_lm_float16x32(input);
+    if constexpr (Half) {
+      lo = __builtin_xpu2_vfp162float_l_rn(bits);
+      hi = __builtin_xpu2_vfp162float_h_rn(bits);
+    } else {
+      const float16x32_t zero{};
+      lo = reinterpret_cast<float32x16_t>(vvmerge_l_float16x32(zero, bits));
+      hi = reinterpret_cast<float32x16_t>(vvmerge_h_float16x32(zero, bits));
+    }
+  }
+  const auto lane = LaneIndices();
+  const int lo_valid = count >= 16 ? 0xffff : vvlt_int32x16(lane, int32x16_t(count));
+  const int hi_valid = count >= 32 ? 0xffff : vvlt_int32x16(lane, int32x16_t(count - 16));
+  Update<Full, Positive>(lo, first, lo_valid, best, indices);
+  Update<Full, Positive>(hi, first + 16, hi_valid, best, indices);
+}
+
+template <typename T, bool Half>
+__device__ __attribute__((always_inline)) inline void Scan(const T* input, int first, int count, int32x16_t& best,
+                                                           int32x16_t& indices) {
+  const int full = count / 32 * 32;
+  int i = 0;
+  int below = vvlt_int32x16(best, int32x16_t(0x00800000));
+  bool positive = below != 0xffff;
+  // A positive normal maximum in any lane dominates all subnormals in this
+  // core. Discard smaller lane maxima before using the cheaper float comparison.
+  while (!positive && i < full) {
+    ScanBlock<T, Half, true, false>(input + i, first + i, 32, best, indices);
+    i += 32;
+    below = vvlt_int32x16(best, int32x16_t(0x00800000));
+    positive = below != 0xffff;
+  }
+  // A normal positive winner in any lane dominates every discarded lane.
+  if (positive) best = vvadd_int32x16_mh(int32x16_t{}, int32x16_t{}, best, below);
+  for (; i < full; i += 32) ScanBlock<T, Half, true, true>(input + i, first + i, 32, best, indices);
+  if (full < count) {
+    if (positive)
+      ScanBlock<T, Half, false, true>(input + full, first + full, count - full, best, indices);
+    else
+      ScanBlock<T, Half, false, false>(input + full, first + full, count - full, best, indices);
+  }
+}
+
+template <typename T, bool Half, int TileBytes>
+__device__ __attribute__((always_inline)) inline void GreedyArgMax(__global_ptr__ const T* logits,
+                                                                   __global_ptr__ int32_t* output, int batch,
+                                                                   int vocab) {
+  constexpr int kTile = TileBytes / sizeof(T);
+  constexpr int kOutputRows = kGreedyArgMaxCoresPerCluster;
+  __simd__ T local[2][kTile];
+  __simd__ __shared__ int32_t partial_values[2][kGreedyArgMaxCoresPerCluster];
+  __simd__ __shared__ int32_t partial_indices[2][kGreedyArgMaxCoresPerCluster];
+  __simd__ __shared__ int32_t buffered_output[kOutputRows];
+  // A contiguous row interval per cluster spreads the input reads more evenly
+  // than interleaving neighboring rows across all clusters on P800.
+  const int64_t rows_per_cluster = (static_cast<int64_t>(batch) + cluster_num() - 1) / cluster_num();
+  const int row_begin = min(static_cast<int64_t>(batch), cluster_id() * rows_per_cluster);
+  const int row_end = min(static_cast<int64_t>(batch), (cluster_id() + 1) * rows_per_cluster);
+  if (row_begin >= row_end) return;
+
+  const int core = (core_id() % 16) * 4 + core_id() / 16;
+  const int64_t blocks = (static_cast<int64_t>(vocab) + 31) / 32;
+  // Core 0 merges results while the other 63 cores scan the next row.
+  const int rank = max(0, core - 1);
+  const int first = (blocks * rank / kGreedyArgMaxScanCores) * 32;
+  const int last = min(static_cast<int64_t>(vocab), (blocks * (rank + 1) / kGreedyArgMaxScanCores) * 32);
+  const int length = core == 0 ? 0 : max(0, last - first);
+  const auto lane = LaneIndices();
+  int buffer = 0;
+  if (length > 0)
+    GM2LM_ASYNC(logits + static_cast<int64_t>(row_begin) * vocab + first, local[0], min(kTile, length) * sizeof(T));
+
+  for (int row = row_begin; row < row_end; ++row) {
+    int32x16_t best(-0x7f7fffff);
+    const int valid = vvlt_int32x16(svadd_int32x16(first, lane), int32x16_t(last));
+    // Valid lanes seed their first column, so all -inf/all-NaN rows select zero.
+    int32x16_t indices = svadd_int32x16_mh(first, int32x16_t{}, int32x16_t(0x7ffffff0), valid);
+    const auto* input = logits + static_cast<int64_t>(row) * vocab + first;
+    for (int offset = 0; offset < length; offset += kTile) {
+      const int count = min(kTile, length - offset);
+      mfence_lm();
+      const int next = offset + kTile;
+      if (next < length)
+        GM2LM_ASYNC(input + next, local[buffer ^ 1], min(kTile, length - next) * sizeof(T));
+      else if (row + 1 < row_end)
+        GM2LM_ASYNC(input + vocab, local[buffer ^ 1], min(kTile, length) * sizeof(T));
+      Scan<T, Half>(local[buffer], first + offset, count, best, indices);
+      buffer ^= 1;
+    }
+    int value;
+    int index;
+    Fold(best, vvadd_int32x16(indices, lane), value, index);
+    if (length == 0) value = INT_MIN;
+    const int slot = (row - row_begin) & 1;
+    partial_values[slot][core] = value;
+    partial_indices[slot][core] = index;
+    mfence_sm();
+    sync_cluster();
+    if (core == 0) {
+      auto values = vload_sm_int32x16(partial_values[slot]);
+      auto ids = vload_sm_int32x16(partial_indices[slot]);
+      Merge(vload_sm_int32x16(partial_values[slot] + 16), vload_sm_int32x16(partial_indices[slot] + 16), values, ids);
+      Merge(vload_sm_int32x16(partial_values[slot] + 32), vload_sm_int32x16(partial_indices[slot] + 32), values, ids);
+      Merge(vload_sm_int32x16(partial_values[slot] + 48), vload_sm_int32x16(partial_indices[slot] + 48), values, ids);
+      Fold(values, ids, value, index);
+      const int out_slot = (row - row_begin) % kOutputRows;
+      buffered_output[out_slot] = index;
+      if (out_slot == kOutputRows - 1) {
+        mfence_sm();
+        SM2GM(buffered_output, output + row + 1 - kOutputRows, kOutputRows * sizeof(int32_t));
+      }
+    }
+    // Alternate partial arrays let other cores scan the next row while core 0
+    // merges this row. The next barrier protects reuse two rows later.
+  }
+  const int remaining = (row_end - row_begin) % kOutputRows;
+  if (core == 0 && remaining > 0) {
+    mfence_sm();
+    SM2GM(buffered_output, output + row_end - remaining, remaining * sizeof(int32_t));
+  }
+  mfence();
+}
+
+}  // namespace
+
+__global__ void greedy_argmax_fp32_kernel(const float* logits, int32_t* output, int batch, int vocab) {
+  GreedyArgMax<float, false, 3968>(logits, output, batch, vocab);
+}
+__global__ void greedy_argmax_bf16_kernel(const uint16_t* logits, int32_t* output, int batch, int vocab) {
+  GreedyArgMax<uint16_t, false, 2432>(logits, output, batch, vocab);
+}
+__global__ void greedy_argmax_fp16_kernel(const int16_t* logits, int32_t* output, int batch, int vocab) {
+  GreedyArgMax<int16_t, true, 2432>(logits, output, batch, vocab);
+}

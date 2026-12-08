@@ -128,7 +128,11 @@ if(WITH_KUNLUN)
     file(GLOB_RECURSE kunlun_xpu_HDRS CONFIGURE_DEPENDS
       ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*.h)
     # All device kernels use XPU3 SDK branches, including newly added .xpu files.
-    set(_xpu_device_flags -D__XPU3__ "-I${XMLIR_DIR}/include")
+    # SIMD helper calls require XPU inlining.
+    # Keep these flags common so renaming or splitting kernels preserves them.
+    set(_xpu_device_flags
+      -D__XPU3__ "-I${XMLIR_DIR}/include"
+      -fno-builtin -mllvm --xpu-inline-cost -mllvm --xpu-inline-hot-call)
     foreach(xpu_src ${kunlun_xpu_SRCS})
       get_filename_component(kernel_name ${xpu_src} NAME_WE)
       set(_obj ${CMAKE_CURRENT_BINARY_DIR}/kunlun_${kernel_name}.device.o)
@@ -165,7 +169,7 @@ if(WITH_KUNLUN)
           -I${PROJECT_SOURCE_DIR}/csrc
           ${_xpu_host_isystem}
           -c ${launcher_src} -o ${_obj}
-        DEPENDS ${launcher_src} ${kunlun_xpu_SRCS} ${kunlun_launcher_HDRS}
+        DEPENDS ${launcher_src} ${kunlun_xpu_SRCS} ${kunlun_xpu_HDRS} ${kunlun_launcher_HDRS}
         COMMENT "XPU-CLANG (launcher): ${launcher_name}")
       list(APPEND kunlun_xpu_OBJS ${_obj})
     endforeach()

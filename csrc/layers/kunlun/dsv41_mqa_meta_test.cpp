@@ -362,6 +362,8 @@ TEST_F(Dsv41MqaMetaTest, DSparkBuildersSkipCompressorAndIndexerAndKeepSwaAcrossM
   DeepSeekV41AttentionMetaCreator creator(creator_config);
   auto owner = creator.CreateSharedAttentionMeta();
   auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(*owner);
+  EXPECT_EQ(shared.block_table.GetPtr<void>(false), nullptr);
+  EXPECT_EQ(shared.block_table_capacity, 0u);
   shared.layer_kv_cache_ptr_initialized = true;
   shared.dp_dst_flexible_kv_cache_tensor.shape = {0};
 
@@ -428,10 +430,16 @@ TEST_F(Dsv41MqaMetaTest, DSparkBuildersSkipCompressorAndIndexerAndKeepSwaAcrossM
       shared.input_length.shape = {0};
       shared.block_table.shape = {0};
       flash_builder.Build(flash, shared, 0);
+      EXPECT_TRUE(flash.block_table_host.empty());
+      EXPECT_EQ(flash.block_table.GetElementNumber(), 0u);
       for (auto& page : metas.page_metas) {
         EXPECT_TRUE(static_cast<DeepSeekV41PagedAttentionMeta&>(*page).indexer.requests.empty());
         paged_builder.Build(*page, shared);
+        EXPECT_TRUE(page->block_table_host.empty());
+        EXPECT_EQ(page->block_table.GetElementNumber(), 0u);
       }
+      EXPECT_EQ(shared.block_table.GetElementNumber(), 0u);
+      EXPECT_EQ(shared.block_table.GetPtr<void>(false), nullptr);
       StreamSynchronize(context_->device->GetH2DStream());
       EXPECT_FALSE(shared.compressor_v41.prepared);
       EXPECT_TRUE(shared.mqa_v41.prepared);
