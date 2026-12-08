@@ -453,6 +453,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailIndexerPreservesFullCompressedHistoryAn
 }
 #endif
 
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
 TEST_F(DeepSeekV41LateLayerTailTest, ShortBatchSkipsTailBeforePreparingBackendMetadata) {
   DeviceContext device(1);
   DeepSeekV41TailAttentionMetadata tail;
@@ -471,6 +472,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, ShortBatchSkipsTailBeforePreparingBackendMe
     EXPECT_TRUE(tail.input_ids_host.empty());
   }
 }
+#endif
 
 TEST_F(DeepSeekV41LateLayerTailTest, TailCapacityCoversMixedRowsAndRespectsStepBudget) {
   RuntimeConfig runtime{};
