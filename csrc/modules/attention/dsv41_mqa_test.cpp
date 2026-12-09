@@ -34,6 +34,7 @@
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.h"
 #include "models/deepseek_v41/deepseek_v41_config.h"
+#include "models/deepseek_v41/deepseek_v41_weight_loader.h"
 #include "modules/attention/dsv41_mqa.h"
 #include "tests/attention_backend_test_helper.h"
 #include "tests/test.h"
@@ -146,7 +147,10 @@ class Dsv41MqaTestWeight : public BaseWeight {
     Memcpy(sink.GetPtr<void>(), sink_host.data(), sink.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
     weights_map_[p + ".attn_sink"] = sink;
 
-    if (ratio == 0) return;
+    if (ratio == 0) {
+      CreateDecodeWeights();
+      return;
+    }
     auto pseudo = [](size_t k, size_t n) {
       const size_t i = k * 128 + n;
       return (i % 3 == 0 ? -1.0f : 1.0f) / (32.0f * (i % 97 * 0.1f + 1.0f));
@@ -166,9 +170,21 @@ class Dsv41MqaTestWeight : public BaseWeight {
       StreamSynchronize(context_->device->GetMemoryManageStream());
     }
 #endif
+    CreateDecodeWeights();
   }
 
  private:
+  void CreateDecodeWeights() {
+#ifdef ENABLE_KUNLUN
+    if (runtime_config_.parallel_basic_config.attn_cp_size > 1 &&
+        !runtime_config_.parallel_basic_config.IsAddCardDpGrouping()) {
+      const int cp_size = runtime_config_.parallel_basic_config.attn_cp_size;
+      const int cp_rank = (rank_ / context_->global->GetAttentionWeightShardSize()) % cp_size;
+      ASSERT_TRUE(CreateDsv41DecodeTpWeights(weights_map_, cp_rank, cp_size, *context_).OK());
+    }
+#endif
+  }
+
   void Add(const std::string& name, const std::vector<size_t>& shape, const std::function<float(size_t)>& value) {
     Tensor tensor(LOCATION_DEVICE, TYPE_BF16, shape);
     std::vector<c10::BFloat16> host(tensor.GetElementNumber());
@@ -848,6 +864,9 @@ void Dsv41MqaTest::CheckCpQueryQuantization(uint32_t ratio) {
       std::make_unique<Linear>("model.layers.0.self_attn.wq_b.weight", model->query_creation_, DEFAULT_LINEAR_BACKEND);
   auto independent_index_query = std::make_shared<Linear>("model.layers.0.self_attn.indexer.wq_b.weight",
                                                           model->query_creation_, DEFAULT_LINEAR_BACKEND);
+  auto independent_decode_query = std::make_unique<Linear>("model.layers.0.self_attn.wq_b.decode_tp.weight",
+                                                           model->query_creation_, DEFAULT_LINEAR_BACKEND);
+  ASSERT_EQ(weight->GetModelWeights("model.layers.0.self_attn.wq_b.decode_tp.weight").dtype, TYPE_INT8);
   auto inflight = std::make_shared<InflightResourceManager>();
   auto slots = std::make_shared<CompressorSlotResource>();
   slots->Init(runtime_config);
@@ -867,9 +886,11 @@ void Dsv41MqaTest::CheckCpQueryQuantization(uint32_t ratio) {
     // Compare both projection modes in the same model and replay the same input positions.
     model->mqa_->reuse_q_quant_ = false;
     std::swap(model->mqa_->wq_b_proj_, independent_main_query);
+    std::swap(model->mqa_->decode_wq_b_proj_, independent_decode_query);
     std::swap(model->mqa_->sparse_mla_indexer_->wq_b_, independent_index_query);
     const Status reference_status = model->Run(requests, expected, cp, cp_active);
     std::swap(model->mqa_->sparse_mla_indexer_->wq_b_, independent_index_query);
+    std::swap(model->mqa_->decode_wq_b_proj_, independent_decode_query);
     std::swap(model->mqa_->wq_b_proj_, independent_main_query);
     model->mqa_->reuse_q_quant_ = true;
     ASSERT_TRUE(reference_status.OK());
@@ -986,10 +1007,21 @@ TEST_F(Dsv41MqaTest, ForwardCpSwaMatchesCpuReference) {
   std::vector<int> one_token = {233};
   auto short_request = MakeRequest(one_token, tasks, slice);
   slots->Alloc(short_request.req_id);
+#ifdef ENABLE_KUNLUN
+  // Mixed batch: rank 1 owns no prefill rows, but both ranks compute disjoint
+  // decode heads and participate in the decode-only head-shard AllReduce.
+  request.kv_cached_token_num = request.forwarding_tokens->size();
+  request.forwarding_tokens->push_back(17);
+  ASSERT_TRUE(model->Run({short_request, request}, output, cp, /*cp_collective_active=*/true).OK());
+  check_output(output, rank == 0 ? std::vector<int>{0, 6} : std::vector<int>{6});
+#else
   ASSERT_TRUE(model->Run({short_request}, output, cp, /*cp_collective_active=*/true).OK());
+#endif
   const auto& short_flash = model->forwarding_context_->GetModelInput()->GetFlashMeta();
   EXPECT_EQ(short_flash.local_abs_positions.size(), rank == 0 ? 1u : 0u);
+#ifndef ENABLE_KUNLUN
   check_output(output, short_flash.local_abs_positions);
+#endif
   short_request.kv_cached_token_num = 1;
   short_request.forwarding_tokens->push_back(1681);
   ASSERT_TRUE(model->Run({short_request}, output, cp, /*cp_collective_active=*/false).OK());
@@ -997,6 +1029,75 @@ TEST_F(Dsv41MqaTest, ForwardCpSwaMatchesCpuReference) {
   slots->Free(short_request.req_id);
   slots->Free(request.req_id);
 }
+
+#ifdef ENABLE_KUNLUN
+TEST_F(Dsv41MqaTest, ForwardCpC2RetainsCapacityAfterDecode) {
+  const char* rank_env = std::getenv("KLLM_DSV41_TEST_CP_RANK");
+  if (rank_env == nullptr) {
+    int devices = 0;
+    GetDeviceCount(&devices);
+    if (devices < 2) GTEST_SKIP() << "CP regression requires two devices";
+    RunCpTestRanks();
+    return;
+  }
+  const int rank = std::stoi(rank_env);
+  SetDevice(rank);
+  // Keep the synthetic 512-wide model's CP scratch generously provisioned;
+  // production V4.1 has wider hidden rows than this tiny fixture.
+  InitWithRatio(2, kCompressorStateType, /*cp_size=*/2, /*bounded_replay=*/false, /*max_tokens=*/128);
+  ASSERT_FALSE(HasFatalFailure());
+  const char* uid_path = std::getenv("KLLM_DSV41_TEST_CP_UIDS");
+  ASSERT_NE(uid_path, nullptr);
+  std::array<BKCLUniqueId, 4> ids;
+  std::ifstream uid_file(uid_path, std::ios::binary);
+  ASSERT_TRUE(uid_file.read(reinterpret_cast<char*>(ids.data()), sizeof(ids)));
+  context->device->ext->InitBkclParam(ids[0], {ids[1]}, {ids[2], ids[3]}, 1, 2);
+  auto cp = std::make_shared<CpCommunicator>(runtime_config, context);
+  cp->Reserve(2, runtime_config.max_step_token_num, 8 * 512);
+  auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
+  weight->Init(2);
+  auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  auto inflight = std::make_shared<InflightResourceManager>();
+  auto slots = std::make_shared<CompressorSlotResource>();
+  slots->Init(runtime_config);
+  inflight->RegisterResource("compressor_slot", slots);
+  model->SetInflightResourceManager(inflight.get());
+  std::vector<FlexibleCachedCopyTask> tasks;
+  EmbeddingSlice slice;
+  std::vector<int> short_tokens(6, 233), long_tokens(16, 321);
+  auto short_request = MakeRequest(short_tokens, tasks, slice);
+  auto long_request = MakeRequest(long_tokens, tasks, slice);
+  auto reference_request = MakeRequest(long_tokens, tasks, slice);
+  for (auto id : {short_request.req_id, long_request.req_id, reference_request.req_id}) slots->Alloc(id);
+  std::vector<float> expected, actual;
+  // Fresh PCP prefill is the reference, using the same rank-local indexer plan.
+  ASSERT_TRUE(model->Run({reference_request}, expected, cp, true).OK());
+  ASSERT_TRUE(model->Run({short_request}, actual, cp, true).OK());
+  short_request.kv_cached_token_num = 6;
+  short_request.forwarding_tokens->push_back(42);
+  ASSERT_TRUE(model->Run({short_request}, actual, cp, false).OK());
+  const size_t capacity = model->attn_buffers_.kv_compressed_capacity_rows;
+  ASSERT_GE(capacity, 128u);
+  {
+    CREATE_BUFFER_SCOPE(compressed, model->attn_buffers_.kv_compressed_output_buffer);
+    EXPECT_EQ(compressed[0].shape, (std::vector<size_t>{1, 512}));
+  }
+  // Before the fix this C2 AllGather interpreted the preceding one-row decode
+  // shape as capacity and rejected the 16-row PCP write.
+  ASSERT_TRUE(model->Run({long_request}, actual, cp, true).OK());
+  const auto& positions = model->forwarding_context_->GetModelInput()->GetFlashMeta().local_abs_positions;
+  ASSERT_EQ(actual.size(), positions.size() * 512);
+  ASSERT_EQ(actual.size(), expected.size());
+  for (size_t t = 0; t < positions.size(); ++t) {
+    for (size_t d = 0; d < 512; ++d) {
+      const float ref = expected[t * 512 + d];
+      EXPECT_NEAR(actual[t * 512 + d], ref, 0.03f + 0.05f * std::fabs(ref));
+    }
+  }
+  EXPECT_EQ(model->attn_buffers_.kv_compressed_capacity_rows, capacity);
+  for (auto id : {short_request.req_id, long_request.req_id, reference_request.req_id}) slots->Free(id);
+}
+#endif
 
 TEST_F(Dsv41MqaTest, SingleTokenSwaMatchesCpuReference) {
   InitWithRatio(0);

@@ -13,6 +13,7 @@ namespace ksana_llm {
 // Quantized activations and per-token scales live in the shared layer workspace.
 // A skip_quant layer consumes previously quantized rows/scales from its workspace;
 // sharing projections must use the same layout and run without intervening workspace writes.
+// Explicit INT8 subviews consume matching row offsets in both data and activation scales.
 class KunlunInt8MatMulLayer : public MatMulBaseLayer {
  public:
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,

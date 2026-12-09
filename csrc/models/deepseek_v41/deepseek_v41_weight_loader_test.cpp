@@ -818,6 +818,33 @@ TEST_F(DeepSeekV41LmHeadInt8Test, UnsupportedDtypeIsSkipped) {
 
 class KunlunWeightLoadingTest : public DeepSeekV41EngramWkvShardTest {};
 
+TEST_F(KunlunWeightLoadingTest, PcpRejectsNonW4A8KlxBeforePostProcessing) {
+  for (auto method : {QUANT_NONE, QUANT_W8A8_KLX}) {
+    BuildLoader(4, kHcMult, kHidden, /*with_mhc=*/true, /*enable_lm_head_int8=*/false,
+                /*enable_adaptive_mtp=*/false, /*cp=*/4);
+    std::static_pointer_cast<DeepSeekV41Config>(model_config_)->quant_config.method = method;
+    std::unordered_map<std::string, Tensor> weights;
+    const Status status = weight_loader_->PostProcessModelWeights(weights, 0);
+    EXPECT_FALSE(status.OK());
+    EXPECT_NE(status.GetMessage().find("requires QUANT_W4A8_KLX"), std::string::npos);
+    EXPECT_TRUE(weights.empty());
+  }
+}
+
+TEST_F(KunlunWeightLoadingTest, PcpAcceptsW4A8Klx) {
+  BuildLoader(4, kHcMult, kHidden, /*with_mhc=*/true, /*enable_lm_head_int8=*/false,
+              /*enable_adaptive_mtp=*/false, /*cp=*/4);
+  std::unordered_map<std::string, Tensor> weights;
+  EXPECT_TRUE(weight_loader_->PostProcessModelWeights(weights, 0).OK());
+}
+
+TEST_F(KunlunWeightLoadingTest, NonPcpStillAcceptsNativeWeights) {
+  BuildLoader(1, kHcMult, kHidden);
+  std::static_pointer_cast<DeepSeekV41Config>(model_config_)->quant_config.method = QUANT_NONE;
+  std::unordered_map<std::string, Tensor> weights;
+  EXPECT_TRUE(weight_loader_->PostProcessModelWeights(weights, 0).OK());
+}
+
 TEST_F(KunlunWeightLoadingTest, InvalidInputLocationsReturnStatusWithoutChangingTensors) {
   BuildLoader(1, kHcMult, kHidden);
   CommonModelWeightLoader common(model_config_, Singleton<Environment>::GetInstance(), context_, true);
@@ -1044,3 +1071,72 @@ TEST_F(KunlunWeightLoadingTest, HostCastingOnlyChangesRequiredFp32Weights) {
 #endif  // ENABLE_KUNLUN
 
 }  // namespace ksana_llm
+
+#ifdef ENABLE_KUNLUN
+TEST(V41DecodeTpWeightsTest, FourWayViewsAndColumnCopiesPreserveWeightsAndScales) {
+  auto context = std::make_shared<Context>();
+  context->global = std::make_shared<GlobalContext>(1, 1, 1, nullptr);
+  context->device = std::make_shared<DeviceContext>(1);
+  const std::string prefix = "model.layers.0.self_attn";
+  std::unordered_map<std::string, Tensor> original;
+  const std::vector<std::pair<std::string, std::vector<size_t>>> shapes{
+      {".wq_b.weight", {64, 8}}, {".wo_a.weight", {8, 4, 8}}, {".wo_b.weight", {6, 32}}};
+  for (const auto& [suffix, shape] : shapes) {
+    const auto name = prefix + suffix;
+    original[name] = Tensor(LOCATION_DEVICE, TYPE_INT8, shape);
+    std::vector<int8_t> values(original[name].GetElementNumber());
+    for (size_t i = 0; i < values.size(); ++i) values[i] = i % 97 - 48;
+    Memcpy(original[name].GetPtr<void>(), values.data(), values.size(), MEMCPY_HOST_TO_DEVICE);
+    const std::vector<size_t> scale_shape =
+        shape.size() == 3 ? std::vector<size_t>{8, 4, 1} : std::vector<size_t>{shape[0], 1};
+    original[name + "_scale_inv"] = Tensor(LOCATION_DEVICE, TYPE_FP32, scale_shape);
+    std::vector<float> scales(original[name + "_scale_inv"].GetElementNumber());
+    for (size_t i = 0; i < scales.size(); ++i) scales[i] = i + 1.f;
+    Memcpy(original[name + "_scale_inv"].GetPtr<void>(), scales.data(), scales.size() * sizeof(float),
+           MEMCPY_HOST_TO_DEVICE);
+    original[name].weight_scales = &original.at(name + "_scale_inv");
+    WeightStatus status;
+    status.quant_mode = QuantMode::QUANT_W4A8_KLX;
+    context->device->SetWeightStatus(name, status);
+  }
+  original[prefix + ".attn_sink"] = Tensor(LOCATION_DEVICE, TYPE_FP32, {64});
+  for (int rank = 0; rank < 4; ++rank) {
+    auto weights = original;
+    ASSERT_TRUE(CreateDsv41DecodeTpWeights(weights, rank, 4, *context).OK());
+    const auto& q = weights.at(prefix + ".wq_b.decode_tp.weight");
+    EXPECT_EQ(q.shape, (std::vector<size_t>{16, 8}));
+    EXPECT_EQ(q.GetPtr<int8_t>(), original.at(prefix + ".wq_b.weight").GetPtr<int8_t>() + rank * 16 * 8);
+    EXPECT_EQ(q.weight_scales->GetPtr<float>(),
+              original.at(prefix + ".wq_b.weight").weight_scales->GetPtr<float>() + rank * 16);
+    const auto& a = weights.at(prefix + ".wo_a.decode_tp.weight");
+    EXPECT_EQ(a.shape, (std::vector<size_t>{2, 4, 8}));
+    EXPECT_EQ(a.GetPtr<int8_t>(), original.at(prefix + ".wo_a.weight").GetPtr<int8_t>() + rank * 2 * 4 * 8);
+    EXPECT_EQ(a.weight_scales->GetPtr<float>(),
+              original.at(prefix + ".wo_a.weight").weight_scales->GetPtr<float>() + rank * 2 * 4);
+    const auto& b = weights.at(prefix + ".wo_b.decode_tp.weight");
+    EXPECT_EQ(b.shape, (std::vector<size_t>{6, 8}));
+    EXPECT_NE(b.GetPtr<int8_t>(), original.at(prefix + ".wo_b.weight").GetPtr<int8_t>());
+    EXPECT_EQ(b.weight_scales->GetPtr<float>(), original.at(prefix + ".wo_b.weight").weight_scales->GetPtr<float>());
+    std::vector<int8_t> copied(b.GetElementNumber());
+    Memcpy(copied.data(), b.GetPtr<void>(), copied.size(), MEMCPY_DEVICE_TO_HOST);
+    for (size_t row = 0; row < 6; ++row)
+      for (size_t k = 0; k < 8; ++k) EXPECT_EQ(copied[row * 8 + k], int8_t((row * 32 + rank * 8 + k) % 97 - 48));
+    EXPECT_EQ(weights.at(prefix + ".attn_sink.decode_tp").GetPtr<float>(),
+              original.at(prefix + ".attn_sink").GetPtr<float>() + rank * 16);
+    EXPECT_EQ(context->device->GetWeightStatus(prefix + ".wo_b.decode_tp.weight").layout.at("k"), 8u);
+  }
+}
+TEST(V41DecodeTpWeightsTest, SinkViewsStayInsideTheRotatedAttentionTpShard) {
+  auto context = std::make_shared<Context>();
+  context->global = std::make_shared<GlobalContext>(4, 1, 1, nullptr, 2);
+  context->device = std::make_shared<DeviceContext>(1);
+  const std::string name = "model.layers.0.self_attn.attn_sink";
+  std::unordered_map<std::string, Tensor> weights;
+  weights[name] = Tensor(LOCATION_DEVICE, TYPE_FP32, {64});
+  const auto full = weights.at(name);
+  ASSERT_TRUE(CreateDsv41DecodeTpWeights(weights, 1, 2, *context).OK());
+  const auto& sink = weights.at(name + ".decode_tp");
+  EXPECT_EQ(sink.shape, (std::vector<size_t>{16}));
+  EXPECT_EQ(sink.GetPtr<float>(), full.GetPtr<float>() + 16);
+}
+#endif

@@ -44,7 +44,8 @@ class FlashDsv4AttentionLayer : public AttentionLayer {
   Status ForwardAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in, Tensor* output);
 #ifdef ENABLE_KUNLUN
   // Writes the gathered KV to the replicated SWA pool and attends with compact, rank-local Q.
-  Status ForwardPcpLocal(const Dsv4AttentionInputs& inputs, Tensor* output);
+  Status ForwardPcpLocal(const Dsv4AttentionInputs& inputs, Tensor* output, size_t row_offset = 0,
+                         bool write_kv = true);
 #endif
 
   size_t GetExpandedQueryHeadCount() const {

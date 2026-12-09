@@ -1248,4 +1248,135 @@ TEST_F(Dsv41MqaMetaTest, PrefixTailBelowReleasedSwaFloorReadsZeroRow) {
 }
 
 }  // namespace
+// TP=4/CP=4 head shards, on one device with four simulated CP ranks. Compare
+// both PCP mixed-batch attend and plain decode row-offset views to full-head attention.
+TEST_F(Dsv41MqaMetaTest, PcpDecodeTpSlicesMatchFullHeadReference) {
+  constexpr size_t heads = 64, shards = 4, decode_heads = heads / shards, topk_width = 512;
+  for (int ratio : {0, 1, 2}) {
+    for (size_t prefill_rows : {size_t{5}, size_t{1}}) {
+      SCOPED_TRACE(testing::Message() << "ratio=" << ratio << "prefill=" << prefill_rows);
+      Init(ratio);
+      std::vector<ForwardRequest> requests{Request(0, prefill_rows, {3}), Request(5, 1, {6}), Request(9, 1, {7})};
+      const size_t rows = prefill_rows + 2;
+      std::vector<uint16_t> q_host(rows * heads * kHeadDim), kv_host(rows * kHeadDim);
+      std::vector<float> sink_host(heads);
+      for (size_t h = 0; h < heads; ++h) sink_host[h] = static_cast<float>(h) / 64.f;
+      for (size_t t = 0; t < rows; ++t) {
+        for (size_t d = 0; d < kHeadDim; ++d) {
+          kv_host[t * kHeadDim + d] = kunlun_host::Fp32ToBf16Rounded(static_cast<float>((t + d) % 7 + 1) / 8.f);
+          for (size_t h = 0; h < heads; ++h)
+            q_host[(t * heads + h) * kHeadDim + d] =
+                kunlun_host::Fp32ToBf16Rounded(static_cast<float>((t + h + d) % 13 - 6.f) / 64.f);
+        }
+      }
+      Tensor sink(LOCATION_DEVICE, TYPE_FP32, {heads});
+      Tensor kv(LOCATION_DEVICE, TYPE_BF16, {rows, kHeadDim});
+      Tensor topk(LOCATION_DEVICE, TYPE_INT32, {rows, topk_width});
+      std::vector<int32_t> indices(rows * topk_width, -1);
+      for (size_t t = 0; t < rows; ++t) indices[t * topk_width] = 0;
+      Memcpy(sink.GetPtr<void>(), sink_host.data(), sink.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+      Memcpy(topk.GetPtr<void>(), indices.data(), topk.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+      auto reset_kv = [&] {
+        Zero(swa_cache_tensor_);
+        Memcpy(kv.GetPtr<void>(), kv_host.data(), kv.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+      };
+      FlashDsv4AttentionLayer full_attention, decode_attention;
+      PagedDsv4AttentionLayer decode_paged;
+      ASSERT_TRUE(full_attention
+                      .Init(AttentionParameters(0, cos_sin_tensor_.GetPtr<void>(), PositionEncoding::ROPE, heads),
+                            runtime_, context_, 0)
+                      .OK());
+      ASSERT_TRUE(
+          decode_attention
+              .Init(AttentionParameters(0, cos_sin_tensor_.GetPtr<void>(), PositionEncoding::ROPE, decode_heads),
+                    runtime_, context_, 0)
+              .OK());
+      ASSERT_TRUE(
+          decode_paged
+              .Init(AttentionParameters(0, cos_sin_tensor_.GetPtr<void>(), PositionEncoding::ROPE, decode_heads),
+                    runtime_, context_, 0)
+              .OK());
+      Dsv41MqaBatchMeta batch;
+      Prepare(requests, batch);
+      Tensor full_q(LOCATION_DEVICE, TYPE_BF16, {rows, heads * kHeadDim});
+      Tensor full_out(LOCATION_DEVICE, TYPE_BF16, {rows, heads * kHeadDim});
+      reset_kv();
+      Memcpy(full_q.GetPtr<void>(), q_host.data(), full_q.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+      Dsv4AttentionInputs input;
+      input.q = &full_q;
+      input.kv = &kv;
+      input.attn_sink = &sink;
+      input.mqa_meta = &batch;
+      if (ratio > 0) input.extra_indices = &topk;
+      StreamSynchronize(context_->device->GetH2DStream());
+      ASSERT_TRUE(full_attention.Forward(input, &full_out).OK());
+      const auto reference = Download<uint16_t>(full_out);
+      for (size_t rank = 0; rank < shards; ++rank) {
+        SCOPED_TRACE(testing::Message() << "rank=" << rank);
+        std::vector<int> local;
+        for (size_t t = rank; t < prefill_rows; t += shards) local.push_back(t);
+        meta_.PreparePcp(batch, local, context_->device->GetH2DStream());
+        reset_kv();
+        Tensor local_q(LOCATION_DEVICE, TYPE_BF16, {local.size(), heads * kHeadDim});
+        Tensor local_out(LOCATION_DEVICE, TYPE_BF16, {local.size(), heads * kHeadDim});
+        Tensor local_topk(LOCATION_DEVICE, TYPE_INT32, {local.size(), topk_width});
+        std::vector<uint16_t> local_values;
+        std::vector<int32_t> local_indices;
+        for (int t : local) {
+          local_values.insert(local_values.end(), q_host.begin() + t * heads * kHeadDim,
+                              q_host.begin() + (t + 1) * heads * kHeadDim);
+          local_indices.insert(local_indices.end(), indices.begin() + t * topk_width,
+                               indices.begin() + (t + 1) * topk_width);
+        }
+        if (!local.empty()) {
+          Memcpy(local_q.GetPtr<void>(), local_values.data(), local_q.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+          Memcpy(local_topk.GetPtr<void>(), local_indices.data(), local_topk.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+        }
+        input.q = &local_q;
+        input.attn_sink = &sink;
+        if (ratio > 0) input.extra_indices = &local_topk;
+        StreamSynchronize(context_->device->GetH2DStream());
+        ASSERT_TRUE(full_attention.ForwardPcpLocal(input, &local_out).OK());
+        const auto prefill_result = Download<uint16_t>(local_out);
+        for (size_t t = 0; t < local.size(); ++t)
+          for (size_t d = 0; d < heads * kHeadDim; ++d)
+            ASSERT_NEAR(kunlun_host::HalfToFp32<bfloat16>(prefill_result[t * heads * kHeadDim + d]),
+                        kunlun_host::HalfToFp32<bfloat16>(reference[local[t] * heads * kHeadDim + d]), 0.02f);
+        const size_t width = decode_heads * kHeadDim;
+        Tensor decode_q(LOCATION_DEVICE, TYPE_BF16, {2, width});
+        Tensor decode_out(LOCATION_DEVICE, TYPE_BF16, {2, width});
+        Tensor decode_sink = sink.GetView({decode_heads}, rank * decode_heads);
+        Tensor decode_topk = topk.GetView({2, topk_width}, prefill_rows * topk_width);
+        std::vector<uint16_t> decode_values(2 * width);
+        for (size_t t = 0; t < 2; ++t)
+          std::copy_n(q_host.begin() + ((prefill_rows + t) * heads + rank * decode_heads) * kHeadDim, width,
+                      decode_values.begin() + t * width);
+        Memcpy(decode_q.GetPtr<void>(), decode_values.data(), decode_q.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+        input.q = &decode_q;
+        input.attn_sink = &decode_sink;
+        if (ratio > 0) input.extra_indices = &decode_topk;
+        ASSERT_TRUE(decode_attention.ForwardPcpLocal(input, &decode_out, local.size(), false).OK());
+        const auto pcp_result = Download<uint16_t>(decode_out);
+        auto check = [&](const std::vector<uint16_t>& actual) {
+          for (size_t t = 0; t < 2; ++t)
+            for (size_t d = 0; d < width; ++d)
+              ASSERT_NEAR(kunlun_host::HalfToFp32<bfloat16>(actual[t * width + d]),
+                          kunlun_host::HalfToFp32<bfloat16>(
+                              reference[(prefill_rows + t) * heads * kHeadDim + rank * width + d]),
+                          0.02f);
+        };
+        check(pcp_result);
+        // Plain decode also reads offset metadata without rebuilding the batch.
+        reset_kv();
+        Memcpy(decode_q.GetPtr<void>(), decode_values.data(), decode_q.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+        Tensor decode_kv = kv.GetView({2, kHeadDim}, prefill_rows * kHeadDim);
+        input.kv = &decode_kv;
+        ASSERT_TRUE(decode_paged.ForwardRows(input, &decode_out, prefill_rows).OK());
+        check(Download<uint16_t>(decode_out));
+        input.kv = &kv;
+      }
+    }
+  }
+}
+
 }  // namespace ksana_llm

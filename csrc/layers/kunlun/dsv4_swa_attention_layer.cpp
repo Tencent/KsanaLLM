@@ -90,13 +90,41 @@ Status InverseRope(const Dsv4AttentionInputs& inputs, Tensor* output, Context* c
 
 Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context* context, int layer_index,
                       int num_heads, int head_dim, int rope_dim, int max_position, float scale,
-                      const float* cos_sin_cache) {
+                      const float* cos_sin_cache, size_t row_offset = 0) {
   const int64_t token_num = inputs.q->shape[0];
   if (token_num == 0) return Status();
 
   const auto& meta = *inputs.mqa_meta;
   const auto& layer = meta.layers->at(layer_index);
-  KLLM_CHECK(meta.token_num == size_t(token_num));
+  KLLM_CHECK_WITH_INFO(row_offset + size_t(token_num) <= meta.token_num,
+                       "SWA forward: row range does not match the batch meta token count");
+  size_t request_offset = 0;
+  size_t batch_num = meta.kv_len_host.size();
+  int64_t max_seq_q = meta.max_seq_q;
+  int64_t max_seq_kv = meta.max_seq_kv;
+  std::vector<int32_t> q_lod;
+  const int32_t* host_q_lod = meta.query_start_loc_host.data();
+  if (row_offset != 0 || size_t(token_num) != meta.token_num) {
+    // Splits are at request boundaries (prefill first, decode last). Normalize
+    // only the host Q lod; all device fields remain zero-copy offset views.
+    const auto begin = std::lower_bound(meta.query_start_loc_host.begin(), meta.query_start_loc_host.end(), row_offset);
+    const auto end = std::lower_bound(begin, meta.query_start_loc_host.end(), row_offset + token_num);
+    KLLM_CHECK_WITH_INFO(begin != meta.query_start_loc_host.end() && static_cast<size_t>(*begin) == row_offset &&
+                             end != meta.query_start_loc_host.end() &&
+                             static_cast<size_t>(*end) == row_offset + token_num,
+                         "SWA forward: row splits must align with request boundaries in the batch meta");
+    request_offset = begin - meta.query_start_loc_host.begin();
+    batch_num = end - begin;
+    max_seq_q = 1;
+    for (auto it = begin; it != end; ++it) max_seq_q = std::max<int64_t>(max_seq_q, *(it + 1) - *it);
+    max_seq_kv = *std::max_element(meta.kv_len_host.begin() + request_offset,
+                                   meta.kv_len_host.begin() + request_offset + batch_num);
+    if (row_offset > 0) {
+      q_lod.assign(begin, end + 1);
+      for (auto& value : q_lod) value -= row_offset;
+      host_q_lod = q_lod.data();
+    }
+  }
   KLLM_CHECK_WITH_INFO(!meta.noncausal || layer.compress_ratio == 0,
                        "DSpark noncausal attention requires SWA-only draft layers");
 
@@ -105,7 +133,13 @@ Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context
                        "Fused SWA RoPE requires head_dim=512, rope_dim=64 and num_heads!=2");
 
   // Q is already normalized. Fuse RoPE, in-place XB Q output and the paged XB KV write.
-  STATUS_CHECK_RETURN(WriteSwaKv(inputs, meta, layer, context, num_heads, head_dim, cos_sin_cache, token_num));
+  if (row_offset == 0) {
+    STATUS_CHECK_RETURN(WriteSwaKv(inputs, meta, layer, context, num_heads, head_dim, cos_sin_cache, token_num));
+  } else {
+    STATUS_CHECK_RETURN(FusedRopeKvWrite(inputs, layer.swa_cache, meta.positions_tensor.GetPtr<int64_t>() + row_offset,
+                                         meta.slot_mapping_tensor.GetPtr<int64_t>() + row_offset, cos_sin_cache,
+                                         num_heads, head_dim, token_num, context));
+  }
 
   const bool has_compressed_kv = layer.compress_ratio > 0 && inputs.extra_indices != nullptr;
   const int64_t topk_columns = has_compressed_kv ? inputs.extra_indices->shape[1] : 0;
@@ -124,19 +158,19 @@ Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context
     }
     layer.zero_row_needs_clear = false;
   }
-  const int64_t batch_num = meta.kv_len_host.size();
   auto* attn_ctx = static_cast<xdnn::Context*>(context->device->ext->GetMultiStreamContext());
   // One joint softmax includes the sink once. DSpark uses one query per draft
   // token and a wider, noncausal window prepared by the metadata.
   int ret = XpuHybridAttention<xbfloat16_t, int32_t>(
       attn_ctx, reinterpret_cast<const xbfloat16_t*>(q), reinterpret_cast<const xbfloat16_t*>(layer.swa_cache),
-      meta.window_indices_tensor.GetPtr<int32_t>(),
+      meta.window_indices_tensor.GetPtr<int32_t>() + row_offset * meta.window_width,
       has_compressed_kv ? reinterpret_cast<const xbfloat16_t*>(layer.compressed_cache) : nullptr,
       has_compressed_kv ? inputs.extra_indices->GetPtr<int32_t>() : nullptr, output->GetPtr<bfloat16>(),
-      /*max_logits=*/nullptr, /*lse=*/nullptr, batch_num, meta.max_seq_q, meta.max_seq_kv,
-      /*max_seq_com_kv=*/topk_columns, num_heads, head_dim, meta.query_start_loc_host.data(),
-      static_cast<int>(batch_num + 1), meta.query_start_loc_tensor.GetPtr<int32_t>(), meta.kv_len_host.data(),
-      static_cast<int>(batch_num), meta.kv_len_tensor.GetPtr<int32_t>(), scale, !meta.noncausal, meta.window_width,
+      /*max_logits=*/nullptr, /*lse=*/nullptr, batch_num, max_seq_q, max_seq_kv,
+      /*max_seq_com_kv=*/topk_columns, num_heads, head_dim, host_q_lod, static_cast<int>(batch_num + 1),
+      row_offset == 0 ? meta.query_start_loc_tensor.GetPtr<int32_t>() : nullptr,
+      meta.kv_len_host.data() + request_offset, static_cast<int>(batch_num),
+      meta.kv_len_tensor.GetPtr<int32_t>() + request_offset, scale, !meta.noncausal, meta.window_width,
       /*compress_ratio=*/std::max(layer.compress_ratio, uint32_t{1}), /*com_topk=*/topk_columns,
       inputs.attn_sink->GetPtr<float>(), layer.swa_rows, has_compressed_kv ? layer.compressed_rows : -1,
       context->device->GetSecondaryComputeStream().Get());
@@ -144,7 +178,11 @@ Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context
     return Status(RET_INFER_FAILED, fmt::format("Dsv4SwaAttentionLayer: hybrid attention failed, ret={}", ret));
   }
 
-  return InverseRope(inputs, output, context, num_heads, head_dim, rope_dim, max_position, cos_sin_cache, token_num);
+  if (row_offset == 0) {
+    return InverseRope(inputs, output, context, num_heads, head_dim, rope_dim, max_position, cos_sin_cache, token_num);
+  }
+  return RopeAt(meta.positions_tensor.GetPtr<int64_t>() + row_offset, output, context, num_heads, head_dim, rope_dim,
+                max_position, cos_sin_cache, token_num, /*inverse=*/true);
 }
 
 }  // namespace
@@ -229,27 +267,33 @@ Status ForwardPcpWriteOnly(const Dsv4AttentionInputs& inputs, Tensor* expanded_q
 
 // PCP attend: one joint softmax over the window and local compressed rows includes the sink once.
 Status AttendPcp(const Dsv4AttentionInputs& inputs, const Tensor& q, Tensor* output, Context* context, int layer_index,
-                 int num_heads, int head_dim, int rope_dim, int max_position, float scale, const float* cos_sin_cache) {
+                 int num_heads, int head_dim, int rope_dim, int max_position, float scale, const float* cos_sin_cache,
+                 size_t row_offset = 0) {
   KLLM_CHECK_WITH_INFO(inputs.mqa_meta != nullptr && inputs.attn_sink != nullptr,
                        "PCP attend needs the batch meta and the attention sink");
   const auto& meta = *inputs.mqa_meta;
   KLLM_CHECK_WITH_INFO(!meta.noncausal, "PCP attend runs on causal batches only");
   const int64_t rows = static_cast<int64_t>(q.shape[0]);
-  KLLM_CHECK_WITH_INFO(size_t(rows) == meta.pcp_rows, "PCP attend: local rows do not match the PCP plan");
+  KLLM_CHECK_WITH_INFO(row_offset + size_t(rows) <= meta.pcp_rows, "PCP attend: local rows do not match the PCP plan");
   if (rows == 0) return Status();
   const auto& layer = meta.layers->at(layer_index);
   const bool has_com = layer.compress_ratio > 0 && inputs.extra_indices != nullptr;
   const int64_t topk_columns = has_com ? inputs.extra_indices->shape[1] : 0;
   auto* attn_ctx = static_cast<xdnn::Context*>(context->device->ext->GetMultiStreamContext());
+  const int64_t max_kv = (row_offset == 0 && size_t(rows) == meta.pcp_rows)
+                             ? meta.pcp_max_kv
+                             : *std::max_element(meta.pcp_kv_len_host.begin() + row_offset,
+                                                 meta.pcp_kv_len_host.begin() + row_offset + rows);
+  // The Q lod passes the base, not row_offset: valid only while pcp_q_lod_host stays one query per row.
   const int ret = XpuHybridAttention<xbfloat16_t, int32_t>(
       attn_ctx, q.GetPtr<xbfloat16_t>(), reinterpret_cast<const xbfloat16_t*>(layer.swa_cache),
-      meta.pcp_win_indices_tensor.GetPtr<int32_t>(),
+      meta.pcp_win_indices_tensor.GetPtr<int32_t>() + row_offset * Dsv41MqaBatchMeta::kSwaWindow,
       has_com ? reinterpret_cast<const xbfloat16_t*>(layer.compressed_cache) : nullptr,
       has_com ? inputs.extra_indices->GetPtr<int32_t>() : nullptr, output->GetPtr<bfloat16>(),
-      /*max_logits=*/nullptr, /*lse=*/nullptr, rows, /*max_seq_q=*/1, std::max<int64_t>(meta.pcp_max_kv, 1),
+      /*max_logits=*/nullptr, /*lse=*/nullptr, rows, /*max_seq_q=*/1, std::max<int64_t>(max_kv, 1),
       /*max_seq_com_kv=*/topk_columns, num_heads, head_dim, meta.pcp_q_lod_host.data(), static_cast<int>(rows + 1),
-      /*qlod_device=*/nullptr, meta.pcp_kv_len_host.data(), static_cast<int>(rows),
-      meta.pcp_kv_len_tensor.GetPtr<int32_t>(), scale, /*is_causal=*/true, Dsv41MqaBatchMeta::kSwaWindow,
+      /*qlod_device=*/nullptr, meta.pcp_kv_len_host.data() + row_offset, static_cast<int>(rows),
+      meta.pcp_kv_len_tensor.GetPtr<int32_t>() + row_offset, scale, /*is_causal=*/true, Dsv41MqaBatchMeta::kSwaWindow,
       /*compress_ratio=*/std::max<int64_t>(layer.compress_ratio, 1), /*com_topk=*/topk_columns,
       inputs.attn_sink->GetPtr<float>(), layer.swa_rows,
       /*total_com_cache_token_num=*/has_com ? layer.compressed_rows : -1,
@@ -258,8 +302,8 @@ Status AttendPcp(const Dsv4AttentionInputs& inputs, const Tensor& q, Tensor* out
     return Status(RET_INFER_FAILED, fmt::format("PCP attend: hybrid attention failed, ret={}", ret));
   }
 
-  return RopeAt(meta.pcp_positions_tensor.GetPtr<int64_t>(), output, context, num_heads, head_dim, rope_dim,
-                max_position, cos_sin_cache, rows, /*inverse=*/true);
+  return RopeAt(meta.pcp_positions_tensor.GetPtr<int64_t>() + row_offset, output, context, num_heads, head_dim,
+                rope_dim, max_position, cos_sin_cache, rows, /*inverse=*/true);
 }
 
 Status ForwardPcpAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in, Tensor* output,
@@ -318,15 +362,18 @@ Status FlashDsv4AttentionLayer::ForwardAttendOnly(const Dsv4AttentionInputs& inp
                               static_cast<const float*>(rotary_embedding_klx_->GetCosSinCache()));
 }
 
-Status FlashDsv4AttentionLayer::ForwardPcpLocal(const Dsv4AttentionInputs& inputs, Tensor* output) {
+Status FlashDsv4AttentionLayer::ForwardPcpLocal(const Dsv4AttentionInputs& inputs, Tensor* output, size_t row_offset,
+                                                bool write_kv) {
   const auto& meta = *inputs.mqa_meta;
   const auto& layer = meta.layers->at(layer_index_);
   const auto* cos_sin = static_cast<const float*>(rotary_embedding_klx_->GetCosSinCache());
   auto* xctx = static_cast<xdnn::Context*>(
       context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
   Tensor kv = *inputs.kv;
-  KLLM_CHECK(kv.shape[0] == meta.token_num && inputs.q->shape[0] == meta.pcp_rows);
-  if (meta.token_num > 0) {
+  const size_t rows = inputs.q->shape[0];
+  KLLM_CHECK_WITH_INFO(kv.shape[0] == meta.token_num && row_offset + rows <= meta.pcp_rows,
+                       "PCP local: kv rows do not match the batch meta or local rows do not match the PCP plan");
+  if (write_kv && meta.token_num > 0) {
     STATUS_CHECK_RETURN(RopeAt(meta.positions_tensor.GetPtr<int64_t>(), &kv, context_.get(), 1, head_size_,
                                qk_rope_head_dim_, max_position_embeddings_, cos_sin, meta.token_num,
                                /*inverse=*/false));
@@ -338,16 +385,17 @@ Status FlashDsv4AttentionLayer::ForwardPcpLocal(const Dsv4AttentionInputs& input
       return Status(RET_INFER_FAILED, fmt::format("PCP SWA cache write failed, ret={}", ret));
     }
   }
-  if (meta.pcp_rows == 0) return Status();
+  if (rows == 0) return Status();
 
   Tensor q = *inputs.q;
-  STATUS_CHECK_RETURN(RopeAt(meta.pcp_positions_tensor.GetPtr<int64_t>(), &q, context_.get(), num_heads_, head_size_,
-                             qk_rope_head_dim_, max_position_embeddings_, cos_sin, meta.pcp_rows, /*inverse=*/false));
+  STATUS_CHECK_RETURN(RopeAt(meta.pcp_positions_tensor.GetPtr<int64_t>() + row_offset, &q, context_.get(), num_heads_,
+                             head_size_, qk_rope_head_dim_, max_position_embeddings_, cos_sin, rows,
+                             /*inverse=*/false));
   const int ret =
       XpuBf16ToXbf16<bfloat16, xbfloat16_t>(xctx, q.GetPtr<bfloat16>(), q.GetPtr<xbfloat16_t>(), q.GetElementNumber());
   if (ret != 0) return Status(RET_INFER_FAILED, fmt::format("PCP Q conversion failed, ret={}", ret));
   return AttendPcp(inputs, q, output, context_.get(), layer_index_, num_heads_, head_size_, qk_rope_head_dim_,
-                   max_position_embeddings_, attn_scale_, cos_sin);
+                   max_position_embeddings_, attn_scale_, cos_sin, row_offset);
 }
 
 // ── PagedDsv4AttentionLayer (decode) ────────────────────────────────────────
@@ -363,6 +411,12 @@ Status PagedDsv4AttentionLayer::Forward(const Dsv4AttentionInputs& inputs, Tenso
   return ForwardDsv4Swa(inputs, output, context_.get(), layer_index_, num_heads_, head_size_, qk_rope_head_dim_,
                         max_position_embeddings_, attn_scale_,
                         static_cast<const float*>(rotary_embedding_klx_->GetCosSinCache()));
+}
+
+Status PagedDsv4AttentionLayer::ForwardRows(const Dsv4AttentionInputs& inputs, Tensor* output, size_t row_offset) {
+  return ForwardDsv4Swa(inputs, output, context_.get(), layer_index_, num_heads_, head_size_, qk_rope_head_dim_,
+                        max_position_embeddings_, attn_scale_,
+                        static_cast<const float*>(rotary_embedding_klx_->GetCosSinCache()), row_offset);
 }
 
 // DSpark split-group write: one split's own tokens, the same write as the PCP write.

@@ -22,6 +22,10 @@
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
+#ifdef ENABLE_KUNLUN
+#  include "device/kunlun/bkcl_utils.h"
+#  include "device/kunlun/kunlun_device_context_impl.h"
+#endif
 
 namespace ksana_llm {
 
@@ -78,6 +82,23 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
   cp_rank_ = attn_config.layer_info.cp_rank;
 #ifdef ENABLE_KUNLUN
   pcp_tail_boundary_ = static_cast<uint32_t>(layer_idx + 1) == base_cfg->dsv41_attn->LateLayerStart();
+#endif
+
+#ifdef ENABLE_KUNLUN
+  // CP peers must own the same decode requests for head-shard reduction. Add-card
+  // decode DP grouping deliberately routes different requests, so retain its old path.
+  if (cp_size_ > 1 && !creation_context.runtime_config.parallel_basic_config.IsAddCardDpGrouping()) {
+    decode_tp_size_ = cp_size_;
+    KLLM_CHECK_WITH_INFO(n_local_heads_ % decode_tp_size_ == 0 && o_local_groups_ % decode_tp_size_ == 0,
+                         "Decode heads and output groups must divide CP size");
+    // The CP group topology is fixed once InitDeviceCommunication has run (always before layer
+    // construction), so validate the BKCL CP communicator once here.
+    const auto& cp_comm = creation_context.context->device->ext->GetBKCLParam().cp_comm;
+    KLLM_CHECK_WITH_INFO(cp_comm.comm != nullptr && cp_comm.world_size == cp_size_,
+                         fmt::format("Decode CP head-shard allreduce requires an initialized cp_comm with "
+                                     "world_size == cp_size == {}, but got world_size {} and a {} communicator",
+                                     cp_size_, cp_comm.world_size, cp_comm.comm ? "valid" : "null"));
+  }
 #endif
 
   // ── Q path weights ───────────────────────────────────────────────────────────
@@ -165,6 +186,22 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
 #endif
   paged_attention_param.push_back(compress_ratio_);  // dsv4 specific (append last)
 
+#ifdef ENABLE_KUNLUN
+  if (decode_tp_size_ > 1) {
+    // Prefill keeps the CP weight geometry; decode shards that geometry over CP peers.
+    paged_attention_param[6] = static_cast<int>(n_local_heads_ / decode_tp_size_);
+    paged_attention_param[10] = atp_size * decode_tp_size_;
+    auto decode_flash_param = flash_attention_param;
+    decode_flash_param[6] = static_cast<int>(n_local_heads_ / decode_tp_size_);
+    decode_flash_param[10] = atp_size * decode_tp_size_;
+    decode_flash_attention_layer_ = std::make_unique<FlashDsv4AttentionLayer>();
+    KLLM_CHECK(
+        decode_flash_attention_layer_
+            ->Init(decode_flash_param, creation_context.runtime_config, creation_context.context, creation_context.rank)
+            .OK());
+  }
+#endif
+
   paged_dsv4_attention_layer_ = std::make_unique<PagedDsv4AttentionLayer>();
   paged_dsv4_attention_layer_->Init(paged_attention_param, creation_context.runtime_config, creation_context.context,
                                     creation_context.rank);
@@ -180,6 +217,15 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
 
   // wo_b: [n_groups * o_lora_rank → hidden_size], TP row-parallel
   wo_b_proj_ = std::make_unique<Linear>(attn_prefix + ".wo_b.weight", creation_context, linear_backend);
+
+#ifdef ENABLE_KUNLUN
+  if (decode_tp_size_ > 1) {
+    decode_wo_a_bmm_ = std::make_unique<Bmm>(attn_prefix + ".wo_a.decode_tp.weight", creation_context, linear_backend);
+    decode_wo_b_proj_ =
+        std::make_unique<Linear>(attn_prefix + ".wo_b.decode_tp.weight", creation_context, linear_backend);
+    decode_attn_sink_weight_ = creation_context.base_weight->GetModelWeights(attn_prefix + ".attn_sink.decode_tp");
+  }
+#endif
 
   // ── Device-to-device copies on the PCP path ──
   copy_layer_ = std::make_unique<CopyLayer>();
@@ -222,6 +268,18 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
   if (reuse_q_quant_) query_creation_context.workspace_mgr = dsv41_attn_buffer_.q_quant_workspace_mgr;
   wq_b_proj_ = std::make_unique<Linear>(attn_prefix + ".wq_b.weight", query_creation_context, linear_backend,
                                         /*skip_quant=*/reuse_q_quant_);
+#ifdef ENABLE_KUNLUN
+  if (decode_tp_size_ > 1) {
+    // N differs, but K/max_m and the activation-scale layout are identical.
+    decode_wq_b_proj_ = std::make_unique<Linear>(attn_prefix + ".wq_b.decode_tp.weight", query_creation_context,
+                                                 linear_backend, /*skip_quant=*/reuse_q_quant_);
+    // Production Kunlun PCP is restricted to QUANT_W4A8_KLX by the weight loader.
+    // Keep native BF16 test fixtures safe: the decode weight aliases the full
+    // weight, so neither projection may independently rewrite it to xbf16.
+    wq_b_proj_->DisableFastBfp16Fc();
+    decode_wq_b_proj_->DisableFastBfp16Fc();
+  }
+#endif
 }
 
 Status Dsv41Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
@@ -250,7 +308,8 @@ Status Dsv41Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreatio
   // One allocation sized for the PCP full-sequence width too: under PCP the compressor runs at
   // cp_full_tokens width and its full-width output rides this same buffer (see Forward's
   // compressor section).
-  const size_t kv_compressed_capacity = std::max(max_token_num, cp_full_tokens) * head_dim;
+  dsv41_attn_buffer.kv_compressed_capacity_rows = std::max(max_token_num, cp_full_tokens);
+  const size_t kv_compressed_capacity = dsv41_attn_buffer.kv_compressed_capacity_rows * head_dim;
   dsv41_attn_buffer.kv_compressed_output_buffer = buffer_mgr->CreateBufferTensor(
       "dsv41_attn_buffer.kv_compressed_output_buffer", {kv_compressed_capacity}, weight_type);
 
@@ -657,7 +716,15 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
   // wq_b: [T, q_lora_rank] → [T, n_local_heads * head_dim] (in hidden_buffer_tensors_1)
   std::vector<Tensor>& q_tensors = hidden_buffer_tensors_1;
   if (!cp_active) {
+#ifdef ENABLE_KUNLUN
+    if (decode_tp_size_ > 1 && dp_decode_tokens > 0) {
+      STATUS_CHECK_RETURN(ProjectQueries(q_a_tensor, q_tensors[0], dp_context_tokens, dp_decode_tokens));
+    } else {
+      STATUS_CHECK_RETURN(wq_b_proj_->Forward(q_a_tensor, q_tensors[0]));
+    }
+#else
     STATUS_CHECK_RETURN(wq_b_proj_->Forward(q_a_tensor, q_tensors[0]));
+#endif
   } else {
 #ifndef ENABLE_KUNLUN
     // PCP: this rank's own PREFILL rows are attended from full_q (below), so only the decode
@@ -688,9 +755,39 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
 
 #ifdef ENABLE_KUNLUN
   auto& mqa_meta = static_cast<DeepSeekV41SharedAttentionMeta&>(shared_meta).mqa_v41;
-  STATUS_CHECK_RETURN(RunDsv4Attention(paged_dsv4_attention_layer_.get(), model_input->GetFlashMeta(), mqa_meta,
-                                       q_tensors[0], kv_a_tensor, attn_output, topk_indices_tensor, dp_total_tokens, 0,
-                                       0, q_stride, kv_stride, &shared_meta.GetStandard()->layer_kv_cache_ptr));
+  if (decode_tp_size_ > 1 && dp_decode_tokens > 0) {
+    auto attend_range = [&](size_t rows, size_t offset, bool decode) -> Status {
+      if (rows == 0) return Status();
+      const size_t width = decode ? q_stride / decode_tp_size_ : q_stride;
+      Tensor q = q_tensors[0].GetView({rows, width}, offset * q_stride);
+      Tensor kv = kv_a_tensor.GetView({rows, kv_stride}, offset * kv_stride);
+      Tensor out = attn_output.GetView({rows, width}, offset * q_stride);
+      Tensor topk =
+          topk_indices_tensor.GetView({rows, topk_indices_tensor.shape[1]}, offset * topk_indices_tensor.shape[1]);
+      Dsv4AttentionInputs inputs;
+      inputs.q = &q;
+      inputs.kv = &kv;
+      inputs.attn_sink = decode ? &decode_attn_sink_weight_ : &attn_sink_weight_;
+      inputs.mqa_meta = &mqa_meta;
+      if (compress_ratio_ > 0) inputs.extra_indices = &topk;
+      return decode ? paged_dsv4_attention_layer_->ForwardRows(inputs, &out, offset)
+                    : flash_dsv4_attention_layer_->Forward(inputs, &out);
+    };
+    STATUS_CHECK_RETURN(attend_range(dp_context_tokens, 0, false));
+    STATUS_CHECK_RETURN(attend_range(dp_decode_tokens, dp_context_tokens, true));
+  } else {
+    // CP disabled, or no decode rows: retain the existing projection/attention path.
+    auto* layer = decode_tp_size_ > 1 ? flash_dsv4_attention_layer_.get() : nullptr;
+    if (layer) {
+      STATUS_CHECK_RETURN(RunDsv4Attention(layer, model_input->GetFlashMeta(), mqa_meta, q_tensors[0], kv_a_tensor,
+                                           attn_output, topk_indices_tensor, dp_total_tokens, 0, 0, q_stride,
+                                           kv_stride));
+    } else {
+      STATUS_CHECK_RETURN(RunDsv4Attention(paged_dsv4_attention_layer_.get(), model_input->GetFlashMeta(), mqa_meta,
+                                           q_tensors[0], kv_a_tensor, attn_output, topk_indices_tensor, dp_total_tokens,
+                                           0, 0, q_stride, kv_stride, &shared_meta.GetStandard()->layer_kv_cache_ptr));
+    }
+  }
   }
 #else
   Tensor& layer_kv_cache_ptr = shared_meta.GetStandard()->layer_kv_cache_ptr;
@@ -761,6 +858,13 @@ Status Dsv41Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vect
     reduce_buffer_tensors[0].dtype = x_tensors[0].dtype;
     return Status();
   }
+
+#ifdef ENABLE_KUNLUN
+  if (decode_tp_size_ > 1 && dp_decode_tokens > 0) {
+    return ProjectDecodeTpOutput(attn_output, hidden_buffer_tensors_1[0], reduce_buffer_tensors[0], total_tokens,
+                                 dp_token_offset, dp_context_tokens, dp_decode_tokens, forwarding_context);
+  }
+#endif
 
   // Reshape for group-wise Bmm: [T_dp, n_local_heads * head_dim] → [T_dp, n_local_groups, d_per_group]
   const size_t d_per_group = q_stride / o_local_groups_;
@@ -864,6 +968,69 @@ Status Dsv41Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta
 }
 
 #ifdef ENABLE_KUNLUN
+
+Status Dsv41Mqa::ProjectQueries(const Tensor& q_a, const Tensor& q, size_t prefill, size_t decode) {
+  const size_t full_width = n_local_heads_ * head_dim_;
+  // Local view only: the decode rows below are packed at full_width / decode_tp_size_, so the
+  // {prefill + decode, full_width} row-major shape misdescribes their stride.
+  Tensor q_full = q.GetView({prefill + decode, full_width});
+  // Routed decode DP groups keep the original mixed-batch GEMM geometry.
+  if (decode_tp_size_ == 1) return prefill + decode > 0 ? wq_b_proj_->Forward(q_a, q_full) : Status();
+  if (prefill > 0) {
+    Tensor input = q_a.GetView({prefill, q_lora_rank_});
+    Tensor output = q_full.GetView({prefill, full_width});
+    STATUS_CHECK_RETURN(wq_b_proj_->Forward(input, output));
+  }
+  if (decode > 0) {
+    Tensor input = q_a.GetView({decode, q_lora_rank_}, prefill * q_lora_rank_);
+    Tensor output = q_full.GetView({decode, full_width / decode_tp_size_}, prefill * full_width);
+    auto* linear = decode_tp_size_ > 1 ? decode_wq_b_proj_.get() : wq_b_proj_.get();
+    STATUS_CHECK_RETURN(linear->Forward(input, output));
+  }
+  return Status();
+}
+
+Status Dsv41Mqa::ProjectDecodeTpOutput(Tensor& attention, Tensor& workspace, Tensor& reduce, size_t total_rows,
+                                       size_t token_offset, size_t prefill, size_t decode, ForwardingContext& context) {
+  const size_t hidden = context.GetForwardingBuffers()->base_cfg->hidden_units;
+  const size_t full_width = n_local_heads_ * head_dim_;
+  const size_t group_width = full_width / o_local_groups_;
+  reduce.shape = {total_rows, hidden};
+  reduce.dtype = attention.dtype;
+  auto project = [&](size_t rows, size_t offset, bool is_decode) -> Status {
+    if (rows == 0) return Status();
+    const size_t groups = is_decode ? o_local_groups_ / decode_tp_size_ : o_local_groups_;
+    Tensor input = attention.GetView({rows, groups, group_width}, offset * full_width);
+    // Both phases reuse the same workspace; prefill wo_b completes before decode wo_a.
+    Tensor intermediate = workspace.GetView({rows, groups * o_lora_rank_});
+    STATUS_CHECK_RETURN((is_decode ? decode_wo_a_bmm_.get() : wo_a_bmm_.get())->Forward(input, intermediate));
+    intermediate.shape = {rows, groups * o_lora_rank_};
+    Tensor output = reduce.GetView({rows, hidden}, (token_offset + offset) * hidden);
+    STATUS_CHECK_RETURN((is_decode ? decode_wo_b_proj_.get() : wo_b_proj_.get())->Forward(intermediate, output));
+    if (is_decode) {
+      // Sum only decode rows across CP peers: their prefill shards have different
+      // lengths/order and MUST NOT enter this collective. The decoder's existing
+      // ATTN_TP reduction subsequently combines the orthogonal head shards.
+      const auto& comm = context.GetContext()->device->ext->GetBKCLParam().cp_comm;
+      const auto ret = bkcl_all_reduce(comm.comm, output.GetPtr<void>(), output.GetPtr<void>(),
+                                       output.GetElementNumber(), GetBkclDataType(output.dtype), BKCL_ADD,
+                                       context.GetContext()->device->GetPrimaryComputeStream().Get());
+      if (ret != BKCL_SUCCESS) return Status(RET_INFER_FAILED, "Decode attention CP head-shard allreduce failed");
+    }
+    return Status();
+  };
+  STATUS_CHECK_RETURN(project(prefill, 0, false));
+  STATUS_CHECK_RETURN(project(decode, prefill, true));
+  auto& stream = context.GetContext()->device->GetPrimaryComputeStream();
+  if (token_offset > 0) MemsetAsync(reduce.GetPtr<void>(), 0, token_offset * hidden * reduce.GetDTypeSize(), stream);
+  const size_t end = token_offset + prefill + decode;
+  if (end < total_rows) {
+    MemsetAsync(reduce.GetPtr<uint8_t>() + end * hidden * reduce.GetDTypeSize(), 0,
+                (total_rows - end) * hidden * reduce.GetDTypeSize(), stream);
+  }
+  return Status();
+}
+
 Status Dsv41Mqa::ForwardKunlunPcp(CpCommunicator& communicator, const Tensor& x, const Tensor& norm_scratch,
                                   Tensor& attn_output, ForwardingContext& forwarding_context) {
   const auto& model_input = forwarding_context.GetModelInput();
@@ -894,13 +1061,23 @@ Status Dsv41Mqa::ForwardKunlunPcp(CpCommunicator& communicator, const Tensor& x,
                                                      projected.qkv.GetView({local_rows, kv_width}, q_width), q_a,
                                                      kv_a));
   }
+  if (reuse_q_quant_) {
+    // PCP bypasses the ordinary/SP input path. Quantize its local prefill and
+    // decode tail here too, before either skip-quant Q projection consumes it.
+    Tensor quantized_q, q_scales;
+    STATUS_CHECK_RETURN(wq_b_proj_->QuantizeInput(q_a, quantized_q, q_scales));
+    q_a = quantized_q;
+  }
   CREATE_BUFFER_SCOPE(kv_tensors, dsv41_attn_buffer_.cp_full_kv_a_buffer);
   Tensor full_kv = kv_tensors[0].GetView({full_rows, kv_width});
   STATUS_CHECK_RETURN(gather_prefill(kv_a, full_kv));
 
   CREATE_BUFFER_SCOPE(workspace_tensors, dsv41_attn_buffer_.cp_full_x_buffer);
   CREATE_BUFFER_SCOPE(compressed_tensors, dsv41_attn_buffer_.kv_compressed_output_buffer);
-  Tensor compressed = compressed_tensors[0];
+  // Plain decode stamps a small logical shape on this shared buffer. PCP's C2
+  // gather must see the original allocation capacity, not the preceding decode's
+  // token count. Use a local view so we do not change non-CP consumers' shape.
+  Tensor compressed = compressed_tensors[0].GetView({dsv41_attn_buffer_.kv_compressed_capacity_rows, kv_width});
   if (compressor_v41_) {
     CREATE_BUFFER_SCOPE(compressor_projection, dsv41_attn_buffer_.cp_full_q_a_buffer);
     STATUS_CHECK_RETURN(compressor_v41_->ForwardPcp(projected.compressor, compressor_projection[0],
@@ -934,14 +1111,36 @@ Status Dsv41Mqa::ForwardKunlunPcp(CpCommunicator& communicator, const Tensor& x,
 
   CREATE_BUFFER_SCOPE(q_tensors, dsv41_attn_buffer_.cp_full_q_buffer);
   Tensor q = q_tensors[0].GetView({local_rows, n_local_heads_ * head_dim_});
-  if (local_rows > 0) STATUS_CHECK_RETURN(wq_b_proj_->Forward(q_a, q));
+  STATUS_CHECK_RETURN(ProjectQueries(q_a, q, local_prefill, decode));
   Dsv4AttentionInputs inputs;
   inputs.q = &q;
   inputs.kv = &full_kv;
   inputs.attn_sink = &attn_sink_weight_;
   inputs.mqa_meta = &shared.mqa_v41;
   if (compress_ratio_ > 0) inputs.extra_indices = &local_topk;
-  return flash_dsv4_attention_layer_->ForwardPcpLocal(inputs, &attn_output);
+  if (decode_tp_size_ == 1) return flash_dsv4_attention_layer_->ForwardPcpLocal(inputs, &attn_output);
+
+  // Write the full gathered KV exactly once, even when this rank owns zero
+  // prefill rows. Attend prefill and decode using different head geometries.
+  const size_t prefill_width = n_local_heads_ * head_dim_;
+  Tensor prefill_q = q.GetView({local_prefill, prefill_width});
+  Tensor prefill_out = attn_output.GetView({local_prefill, prefill_width});
+  Tensor prefill_topk = local_topk.GetView({local_prefill, local_topk.shape[1]});
+  inputs.q = &prefill_q;
+  if (compress_ratio_ > 0) inputs.extra_indices = &prefill_topk;
+  STATUS_CHECK_RETURN(flash_dsv4_attention_layer_->ForwardPcpLocal(inputs, &prefill_out));
+  if (decode > 0) {
+    const size_t decode_width = prefill_width / decode_tp_size_;
+    Tensor decode_q = q.GetView({decode, decode_width}, local_prefill * prefill_width);
+    Tensor decode_out = attn_output.GetView({decode, decode_width}, local_prefill * prefill_width);
+    Tensor decode_topk = local_topk.GetView({decode, local_topk.shape[1]}, local_prefill * local_topk.shape[1]);
+    inputs.q = &decode_q;
+    inputs.attn_sink = &decode_attn_sink_weight_;
+    if (compress_ratio_ > 0) inputs.extra_indices = &decode_topk;
+    STATUS_CHECK_RETURN(decode_flash_attention_layer_->ForwardPcpLocal(inputs, &decode_out, local_prefill,
+                                                                       /*write_kv=*/false));
+  }
+  return Status();
 }
 #endif  // ENABLE_KUNLUN
 

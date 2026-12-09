@@ -13,6 +13,11 @@
 #include "utils/memory_utils.h"
 #include "utils/string_utils.h"
 
+#ifdef ENABLE_KUNLUN
+#  include "device/kunlun/kunlun_device_context_impl.h"
+#  include "kernels/kunlun/basic_kernel_wrapper.h"
+#endif
+
 namespace ksana_llm {
 
 DeepSeekV41WeightLoader::DeepSeekV41WeightLoader(std::shared_ptr<BaseModelConfig> model_config,
@@ -221,6 +226,120 @@ Status DeepSeekV41WeightLoader::ProcessModelWeights(const std::unordered_map<std
   STATUS_CHECK_RETURN(
       DeepSeekV4WeightLoader::ProcessModelWeights(v4_weights, dev_rank, device_model_weights, left_host_weights));
   return ProcessV41OwnedWeights(v41_weights, dev_rank, device_model_weights);
+}
+
+#ifdef ENABLE_KUNLUN
+Status CreateDsv41DecodeTpWeights(std::unordered_map<std::string, Tensor>& weights, int cp_rank, int cp_size,
+                                  Context& context) {
+  KLLM_CHECK(cp_size > 1 && cp_rank >= 0 && cp_rank < cp_size);
+  std::vector<std::string> names;
+  for (const auto& [name, weight] : weights) {
+    // Suffix matching keeps the `*_scale_inv` entries out naturally (they do not end in `.weight`);
+    // scales are handled together with their weight below.
+    if (CheckWeightNameEndMatched(
+            name, {".self_attn.wq_b.weight", ".self_attn.wo_a.weight", ".self_attn.wo_b.weight", ".attn_sink"})) {
+      names.push_back(name);
+    }
+  }
+  auto& stream = context.device->GetMemoryManageStream();
+  for (const auto& name : names) {
+    const Tensor full = weights.at(name);
+    const bool wo_b = CheckWeightNameEndMatched(name, {".wo_b.weight"});
+    const bool sink = CheckWeightNameEndMatched(name, {".attn_sink"});
+    KLLM_CHECK_WITH_INFO(full.dtype == TYPE_BF16 || full.dtype == TYPE_FP16 || full.dtype == TYPE_INT8 ||
+                             (sink && full.dtype == TYPE_FP32),
+                         "Kunlun decode TP requires dense BF16/FP16 or per-row INT8 weights: " + name);
+    std::string decode_name = name;
+    // Every non-sink name selected above ends in ".weight"; insert the marker before that suffix.
+    static const std::string kWeightSuffix = ".weight";
+    decode_name.insert(sink ? name.size() : name.size() - kWeightSuffix.size(), ".decode_tp");
+    auto shape = full.shape;
+    if (sink) {
+      // The loader rotates but does not shrink the full sink vector. Only its
+      // leading ATTN_TP-local heads belong to this rank's full PCP Q weight.
+      const size_t attn_tp = context.global->GetAttentionWeightShardSize();
+      KLLM_CHECK(shape[0] % attn_tp == 0);
+      shape[0] /= attn_tp;
+    }
+    const size_t dim = wo_b ? 1 : 0;
+    KLLM_CHECK_WITH_INFO(shape.at(dim) % cp_size == 0, "Decode TP dimension must divide CP size: " + name);
+    shape[dim] /= cp_size;
+    Tensor shard;
+    if (wo_b) {
+      shard = Tensor(LOCATION_DEVICE, full.dtype, shape, nullptr, &stream);
+      const size_t row_bytes = shape[1] * full.GetDTypeSize();
+      const size_t full_row_bytes = full.shape[1] * full.GetDTypeSize();
+      // Slice the CP shard's columns out of the full weight with one strided 2D copy kernel.
+      auto* xpu_ctx =
+          static_cast<xpytorch::xpu::api::Context*>(context.device->ext->GetXpuKernelContext(stream.Get()));
+      KLLM_CHECK_WITH_INFO(
+          XpuCopy2d<uint8_t>(xpu_ctx, full.GetPtr<uint8_t>() + cp_rank * row_bytes, shard.GetPtr<uint8_t>(),
+                             static_cast<int64_t>(shape[0]), static_cast<int64_t>(full_row_bytes),
+                             static_cast<int64_t>(row_bytes), static_cast<int64_t>(row_bytes)) == 0,
+          "deepseek_v41: XpuCopy2d failed to slice decode TP wo_b shard: " + name);
+    } else {
+      size_t elements = 1;
+      for (size_t dimension : shape) elements *= dimension;
+      shard = full.GetView(shape, cp_rank * elements);
+    }
+    // The load-time INT8 quantizer always binds per-channel scales, so a scale-less INT8 tensor
+    // means upstream corruption; catch it here before forward dereferences the null pointer.
+    if (full.dtype == TYPE_INT8) {
+      KLLM_CHECK_WITH_INFO(full.weight_scales != nullptr,
+                           "Decode TP requires bound per-output-channel scales for INT8 weights: " + name);
+    }
+    if (full.weight_scales) {
+      KLLM_CHECK_WITH_INFO(
+          full.weight_scales->dtype == TYPE_FP32 &&
+              full.weight_scales->GetElementNumber() == (wo_b                     ? full.shape[0]
+                                                         : full.shape.size() == 3 ? full.shape[0] * full.shape[1]
+                                                                                  : full.shape[0]),
+          "Decode TP requires per-output-channel scales: " + name);
+      Tensor scale = *full.weight_scales;
+      if (!wo_b) {
+        auto scale_shape = scale.shape;
+        KLLM_CHECK(scale_shape[0] % cp_size == 0);
+        scale_shape[0] /= cp_size;
+        scale = scale.GetView(scale_shape, cp_rank * scale.GetElementNumber() / cp_size);
+      }
+      auto [it, inserted] = weights.insert_or_assign(decode_name + "_scale_inv", scale);
+      shard.weight_scales = &it->second;
+    }
+    weights[decode_name] = shard;
+    if (!sink) {
+      auto status = context.device->GetWeightStatus(name);
+      status.layout["n"] = shape.size() == 3 ? shape[1] : shape[0];
+      status.layout["k"] = shape.back();
+      context.device->SetWeightStatus(decode_name, status);
+    }
+  }
+  // Views retain the original storage; wo_b copies must complete before model creation/forward.
+  StreamSynchronize(stream);
+  return Status();
+}
+#endif
+
+Status DeepSeekV41WeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& weights,
+                                                        int dev_rank) {
+#ifdef ENABLE_KUNLUN
+  // PCP + decode TP currently supports the released W4A8_KLX checkpoint only.
+  // Native BF16 Q weights would alias their decode views, but the fast xbf16
+  // FC path rewrites weights in place with independent layer-local scales.
+  if (runtime_config_.parallel_basic_config.attn_cp_size > 1 &&
+      (deepseek_v41_config_ == nullptr || deepseek_v41_config_->quant_config.method != QUANT_W4A8_KLX)) {
+    return Status(RET_INVALID_ARGUMENT, "Kunlun DeepSeek-V4.1 PCP requires QUANT_W4A8_KLX quantization");
+  }
+#endif
+  STATUS_CHECK_RETURN(DeepSeekV4WeightLoader::PostProcessModelWeights(weights, dev_rank));
+#ifdef ENABLE_KUNLUN
+  const auto& parallel = runtime_config_.parallel_basic_config;
+  if (parallel.attn_cp_size > 1 && !parallel.IsAddCardDpGrouping()) {
+    const size_t attn_tp = context_->global->GetAttentionWeightShardSize();
+    const int cp_rank = (dev_rank / attn_tp) % parallel.attn_cp_size;
+    return CreateDsv41DecodeTpWeights(weights, cp_rank, parallel.attn_cp_size, *context_);
+  }
+#endif
+  return Status();
 }
 
 }  // namespace ksana_llm

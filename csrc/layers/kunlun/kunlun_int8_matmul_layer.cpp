@@ -5,6 +5,7 @@
 #include "layers/kunlun_int8_matmul_layer.h"
 
 #include <algorithm>
+#include <cstdint>
 
 #include "device/kunlun/kunlun_device_context_impl.h"
 #include "kernels/kunlun/moe_kernel_wrapper.h"
@@ -136,6 +137,20 @@ Status KunlunInt8MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight
   }
   int8_t* x_int8 = workspace->GetPtr<int8_t>();
   float* scale_x = reinterpret_cast<float*>(workspace->GetPtr<uint8_t>() + scale_offset_);
+  if (skip_quant_ && input.dtype == TYPE_INT8) {
+    // Explicit quantized views can start at a decode tail. Consume that view,
+    // and advance activation scales by the SAME token offset. A mismatched
+    // workspace must fail instead of silently consuming another layer's data.
+    const uintptr_t base = reinterpret_cast<uintptr_t>(x_int8);
+    const uintptr_t address = reinterpret_cast<uintptr_t>(input.GetPtr<int8_t>());
+    if (address < base) return Status(RET_INVALID_ARGUMENT, "INT8 input is outside the quantization workspace");
+    const size_t byte_offset = address - base;
+    if (byte_offset % k_ != 0 || byte_offset / k_ > max_m_ - static_cast<size_t>(m)) {
+      return Status(RET_INVALID_ARGUMENT, "INT8 input view exceeds the quantization workspace row range");
+    }
+    x_int8 = input.GetPtr<int8_t>();
+    scale_x += byte_offset / k_;
+  }
   if (!skip_quant_) {
     const int ret = input.dtype == TYPE_FP16
                         ? QuantizeActivation<float16>(xctx, input, x_int8, scale_x, m, k, swiglu_limit_)

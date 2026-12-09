@@ -109,6 +109,61 @@ TEST_P(KunlunInt8InputDtypeTest, QuantizesActualInputAndKeepsModelOutputDtype) {
   EXPECT_EQ(reused, result);
 }
 
+TEST(KunlunInt8SubviewTest, SharesDataAndScaleRowsAndRejectsWrongWorkspace) {
+  constexpr size_t rows = 4, k = 128, n = 32, offset = 1, count = 2;
+  auto context = std::make_shared<Context>();
+  context->device = std::make_shared<DeviceContext>(1);
+  context->global = std::make_shared<GlobalContext>(1, 1, 1, nullptr);
+  RuntimeConfig config;
+  config.inter_data_type = TYPE_BF16;
+  config.max_step_token_num = rows;
+  KunlunInt8MatMulLayer producer, consumer, reference, wrong_workspace;
+  ASSERT_TRUE(producer.Init({k, false}, config, context, 0).OK());
+  ASSERT_TRUE(consumer.Init({k, true}, config, context, 0).OK());
+  ASSERT_TRUE(reference.Init({k, false}, config, context, 0).OK());
+  ASSERT_TRUE(wrong_workspace.Init({k, true}, config, context, 0).OK());
+  auto shared = std::make_shared<Tensor>(LOCATION_DEVICE, TYPE_BYTES, std::vector<size_t>{producer.GetWorkspaceSize()});
+  auto independent =
+      std::make_shared<Tensor>(LOCATION_DEVICE, TYPE_BYTES, std::vector<size_t>{reference.GetWorkspaceSize()});
+  ASSERT_TRUE(producer.SetWorkspaceBuffer(shared).OK());
+  ASSERT_TRUE(consumer.SetWorkspaceBuffer(shared).OK());
+  ASSERT_TRUE(reference.SetWorkspaceBuffer(independent).OK());
+  ASSERT_TRUE(wrong_workspace.SetWorkspaceBuffer(independent).OK());
+  Tensor input(LOCATION_DEVICE, TYPE_BF16, {rows, k});
+  Tensor weight(LOCATION_DEVICE, TYPE_INT8, {n, k});
+  Tensor scales(LOCATION_DEVICE, TYPE_FP32, {n});
+  weight.weight_scales = &scales;
+  std::vector<uint16_t> x(rows * k);
+  std::vector<int8_t> w(n * k);
+  std::vector<float> ws(n, 0.5f);
+  for (size_t t = 0; t < rows; ++t)
+    for (size_t h = 0; h < k; ++h)
+      x[t * k + h] = kunlun_host::Fp32ToBf16Rounded(
+          static_cast<float>(static_cast<size_t>(1) << t) * (static_cast<int>((h + t * 7) % 19) - 9) / 8.f);
+  for (size_t j = 0; j < n; ++j)
+    for (size_t h = 0; h < k; ++h) w[j * k + h] = static_cast<int8_t>(static_cast<int>((h * 3 + j * 5) % 11) - 5);
+  Memcpy(input.GetPtr<void>(), x.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+  Memcpy(weight.GetPtr<void>(), w.data(), weight.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+  Memcpy(scales.GetPtr<void>(), ws.data(), scales.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+  Tensor quantized, activation_scales;
+  ASSERT_TRUE(producer.QuantizeInput(input, quantized, activation_scales).OK());
+  Tensor float_tail = input.GetView({count, k}, offset * k);
+  Tensor int8_tail = quantized.GetView({count, k}, offset * k);
+  Tensor expected(LOCATION_DEVICE, TYPE_BF16, {count, n});
+  Tensor actual(LOCATION_DEVICE, TYPE_BF16, {count, n});
+  ASSERT_TRUE(reference.Forward(&float_tail, &weight, &expected).OK());
+  ASSERT_TRUE(consumer.Forward(&int8_tail, &weight, &actual).OK());
+  StreamSynchronize(context->device->GetPrimaryComputeStream());
+  std::vector<uint16_t> ref(count * n), result(count * n);
+  Memcpy(ref.data(), expected.GetPtr<void>(), expected.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(result.data(), actual.GetPtr<void>(), actual.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(result, ref);
+  EXPECT_FALSE(producer.Forward(&int8_tail, &weight, &actual).OK());
+  EXPECT_FALSE(wrong_workspace.Forward(&int8_tail, &weight, &actual).OK());
+  Tensor misaligned = quantized.GetView({1, k}, 1);
+  EXPECT_FALSE(consumer.Forward(&misaligned, &weight, &actual).OK());
+}
+
 INSTANTIATE_TEST_SUITE_P(Fp16AndBf16, KunlunInt8InputDtypeTest,
                          testing::Combine(testing::Values(TYPE_FP16, TYPE_BF16), testing::Values(TYPE_BF16, TYPE_FP16),
                                           testing::Values(size_t{0}, size_t{1}, size_t{7}, size_t{64})));

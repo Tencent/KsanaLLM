@@ -38,6 +38,8 @@ struct Dsv41AttnBuffer {
   // width and its full-width output rides this same buffer -- one allocation sized
   // max(max_token_num, cp_full_tokens) * head_dim covers both.
   TensorBuffer* kv_compressed_output_buffer;
+  // Immutable allocation capacity: non-CP decode changes the buffer tensor's logical row count.
+  size_t kv_compressed_capacity_rows = 0;
   // CP off: [max_token_num, index_topk]; CP on: rows [0, full_context_tokens) are the gathered
   // prefill rows in sequence-major order and [full_context_tokens, +dp_decode_tokens) are this
   // rank's decode rows -- the global packed layout the CP attend and the late-layer publish read.
@@ -109,6 +111,20 @@ class Dsv41Mqa {
                           Tensor* layer_swa_kv_cache_ptr_tensor = nullptr);
 
 #ifdef ENABLE_KUNLUN
+  size_t decode_tp_size_ = 1;
+  std::unique_ptr<Linear> decode_wq_b_proj_;
+  std::unique_ptr<Bmm> decode_wo_a_bmm_;
+  std::unique_ptr<Linear> decode_wo_b_proj_;
+  std::unique_ptr<FlashDsv4AttentionLayer> decode_flash_attention_layer_;
+  Tensor decode_attn_sink_weight_;
+
+  // Pack full-head prefill followed by compact TP-head decode into existing scratch.
+  // Does NOT stamp the packed geometry onto `q`: the compact decode rows do not follow the
+  // {prefill + decode, full_width} row-major layout, so callers keep their own shape.
+  Status ProjectQueries(const Tensor& q_a, const Tensor& q, size_t prefill, size_t decode);
+  Status ProjectDecodeTpOutput(Tensor& attention, Tensor& workspace, Tensor& reduce, size_t total_rows,
+                               size_t token_offset, size_t prefill, size_t decode, ForwardingContext& context);
+
   // True iff layer_idx + 1 == LateLayerStart(): publish the packed C1 topk here (set in ctor).
   bool pcp_tail_boundary_ = false;
   Status ForwardKunlunPcp(CpCommunicator& communicator, const Tensor& x, const Tensor& norm_scratch,

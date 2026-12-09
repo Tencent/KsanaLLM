@@ -11,6 +11,13 @@
 
 namespace ksana_llm {
 
+#ifdef ENABLE_KUNLUN
+// Build decode head/group views from final, post-processed PCP weights. Only wo_b's
+// non-contiguous input-column shard needs its own allocation. Also used by synthetic tests.
+Status CreateDsv41DecodeTpWeights(std::unordered_map<std::string, Tensor>& weights, int cp_rank, int cp_size,
+                                  Context& context);
+#endif
+
 // The deepseek v4.1 weight loader.
 //
 // DeepSeek-V4.1 reuses the DeepSeek-V4 weight envelope (DSv4 attention, MHC, MoE with FP4
@@ -23,6 +30,8 @@ namespace ksana_llm {
 //     host internally (see EngramEmbeddingTable).
 //   * A text-only filter: the released checkpoint also ships the VL tower, whose weights V4 would
 //     fall through to its direct-copy fallback.
+//   * Kunlun PCP decode-TP views, published after the V4 post-process has finalized
+//     weight layout and scales. Prefill retains the original full PCP weights.
 // Everything else is delegated to DeepSeekV4WeightLoader::ProcessModelWeights.
 
 // DSpark MTP checkpoint names are also normalized by the weight map: V4.1's
@@ -43,6 +52,8 @@ class DeepSeekV41WeightLoader : public DeepSeekV4WeightLoader {
   virtual Status ProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights, int dev_rank,
                                      std::unordered_map<std::string, Tensor>& device_model_weights,
                                      std::unordered_map<std::string, Tensor>& left_host_weights) override;
+
+  Status PostProcessModelWeights(std::unordered_map<std::string, Tensor>& device_model_weights, int dev_rank) override;
 
  protected:
   size_t GetSharedExpertTensorParallelSize() const override;

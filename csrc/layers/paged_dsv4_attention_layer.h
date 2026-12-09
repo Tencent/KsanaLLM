@@ -5,8 +5,8 @@
 
 #include "layers/attention_layer.h"
 #include "layers/dsv4_attention_types.h"
-#include "utils/tensor.h"
 #include "layers/dsv4_attention_workspace.h"
+#include "utils/tensor.h"
 
 namespace ksana_llm {
 
@@ -19,6 +19,10 @@ class PagedDsv4AttentionLayer : public AttentionLayer {
                       std::shared_ptr<Context> context, int rank) override;
 
   Status Forward(const Dsv4AttentionInputs& inputs, Tensor* output);
+#ifdef ENABLE_KUNLUN
+  // Query/KV are compact views; row_offset selects the original batch's metadata.
+  Status ForwardRows(const Dsv4AttentionInputs& inputs, Tensor* output, size_t row_offset);
+#endif
 #ifdef ENABLE_KUNLUN
   // DSpark split-group two-phase path (see the Dsv41Mqa caller). ForwardAttendOnly is not implemented on Kunlun yet.
   Status ForwardWriteOnly(const Dsv4AttentionInputs& inputs, Tensor* expanded_q_out);
