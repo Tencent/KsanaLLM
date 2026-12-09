@@ -1,12 +1,14 @@
 # Copyright 2026 Tencent Inc. All rights reserved.
-"""Request-scoped image proxy with async route racing and TTLCache."""
+"""Request-scoped image proxy with async route racing, TTLCache, and SSL CA fallback."""
 
 from __future__ import annotations
 
 import asyncio
 import atexit
+import functools
 import ipaddress
 import os
+import ssl
 import tempfile
 import threading
 import urllib.request
@@ -20,15 +22,77 @@ if TYPE_CHECKING:
     import aiohttp
 
 try:
-    from .logger import get_logger
+    from utilize.logger import get_logger
     logger = get_logger("utilize.image_proxy")
 except ImportError:  # package layout without the top-level `utilize` alias
     import logging
     logger = logging.getLogger("utilize.image_proxy")
 
+_SYSTEM_CA_FILES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+)
 _SPOOL_MAX_BYTES = 8 * 1024 * 1024
 _CHUNK_BYTES = 65536
 _ReqInfo = Tuple[str, str, Dict[str, str], Optional[bytes]]
+
+
+@functools.lru_cache(maxsize=8)
+def _build_ssl_context_cached(
+    env_cafile: str,
+    env_cadir: str,
+    default_cafile: str,
+    default_capath: str,
+) -> ssl.SSLContext:
+    if (env_cafile and os.path.exists(env_cafile)) or (
+        env_cadir and os.path.isdir(env_cadir)
+    ):
+        return ssl.create_default_context()
+
+    has_capath_entry = False
+    if default_capath and os.path.isdir(default_capath):
+        with os.scandir(default_capath) as entries:
+            has_capath_entry = any(entries)
+
+    if (default_cafile and os.path.exists(default_cafile)) or has_capath_entry:
+        return ssl.create_default_context()
+
+    candidates = list(_SYSTEM_CA_FILES)
+    try:
+        import certifi  # pylint: disable=import-outside-toplevel
+        candidates.append(certifi.where())
+    except ImportError:
+        pass
+    for ca_path in candidates:
+        if ca_path and os.path.isfile(ca_path):
+            return ssl.create_default_context(cafile=ca_path)
+    return ssl.create_default_context()
+
+
+def build_ssl_context() -> ssl.SSLContext:
+    """Build an SSLContext even when custom OpenSSL has an empty default cert dir."""
+    env_cafile = os.environ.get("SSL_CERT_FILE", "").strip()
+    env_cadir = os.environ.get("SSL_CERT_DIR", "").strip()
+    paths = ssl.get_default_verify_paths()
+    return _build_ssl_context_cached(
+        env_cafile,
+        env_cadir,
+        paths.cafile or "",
+        paths.capath or "",
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def _get_direct_opener(ssl_context: ssl.SSLContext) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl_context)
+    )
+
+
+def direct_urlopen(url, *, timeout):
+    """Open *url* directly with the environment proxies and resolved CA roots."""
+    opener = _get_direct_opener(build_ssl_context())
+    return opener.open(url, timeout=timeout)
 
 
 def _aiohttp():
@@ -89,7 +153,12 @@ class _AsyncRuntime:
             aiohttp_mod = _aiohttp()
 
             async def _make_session() -> aiohttp.ClientSession:
-                return aiohttp_mod.ClientSession(connector=aiohttp_mod.TCPConnector(limit=128, ttl_dns_cache=300))
+                connector = aiohttp_mod.TCPConnector(
+                    limit=128,
+                    ttl_dns_cache=300,
+                    ssl=build_ssl_context(),
+                )
+                return aiohttp_mod.ClientSession(connector=connector)
 
             def _run() -> None:
                 asyncio.set_event_loop(loop)
@@ -305,17 +374,22 @@ async def _fetch_image_async(
     return buffered
 
 
-def image_proxy_urlopen(url, *, timeout, default_open=urllib.request.urlopen):
-    """Use KSANA_IMAGE_PROXY with async route racing and TTLCache when configured."""
+def image_proxy_urlopen(url, *, timeout, default_open=None):
+    """Use KSANA_IMAGE_PROXY with async route racing, TTLCache, and SSL CA fallback."""
     proxy = os.environ.get("KSANA_IMAGE_PROXY", "").strip()
     is_req = isinstance(url, urllib.request.Request)
     target_url = url.get_full_url() if is_req else url
+    use_default_open = (
+        default_open is not None and default_open is not urllib.request.urlopen
+    )
     if not proxy:
         logger.debug("image download (direct): %s", target_url)
-        return default_open(url, timeout=timeout)
+        if use_default_open:
+            return default_open(url, timeout=timeout)
+        return direct_urlopen(url, timeout=timeout)
     if urlsplit(proxy).scheme != "http" or not urlsplit(proxy).hostname:
         raise ValueError("KSANA_IMAGE_PROXY must be an HTTP proxy URL")
-    if _is_bypassed(target_url) and default_open is not urllib.request.urlopen:
+    if _is_bypassed(target_url) and use_default_open:
         logger.debug("image download (direct, no_proxy): %s", target_url)
         return default_open(url, timeout=timeout)
 
@@ -326,4 +400,6 @@ def image_proxy_urlopen(url, *, timeout, default_open=urllib.request.urlopen):
         url.data if is_req else None,
     )
     loop, session = _RUNTIME.ensure_started()
-    return asyncio.run_coroutine_threadsafe(_fetch_image_async(session, req_info, proxy, timeout), loop).result()
+    return asyncio.run_coroutine_threadsafe(
+        _fetch_image_async(session, req_info, proxy, timeout), loop
+    ).result()

@@ -22,7 +22,7 @@ package, at the layer that owns the behavior:
   output;
 - `python/tests/entrypoints/openai/chat_completion/test_logprobs.py`:
   engine logprobs to OpenAI response conversion;
-- `python/tests/tool_parsers/test_kimi_k2_tool_parser.py`: Kimi-K2 tool marker
+- `python/tests/function_call/test_kimik2_detector.py`: Kimi-K2 tool marker
   filtering for full and streaming extraction.
 
 When adding a corpus case, add one sanitized `BadCaseSpec` and place assertions

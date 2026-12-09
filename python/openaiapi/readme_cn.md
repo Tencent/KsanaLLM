@@ -5,9 +5,27 @@
 1. 一个 OpenAI 请求从 HTTP 入口到 KsanaLLM Engine，再到 OpenAI 响应，经过哪些边界；
 2. 同样的请求部署在不同模型协议下时，Prompt 编码、Reasoning Parser、Tool Parser 和结构化约束分别如何选择。
 
-验证快照：`4df6bb9d9ebe8529e0ddbbb3f07c8c2ec5d5c733`，2026-08-31。若本文与当前代码、测试或路由注册冲突，以可执行代码为准并同步修正文档。
+已随 Stage 5 统一流水线、流式热路径优化（`KSAN-1041`~`1048`、`KSAN-1014`）及最新 SGLang 修复同步更新（2026-12-03）。若本文与当前代码、测试或路由注册冲突，以可执行代码为准并同步修正文档。
 
-结构化生成的 C++ 生命周期、XGrammar v0.2.8 和扩展清单见 [XGrammar 结构化生成维护说明](../../csrc/runtime/structured_generation/README.md)。`ai_docs/code_wiki/` 用于导航和背景阅读，不替代本文件与运行时代码的事实契约。
+- **架构总览与重构前后对比**：见 [OpenAIAPI 架构设计总览](../../docs/design/openaiapi/openaiapi-architecture-design.md)
+- **KsanaLLM 特有设计与引擎/业务适配**：见 [Ksana 特有设计说明](../../docs/design/openaiapi/ksana-specific-design.md)
+- **结构化生成 C++ 生命周期与 XGrammar v0.2.8**：见 [XGrammar 结构化生成维护说明](../../csrc/runtime/structured_generation/README.md)
+
+`ai_docs/code_wiki/` 用于导航和背景阅读，不替代本文件与运行时代码的事实契约。
+
+## 0. 架构演进与重构核心变化（对比旧版 V1/V2）
+
+1. **架构收口**：删除历史 `serving_chat_v2.py`、`encodings/`、`output_parsers/`、`tool_parsers/`、`reasoning/`、`DsmlPromptTokenizer` 与 `_TrailingEosFilter`，`python/openaiapi/` 从 **65 个 `.py` 文件**收敛为 **59 个**单一主链路（`openai_protocol.py` + `chat_encoding/` + `parser/` + `function_call/` + `engine_output.py` + `serving_chat.py` + `sse_utils.py`）。
+2. **解决的核心问题与功能升级**：
+   - 协议模型迁移至 SGLang Pydantic `BaseModel`，消除 `ValidatorIterator` 与零值（`0`/`False`）被默认覆盖的问题，新增 legacy `response_format.schema` 400 校验与 Tool Schema 嵌套 `$defs` 提升（`hoist_json_schema_defs`）/ legacy `definitions` / 布尔 schema 支持；
+   - 请求校验与错误收口：新增 Tool Schema（`Draft202012Validator` + 循环引用保护）、工具命名/唯一性、历史 `role="tool"` 配对、`top_logprobs`、`KSANA_TRUST_REQUEST_CHAT_TEMPLATE` 与 `get_effective_max_tokens()` 校验，并将转换/编码异常（`ValueError`/`TypeError`/`RuntimeError`/`TemplateError`）统一收敛为标准 OpenAI **HTTP 400（`ValidationError`）**；
+   - `DeepSeekRecipe` 在固定 `deepseek-recipe==0.2.0` 下兼容 `system`/`developer` message 级 `tools` 渲染与未知工具调用过滤（`callable_names`）；
+   - 流式工具解析升级为 `parse_stream_segments` 单 chunk 多段有序切分，DeepSeek V3/V3.1 改用非贪婪正则，Qwen2.5 补充 `finish()` 冲刷残留文本；
+   - 保留 Ksana 业务特有的 `DeepSeekV41` `auto + JSON` 联合文法与 `split_content_and_tool_calls` 双 chunk 发射。
+3. **性能热路径重构与实测对比（55.8k 长上下文 `1.0 req/s` 流式 A/B）**：
+   - 用 `EngineOutputStream` + `IncrementalDetokenizer` / Rust `StreamProcessor` 替代 V1 每步 `O(N^2)` 全量 `decode`，配合 `decode_prompt=False` 跳过长输入反解码、`orjson` SSE 序列化与 `matched_stop` C++ 下沉；
+   - **TTFT**：Avg `-28.1%` / P50 `-42.3%`（前端额外 TTFT P50 `154.63 → 45.01 ms`, **`-70.9%`**）；
+   - **ITL & 前端开销**：Avg ITL `47.03 → 20.44 ms`（**`-56.5%`**，贴合引擎 19.2 ms TPOT），`ov_ms` P99 `-85.2%`，Python 主线程 CPU 降幅 **`>55%`**（解除 `100.0%` 单核饱和瓶颈）。
 
 ## 1. 启动配置与已注册端点
 
@@ -42,13 +60,13 @@ Chat 和 Completion 会检查请求模型是否为已加载模型 ID 或默认�
 
 | 参数 | 作用 | 当前注意事项 |
 | --- | --- | --- |
-| `--tool-call-parser` | 选择 Tool Parser；K3/DSV32/DSV4 还会选择专属 encoder | 名称必须与 manager registry 精确一致 |
-| `--reasoning-parser` | 选择 Reasoning Parser | 不会自动选择 Prompt encoder |
-| `--enable-auto-tool-choice` | 初始化并启用 Tool Parser | 仅给 `--tool-call-parser` 不会创建 Parser 实例 |
+| `--tool-call-parser` | 选择 Tool Call Parser；K3/DSV32/DSV4/DSV41 还会选择专属 encoder | 权威键表见 `FunctionCallParser.ToolCallParserEnum`（兼容历史别名） |
+| `--reasoning-parser` | 选择 Reasoning Parser | 权威键表见 `ReasoningParser.DetectorMap`（兼容历史别名）；不会自动选择 Prompt encoder |
+| `--enable-auto-tool-choice` | 允许在 tool 请求中启用 `tool_choice=auto` | 需配合 `--tool-call-parser` 使用 |
 | `--chat-template` | 覆盖 HF chat template | Mistral tokenizer 不接受此覆盖；专属 encoder 不使用它 |
 | `--chat-template-content-format` | 指定模板 content 形态 | 只影响通用模板路径 |
 | `--served-model-name` | 覆盖对外模型 ID | 不改变实际权重或 Parser |
-| `--tool-parser-plugin` | 保存外部 Parser 文件路径 | 当前 serving 初始化链未调用 manager 的动态 import，不能视为已接通能力 |
+| `--tool-parser-plugin` | 保留的外部 Parser 文件路径参数 | 当前版本未启用动态插件加载，仅作配置占位 |
 
 YAML 中的结构化生成开关为：
 
@@ -62,11 +80,11 @@ setting:
 Kunlun 通过 `infer_ops::apply_token_bitmask_inplace` 在设备上应用 bitmask。
 `enable_xgrammar=false` 时不注册约束。公共 compiler/matcher 不检查设备平台；尚未实现的设备 mask 算子在调用处报错，不降级为无约束生成。generator 创建失败的现有错误语义见第 7.2 节。
 
-采样参数当前默认 `do_sample=False`、`top_k=1`。需要随机采样时应显式设置 `do_sample=true` 和有效采样参数。`temperature` 在 [0, 1e-6) 时按贪心处理（`do_sample=False`、`top_k=1`）；其余数值仍走 truthy fallback（如 `top_p`、`top_k` 传 0 会回退默认值），Reviewer 不应仅凭请求 JSON 判断实际 sampling config。
+采样参数当前默认 `do_sample=False`、`top_k=1024`（内核上限；贪心时归一为 `topk=1, topp=1.0, temperature=1.0`）。需要随机采样时应显式设置 `do_sample=true` 且 `temperature >= 1e-6`；`temperature` 在 `[0, 1e-6)` 且 `num_beams=1` 时按贪心语义执行（`do_sample=False`，并在引擎侧归一为贪心），其余数值对 `None` 走配置默认回退。
 
 ### 1.4 注册名入口
 
-CLI help 中的枚举可能滞后。Tool / Reasoning Parser 的权威注册名见第 5 节；`--tool-call-parser` 与 `--reasoning-parser` 的值按该表核对，不要仅根据 CLI help 或 `utils.py` 中的兼容分支宣称某个名字可用。
+`--tool-call-parser` 与 `--reasoning-parser` 的权威注册名见第 5 节，分别直接对应 `function_call/function_call_parser.py::FunctionCallParser.ToolCallParserEnum` 与 `parser/reasoning_parser.py::ReasoningParser.DetectorMap`（并经由 `parser_names.py` / `reasoning_parser_names.py` 兼容映射历史别名）。`python/ksana_llm/arg_utils.py` 中的 CLI help 与该注册表保持同步。
 
 ## 2. Chat 请求的完整处理链
 
@@ -77,14 +95,14 @@ HTTP JSON
   -> ChatCompletionRequest 校验
   -> 校验 request.model（只校验，不选择协议）
   -> _preprocess_chat：消息归一化、多模态分流、模型协议 Prompt 编码
-  -> ToolParser.adjust_request：保留协议 special tokens 等解码选项
-  -> RequestConverter：采样参数与唯一结构化约束
+  -> _adjust_request_for_tool_parser：保留协议 special tokens 等解码选项
+  -> RequestConverter（调用 FunctionCallParser.get_structure_constraint）：采样参数与唯一结构化约束
   -> prompt_token_ids + sampling_config
   -> llm_server.model.generate()
   -> C++ Engine / Scheduler / Executor / Sampler
-  -> token 输出
-  -> Reasoning Parser：reasoning_content 与正文分离
-  -> Tool Parser：正文与 tool_calls 分离
+  -> token 输出 / EngineOutputDelta
+  -> ReasoningParser：reasoning_content 与正文分离
+  -> FunctionCallParser：正文与 tool_calls 分离
   -> ChatCompletionResponse 或 SSE ChatCompletionStreamResponse
 ```
 
@@ -93,13 +111,27 @@ Reasoning / Tool Parser 的 Serving 编排见第 8 节。
 关键边界如下：
 
 - HTTP 协议与参数校验属于 `openai_protocol.py`；
-- Prompt 编码分流属于 `openai_adapter.py::_preprocess_chat()`；
-- 结构化约束选择属于 `request_converter.py::_build_sampling_config()`；
-- Parser 注册和解析算法属于 `reasoning/` 与 `tool_parsers/`；
-- full/stream 编排和 OpenAI 响应组装属于 `serving_chat.py`；
+- Prompt 编码分流属于 `openai_adapter.py::_preprocess_chat_core()` 及 `chat_encoding/__init__.py` / `chat_encoding/chat_encoding_adapters.py`；
+- 结构化约束选择属于 `request_converter.py::_build_sampling_config()` 与 `FunctionCallParser.get_structure_constraint()`；
+- Parser 注册与解析算法统一属于 `parser/`（Reasoning）与 `function_call/`（Tool Call）；
+- full/stream 编排与 OpenAI 响应组装统一属于 `serving_chat.py`（DeepSeek/Kimi-K3 对话编码辅助位于 `chat_encoding/serving_deepseek_recipe.py` / `chat_encoding/serving_kimi_k3.py`）；
 - token 级语法约束属于 `csrc/runtime/structured_generation/` 与 `csrc/executor/model_sampler.cpp`。
 
 不要把模型协议渲染、Parser 状态机或 C++ bitmask 逻辑复制到 endpoint 层。新增模型协议时应沿上述 owner 边界纵向接入。
+
+### 2.1 请求校验与 HTTP 400 限制边界
+
+重构后服务在协议反序列化（`openai_protocol.py`）、请求前置校验（`serving_chat.py::_validate_request`）、上下文校验（`openai_adapter.py::_validate_input`）以及编码转换（`serving_base.py::handle_request`）四个阶段执行更严格的输入约束；其中预处理与转换阶段抛出的 `(ValueError, TypeError, RuntimeError, jinja2.TemplateError)` 均统一返回标准 OpenAI **HTTP 400（`ValidationError`）**。
+
+| 类别 | 约束与校验规则 | 触发行为（HTTP 400 等） | 代码归属 |
+| --- | --- | --- | --- |
+| **Tools Schema 合法性** | 对每个有效工具的 `function.parameters` 执行 `normalize_json_schema_types`、`hoist_json_schema_defs` 与 `Draft202012Validator.check_schema`（`@lru_cache(maxsize=512)` 缓存）；同步检测 `$defs` / `definitions` 同名定义冲突与循环引用/过深嵌套 | 非法 Schema、同名冲突或触发 `RecursionError` 时返回 400 | `serving_chat.py::_validate_request`、`function_call/utils.py::validate_tool_parameters_schema` |
+| **Tools 命名格式** | **DeepSeek V4 / V4.1（`deepseek-recipe==0.2.0`）**：工具名强制匹配 `^[a-zA-Z0-9_-]+$`；<br>**Kimi-K3**：message 级 `tools` 仅允许挂在无 `content` 的 `system`/`developer` 消息上，`type` 必须显式为 `"function"`，名称须匹配 `[A-Za-z_][A-Za-z0-9_-]{0,255}` | 中文、空格或非法字符工具名（及 K3 非法声明位置）返回 400 | `serving_deepseek_recipe.py`（`deepseek_recipe`）、`serving_kimi_k3.py::_validate_kimi_k3_message_tools` |
+| **Tools 唯一性与 `tool_choice`** | 请求级与 `system`/`developer` message 级 `tools` 合并后工具名必须**全局唯一**；`tool_choice="required"` 或指定具名工具时，`effective_tools` 须非空且目标工具名存在；传 `tools` 但省略 `tool_choice` 时自动置为 `"auto"` | 重名、缺工具名或未开启 `--enable-auto-tool-choice` + `--tool-call-parser` 返回 400 | `serving_chat.py::_validate_request`、`openai_protocol.py::set_tool_choice_default` |
+| **会话角色与工具调用序列** | `messages` 非空；`role` 大小写归一化校验；`type="thinking"/"reasoning"` block 仅允许出现在 `assistant` 消息且 `thinking`/`text` 二选一；`assistant.tool_calls[i].function.name` 必填非空；**DeepSeek V3.2 / V4 / V4.1**：`role="tool"` 必须紧跟携带 `tool_calls` 的 `assistant`（或前序连续 `tool`） | 空 `messages`、非法角色/thinking 位置、空函数名或纯文本 `assistant` 后接 `role="tool"` 返回 400 | `openai_protocol.py`、`encoding_dsv32/v4/v41.py`、`deepseek_recipe` |
+| **结构化输出与推理参数** | `response_format.type="json_schema"` 时必须提供 `schema_`；legacy `response_format.schema` 及其 `properties` 必须为 JSON object；`reasoning_effort` 拒绝布尔值 | 非法 schema 类型或布尔 `reasoning_effort` 返回 400（legacy 非法 schema 不再报 500） | `openai_protocol.py::set_json_schema`、`serving_chat.py::_validate_request` |
+| **上下文窗口与默认上限** | 按 `request.get_effective_max_tokens()`（`max_completion_tokens` 优先于 `max_tokens`）校验 `prompt_token_ids + max_tokens <= max_model_len`；未显式指定时默认生成上限 `8192` 自动夹紧至 `min(8192, max_model_len - prompt_len)` | 输入或 `输入 + max_tokens` 超出 `max_model_len` 返回 400 | `openai_protocol.py::get_effective_max_tokens`、`openai_adapter.py::_validate_input`、`serving_chat.py` |
+| **模板开关、`top_logprobs` 与其它** | `KSANA_TRUST_REQUEST_CHAT_TEMPLATE=false` 时禁止请求体/`chat_template_kwargs` 携带 `chat_template`；`top_logprobs` 须在 `[0, vocab_size]` 且 `> 0` 时要求 `logprobs=true`；`return_flat_raw_output_top_logprobs=true` 要求 `return_meta_info=true` | 违反模板开关或 logprobs 依赖返回 400；`min_p`、`stop_regex`、`custom_params` 当前记录日志并忽略 | `serving_chat.py::_validate_request`、`serving_base.py::_top_logprobs_error`、`openai_protocol.py` |
 
 ## 3. Prompt 编码如何按模型协议分流
 
@@ -109,9 +141,9 @@ Reasoning / Tool Parser 的 Serving 编排见第 8 节。
 | --- | --- | --- | --- |
 | `tool_call_parser=kimi_k3` | `apply_kimi_k3_chat_template()` | token ID 列表 | 强制 `tokenize=True`，不能 decode 后二次 tokenize |
 | tokenizer 是 `MistralTokenizer` | `apply_mistral_chat_template()` | token ID 列表 | 使用 Mistral tokenizer 自身模板语义 |
-| `tool_call_parser=deepseek_v32` | `encoding_dsv32.encode_messages()` | 文本，再 tokenize | DS V3.2 thinking/tool-result 协议 |
-| `tool_call_parser=deepseek_v4` | `encoding_dsv4.encode_messages()` | 文本，再 tokenize | DS V4 thinking、reasoning effort、task 和工具结果合并 |
-| `tool_call_parser=deepseek_v41` | `encoding_dsv41.encode_messages()` | 文本，再 tokenize | V4.1 带空格的 DSML 协议 |
+| `tool_call_parser=deepseekv32`（兼容 `deepseek_v32`） | `encoding_dsv32.encode_messages()` | 文本，再 tokenize | DS V3.2 thinking/tool-result 协议 |
+| `tool_call_parser=deepseekv4`（兼容 `deepseek_v4`） | `encoding_dsv4.encode_messages()` | 文本，再 tokenize | DS V4 thinking、reasoning effort、task 和工具结果合并 |
+| `tool_call_parser=deepseekv41`（兼容 `deepseek_v41`） | `encoding_dsv41.encode_messages()` | 文本，再 tokenize | V4.1 带空格的 DSML 协议 |
 | 其余文本模型 | `apply_hf_chat_template()` | 文本，再 tokenize | 使用显式 `--chat-template` 或 tokenizer/processor 模板 |
 | 通用多模态请求 | 多模态插件 | 空 prompt token 列表，由插件预处理 | 必须已加载插件；通常绕过普通 chat template |
 | Kimi-K3 多模态请求 | K3 direct-token + 多模态插件 | K3 token ID + 原始 messages | 当前只接受 `image_url` part，并插入 K3 image placeholder |
@@ -139,61 +171,62 @@ DeepSeek V3/V3.1 没有专属 encoder 分支，仍需使用与模型输出协议
 
 | 协议部署 | 推荐的显式 Parser 配置 | Prompt 编码 | 响应解析 | 模型原生 Tool Structural Tag |
 | --- | --- | --- | --- | --- |
-| 通用 HF Chat | 按需选择已注册 Parser，或不配置 | HF chat template | 无 Parser 时全部作为 `content` | 取决于 Tool Parser 是否声明映射 |
-| Mistral | tool=`mistral` | Mistral tokenizer template | `[TOOL_CALLS]` Tool Parser | 无 |
-| DeepSeek V3 | tool=`deepseek_v3`；reasoning 按实际输出选 `deepseek_v3`/`deepseek_r1` | HF template，通常需要对应工具模板 | DeepSeek token 协议 | XGrammar 键 `deepseek_r1` |
-| DeepSeek V3.1 | tool=`deepseek_v31`；reasoning 按实际输出选择 | HF template | V3.1 Tool Parser | `deepseek_v3_1` |
-| DeepSeek V3.2 | tool=`deepseek_v32`；reasoning 按实际输出选择 | 专属 `encoding_dsv32` | DSML Tool Parser | `deepseek_v3_2` |
-| DeepSeek V4 | tool=`deepseek_v4`；reasoning=`deepseek_v4` | 专属 `encoding_dsv4` | DSML + Qwen3-style reasoning | `deepseek_v4` |
-| DeepSeek V4.1 Flash | tool=`deepseek_v41`；reasoning=`deepseek_v41` | 专属 `encoding_dsv41` | 带空格的 DSML + Qwen3-style reasoning | `deepseek_v4_1` |
-| Kimi-K2 | tool=`kimi_k2`；reasoning=`kimi_k2` | HF/model chat template | K2 section token Parser、历史感知 ID | XGrammar 键 `kimi`；`kimi_k2` Reasoning Parser 复用 `deepseek_v3` 语义 |
-| Kimi-K3 | tool=`kimi_k3`；reasoning=`kimi_k3` | K3 direct-token XTML | K3 Reasoning + Tool Parser | 本仓库 local `kimi_k3` builder |
-| GLM 4.7 tool 协议 | tool=`glm47` | HF template | `<tool_call>` + typed key/value | `glm_4_7` |
-| Llama JSON tool 协议 | tool=`llama3_json` 或 `llama4_json` | HF template | `<|python_tag|>` + JSON | XGrammar 键 `llama` |
-| Hermes/InternLM/Pythonic | tool=`hermes`/`internlm`/`pythonic`/`llama4_pythonic` | HF template | 各自 Parser | 无模型 Structural Tag 映射 |
+| 通用 HF Chat | 按需选择已注册 Parser，或不配置 | HF chat template | 无 Parser 时全部作为 `content` | 取决于 Detector 的 `supports_structural_tag()` / `get_structural_tag_name()` |
+| DeepSeek V3 | tool=`deepseekv3`；reasoning 按实际输出选 `deepseek-v3`/`deepseek-r1` | HF template，通常需要对应工具模板 | `DeepSeekV3Detector` | XGrammar 键 `deepseek_r1` |
+| DeepSeek V3.1 | tool=`deepseekv31`；reasoning 按实际输出选择 | HF template | `DeepSeekV31Detector` | `deepseek_v3_1` |
+| DeepSeek V3.2 | tool=`deepseekv32`；reasoning 按实际输出选择 | 专属 `encoding_dsv32` | `DeepSeekV32Detector`（DSML） | `deepseek_v3_2` |
+| DeepSeek V4 | tool=`deepseekv4`；reasoning=`deepseek-v4` | 专属 `encoding_dsv4` | `DeepSeekV4Detector` + `DeepSeekV4Detector` reasoning | `deepseek_v4` |
+| DeepSeek V4.1 Flash | tool=`deepseekv41`；reasoning=`deepseek-v41` | 专属 `encoding_dsv41` | `DeepSeekV41Detector` + `DeepSeekV4Detector` reasoning | `deepseek_v4_1` |
+| Kimi-K2 | tool=`kimi_k2`；reasoning=`kimi_k2` | HF/model chat template | `KimiK2Detector`、历史感知 ID | XGrammar 键 `kimi` |
+| Kimi-K3 | tool=`kimi_k3`；reasoning=`kimi_k3` | K3 direct-token XTML | `KimiK3Detector` + `KimiK3Reasoning` | 本仓库 local `kimik3_structural_tag.py` builder |
+| GLM 4 / GLM 4.5 | tool=`glm` 或 `glm45`；reasoning=`glm45` | HF template | `Glm4MoeDetector` | 无原生 Structural Tag（`supports_structural_tag() == False`） |
+| GLM 4.7 tool 协议 | tool=`glm47`；reasoning=`glm45` | HF template | `Glm47MoeDetector` | `glm_4_7`（当 XGrammar 支持或退回 full EBNF） |
+| Hunyuan | tool=`hunyuan`；reasoning=`hunyuan` | HF template | `HunyuanDetector` | 无（`required` 使用 `parses_required_natively()`） |
+| Qwen2.5 / Qwen3-Coder / Hermes | tool=`qwen`/`qwen25`、`qwen3_coder`、`hermes`；reasoning=`qwen3`/`qwen3-thinking` | HF template | 各自 Detector | `qwen3_coder` 支持 `qwen_3_coder`；其余按 `BaseFormatDetector` 处理 |
 
 “有 Structural Tag 映射”只表示 strict/required/named tool request 可以构造模型原生语法约束，不等于该模型的权重、模板、所有请求组合都已验证。
 
 ## 5. 当前 Parser 注册名
 
-CLI help 中的枚举可能滞后；Reviewer 应以 manager decorator 注册为准。
+以下注册名与 SGLang 对齐的 `FunctionCallParser.ToolCallParserEnum` 及 `ReasoningParser.DetectorMap` 一致，并与 `arg_utils.py` 中的 CLI help 保持同步。
 
-### 5.1 Tool Parser
+### 5.1 Tool Call Parser（`FunctionCallParser.ToolCallParserEnum`）
 
-| 注册名 | 实现 | `structural_tag_model` |
+| 规范注册名 | Detector 实现 | `get_structural_tag_name()` / 约束支持 |
 | --- | --- | --- |
-| `deepseek_v3` | `DeepSeekV3ToolParser` | `deepseek_r1` |
-| `deepseek_v31` | `DeepSeekV31ToolParser` | `deepseek_v3_1` |
-| `deepseek_v32` | `DeepSeekV32ToolParser` | `deepseek_v3_2` |
-| `deepseek_v4` | `DeepSeekV4ToolParser` | `deepseek_v4` |
-| `deepseek_v41` | `DeepSeekV41ToolParser` | `deepseek_v4_1` |
-| `glm47` | `Glm47MoeToolParser` | `glm_4_7` |
-| `kimi_k2` | `KimiK2ToolParser` | `kimi` |
-| `kimi_k3` | `KimiK3ToolParser` | local `kimi_k3` |
-| `llama3_json`, `llama4_json` | `Llama3JsonToolParser` | `llama` |
-| `mistral` | `MistralToolParser` | — |
-| `internlm` | `Internlm2ToolParser` | — |
-| `hermes` | `Hermes2ProToolParser` | — |
-| `pythonic` | `PythonicToolParser` | — |
-| `llama4_pythonic` | `Llama4PythonicToolParser` | — |
+| `deepseekv3` | `DeepSeekV3Detector` | `deepseek_r1` |
+| `deepseekv31` | `DeepSeekV31Detector` | `deepseek_v3_1` |
+| `deepseekv32` | `DeepSeekV32Detector` | `deepseek_v3_2` |
+| `deepseekv4` | `DeepSeekV4Detector` | `deepseek_v4` |
+| `deepseekv41` | `DeepSeekV41Detector` | `deepseek_v4_1`（支持 auto + JSON 联合文法） |
+| `glm`, `glm45` | `Glm4MoeDetector` | 不支持原生 Structural Tag（`supports_structural_tag() == False`） |
+| `glm47` | `Glm47MoeDetector` | `glm_4_7` |
+| `hermes` | `HermesDetector` | `None`（通用 legacy structural_tag / json_schema） |
+| `hunyuan` | `HunyuanDetector` | 不支持 Structural Tag（`required` 使用 `parses_required_natively()`） |
+| `kimi_k2` | `KimiK2Detector` | `kimi` |
+| `kimi_k3` | `KimiK3Detector` | local `kimik3_structural_tag.py` |
+| `qwen`, `qwen25` | `Qwen25Detector` | `None` |
+| `qwen3_coder` | `Qwen3CoderDetector` | `qwen_3_coder` |
 
-### 5.2 Reasoning Parser
+向后兼容别名（`function_call/parser_names.py` 触发 `DeprecationWarning`）：`deepseek_v3` → `deepseekv3`、`deepseek_v31` → `deepseekv31`、`deepseek_v32` → `deepseekv32`、`deepseek_v4` → `deepseekv4`、`deepseek_v41` → `deepseekv41`、`qwen35` → `qwen3_coder`。
 
-| 注册名 | 实现 | 主要边界 |
+### 5.2 Reasoning Parser（`ReasoningParser.DetectorMap`）
+
+| 规范注册名 | Detector 实现 | 主要边界 |
 | --- | --- | --- |
-| `deepseek_r1` | `DeepSeekR1ReasoningParser` | `<think>` / `</think>` |
-| `kimi_k2` | `KimiK2ReasoningParser`（继承 `DeepSeekV3ReasoningParser`） | `<think>` / `</think>`，与 `deepseek_v3` 一致 |
-| `deepseek_v3` | `DeepSeekV3ReasoningParser` | `<think>` / `</think>` |
-| `qwen3`, `glm45`, `deepseek_v4`, `deepseek_v41` | `Qwen3ReasoningParser` | `<think>` / `</think>` |
-| `kimi_k3` | `KimiK3ReasoningParser` | `<|open|>think<|sep|>` / `<|close|>think<|sep|>`，可为多 token |
-| `arc_hunyuan_video_v2` | `ArcHunyuanVideoReasoningParser` | `<think>` / `</think>` + answer 标签 |
-| `arc_hunyuan_video_v1.1` | `ArcHunyuanVideoV11ReasoningParser` | 中文纯文本边界 |
+| `deepseek-r1` | `DeepSeekR1Detector` | `<think>` / `</think>`（默认开启思考） |
+| `deepseek-v3` | `_DeepSeekV3Detector` | `<think>` / `</think>`（受模板 thinking 开关控制） |
+| `deepseek-v4`, `deepseek-v41` | `DeepSeekV4Detector` | `<think>` / `</think>` |
+| `glm45` | `Glm45Detector` | `<think>` / `</think>` |
+| `hunyuan` | `HunyuanDetector` | `<think>` / `</think>` 及 `<think:opensource>` 变体 |
+| `kimi` | `KimiDetector` | `◁think▷` / `◁/think▷` |
+| `kimi_k2` | `KimiK2Detector` | `◁think▷` / `◁/think▷`（支持 thinking 开关） |
+| `kimi_k3` | `KimiK3Detector` | `<|open|>think<|sep|>` / `<|close|>think<|sep|>`，可为多 token |
+| `qwen3`, `qwen3-thinking` | `Qwen3Detector` | `<think>` / `</think>` |
+| `arc_hunyuan_video_v2` | `ArcHunyuanVideoV2Detector` | `<think>` / `</think>` + `<answer>` / `</answer>` |
+| `arc_hunyuan_video_v1.1` | `ArcHunyuanVideoV11Detector` | 中文纯文本边界 |
 
-`kimi_k2` 复用 `deepseek_v3` 的解析语义（行为继承自同一实现），Kimi-K2/K2.5 起服时可直接使用 `--reasoning-parser kimi_k2`。`get_enable_thinking_from_request()` 对 `kimi_k2` 缺省按 thinking 开启处理，仅在 `chat_template_kwargs.thinking=false` 时关闭。
-
-对使用 `thinking` 切换思考模式的 Kimi-K2 模板，`kimi_k2` reasoning parser
-可以透传 `chat_template_kwargs.thinking=false`；不要配合强制思考状态的 `deepseek_r1`，
-否则 JSON/Regex/Grammar 的 reasoning wrapper 会等待输出中的 `</think>`，从而跳过约束。
+向后兼容别名（`parser/reasoning_parser_names.py` 触发 `DeprecationWarning`）：`deepseek_r1` → `deepseek-r1`、`deepseek_v3` → `deepseek-v3`、`deepseek_v4` → `deepseek-v4`、`deepseek_v41` → `deepseek-v41`、`qwen3_thinking` → `qwen3-thinking`。
 
 ## 6. Tool choice、Parser 与约束的关系
 
@@ -209,7 +242,7 @@ CLI help 中的枚举可能滞后；Reviewer 应以 manager decorator 注册为�
 | `required` | 必须返回工具调用 | 有映射时用模型原生 Structural Tag；无映射时走 legacy generic JSON 约束 |
 | named choice | 返回指定函数 | 有映射时只保留指定函数的模型原生 Structural Tag；无映射时约束指定函数参数 JSON |
 
-模型原生 Structural Tag 的资格条件还包括：已启用 auto tool choice、存在 tools、Tool Parser 声明 `structural_tag_model`。Kimi-K3 使用本地 builder；其它映射使用 `python/3rdparty/Xgrammar/` 中 vendored 的固定版本 XGrammar Python builder（随代码一起发布，始终可加载）。
+模型原生 Structural Tag 的资格条件还包括：已启用 auto tool choice、存在 tools、对应 `BaseFormatDetector` 的 `supports_structural_tag()` 为真且声明了 `get_structural_tag_name()`（或自有 builder）。Kimi-K3 使用本地 `kimik3_structural_tag.py`；其它原生映射使用 `python/3rdparty/Xgrammar/` 中 vendored 的固定版本 XGrammar Python builder（随代码一起发布，始终可加载）。
 
 `tools[].function.strict` 只控制该工具 arguments 是否按其 JSON Schema 约束：
 
@@ -247,7 +280,7 @@ C++ `SamplingConfig::VerifyArgs()` 要求 `json_schema`、`regex`、`grammar`、
 约束工具参数，`parallel_tool_calls` 控制工具调用次数。`response_format=text` 不启用 JSON 正文约束。
 auto 请求同时提供 JSON `response_format` 和 tools 时，按模型分两种规则：
 
-- **DeepSeek V4.1（`--tool-call-parser deepseek_v41`）：工具调用或 JSON 答案。** 文法为
+- **DeepSeek V4.1（`--tool-call-parser deepseekv41`）：工具调用或 JSON 答案。** 文法为
   `思考段 + OR(原生工具调用, JSON 答案)`，思考关闭时为 `OR(原生工具调用, JSON 答案)`。
   模型在同一次生成里二选一：生成 DSML 时由 Tool Parser 转成 `tool_calls`，
   生成 JSON 时原样留在 `content`。工具分支按 `required` 构建，必须至少一次调用，
@@ -257,14 +290,12 @@ auto 请求同时提供 JSON `response_format` 和 tools 时，按模型分两�
 - **其他模型：正文 JSON 优先。** 只使用正文 JSON 文法，模型无法调用工具，
   工具 strict 和次数也不再由生成文法保证。
 
-联合文法在 `tool_parsers/structural_tag.py` 中组合：用固定版本 XGrammar 内置 builder 按
-`required` 构建工具文法（只改 builder 入参，不改用户请求），保留 builder 的思考段，
-把工具序列与 `json_schema` 答案放进 XGrammar 的 `or` 格式。`json_object` 对应
+联合文法在 `function_call/deepseekv41_detector.py::get_auto_json_or_tool_structural_tag()` 中组合，
+并经由 `FunctionCallParser.get_structure_constraint()` 返回：保留思考段并把原生工具分支与 `json_schema` 答案放进 XGrammar 的 `or` 格式。`json_object` 对应
 `{"type": "object"}`。`json_object` 不限制字段，工具形状的普通 JSON
 （如 `{"name": ..., "arguments": ...}`）会作为答案留在 `content`，不会升级为工具调用；
-需要约束答案字段时请用 `json_schema`。采样（`RequestConverter`）和解析（Serving 的
-`_uses_model_structural_tag()`）都调用 `uses_model_tool_structural_tag()`，判断保持一致。
-白名单为 `_AUTO_JSON_OR_TOOL_MODELS`，其他模型逐个验证后再加入。
+需要约束答案字段时请用 `json_schema`。采样（`RequestConverter`）和解析（`serving_chat.py::_uses_model_structural_tag()`）
+共同依据 `FunctionCallParser` 的结构化约束资格判定，保持一致。
 
 auto 同时传 JSON `response_format` 和 `structured_outputs.structural_tag` 时，
 用户 Structural Tag 不参与约束（DeepSeek V4.1 用联合文法，其他模型用正文 JSON 文法）。
@@ -307,78 +338,49 @@ required/named 的工具选择不受本规则影响。
 
 YAML 开关与设备算子调用见第 1.3 节。当前有一个必须显式披露的错误语义缺口：generator 创建失败时，`GenerationController::CreateGenerators()` 只记录日志，没有把失败状态返回给请求；请求可能在没有 token 约束的情况下继续生成。部署方不能把“请求成功”当作约束已生效的证明。该问题记录在 [已知债务](../../docs/development/known-debts.md)。
 
-## 8. Serving 如何编排 Reasoning 与 Tool Parser
+## 8. Serving 如何编排 ReasoningParser 与 FunctionCallParser
 
-Owner 是 `serving_chat.py`。它只决定何时创建 Parser、先跑谁、字段写到哪里。各 Parser 的 marker、buffer 和状态机留在 `reasoning/` 与 `tool_parsers/`，不要复制进 Serving。
+Owner 是 `serving_chat.py`。原双轨（v1/v2）实现已合并移除，`KsanaOpenAIServingChat` 直接基于统一的 `parser/reasoning_parser.py::ReasoningParser` 与 `function_call/function_call_parser.py::FunctionCallParser` 运行；各模型的 marker、buffer 与状态机保留在 `parser/` 和 `function_call/` 中，不复制到 Serving。
 
-生成前的 `ToolParser.adjust_request()` 属于第 2 节预处理（例如保留协议 special tokens），不属于本节的输出编排。
+生成前的 special tokens 调整由 `openai_adapter.py::_adjust_request_for_tool_parser()` 完成，不属于本节的输出编排。
 
 ### 8.1 初始化与请求态实例
 
-- `--reasoning-parser` 在 Serving 构造时经 `ReasoningParserManager` 解析类，并把 think start/end token id 绑到 tokenizer vocab。初始化失败只打日志，该类保持 `None`。
-- Tool Parser 类只在 `--enable-auto-tool-choice` 为真时经 `ToolParserManager` 解析。只给 `--tool-call-parser` 不会创建 Tool Parser，但 K3/DSV32/DSV4 的 Prompt encoder 仍按该名称开启。
-- 每个请求的每个 choice 都 `parser_cls()` 新建实例，避免流式 buffer 交叉。
-- 请求态 thinking 由 `get_enable_thinking_from_request()` 按 reasoning parser 名解释 `chat_template_kwargs` 里的 `thinking` / `enable_thinking`。Serving 把它写到实例的 `_in_reasoning`。
-- `tool_choice=none` 不创建 Tool Parser 实例；Reasoning Parser 仍创建。
-- auto，或「本请求会走模型原生 Structural Tag」时才创建用于输出解析的 Tool Parser 实例。full 与 stream 都调用 `uses_model_tool_structural_tag()`，避免生成被约束但响应走错 Parser。
+- `_init_parsers()` 解析配置中的 `reasoning_parser` 与 `tool_call_parser`（经别名模块归一化）并校验合法性；`chat_encoding/chat_encoding_adapters.py` 为 Kimi-K3 / DeepSeek 等提供对话编码适配。
+- 每个请求的每个 choice 都按请求动态构建独立实例（`_build_reasoning_parser()`、`FunctionCallParser(tools, tool_call_parser=...)`），避免流式状态互相干扰。
+- 请求态 thinking 开关通过 `ReasoningParser(..., request=request)` 与 `chat_template_kwargs` 里的 `thinking` / `enable_thinking` 解析。
+- `tool_choice=none` 时绕过 `FunctionCallParser`，仅保留 `ReasoningParser`。
 
 ### 8.2 非流式
 
-入口是 `create_chat_completion()` 的聚合路径。Serving 聚合全部 output token，按 `request.skip_special_tokens` 解码，然后：
+入口是 `create_chat_completion()` 经 `_chat_completion_full_generator()` 汇总生成结果（通过 `_build_chat_response()` 组装各 choice）：
 
-1. 若配置了 Reasoning Parser：新建实例，设置 `_in_reasoning`，调用 `extract_reasoning_content(full_text)`，得到 `(reasoning_content, content)`。
-2. 否则 `reasoning_content` 为空，`content` 为完整解码文本。
-3. 再按 `tool_choice` 路由**推理结束后的正文**，不是原始全文：
-   - 没有 Tool Parser，且不是 named / required：正文原样进入 `content`；
-   - named，且本请求未走原生 Structural Tag：把正文整段当作指定函数的 arguments（legacy）；
-   - required，且本请求未走原生 Structural Tag：把正文当 JSON 工具列表解析（legacy）；
-   - `none`：跳过 Tool Parser；
-   - auto，或 required / named 且本请求走原生 Structural Tag：调用 `extract_tool_calls(content)`。`tools_called` 时写入 `tool_calls` 并把 `finish_reason` 设为 `tool_calls`。
-4. 组装 `ChatMessage(content, reasoning_content, tool_calls)`。
+1. 若命中 Route 1（`dsv4`/`dsv41` Token-level `DeepSeekRecipeChatEncodingAdapter`）：结合引擎回传的 `matched_stop` 与 `no_stop_trim` 直接经 `parse_chat_response()` 产出消息与 `callable_names` 过滤结果。
+2. 否则先通过 `trim_trailing_stop_token()` 结合 `matched_stop` / `no_stop_trim` 处理尾部停用 token 并反解码，再走 `ReasoningParser.parse_non_stream(full_text)` 分离 `(reasoning_text, normal_text)`；未配置时 `normal_text` 为完整解码文本。
+3. 按 `tool_choice` 路由推理结束后的 `normal_text`：
+   - 无 tool parsing 且非 named / required：`normal_text` 直接进入 `content`；
+   - named 且未启用模型原生 Structural Tag：将正文当作指定函数 arguments；
+   - required 且未启用模型原生 Structural Tag：按通用 required JSON（`JsonArrayParser`）方式解析；
+   - `none`：跳过 `FunctionCallParser`（且初始化时将 `tool_call_parser_active` 置 `False`）；
+   - auto（或走原生 Structural Tag 的 required / named）：调用 `FunctionCallParser.parse_non_stream(normal_text)` 提取 `content` 与 `tool_calls`，并按 `parallel_tool_calls` 与 `finish_reason` 规范输出。
+4. 组装 `ChatMessage(content, reasoning_content, tool_calls)` 与 `matched_stop`。
 
 ### 8.3 流式
 
-入口是 `_chat_completion_stream_generator()`。每个 choice 使用累计 text/token 与当前 delta，产出 SSE `DeltaMessage`，最后发送 `[DONE]`。
+入口是 `_chat_completion_stream_generator()` 经 `_generate_chat_stream()` 驱动，`EngineOutputStream` 将引擎累加输出转为增量 `EngineOutputDelta`（支持 `no_stop_trim` 与终态 `matched_stop`），并在每个 choice 上按路由推进：
 
-同一 choice 内的顺序：
-
-1. 仍在 reasoning（`_in_reasoning` 且尚未 `is_reasoning_end`）时，只调用 `extract_reasoning_content_streaming()`。这一拍的正文先扣下，不交给 Tool Parser。
-2. reasoning 结束后，把上一拍扣下的正文拼进当前 `delta_text`，再调用 `extract_tool_calls_streaming()`。
-3. 仅 Tool、仅 Reasoning、或两者都没有，走对应单路。
-4. named / required 且未走原生 Structural Tag 时，不进模型 Tool Parser：named 把 delta 包成指定函数 arguments；required 走 `extract_tool_call_required_streaming()`。这条 legacy required 路径可能在 reasoning 尚未结束时就被调用，入参是已累计正文，不是完整协议文本。
-5. 结束且本请求走了原生 Structural Tag 时，再调用 `flush_streaming()`；未完成的 tool section 不 flush。
-
-各 Tool Parser 的流式算法并不相同：有的做 partial JSON diff，有的按模型 token ID/标签状态推进，Kimi-K3 使用 XTML 状态机。不能因为接口相同就假设都可复用同一套 JSON 增量算法。
+1. **Route 1（`DeepSeekRecipeOutputParser`）**：通过 `select_new_output_ids()` 与 Rust `StreamProcessor` 直接消费新增 token ID，按 `matched_stop` 精确截断 stop string，并以 `callable_names` 过滤未声明工具调用（遵守 `KSANA_FORWARD_UNKNOWN_TOOLS`）。
+2. **Route 2（`ReasoningParser` + `FunctionCallParser` / `JsonArrayParser`）**：
+   - 先经 `IncrementalDetokenizer` 增量解码（UTF-8 多字节缓冲），再经 `ReasoningParser.parse_stream_chunk(delta_text)`（流结束调用 `parse_stream_end()`）产出 `reasoning_content` 与 `normal_text`。
+   - `normal_text` 在 `_stream_tool_calls()` 中调用 `FunctionCallParser.parse_stream_segments()` / `JsonArrayParser.parse_streaming_segments()`，按生成顺序切分单 chunk 内可能交错的多段正文与完整工具调用，流结束时调用 `parse_stream_end()` / `finish()` 与 `_check_for_unstreamed_tool_args()`。
+3. **发射层拆分与 `orjson` 打包**：`_emit_delta_chunks()` 在发送前通过 `utils.split_content_and_tool_calls()` 将同时含 `content` 与 `tool_calls` 的 `DeltaMessage` 拆成先文本、后工具两个有序 SSE chunk，结合 `parallel_tool_calls=false` 过滤、稳定 `tool_call_id` 映射与 `sse_utils.py`（`orjson`）序列化发出，最后附带单次 `usage` 与 `[DONE]`。
 
 ### 8.4 字段所有权
 
-- Reasoning Parser 只产出 `reasoning_content`，并把 reasoning 结束后的正文交给下游；
-- Tool Parser 只产出 `content` 与 `tool_calls`；
-- `tool_choice=none` 绕过 Tool Parser，但不绕过 Reasoning Parser；
-- Kimi-K2 / Kimi-K3 的 tool call ID 会参考历史调用数继续编号，Serving 在 Parser 返回后写入，不由单个 Parser 独自分配全局序号。
-
-### 8.5 Chat Completions v2（`KSANA_ENABLE_OPENAI_V2=1`）
-
-默认使用 v1。启动前设置 `KSANA_ENABLE_OPENAI_V2=1` 启用 v2；未设置或其他值均使用 v1。环境变量在服务创建 OpenAI 配置时读取，修改后需要重新启动服务。
-
-| 参数 | 作用 |
-| --- | --- |
-| `KSANA_ENABLE_OPENAI_V2=1` | 启用 Chat Completions v2；Completions/Embeddings/Models 不受影响 |
-| `--chat-encoding` | `auto`（默认）、`deepseek_v32`、`deepseek_v4`、`deepseek_v41`、`delegating`、`plain` |
-
-```bash
-KSANA_ENABLE_OPENAI_V2=1 python python/serving_server.py --config_file examples/ksana_llm.yaml
-```
-
-`auto` 时：`--tool-call-parser` 为 `deepseek_v32/v4/v41` 选原生 DeepSeek encoding；给了其它旧参数选 `DelegatingChatEncoding`（组合现有 Reasoning/Tool Parser）；都没给时按 chat template 识别，失败退回 `plain` 并打 warning。DeepSeek V4/V4.1 词表相同，须显式指定。
-
-链路（`serving_chat_v2.py`）：`ChatEncoding.render` → `RequestConverter` → `EngineOutputStream`（累计快照转增量）→ `IncrementalDetokenizer` → 输出解析器（`output_parsers/`，产出 `ParserEvent`）→ `ChatStreamProcessor`（tool id、parallel 过滤、logprobs、finish_reason）→ `ChatCompletionFormatter`。非流式就是流式事件的折叠。模型相关逻辑都在 `encodings/` 中。
-
-完整设计（接口、输出解析器、encoding 选择、对外行为与扩展方式）见 [Serving Chat V2 方案设计](../../docs/design/openaiapi/serving-chat-v2-design.md)。与 v1 的行为差异登记在 `python/tests/openaiapi_v2/test_v1_v2_diff.py`。测试：
-
-```bash
-PYTHONPATH=python:python/tests python -m pytest --noconftest -q python/tests/openaiapi_v2
-```
+- `ReasoningParser` 只产出 `reasoning_content`，并将正文交给下游；
+- `FunctionCallParser` 只产出 `content` 与 `tool_calls`；
+- `tool_choice=none` 绕过 `FunctionCallParser`，不绕过 `ReasoningParser`；
+- Kimi-K2 / Kimi-K3 的 tool call ID 编号与 `finish_reason` 统一由 Serving 编排维护。
 
 ## 9. 普通 Chat 与 JSON Schema 示例
 
@@ -464,14 +466,14 @@ Models serving 有 5 分钟缓存，当前只枚举主模型。`/health` 不属�
 | HTTP 路由 | `python/openaiapi/openai_adapter.py::register_all_routes` |
 | 请求协议 | `python/openaiapi/openai_protocol.py` |
 | Chat 主流程 | `python/openaiapi/serving_chat.py::create_chat_completion` |
-| Serving Parser 编排 | `python/openaiapi/serving_chat.py`（full 聚合路径；stream：`_chat_completion_stream_generator`） |
-| Prompt 编码分流 | `python/openaiapi/openai_adapter.py::_preprocess_chat` |
+| Serving Parser 编排 | `python/openaiapi/serving_chat.py`（full：`_chat_completion_full_generator`；stream：`_chat_completion_stream_generator`） |
+| Prompt 编码分流与适配 | `python/openaiapi/openai_adapter.py::_preprocess_chat`、`python/openaiapi/chat_encoding/chat_encoding_adapters.py` |
 | 采样与约束优先级 | `python/openaiapi/request_converter.py::_build_sampling_config` |
-| Tool Parser 注册 | `python/openaiapi/tool_parsers/__init__.py` 与各 parser decorator |
-| Reasoning Parser 注册 | `python/openaiapi/reasoning/__init__.py` 与各 parser decorator |
-| Kimi-K3 direct-token | `python/openaiapi/encoding_kimi_k3.py` |
-| Tool Structural Tag 路由 | `python/openaiapi/tool_parsers/structural_tag.py` |
-| Kimi-K3 本地 builder | `python/openaiapi/kimi_k3_structural_tag.py` |
+| Tool Call Parser 注册与约束 | `python/openaiapi/function_call/function_call_parser.py`、`python/openaiapi/function_call/parser_names.py` |
+| Reasoning Parser 注册 | `python/openaiapi/parser/reasoning_parser.py`、`python/openaiapi/parser/reasoning_parser_names.py` |
+| Kimi-K3 direct-token 与适配 | `python/openaiapi/chat_encoding/encoding_kimi_k3.py`、`python/openaiapi/chat_encoding/serving_kimi_k3.py` |
+| DeepSeek V32/V4/V41 编码 | `python/openaiapi/chat_encoding/encoding_dsv32.py`、`encoding_dsv4.py`、`encoding_dsv41.py`、`serving_deepseek_recipe.py` |
+| Kimi-K3 本地 builder | `python/openaiapi/function_call/kimik3_structural_tag.py` |
 | C++ generator 生命周期 | `csrc/runtime/generation_controller.cpp` |
 | XGrammar backend/matcher | 公共实现 `csrc/utils/grammar_backend.cpp`、`csrc/utils/grammar_matcher.cpp` |
 | bitmask 生成与应用 | `csrc/executor/model_sampler.cpp`；设备派发 `csrc/samplers/sampler.cpp`，Kunlun 算子 wrapper `csrc/kernels/kunlun/basic_kernel_wrapper.cpp` |
@@ -481,9 +483,9 @@ Python focused tests：
 ```bash
 PYTHONPATH=python:python/tests python -m pytest --noconftest -q \
   python/tests/entrypoints/openai/test_kimi_k3_encoding.py \
-  python/tests/reasoning/test_kimi_k3_reasoning_parser.py \
-  python/tests/tool_parsers/test_kimi_k3_tool_parser.py \
-  python/tests/tool_parsers/test_kimi_k3_structural_tag.py \
+  python/tests/parser/test_kimik3_reasoning_parser.py \
+  python/tests/function_call/test_kimik3_detector.py \
+  python/tests/function_call/test_kimik3_structural_tag.py \
   python/tests/entrypoints/openai/chat_completion/test_kimi_k3_serving.py \
   python/tests/entrypoints/openai/test_xgrammar_request_converter.py
 ```

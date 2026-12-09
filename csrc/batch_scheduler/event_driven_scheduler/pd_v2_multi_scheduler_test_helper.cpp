@@ -25,6 +25,9 @@ SamplingConfig WireToSamplingConfig(const SamplingConfigWire& w) {
   sc.max_new_tokens = w.max_new_tokens;
   sc.stop_token_ids.assign(w.stop_token_ids.begin(), w.stop_token_ids.end());
   sc.stop_strings = w.stop_strings;
+  // Prefill must return generated tokens intact to Decode; Decode owns stop trimming and matched_stop.
+  sc.no_stop_trim = true;
+  sc.include_stop_str_in_output = true;
   sc.ignore_eos = w.ignore_eos;
   sc.json_schema = w.json_schema;
   sc.enable_structured_output = w.enable_structured_output;

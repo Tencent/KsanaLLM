@@ -3,8 +3,10 @@
 ==============================================================================*/
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
+#include <variant>
 
 #include "configure/schedule_config_parser.h"
 #include "runtime/infer_request.h"
@@ -36,6 +38,25 @@ inline bool IsRequestFinished(const std::shared_ptr<InferRequest>& req, const Ba
   // EOS 与上限同时命中时按自然结束处理；只在实际停止点记录原因。
   std::lock_guard<std::mutex> lock(req->output_mutex);
   req->finish_reason = is_eos_generated ? "stop" : "length";
+  if (is_eos_generated && std::holds_alternative<std::monostate>(req->matched_stop) &&
+      req->output_tokens.size() > req->input_tokens.size()) {
+    const int last_token = req->output_tokens.back();
+    const auto& stop_token_ids = req->sampling_config.stop_token_ids;
+    if (std::find(stop_token_ids.begin(), stop_token_ids.end(), last_token) != stop_token_ids.end()) {
+      req->matched_stop = last_token;
+      if (!req->sampling_config.no_stop_trim) {
+        req->output_tokens.pop_back();
+        const size_t generated_len = req->output_tokens.size() - req->input_tokens.size();
+        if (req->sampling_config.logprobs_num > 0 && req->logprobs.size() > generated_len) {
+          const bool has_input_top_logprobs =
+              req->request_ptr != nullptr && req->request_ptr->input_top_logprobs_num > 0;
+          if (!has_input_top_logprobs) {
+            req->logprobs.resize(generated_len);
+          }
+        }
+      }
+    }
+  }
   return true;
 }
 

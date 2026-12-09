@@ -210,8 +210,14 @@ TEST_F(SamplerTest, MissingSamplingTransformsFailAtTheirActualOperations) {
     SCOPED_TRACE(choice);
     SetLogitsBuf(logits);
     auto config = sampling_config_;
-    if (choice == 0) config.topk = 2;
-    if (choice == 1) config.topp = 0.9f;
+    if (choice == 0) {
+      config.topk = 2;
+      config.temperature = 1.0f;
+    }
+    if (choice == 1) {
+      config.topp = 0.9f;
+      config.temperature = 1.0f;
+    }
     if (choice == 2) config.temperature = 0.8f;
     auto req = GetSamlingRequest();
     req.sampling_config = &config;
@@ -232,10 +238,12 @@ TEST_F(SamplerTest, ScoreOnlySoftmaxDoesNotIgnoreTopPOrTemperature) {
     SCOPED_TRACE(use_temperature);
     SetLogitsBuf(std::vector<float>(vocab_size_, 0.0f));
     auto config = sampling_config_;
-    if (use_temperature)
+    if (use_temperature) {
       config.temperature = 0.8f;
-    else
+    } else {
       config.topp = 0.9f;
+      config.temperature = 1.0f;
+    }
     auto req = GetSamlingRequest();
     req.sampling_config = &config;
     req.logits_custom_length = 1;

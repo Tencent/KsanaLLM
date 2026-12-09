@@ -1,7 +1,7 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 #
 # ==============================================================================
-"""Tests for the DeepSeek-V4.1 chat encoding (``openaiapi.encoding_dsv41``).
+"""Tests for the DeepSeek-V4.1 chat encoding (``openaiapi.chat_encoding.encoding_dsv41``).
 
 V4.1 differs from V4 in three prompt-format ways: spaced DSML tag names, a
 numeric reasoning-effort budget in [1, 100], and mid-conversation system
@@ -19,8 +19,8 @@ import json
 
 import pytest
 
-from openaiapi import encoding_dsv41 as enc
-from openaiapi.openai_protocol import ChatCompletionToolsParam
+from openaiapi.chat_encoding import encoding_dsv41 as enc
+from openaiapi.openai_protocol import Tool
 
 BOS = "<｜begin▁of▁sentence｜>"
 EOS = "<｜end▁of▁sentence｜>"
@@ -296,7 +296,7 @@ def test_parse_rejects_unspaced_v4_dsml():
 def test_tool_payload_keeps_openai_field_order_and_drops_defaults():
     """The encoder copies these dicts into the prompt, so pydantic defaults and
     the declaration order must not leak into the rendered schema."""
-    tool = ChatCompletionToolsParam(
+    tool = Tool(
         type="function",
         function={"name": "lookup", "parameters": {"type": "object"}},
     )
@@ -353,7 +353,7 @@ def test_qualified_tool_name_is_passed_through_unsplit():
 
 
 def test_tool_payload_keeps_an_explicit_strict_flag_last():
-    tool = ChatCompletionToolsParam(
+    tool = Tool(
         type="function",
         function={
             "name": "lookup",

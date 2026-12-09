@@ -2,17 +2,21 @@
 
 import json
 from dataclasses import dataclass
+from typing import Any, List, Optional
 
+import pytest as _pytest
+
+from openaiapi.function_call.base_format_detector import BaseFormatDetector
+from openaiapi.function_call.core_types import StreamingParseResult, ToolCallItem
+from openaiapi.function_call.function_call_parser import FunctionCallParser
 from openaiapi.openai_adapter import OpenAIConfig
-from openaiapi.openai_protocol import (
-    ChatCompletionRequest,
-    ExtractedToolCallInformation,
-    FunctionCall,
-    ToolCall,
+from openaiapi.openai_protocol import ChatCompletionRequest, Tool
+from openaiapi.parser.reasoning_parser import (
+    BaseReasoningFormatDetector,
+    ReasoningParser,
+    StreamingParseResult as ReasoningParseResult,
 )
-from openaiapi.reasoning import ReasoningParser, ReasoningParserManager
 from openaiapi.serving_chat import KsanaOpenAIServingChat
-from openaiapi.tool_parsers import ToolParser, ToolParserManager
 
 
 WEATHER_TOOL = {
@@ -70,130 +74,112 @@ class Output:
         self.finish_status = Status()
 
 
-class SplitReasoningParser:
-    def __init__(self):
-        self._in_reasoning = False
-
-    def extract_reasoning_content(self, text, request=None):
-        del request
-        reasoning, marker, content = text.partition("</reason>")
-        if not marker:
-            return None, text
-        return reasoning.removeprefix("<reason>"), content
-
-
-class RecordingToolParser:
-    structural_tag_model = None
-    received = []
-
-    def __init__(self):
-        self.model_structural_tag_enabled = False
-
-    def extract_tool_calls(self, model_output, request):
-        type(self).received.append((model_output, request))
-        if not model_output.endswith("|call"):
-            return ExtractedToolCallInformation(
-                tools_called=False,
-                tool_calls=[],
-                content="parser fallback",
-            )
-        return ExtractedToolCallInformation(
-            tools_called=True,
-            tool_calls=[
-                ToolCall(
-                    id="parser-call-id",
-                    function=FunctionCall(
-                        name="get_weather",
-                        arguments=json.dumps({"city": "Tokyo"}),
-                    ),
-                )
-            ],
-            content=model_output.removesuffix("|call"),
+class SplitReasoningParser(BaseReasoningFormatDetector):
+    def __init__(self, stream_reasoning: bool = True, force_reasoning: bool = False, **_kwargs):
+        super().__init__(
+            think_start_token="<reason>",
+            think_end_token="</reason>",
+            stream_reasoning=stream_reasoning,
+            force_reasoning=force_reasoning,
         )
 
+    def detect_and_parse(self, text: str) -> ReasoningParseResult:
+        reasoning, marker, content = text.partition("</reason>")
+        if not marker:
+            return ReasoningParseResult(normal_text=text)
+        return ReasoningParseResult(
+            reasoning_text=reasoning.removeprefix("<reason>"),
+            normal_text=content,
+        )
 
-# Both Chat Completions implementations; serving tests take an ``impl`` parameter.
-IMPLS = ("v1", "v2")
+    def parse_streaming_increment(self, new_text: str) -> ReasoningParseResult:
+        return self.detect_and_parse(new_text)
 
 
-def registered_name(manager, base, parser_cls):
-    """Registry name for a parser class; test doubles are registered under a test-only name."""
-    registry = manager.tool_parsers if manager is ToolParserManager else manager.reasoning_parsers
+class RecordingToolParser(BaseFormatDetector):
+    received: List[str] = []
+
+    def has_tool_call(self, text: str) -> bool:
+        return text.endswith("|call")
+
+    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        del tools
+        type(self).received.append(text)
+        if not text.endswith("|call"):
+            return StreamingParseResult(normal_text=text)
+        return StreamingParseResult(
+            normal_text=text.removesuffix("|call"),
+            calls=[
+                ToolCallItem(
+                    tool_index=0,
+                    name="get_weather",
+                    parameters=json.dumps({"city": "Tokyo"}),
+                )
+            ],
+        )
+
+    def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
+        return self.detect_and_parse(new_text, tools)
+
+    def structure_info(self):
+        return lambda _name: None
+
+
+_REGISTERED_TEST_TOOL_KEYS: set[str] = set()
+_REGISTERED_TEST_REASONING_KEYS: set[str] = set()
+
+
+def _register_test_detector(registry: dict, cls_or_name: Any) -> Optional[str]:
+    if cls_or_name is None:
+        return None
+    if isinstance(cls_or_name, str):
+        return cls_or_name
     for name, registered in registry.items():
-        if registered is parser_cls:
+        if registered is cls_or_name:
             return name
-    module = parser_cls if issubclass(parser_cls, base) else type(parser_cls.__name__, (parser_cls, base), {})
-    name = f"test_{parser_cls.__module__}.{parser_cls.__qualname__}"
-    manager.register_module(name, module=module)
+    name = f"test_{cls_or_name.__module__}.{cls_or_name.__qualname__}".lower()
+    registry[name] = cls_or_name
+    if registry is FunctionCallParser.ToolCallParserEnum:
+        _REGISTERED_TEST_TOOL_KEYS.add(name)
+    elif registry is ReasoningParser.DetectorMap:
+        _REGISTERED_TEST_REASONING_KEYS.add(name)
     return name
 
 
-def make_serving_v2(tokenizer, *, reasoning_parser=None, tool_parser=None, enable_auto_tool_choice=None,
-                    tool_call_parser=None, reasoning_parser_name=None, model_name="test-model", render=True):
-    """KsanaOpenAIServingChatV2 over a fake engine; ``serving.llm_server.model.outputs`` feeds it."""
-    from types import SimpleNamespace
-    from openaiapi.encodings import ChatEncodingManager
-    from openaiapi.serving_chat_v2 import KsanaOpenAIServingChatV2
-
-    tool_call_parser = tool_call_parser or (
-        registered_name(ToolParserManager, ToolParser, tool_parser) if tool_parser else None)
-    reasoning_parser_name = reasoning_parser_name or (
-        registered_name(ReasoningParserManager, ReasoningParser, reasoning_parser) if reasoning_parser else None)
-    if enable_auto_tool_choice is None:
-        enable_auto_tool_choice = tool_call_parser is not None
-    config = OpenAIConfig(tool_call_parser=tool_call_parser, reasoning_parser=reasoning_parser_name,
-                          enable_auto_tool_choice=enable_auto_tool_choice, openai_impl="v2",
-                          chat_encoding="delegating")
-    engine_args = SimpleNamespace(trust_remote_code=True, served_model_name=model_name, max_token_len=4096)
-    model = FakeEngine()
-    server = SimpleNamespace(tokenizer=tokenizer, engine_args=engine_args, model=model)
-    encoding = ChatEncodingManager.create(
-        tokenizer, engine_args, chat_encoding="delegating", reasoning_parser=reasoning_parser_name,
-        tool_call_parser=tool_call_parser, enable_auto_tool_choice=enable_auto_tool_choice)
-    serving = KsanaOpenAIServingChatV2(server, config, encoding)
-    if not render:   # HF templates need a real tokenizer; rendering is covered by openaiapi_v2/test_render.py
-        async def fake_render(request):
-            return request.messages, {"prompt_token_ids": [1, 2, 3]}
-        serving.render = fake_render
-
-    async def accept_any_model(request):
-        del request
-    serving._check_model = accept_any_model   # the corpus uses several model names
-    return serving
+def cleanup_test_detectors() -> None:
+    for key in list(_REGISTERED_TEST_TOOL_KEYS):
+        FunctionCallParser.ToolCallParserEnum.pop(key, None)
+        _REGISTERED_TEST_TOOL_KEYS.discard(key)
+    for key in list(_REGISTERED_TEST_REASONING_KEYS):
+        ReasoningParser.DetectorMap.pop(key, None)
+        _REGISTERED_TEST_REASONING_KEYS.discard(key)
 
 
-class FakeEngine:
-    """``generate`` returns the queued engine snapshots (cumulative tokens per choice)."""
-
-    def __init__(self):
-        self.snapshots = []
-        self.requests = []
-
-    async def generate(self, request_dict, req_ctx=None, streamer=False):
-        del req_ctx
-        self.requests.append(request_dict)
-        if not streamer:
-            return Status(), self.snapshots[-1], Timing()
-
-        async def outputs():
-            for snapshot in self.snapshots:
-                yield snapshot
-        return Status(), outputs(), Timing()
+@_pytest.fixture(autouse=True)
+def cleanup_test_parser_registries():
+    yield
+    cleanup_test_detectors()
 
 
-def make_serving(*, reasoning_parser=None, tool_parser=None, impl="v1"):
-    if impl == "v2":
-        return make_serving_v2(FakeTokenizer(), reasoning_parser=reasoning_parser, tool_parser=tool_parser,
-                               render=False)
+def make_serving(*, reasoning_parser=None, tool_parser=None):
     serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
     serving.tokenizer = FakeTokenizer()
+    tool_name = _register_test_detector(FunctionCallParser.ToolCallParserEnum, tool_parser)
+    reasoning_name = _register_test_detector(ReasoningParser.DetectorMap, reasoning_parser)
     serving.config = OpenAIConfig(
-        enable_auto_tool_choice=tool_parser is not None,
+        tool_call_parser=tool_name,
+        reasoning_parser=reasoning_name,
+        enable_auto_tool_choice=tool_name is not None,
     )
-    serving.reasoning_parser = reasoning_parser
-    serving.tool_parser = tool_parser
+    serving.reasoning_parser_name = reasoning_name
+    serving.tool_call_parser_name = tool_name
     serving.response_role = "assistant"
     serving.tool_call_id_type = "random"
+    serving.use_deepseek_v32_encoding = False
+    serving.use_deepseek_v4_encoding = False
+    serving.use_deepseek_v41_encoding = False
+    serving.use_kimi_k3_encoding = False
+    serving._init_chat_encoding()
     return serving
 
 
@@ -218,10 +204,7 @@ async def full_response(
     embedding_cache_hit_count=0,
     logprobs=None,
 ):
-    if not isinstance(serving, KsanaOpenAIServingChat):   # v2: through the public entry point
-        serving.llm_server.model.snapshots = [Output(text, cached_tokens=cached_tokens, logprobs=logprobs)]
-        return await serving.create_chat_completion(request.model_copy(update={"stream": False}))
-    return await serving._chat_completion_full_generator(
+    return await serving._build_chat_response(
         [
             (
                 status or Status(),

@@ -22,7 +22,7 @@ import urllib.request
 from typing import Dict, List
 from urllib.parse import urlparse
 
-from .image_proxy import image_proxy_urlopen
+from .image_proxy import build_ssl_context, image_proxy_urlopen
 
 
 __all__ = ["ResourceManager"]
@@ -235,7 +235,8 @@ class ResourceManager:
                 response = image_proxy_urlopen(req, timeout=self._timeout)
             else:
                 opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler(_build_proxy_dict_bypassing_loopback())
+                    urllib.request.ProxyHandler(_build_proxy_dict_bypassing_loopback()),
+                    urllib.request.HTTPSHandler(context=build_ssl_context()),
                 )
                 response = opener.open(req, timeout=self._timeout)
             with response as resp:

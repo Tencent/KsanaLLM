@@ -434,9 +434,11 @@ class KsanaLLMEngine:
         # may come from an incomplete generation_config.json (e.g. some VL models).
         stop_token_ids = [tid for tid in stop_token_ids if tid is not None]
 
+        do_sample_val = _get_sampling_value(sampling_config, "do_sample", None)
+        default_top_k = 1024 if do_sample_val is True else 1
         generation_config = GenerationConfig(
-            top_k=_get_sampling_value(sampling_config, "topk", 1),
-            do_sample=_get_sampling_value(sampling_config, "do_sample", None),
+            top_k=_get_sampling_value(sampling_config, "topk", default_top_k),
+            do_sample=do_sample_val,
             top_p=_get_sampling_value(sampling_config, "topp", 1.0),
             temperature=_get_sampling_value(sampling_config, "temperature", 1.0),
             logprobs_num=_get_sampling_value(sampling_config, "logprobs", 0),
@@ -464,6 +466,11 @@ class KsanaLLMEngine:
                                                "length_penalty", 1.0),
             stop_strings=_get_sampling_value(sampling_config,
                                              "stop_strings", []),
+            no_stop_trim=_get_sampling_value(sampling_config,
+                                             "no_stop_trim", False),
+            include_stop_str_in_output=_get_sampling_value(
+                sampling_config, "include_stop_str_in_output", False
+            ),
             enable_thinking=_get_sampling_value(sampling_config,
                                                 "enable_thinking", True),
             ptp_token_num=_get_sampling_value(sampling_config,
@@ -600,6 +607,16 @@ class KsanaLLMEngine:
         sampling_config.stop_strings = _get_generation_value(
             generation_config, "stop_strings", []
         )
+        if hasattr(sampling_config, "no_stop_trim"):
+            sampling_config.no_stop_trim = bool(
+                _get_generation_value(generation_config, "no_stop_trim", False)
+            )
+        if hasattr(sampling_config, "include_stop_str_in_output"):
+            sampling_config.include_stop_str_in_output = bool(
+                _get_generation_value(
+                    generation_config, "include_stop_str_in_output", False
+                )
+            )
         sampling_config.enable_thinking = _get_generation_value(
             generation_config, "enable_thinking", True
         )
@@ -609,12 +626,18 @@ class KsanaLLMEngine:
 
         def _check_do_sample_params():
             do_sample = True
-            if (_get_generation_value(generation_config, "do_sample", None)
-                    is False or sampling_config.topk == 1):
+            if (
+                _get_generation_value(generation_config, "do_sample", None) is False
+                or sampling_config.topk == 1
+                or sampling_config.temperature == 0.0
+            ):
                 do_sample = False
 
-            if (sampling_config.topk == 1 and _get_generation_value(
-                    generation_config, "do_sample", None) is True):
+            if (
+                sampling_config.topk == 1
+                and _get_generation_value(generation_config, "do_sample", None) is True
+                and sampling_config.temperature != 0.0
+            ):
                 print(
                     "Generation parameter topk cannot be 1 when do_sample is explicitly set to True!"
                 )

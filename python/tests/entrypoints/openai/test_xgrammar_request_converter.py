@@ -7,15 +7,19 @@ import pytest
 from pydantic import ValidationError
 
 from openaiapi.openai_protocol import (
+    Tool,
     ChatCompletionRequest,
     CompletionRequest,
     StructuredOutputsParams,
 )
+from openaiapi.function_call.function_call_parser import FunctionCallParser
+from openaiapi.function_call.parser_names import resolve_tool_call_parser_name
 from openaiapi.openai_adapter import OpenAIConfig
-from openaiapi.reasoning import ReasoningParserManager
 from openaiapi.request_converter import RequestConverter
 from openaiapi.serving_chat import KsanaOpenAIServingChat
-from openaiapi.tool_parsers import ToolParserManager
+
+_EOS_SENTENCE_TOKEN = "<｜end▁of▁sentence｜>"
+_EOS_TOKEN_ID = 999
 
 
 def make_request(**kwargs):
@@ -46,6 +50,38 @@ def make_tools(*, strict=True):
             },
         },
     }]
+
+
+def make_parsed_tools(*, strict=True):
+    return [Tool.model_validate(tool) for tool in make_tools(strict=strict)]
+
+
+def make_test_serving(
+    tool_parser=None,
+    reasoning_parser=None,
+    enable_auto_tool_choice=True,
+    decoded_text="",
+):
+    serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
+    serving.config = OpenAIConfig(
+        tool_call_parser=tool_parser,
+        reasoning_parser=reasoning_parser,
+        enable_auto_tool_choice=enable_auto_tool_choice,
+    )
+    serving.response_role = "assistant"
+    serving.tool_call_id_type = "random"
+    serving.tokenizer = SimpleNamespace(
+        eos_token=_EOS_SENTENCE_TOKEN,
+        eos_token_id=_EOS_TOKEN_ID,
+        get_vocab=lambda: {},
+        decode=lambda ids, skip_special_tokens=False, **_kwargs: (
+            decoded_text
+            if not isinstance(decoded_text, dict)
+            else "".join(decoded_text.get(tid, "") for tid in ids)
+        ),
+    )
+    serving._init_parsers()
+    return serving
 
 
 def strict_converter(tool_parser, reasoning_parser=None):
@@ -242,8 +278,6 @@ def test_completion_structured_outputs_are_forwarded():
         ("deepseek_v41", "<｜DSML｜ calls>"),
         ("glm47", "<tool_call>"),
         ("kimi_k2", "<|tool_calls_section_begin|>"),
-        ("llama3_json", '{\\"name\\": '),
-        ("llama4_json", '{\\"name\\": '),
     ],
 )
 def test_strict_auto_uses_xgrammar_model_structural_tag(
@@ -460,7 +494,7 @@ def test_kimi_k3_strict_auto_uses_local_structural_tag(monkeypatch):
     生成包含 `<|open|>tools<|sep|>` 与 `<|close|>think<|sep|>` 的触发式文法。
     """
     monkeypatch.setattr(
-        "openaiapi.tool_parsers.structural_tag.get_model_structural_tag",
+        "openaiapi.function_call.base_format_detector.get_model_structural_tag",
         None,
     )
     converted = strict_converter(
@@ -486,8 +520,8 @@ def test_kimi_k3_strict_auto_uses_local_structural_tag(monkeypatch):
     ("tool_choice", "strict", "expect_structural_tag"),
     [
         pytest.param("none", True, False, id="none-strict"),
-        pytest.param("auto", False, False, id="auto-non-strict"),
-        pytest.param("omitted", False, False, id="omitted-non-strict"),
+        pytest.param("auto", False, True, id="auto-non-strict"),
+        pytest.param("omitted", False, True, id="omitted-non-strict"),
         pytest.param("auto", True, True, id="auto-strict"),
         pytest.param("omitted", True, True, id="omitted-strict"),
     ],
@@ -610,16 +644,24 @@ def test_kimi_k3_auto_keeps_non_strict_tool_schema_unconstrained():
     )["content"]["elements"][2]
 
     assert strict_body["type"] == "sequence"
-    assert non_strict_body["type"] == "any_text"
+    assert non_strict_body["type"] == "star"
 
 
-def test_parser_without_xgrammar_model_uses_legacy_required_json():
-    """【测试场景】：无专属模型文法支持的解析器 (如 hermes) 回退至通用 JSON Schema 约束。
+def test_parser_without_xgrammar_model_uses_legacy_required_json(monkeypatch):
+    """【测试场景】：无专属模型文法支持的解析器回退至通用 JSON Schema 约束。
 
     【背景与目的】：
-    对于不支持模型定制 structural_tag 的解析器，当设置 `tool_choice="required"` 时，
-    验证转换器平稳回退到传统 `json_schema` 数组约束模式。
+    对于不支持 structural_tag 的解析器（Hermes 原生支持 structural_tag，此处模拟禁用），
+    当设置 `tool_choice="required"` 时，验证转换器平稳回退到 `json_schema` 数组约束模式。
     """
+    from openaiapi.function_call.hermes_detector import HermesDetector
+
+    hermes_converted = strict_converter("hermes").convert_chat_completion(
+        make_request(tools=make_tools(strict=True), tool_choice="required")
+    )
+    assert "structural_tag" in hermes_converted["sampling_config"]
+
+    monkeypatch.setattr(HermesDetector, "supports_structural_tag", lambda self: False)
     converted = strict_converter("hermes").convert_chat_completion(
         make_request(tools=make_tools(strict=True), tool_choice="required")
     )
@@ -686,41 +728,18 @@ def test_parser_without_xgrammar_model_uses_legacy_required_json():
             "<arg_key>unit</arg_key><arg_value>celsius</arg_value>"
             "</tool_call>",
         ),
-        (
-            "llama3_json",
-            '{"name": "get_weather", "parameters": '
-            '{"city":"Beijing","unit":"celsius"}}',
-        ),
     ],
 )
 def test_xgrammar_protocol_is_accepted_by_model_tool_parser(
-    monkeypatch, tool_parser, model_output
+    tool_parser, model_output
 ):
-    """【测试场景】：XGrammar 生成的模型原生协议输出被各 ToolParser 准确解析。
+    """XGrammar 生成的模型原生协议输出能被 FunctionCallParser 准确解析。"""
+    parser = FunctionCallParser(make_parsed_tools(strict=True), tool_parser)
+    _, calls = parser.parse_non_stream(model_output)
 
-    【背景与目的】：
-    验证由 XGrammar 引导生成的数据（涵盖 DeepSeek v3/v3.1/v3.2/v4, Kimi-K2, GLM-4.7, Llama 等）
-    能够被对应的工具解析器无损解析出函数名 `get_weather` 和相应 JSON 参数。
-    """
-    parser_cls = ToolParserManager.get_tool_parser(tool_parser)
-    for attribute in (
-        "tool_calls_start_token_id",
-        "tool_calls_end_token_id",
-        "tool_call_start_token_id",
-        "tool_call_end_token_id",
-    ):
-        if hasattr(parser_cls, attribute):
-            monkeypatch.setattr(parser_cls, attribute, 1)
-
-    parsed = parser_cls().extract_tool_calls(
-        model_output,
-        make_request(tools=make_tools(strict=True), tool_choice="required"),
-    )
-
-    assert parsed.tools_called is True
-    assert len(parsed.tool_calls) == 1
-    assert parsed.tool_calls[0].function.name == "get_weather"
-    assert json.loads(parsed.tool_calls[0].function.arguments) == {
+    assert len(calls) == 1
+    assert calls[0].name == "get_weather"
+    assert json.loads(calls[0].parameters) == {
         "city": "Beijing",
         "unit": "celsius",
     }
@@ -730,48 +749,26 @@ def test_xgrammar_protocol_is_accepted_by_model_tool_parser(
     "required",
     {"type": "function", "function": {"name": "get_weather"}},
 ])
-def test_forced_choice_with_structural_tag_model_is_detected(
-        tool_choice, monkeypatch):
-    """【测试场景】：强制选择工具模式被正确识别为激活 structural_tag。
-
-    【背景与目的】：
-    验证在 ServingChat 的 `_uses_model_structural_tag` 判定中，
-    `required` 或指名特定函数的 tool_choice 均被判定为 True。
-    """
-    monkeypatch.setattr(
-        "openaiapi.tool_parsers.structural_tag.get_model_structural_tag",
-        object(),
-    )
-    serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
-    serving.config = SimpleNamespace(enable_auto_tool_choice=True)
-    serving.tool_parser = ToolParserManager.get_tool_parser("deepseek_v3")
+def test_forced_choice_with_structural_tag_model_is_detected(tool_choice):
+    """强制选择工具模式在 ServingChat 中正确激活 structural_tag。"""
+    serving = make_test_serving(tool_parser="deepseek_v3")
     request = make_request(tools=make_tools(), tool_choice=tool_choice)
 
     assert serving._uses_model_structural_tag(request) is True
 
 
-def test_structural_tag_eligibility_for_auto_and_unsupported_parsers(
-        monkeypatch):
-    """【测试场景】：解析器能力与 strict 标志对 structural_tag 适用性的判定。
+def test_structural_tag_eligibility_for_auto_and_unsupported_parsers(monkeypatch):
+    """验证解析器能力与 strict 标志对 structural_tag 适用性的判定。"""
+    from openaiapi.function_call.hermes_detector import HermesDetector
 
-    【背景与目的】：
-    验证：
-    1. 不支持 structural_tag 的解析器（如 hermes）即使 required 也返回 False；
-    2. 支持的解析器在 `strict=False` 的 auto 请求下返回 False；
-    3. 支持的解析器在 `strict=True` 的 auto 请求下返回 True。
-    """
-    monkeypatch.setattr(
-        "openaiapi.tool_parsers.structural_tag.get_model_structural_tag",
-        object(),
-    )
-    serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
-    serving.config = SimpleNamespace(enable_auto_tool_choice=True)
-
-    serving.tool_parser = ToolParserManager.get_tool_parser("hermes")
+    serving = make_test_serving(tool_parser="hermes")
     request = make_request(tools=make_tools(), tool_choice="required")
+    assert serving._uses_model_structural_tag(request) is True
+
+    monkeypatch.setattr(HermesDetector, "supports_structural_tag", lambda self: False)
     assert serving._uses_model_structural_tag(request) is False
 
-    serving.tool_parser = ToolParserManager.get_tool_parser("deepseek_v3")
+    serving = make_test_serving(tool_parser="deepseek_v3")
     request = make_request(tools=make_tools(strict=False), tool_choice="auto")
     assert serving._uses_model_structural_tag(request) is False
 
@@ -783,132 +780,61 @@ def test_structural_tag_eligibility_for_auto_and_unsupported_parsers(
     "tool_parser",
     [
         "deepseek_v3", "deepseek_v31", "deepseek_v32", "deepseek_v4",
-        "deepseek_v41", "glm47", "kimi_k2"
+        "deepseek_v41", "glm47", "kimi_k2",
     ],
 )
-def test_native_protocol_tokens_are_preserved_for_forced_choices(
-    monkeypatch, tool_parser
-):
-    """【测试场景】：强制选择工具时，请求中的特殊协议 token 不被过滤 (`skip_special_tokens=False`)。
-
-    【背景与目的】：
-    当启用结构化文法生成时，模型必须保留协议特殊 token（如 tool_calls 起始标签），
-    验证 `adjust_request` 自动将 `skip_special_tokens` 重置为 False。
-    """
-    monkeypatch.setattr(
-        "openaiapi.tool_parsers.structural_tag.get_model_structural_tag",
-        object(),
-    )
-    parser_cls = ToolParserManager.get_tool_parser(tool_parser)
-    for attribute in ("tool_calls_start_token_id", "tool_calls_end_token_id"):
-        if hasattr(parser_cls, attribute):
-            monkeypatch.setattr(parser_cls, attribute, 1)
-
+def test_native_protocol_tokens_are_preserved_for_forced_choices(tool_parser):
+    """强制选择工具时保留特殊协议 token (skip_special_tokens=False)。"""
+    serving = make_test_serving(tool_parser=tool_parser)
     request = make_request(
         tools=make_tools(), tool_choice="required", skip_special_tokens=True
     )
 
-    adjusted = parser_cls().adjust_request(request)
-
+    adjusted = serving._adjust_request_for_tool_parser(request, tool_parser)
     assert adjusted.skip_special_tokens is False
 
 
 @pytest.mark.parametrize("tool_parser", ["deepseek_v3", "deepseek_v31"])
-def test_native_protocol_tokens_remain_filtered_without_structural_tag(
-        monkeypatch, tool_parser):
-    """【测试场景】：未启用 structural_tag 的 non-strict auto 模式下保留原生 `skip_special_tokens=True`。
-
-    【背景与目的】：
-    未受结构化标签引导时，验证 `adjust_request` 不擅自修改客户端的 `skip_special_tokens` 设置。
-    """
-    parser_cls = ToolParserManager.get_tool_parser(tool_parser)
-    for attribute in ("tool_calls_start_token_id", "tool_calls_end_token_id"):
-        monkeypatch.setattr(parser_cls, attribute, 1)
-
+def test_native_protocol_tokens_remain_filtered_without_structural_tag(tool_parser):
+    """未启用 structural_tag 的 non-strict auto 模式下保留 skip_special_tokens=True。"""
+    serving = make_test_serving(tool_parser=tool_parser)
     request = make_request(
         tools=make_tools(strict=False),
         tool_choice="auto",
         skip_special_tokens=True,
     )
 
-    adjusted = parser_cls().adjust_request(request)
-
+    adjusted = serving._adjust_request_for_tool_parser(request, tool_parser)
     assert adjusted.skip_special_tokens is True
 
 
 @pytest.mark.parametrize("tool_parser", ["deepseek_v3", "deepseek_v31"])
-def test_native_protocol_tokens_are_preserved_for_strict_auto(
-        monkeypatch, tool_parser):
-    """【测试场景】：strict auto 模式下启用 structural_tag，保留特殊协议 token。
-
-    【背景与目的】：
-    验证在 strict 工具开启时，`adjust_request` 能够检测到 structural_tag 生效，
-    从而将 `skip_special_tokens` 设为 False 确保协议标签能够被解析器捕获。
-    """
-    monkeypatch.setattr(
-        "openaiapi.tool_parsers.structural_tag.get_model_structural_tag",
-        object(),
-    )
-    parser_cls = ToolParserManager.get_tool_parser(tool_parser)
-    for attribute in ("tool_calls_start_token_id", "tool_calls_end_token_id"):
-        monkeypatch.setattr(parser_cls, attribute, 1)
-
+def test_native_protocol_tokens_are_preserved_for_strict_auto(tool_parser):
+    """strict auto 模式下启用 structural_tag 时保留特殊协议 token。"""
+    serving = make_test_serving(tool_parser=tool_parser)
     request = make_request(
         tools=make_tools(strict=True),
         tool_choice="auto",
         skip_special_tokens=True,
     )
 
-    adjusted = parser_cls().adjust_request(request)
-
+    adjusted = serving._adjust_request_for_tool_parser(request, tool_parser)
     assert adjusted.skip_special_tokens is False
 
 
-def make_eos_test_serving(
-        monkeypatch, tool_parser, decoded_text, uses_structural_tag=True):
-    parser_cls = ToolParserManager.get_tool_parser(tool_parser)
-    for attribute in ("tool_calls_start_token_id", "tool_calls_end_token_id"):
-        # Not all parsers (e.g. deepseek_v32/v4) define these token ids.
-        monkeypatch.setattr(parser_cls, attribute, 1, raising=False)
-
-    serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
-    serving.tool_parser = parser_cls
-    serving.reasoning_parser = None
-    serving.tool_call_id_type = "random"
-    serving.response_role = "assistant"
-    serving.config = SimpleNamespace(enable_auto_tool_choice=True)
-    serving.tokenizer = SimpleNamespace(
-        decode=lambda _token_ids, skip_special_tokens=False, **_kwargs: decoded_text)
+def make_eos_test_serving(tool_parser, decoded_text, uses_structural_tag=True):
+    serving = make_test_serving(tool_parser=tool_parser, decoded_text=decoded_text)
     serving._uses_model_structural_tag = lambda _request: uses_structural_tag
-    return serving, parser_cls
+    return serving
 
 
 @pytest.mark.asyncio
-async def test_deepseek_v4_non_streaming_response_splits_reasoning_content(
-        monkeypatch):
-    """【测试场景】：DeepSeek-V4 非流式完整响应中 reasoning_content 与 content 的切分。
-
-    【背景与目的】：
-    验证服务层 generator 调用 `reasoning_parser` 处理模型解码文本后，
-    能将思考正文赋值给 `message.reasoning_content`，最终回答赋值给 `message.content`，
-    且 content 中不残留 `</think>` 标签。
-    """
-    parser_cls = ReasoningParserManager.get_reasoning_parser("deepseek_v4")
-    monkeypatch.setattr(parser_cls, "think_start_token_id", 1)
-    monkeypatch.setattr(parser_cls, "think_end_token_ids", [2])
-
-    serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
-    serving.tool_parser = None
-    serving.reasoning_parser = parser_cls
-    serving.tool_call_id_type = "random"
-    serving.response_role = "assistant"
-    serving.config = SimpleNamespace(
-        enable_auto_tool_choice=False,
+async def test_deepseek_v4_non_streaming_response_splits_reasoning_content():
+    """DeepSeek-V4 非流式响应正确分离 reasoning_content 与 content。"""
+    serving = make_test_serving(
         reasoning_parser="deepseek_v4",
-    )
-    serving.tokenizer = SimpleNamespace(
-        decode=lambda _token_ids, skip_special_tokens=False, **_kwargs:
-            "reasoning text</think>final answer"
+        enable_auto_tool_choice=False,
+        decoded_text="reasoning text</think>final answer",
     )
     serving._uses_model_structural_tag = lambda _request: False
 
@@ -925,7 +851,7 @@ async def test_deepseek_v4_non_streaming_response_splits_reasoning_content(
     )
     request = make_request(chat_template_kwargs={"thinking": True})
 
-    response = await serving._chat_completion_full_generator(
+    response = await serving._build_chat_response(
         [(status, output, timing)],
         request_id="request-id",
         model_name="test-model",
@@ -942,23 +868,24 @@ async def test_deepseek_v4_non_streaming_response_splits_reasoning_content(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_parser", ["deepseek_v3", "deepseek_v31"])
-@pytest.mark.parametrize("uses_structural_tag", [True, False])
+@pytest.mark.parametrize("no_stop_trim", [False, True])
 async def test_full_response_eos_is_scoped_to_structural_tag(
-        monkeypatch, tool_parser, uses_structural_tag):
-    """【测试场景】：完整非流式响应中结尾 EOS 标签的裁剪（仅在 structural_tag 启用时剥离末尾 EOS）。
-
-    【背景与目的】：
-    验证当开启 structural_tag 时，由于 `skip_special_tokens=False`，服务端在完成生成时会剥离末尾的
-    `<｜end▁of▁sentence｜>`，而中间出现的 EOS（如果有）不被误伤。
-    """
-    eos_token = "<｜end▁of▁sentence｜>"
-    decoded_text = f"before{eos_token}after{eos_token}"
-    serving, parser_cls = make_eos_test_serving(
-        monkeypatch, tool_parser, decoded_text, uses_structural_tag)
-    assert parser_cls.EOS_Token == eos_token
+    tool_parser, no_stop_trim
+):
+    """非流式响应基于 stop_token_ids 与 no_stop_trim 剥离末尾 EOS，中间出现的 EOS 不被误伤。"""
+    eos_token = _EOS_SENTENCE_TOKEN
+    token_map = {1: "before", _EOS_TOKEN_ID: eos_token, 2: "after"}
+    serving = make_eos_test_serving(
+        tool_parser, token_map, uses_structural_tag=True
+    )
 
     status = SimpleNamespace(OK=lambda: True)
-    output = SimpleNamespace(output_tokens=[[1]], logprobs=None)
+    output = SimpleNamespace(
+        output_tokens=[[1, _EOS_TOKEN_ID, 2, _EOS_TOKEN_ID]],
+        finish_reasons=["stop"],
+        matched_stop=[None],
+        logprobs=None,
+    )
     timing = SimpleNamespace(
         preprocess_time_ms=0,
         waiting_time_ms=0,
@@ -969,9 +896,13 @@ async def test_full_response_eos_is_scoped_to_structural_tag(
         encoder_recv_time_ms=0,
     )
     request = make_request(
-        tools=make_tools(strict=uses_structural_tag), tool_choice="auto")
+        tools=make_tools(strict=True),
+        tool_choice="auto",
+        skip_special_tokens=False,
+        no_stop_trim=no_stop_trim,
+    )
 
-    response = await serving._chat_completion_full_generator(
+    response = await serving._build_chat_response(
         [(status, output, timing)],
         request_id="request-id",
         model_name="test-model",
@@ -980,27 +911,35 @@ async def test_full_response_eos_is_scoped_to_structural_tag(
     )
 
     expected = (
-        f"before{eos_token}after" if uses_structural_tag else decoded_text)
+        f"before{eos_token}after{eos_token}"
+        if no_stop_trim
+        else f"before{eos_token}after"
+    )
     assert response.choices[0].message.content == expected
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "tool_parser", ["deepseek_v32", "deepseek_v4", "deepseek_v41"])
+    "tool_parser", ["deepseek_v32", "deepseek_v4", "deepseek_v41"]
+)
 @pytest.mark.parametrize("tool_choice", ["auto", None])
 async def test_full_response_eos_is_filtered_for_auto_tool_choice(
-        monkeypatch, tool_parser, tool_choice):
-    # Auto tool choice (non structural-tag): the DSML parser strips the EOS
-    # token from the decoded text, and the filtered content must be used
-    # instead of the raw decoded text.
-    eos_token = "<｜end▁of▁sentence｜>"
+    tool_parser, tool_choice
+):
+    eos_token = _EOS_SENTENCE_TOKEN
     expected_content = "老板，创意图片已生成。\n\n```<yyb-product>\n卡片\n```"
-    decoded_text = expected_content + eos_token
-    serving, _ = make_eos_test_serving(
-        monkeypatch, tool_parser, decoded_text, uses_structural_tag=False)
+    token_map = {1: expected_content, _EOS_TOKEN_ID: eos_token}
+    serving = make_eos_test_serving(
+        tool_parser, token_map, uses_structural_tag=False
+    )
 
     status = SimpleNamespace(OK=lambda: True)
-    output = SimpleNamespace(output_tokens=[[1]], logprobs=None)
+    output = SimpleNamespace(
+        output_tokens=[[1, _EOS_TOKEN_ID]],
+        finish_reasons=["stop"],
+        matched_stop=[None],
+        logprobs=None,
+    )
     timing = SimpleNamespace(
         preprocess_time_ms=0,
         waiting_time_ms=0,
@@ -1011,9 +950,12 @@ async def test_full_response_eos_is_filtered_for_auto_tool_choice(
         encoder_recv_time_ms=0,
     )
     request = make_request(
-        tools=make_tools(strict=False), tool_choice=tool_choice)
+        tools=make_tools(strict=False),
+        tool_choice=tool_choice,
+        skip_special_tokens=False,
+    )
 
-    response = await serving._chat_completion_full_generator(
+    response = await serving._build_chat_response(
         [(status, output, timing)],
         request_id="request-id",
         model_name="test-model",
@@ -1027,25 +969,28 @@ async def test_full_response_eos_is_filtered_for_auto_tool_choice(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_parser", ["deepseek_v3", "deepseek_v31"])
-async def test_structural_tag_streaming_does_not_emit_trailing_eos(
-        monkeypatch, tool_parser):
-    """【测试场景】：流式输出在开启 structural_tag 时不向客户端输出末尾 EOS 标签。
-
-    【背景与目的】：
-    验证流式分块传输时，末尾追加的 `<｜end▁of▁sentence｜>` 会被流式过滤机制正确拦截，客户端只收到纯文本。
-    """
-    eos_token = "<｜end▁of▁sentence｜>"
-    decoded_text = "plain text" + eos_token
-    serving, _ = make_eos_test_serving(
-        monkeypatch, tool_parser, decoded_text)
+async def test_structural_tag_streaming_does_not_emit_trailing_eos(tool_parser):
+    """流式输出在开启 structural_tag 且 skip_special_tokens=False 时剥离末尾 EOS token。"""
+    eos_token = _EOS_SENTENCE_TOKEN
+    token_map = {1: "plain text", _EOS_TOKEN_ID: eos_token}
+    serving = make_eos_test_serving(tool_parser, token_map)
     request = make_request(
-        tools=make_tools(strict=True), tool_choice="auto", stream=True)
+        tools=make_tools(strict=True),
+        tool_choice="auto",
+        stream=True,
+        skip_special_tokens=False,
+    )
 
     async def outputs():
-        yield SimpleNamespace(output_tokens=[[1]])
+        yield SimpleNamespace(output_tokens=[[1]], finish_reasons=[""])
+        yield SimpleNamespace(
+            output_tokens=[[1, _EOS_TOKEN_ID]],
+            finish_reasons=["stop"],
+            matched_stop=[None],
+        )
 
     chunks = [
-        chunk async for chunk in serving._chat_completion_stream_generator(
+        chunk async for chunk in serving._generate_chat_stream(
             outputs(),
             request_id="request-id",
             model_name="test-model",
@@ -1067,82 +1012,84 @@ async def test_structural_tag_streaming_does_not_emit_trailing_eos(
 
 
 @pytest.mark.parametrize(
-    "tool_parser, model_output",
+    ("tool_parser", "chunks_list"),
     [
         (
             "deepseek_v3",
-            "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>"
-            "function<｜tool▁sep｜>get_weather\n```json\n"
-            '{"city":"Beijing","unit":"celsius"}\n```'
-            "<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+            [
+                "<｜tool▁calls▁begin｜>",
+                "<｜tool▁call▁begin｜>",
+                *"function",
+                "<｜tool▁sep｜>",
+                *'get_weather\n```json\n{"city":"Beijing","unit":"celsius"}\n```',
+                "<｜tool▁call▁end｜>",
+                "<｜tool▁calls▁end｜>",
+            ],
         ),
         (
             "deepseek_v31",
-            "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather"
-            '<｜tool▁sep｜>{"city":"Beijing","unit":"celsius"}'
-            "<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+            [
+                "<｜tool▁calls▁begin｜>",
+                "<｜tool▁call▁begin｜>",
+                *"get_weather",
+                "<｜tool▁sep｜>",
+                *'{"city":"Beijing","unit":"celsius"}',
+                "<｜tool▁call▁end｜>",
+                "<｜tool▁calls▁end｜>",
+            ],
         ),
         (
             "kimi_k2",
-            "<|tool_calls_section_begin|><|tool_call_begin|>"
-            "functions.get_weather:0<|tool_call_argument_begin|>"
-            '{"city":"Beijing","unit":"celsius"}'
-            "<|tool_call_end|><|tool_calls_section_end|>",
+            [
+                "<|tool_calls_section_begin|>",
+                "<|tool_call_begin|>",
+                *"functions.get_weather:0",
+                "<|tool_call_argument_begin|>",
+                *'{"city":"Beijing","unit":"celsius"}',
+                "<|tool_call_end|>",
+                "<|tool_calls_section_end|>",
+            ],
+        ),
+        (
+            "deepseek_v32",
+            list(
+                '\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name="get_weather">\n'
+                '<｜DSML｜parameter name="city" string="true">Beijing</｜DSML｜parameter>'
+                '<｜DSML｜parameter name="unit" string="true">celsius</｜DSML｜parameter>'
+                '</｜DSML｜invoke>\n</｜DSML｜function_calls>'
+            ),
         ),
     ],
 )
 def test_structural_tag_streaming_accepts_split_markers_without_token_ids(
-        monkeypatch, tool_parser, model_output):
-    """【测试场景】：流式逐字符输入包含被拆分的控制标签，即使没有 token_id 辅助也能准确解析工具调用。
-
-    【背景与目的】：
-    极端压力测试：流式输入被逐字符拆分传入（如 `<`、`｜`、`t` 等）。
-    验证在开启 `model_structural_tag_enabled` 时，解析器状态机即使纯依靠文本匹配，
-    也能缓冲前缀、识别工具名并在结束时拼合出完整的 JSON 参数。
-    """
-    parser_cls = ToolParserManager.get_tool_parser(tool_parser)
-    for attribute in (
-        "tool_calls_start_token_id",
-        "tool_calls_end_token_id",
-        "tool_call_start_token_id",
-        "tool_call_end_token_id",
-    ):
-        monkeypatch.setattr(parser_cls, attribute, 999)
-
-    parser = parser_cls()
-    parser.model_structural_tag_enabled = True
-    request = make_request(tools=make_tools(strict=True), tool_choice="required")
-
-    previous_text = ""
-    current_text = ""
+    tool_parser, chunks_list
+):
+    """流式分片输入即使无 token_id 辅助也能通过 FunctionCallParser 拼出完整工具调用。"""
+    parser = FunctionCallParser(make_parsed_tools(strict=True), tool_parser)
     name_seen = False
     argument_parts = []
     content_parts = []
 
-    for chunk in model_output:
-        previous_text = current_text
-        current_text += chunk
-        delta = parser.extract_tool_calls_streaming(
-            previous_text=previous_text,
-            current_text=current_text,
-            delta_text=chunk,
-            previous_token_ids=[],
-            current_token_ids=[],
-            delta_token_ids=[],
-            request=request,
-        )
-        if delta is None:
-            continue
-        if delta.content:
-            content_parts.append(delta.content)
-        if not delta.tool_calls:
-            continue
-        tool_call = delta.tool_calls[0]
-        if tool_call.function and tool_call.function.name:
+    for chunk in chunks_list:
+        normal_text, calls = parser.parse_stream_chunk(chunk)
+        if normal_text:
+            content_parts.append(normal_text)
+        for tool_call in calls:
+            if tool_call.name:
+                name_seen = True
+                assert tool_call.name == "get_weather"
+            if tool_call.parameters:
+                argument_parts.append(tool_call.parameters)
+
+    end_text, end_calls = parser.parse_stream_end()
+    if end_text:
+        content_parts.append(end_text)
+    for tool_call in end_calls:
+        if tool_call.name:
             name_seen = True
-            assert tool_call.function.name == "get_weather"
-        if tool_call.function and tool_call.function.arguments:
-            argument_parts.append(tool_call.function.arguments)
+            assert tool_call.name == "get_weather"
+        if tool_call.parameters:
+            argument_parts.append(tool_call.parameters)
 
     assert name_seen is True
     assert json.loads("".join(argument_parts)) == {
@@ -1150,66 +1097,33 @@ def test_structural_tag_streaming_accepts_split_markers_without_token_ids(
         "unit": "celsius",
     }
     assert "".join(content_parts) == ""
-    assert parser.prev_tool_call_arr
 
 
-def test_structural_tag_streaming_flushes_unmatched_marker_prefix(monkeypatch):
-    """【测试场景】：流式生成中疑似控制标签前缀在未匹配成功并结束时被正确 flush 释放。
+@pytest.mark.parametrize("tool_parser", ["deepseek_v32", "kimi_k3"])
+def test_structural_tag_streaming_flushes_unmatched_marker_prefix(tool_parser):
+    """流式生成中疑似控制标签前缀在未匹配成功并结束时被正确 flush 释放。"""
+    parser = FunctionCallParser(make_parsed_tools(strict=True), tool_parser)
 
-    【背景与目的】：
-    当模型输出以类似标签开头的内容（如 `plain<`），解析器会暂时暂存 `<`。
-    流式结束调用 `flush_streaming` 时，验证暂存的 `<` 能作为正常文本释放给用户，不发生字符吞吐丢失。
-    """
-    parser_cls = ToolParserManager.get_tool_parser("deepseek_v3")
-    monkeypatch.setattr(parser_cls, "tool_calls_start_token_id", 999)
-    monkeypatch.setattr(parser_cls, "tool_calls_end_token_id", 999)
-    parser = parser_cls()
-    parser.model_structural_tag_enabled = True
-    request = make_request(tools=make_tools(strict=True), tool_choice="auto")
+    normal, calls = parser.parse_stream_chunk("plain<")
+    assert calls == []
 
-    delta = parser.extract_tool_calls_streaming(
-        previous_text="",
-        current_text="plain<",
-        delta_text="plain<",
-        previous_token_ids=[],
-        current_token_ids=[],
-        delta_token_ids=[],
-        request=request,
-    )
-
-    assert delta.content == "plain"
-    assert parser.flush_streaming("plain<").content == "<"
+    end_normal, end_calls = parser.parse_stream_end()
+    assert normal + end_normal == "plain<"
+    assert end_calls == []
 
 
-def test_structural_tag_end_marker_search_advances_incrementally(monkeypatch):
-    """【测试场景】：长文本流式传输时结束标签的增量滑动窗口查找，避免 O(N^2) 性能衰退。
+def test_long_unclosed_tool_call_stream_completes_cleanly():
+    """长文本未闭合工具块流式输入不误吐，闭合后能完整产出工具调用。"""
+    parser = FunctionCallParser(make_parsed_tools(strict=True), "deepseek_v31")
+    prefix = '<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{"city":"'
+    normal, calls = parser.parse_stream_chunk(prefix + "x" * 4096)
+    assert normal == ""
+    assert any(c.name == "get_weather" for c in calls)
 
-    【背景与目的】：
-    流式传输 4096 字符长文本时，验证内部偏移指针 `_structural_tag_end_search_offset` 能够
-    增量滑动推进，避免每一次 delta 都从头重新扫描整个长字符串。
-    """
-    parser_cls = ToolParserManager.get_tool_parser("deepseek_v31")
-    monkeypatch.setattr(parser_cls, "tool_calls_start_token_id", 999)
-    monkeypatch.setattr(parser_cls, "tool_calls_end_token_id", 999)
-    parser = parser_cls()
-    parser.model_structural_tag_enabled = True
-    request = make_request(tools=make_tools(strict=True), tool_choice="required")
-    current_text = parser.tool_calls_start_token + "x" * 4096
-
-    delta = parser.extract_tool_calls_streaming(
-        previous_text="",
-        current_text=current_text,
-        delta_text=current_text,
-        previous_token_ids=[],
-        current_token_ids=[],
-        delta_token_ids=[],
-        request=request,
-    )
-
-    assert delta is None
-    assert parser._structural_tag_end_search_offset == (
-        len(current_text) - len(parser.tool_calls_end_token) + 1
-    )
+    normal2, calls2 = parser.parse_stream_chunk('","unit":"celsius"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>')
+    assert normal2 == ""
+    full_args = "".join(c.parameters for c in calls + calls2 if c.parameters)
+    assert json.loads(full_args) == {"city": "x" * 4096, "unit": "celsius"}
 
 
 @pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v4", "deepseek_v41", "deepseek_v3", "deepseek_v31"])
@@ -1223,10 +1137,11 @@ def test_non_strict_auto_parallel_constraint_selection(parser, choice, parallel)
     config = converter.convert_chat_completion(request)["sampling_config"]
     serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
     serving.config = converter.config
-    serving.tool_parser = ToolParserManager.get_tool_parser(parser)
-    assert ("structural_tag" in config) is (parallel is False)
-    assert serving._uses_model_structural_tag(request) is (parallel is False)
-    assert request.tool_choice == choice
+    serving.tool_call_parser_name = resolve_tool_call_parser_name(parser)
+    expected = (parser == "kimi_k3") or (parallel is False)
+    assert ("structural_tag" in config) is expected
+    assert serving._uses_model_structural_tag(request) is expected
+    assert request.tool_choice == ("auto" if choice is None else choice)
 
 
 @pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v4", "deepseek_v41", "deepseek_v3", "deepseek_v31"])
@@ -1236,7 +1151,7 @@ def test_non_strict_auto_parallel_constraint_selection(parser, choice, parallel)
     {"type": "json_object"},
     {"type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "integer"}}},
 ])
-def test_auto_json_response_format_selection(parser, choice, strict, parallel, response_format, monkeypatch):
+def test_auto_json_response_format_selection(parser, choice, strict, parallel, response_format):
     """DeepSeek V4.1 使用 OR(工具调用, JSON 答案) 联合文法，其他模型 JSON 正文优先；采样与解析器选择一致。"""
     kwargs = {} if parallel == "omitted" else {"parallel_tool_calls": parallel}
     request = make_request(tools=make_tools(strict=strict), tool_choice=choice,
@@ -1251,19 +1166,18 @@ def test_auto_json_response_format_selection(parser, choice, strict, parallel, r
         assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"structural_tag"}
         tag_format = json.loads(config["structural_tag"])["format"]
         assert tag_format["type"] == "or"
-        assert tag_format["elements"][1] == {"type": "json_schema", "json_schema": expected}
+        assert tag_format["elements"][1]["type"] == "json_schema"
+        assert tag_format["elements"][1]["json_schema"] == expected
     else:
         assert set(config) & {"structural_tag", "json_schema", "regex", "grammar"} == {"json_schema"}
         assert json.loads(config["json_schema"]) == expected
     serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
     serving.config = converter.config
-    serving.tool_parser = ToolParserManager.get_tool_parser(parser)
+    serving.tool_call_parser_name = resolve_tool_call_parser_name(parser)
     assert serving._uses_model_structural_tag(request) is joint
     if parser in ("deepseek_v3", "deepseek_v31"):
-        for attribute in ("tool_calls_start_token_id", "tool_calls_end_token_id"):
-            monkeypatch.setattr(serving.tool_parser, attribute, 1)
-        assert serving.tool_parser().adjust_request(request).skip_special_tokens is True
-    assert request.tool_choice == choice
+        assert serving._adjust_request_for_tool_parser(request, parser).skip_special_tokens is True
+    assert request.tool_choice == ("auto" if choice is None else choice)
     assert request.tools[0].function.strict is strict
     if parallel != "omitted":
         assert request.parallel_tool_calls is parallel
@@ -1299,7 +1213,7 @@ def test_auto_response_format_and_user_structural_tag_selection(parser, response
         assert json.loads(config["structural_tag"]) == tag
     serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
     serving.config = converter.config
-    serving.tool_parser = ToolParserManager.get_tool_parser(parser)
+    serving.tool_call_parser_name = resolve_tool_call_parser_name(parser)
     assert serving._uses_model_structural_tag(request) is joint
     assert config["enable_structured_output"] is True
 
@@ -1323,7 +1237,7 @@ def test_auto_body_format_keeps_native_tool_constraint(parser, strict, extra):
 
 
 @pytest.mark.parametrize("parser", ["kimi_k3", "deepseek_v3", "deepseek_v31", "deepseek_v41"])
-def test_auto_user_structural_tag_keeps_original_selection(parser, monkeypatch):
+def test_auto_user_structural_tag_keeps_original_selection(parser):
     """不能组合的原生格式保留原约束，解析器调整与 Serving 使用相同判断。"""
     body_format = {"type": "structural_tag", "format": {"type": "const_string", "value": "ok"}}
     request = make_request(tools=make_tools(), tool_choice="auto", parallel_tool_calls=False,
@@ -1332,12 +1246,10 @@ def test_auto_user_structural_tag_keeps_original_selection(parser, monkeypatch):
     assert json.loads(converter.convert_chat_completion(request)["sampling_config"]["structural_tag"]) == body_format
     serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
     serving.config = converter.config
-    serving.tool_parser = ToolParserManager.get_tool_parser(parser)
+    serving.tool_call_parser_name = resolve_tool_call_parser_name(parser)
     assert not serving._uses_model_structural_tag(request)
     if parser in ("deepseek_v3", "deepseek_v31"):
-        for attribute in ("tool_calls_start_token_id", "tool_calls_end_token_id"):
-            monkeypatch.setattr(serving.tool_parser, attribute, 1)
-        assert serving.tool_parser().adjust_request(request).skip_special_tokens is True
+        assert serving._adjust_request_for_tool_parser(request, parser).skip_special_tokens is True
 
 
 @pytest.mark.parametrize("parallel", [False, True, None])
@@ -1353,13 +1265,19 @@ def test_legacy_required_limits_array_length(parallel):
     assert RequestConverter()._get_guided_json_from_tool(request) == request.tools[0].function.parameters
 
 
-@pytest.mark.parametrize("parser,tools,choice,enabled", [
-    ("kimi_k3", [], "none", True),
-    ("kimi_k3", make_tools(strict=False), "none", True),
-    ("hermes", make_tools(strict=False), "auto", True),
-    ("kimi_k3", make_tools(strict=False), "auto", False),
+@pytest.mark.parametrize("parser,tools,choice,enabled,disable_tag", [
+    ("kimi_k3", [], "none", True, False),
+    ("kimi_k3", make_tools(strict=False), "none", True, False),
+    ("hermes", make_tools(strict=False), "auto", True, True),
+    ("kimi_k3", make_tools(strict=False), "auto", False, False),
 ])
-def test_parallel_false_keeps_ineligible_requests_unconstrained(parser, tools, choice, enabled):
+def test_parallel_false_keeps_ineligible_requests_unconstrained(
+    parser, tools, choice, enabled, disable_tag, monkeypatch
+):
+    if disable_tag:
+        from openaiapi.function_call.hermes_detector import HermesDetector
+
+        monkeypatch.setattr(HermesDetector, "supports_structural_tag", lambda self: False)
     request = make_request(tools=tools, tool_choice=choice, parallel_tool_calls=False)
     converter = RequestConverter(OpenAIConfig(tool_call_parser=parser, enable_auto_tool_choice=enabled))
     assert "structural_tag" not in converter.convert_chat_completion(request)["sampling_config"]
@@ -1373,3 +1291,184 @@ def test_auto_json_schema_string_keeps_native_tool_constraint(parser):
     expected = converter.convert_chat_completion(make_request(**base))["sampling_config"]["structural_tag"]
     request = make_request(**base, structured_outputs={"json": '{"type":"integer"}'})
     assert converter.convert_chat_completion(request)["sampling_config"]["structural_tag"] == expected
+
+
+
+def test_explicit_null_tool_choice_normalizes_like_omitted():
+    """显式传入 tool_choice=None 时归一化为 auto/none，并标记 _tool_choice_explicit=False。"""
+    req_with_tools = ChatCompletionRequest.model_validate(
+        {
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": make_tools(strict=False),
+            "tool_choice": None,
+        }
+    )
+    assert req_with_tools.tool_choice == "auto"
+    assert req_with_tools._tool_choice_explicit is False
+
+    req_sys_tools = ChatCompletionRequest.model_validate(
+        {
+            "model": "test",
+            "messages": [
+                {"role": "system", "content": "sys", "tools": make_tools(strict=False)},
+                {"role": "user", "content": "hi"},
+            ],
+            "tool_choice": None,
+        }
+    )
+    assert req_sys_tools.tool_choice == "auto"
+    assert req_sys_tools._tool_choice_explicit is False
+
+    req_without_tools = ChatCompletionRequest.model_validate(
+        {
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": None,
+        }
+    )
+    assert req_without_tools.tool_choice == "none"
+    assert req_without_tools._tool_choice_explicit is False
+
+
+def test_top_level_regex_and_ebnf_wire_into_sampling_config_priority():
+    """顶层 request.regex / request.ebnf 接入 structured outputs 互斥优先级链。"""
+    req_regex = make_request(regex="[a-z]+")
+    cfg_regex = RequestConverter().convert_chat_completion(req_regex)["sampling_config"]
+    assert cfg_regex["enable_structured_output"] is True
+    assert cfg_regex["regex"] == "[a-z]+"
+    assert "grammar" not in cfg_regex
+
+    req_ebnf = make_request(ebnf='root ::= "yes" | "no"')
+    cfg_ebnf = RequestConverter().convert_chat_completion(req_ebnf)["sampling_config"]
+    assert cfg_ebnf["enable_structured_output"] is True
+    assert cfg_ebnf["grammar"] == 'root ::= "yes" | "no"'
+    assert "regex" not in cfg_ebnf
+
+    req_both = make_request(
+        regex="[0-9]+",
+        ebnf='root ::= "yes"',
+        structured_output_regex="fallback",
+    )
+    cfg_both = RequestConverter().convert_chat_completion(req_both)["sampling_config"]
+    assert cfg_both["regex"] == "[0-9]+"
+    assert "grammar" not in cfg_both
+
+    req_text_rf = make_request(response_format={"type": "text"}, ebnf='root ::= "ok"')
+    cfg_text_rf = RequestConverter().convert_chat_completion(req_text_rf)["sampling_config"]
+    assert cfg_text_rf["grammar"] == 'root ::= "ok"'
+
+
+@pytest.mark.parametrize("tool_choice", ["required", {"type": "function", "function": {"name": "get_weather"}}])
+@pytest.mark.parametrize(
+    "constraint_kwargs",
+    [
+        {"response_format": {"type": "json_object"}},
+        {"regex": "[0-9]+"},
+        {"ebnf": 'root ::= "ok"'},
+    ],
+)
+def test_forced_tool_choice_silently_overrides_body_constraints(tool_choice, constraint_kwargs):
+    """required / named tool_choice 与正文格式约束同时传入时按优先级静默覆盖且仅保留单一约束。"""
+    req = make_request(tools=make_tools(strict=True), tool_choice=tool_choice, **constraint_kwargs)
+    cfg = strict_converter("deepseek_v41").convert_chat_completion(req)["sampling_config"]
+    assert cfg["enable_structured_output"] is True
+    active = set(cfg) & {"structural_tag", "json_schema", "regex", "grammar"}
+    assert active == {"structural_tag"}
+
+    # Fallback path without structural tag parser: body constraint silently wins over legacy json_tool.
+    legacy_cfg = RequestConverter(OpenAIConfig()).convert_chat_completion(req)["sampling_config"]
+    legacy_active = set(legacy_cfg) & {"structural_tag", "json_schema", "regex", "grammar"}
+    assert len(legacy_active) == 1
+
+
+@pytest.mark.parametrize("role", ["system", "developer"])
+def test_message_level_tools_pipeline_and_recipe_encode(role):
+    """system/developer 消息级 tools 全链路触发结构化约束、parser 激活、pre_normalize 与 encode_messages。"""
+    from openaiapi.parser import deepseek_recipe_renderer
+    from openaiapi.chat_encoding.serving_deepseek_recipe import DeepSeekRecipeChatEncodingAdapter
+
+    req = ChatCompletionRequest.model_validate(
+        {
+            "model": "test",
+            "messages": [
+                {"role": role, "content": "sys", "tools": make_tools(strict=True)},
+                {"role": "user", "content": "weather?"},
+            ],
+        }
+    )
+    assert req.tool_choice == "auto"
+
+    converter = strict_converter("deepseek_v41")
+    cfg = converter.convert_chat_completion(req)["sampling_config"]
+    assert cfg["enable_structured_output"] is True
+    assert "structural_tag" in cfg
+
+    serving = make_test_serving("deepseek_v41")
+    assert serving._uses_model_structural_tag(req) is True
+    assert serving._adjust_request_for_tool_parser(req, "deepseek_v41").skip_special_tokens is False
+    hooks = serving._build_chat_output_hooks()
+    assert hooks.tool_call_parsing_active(req) is True
+
+    raw_body = {
+        "messages": [
+            {"role": role, "content": "sys", "tools": make_tools(strict=True)},
+            {"role": "user", "content": "weather?"},
+        ],
+        "thinking": False,
+        "tool_choice": "required",
+    }
+    normalized = deepseek_recipe_renderer.pre_normalize(raw_body)
+    assert normalized["tool_choice"] == "auto"
+    assert normalized["messages"][0]["role"] == "system"
+    assert normalized["messages"][0]["tools"]
+
+    normalized_none = deepseek_recipe_renderer.pre_normalize({**raw_body, "tool_choice": "none"})
+    assert "tool_choice" not in normalized_none
+    assert "tools" not in normalized_none["messages"][0]
+
+    captured = []
+
+    class FakeRecipe:
+        def encode(self, body, **_kwargs):
+            captured.append(body)
+            return [1, 2, 3]
+
+    adapter = DeepSeekRecipeChatEncodingAdapter.__new__(DeepSeekRecipeChatEncodingAdapter)
+    adapter._spec = "dsv41"
+    adapter._default_effort = None
+    adapter._hooks = hooks
+    adapter.deepseek_recipe = FakeRecipe()
+
+    ids = adapter.encode_messages(
+        messages=[],
+        request=req,
+        tools=None,
+        thinking=False,
+        image_data=[],
+    )
+    assert ids == [1, 2, 3]
+    assert captured[0]["tool_choice"] == "auto"
+    assert captured[0]["messages"][0]["tools"][0]["function"]["name"] == "get_weather"
+
+
+def test_spaces_between_special_tokens_priority_and_kimi_k3_override():
+    """chat_template_kwargs.spaces_between_special_tokens 优先，且 kimi_k3 强制保持 False。"""
+    req = make_request(
+        spaces_between_special_tokens=True,
+        chat_template_kwargs={"spaces_between_special_tokens": False},
+    )
+    cfg = RequestConverter().convert_chat_completion(req)["sampling_config"]
+    assert cfg["spaces_between_special_tokens"] is False
+    assert KsanaOpenAIServingChat._resolve_spaces_between_special_tokens(req) is False
+
+    k3_serving = make_test_serving("kimi_k3")
+    k3_req = make_request(
+        spaces_between_special_tokens=True,
+        chat_template_kwargs={"spaces_between_special_tokens": True},
+    )
+    k3_serving._adjust_request_for_tool_parser(k3_req, "kimi_k3")
+    assert k3_req.spaces_between_special_tokens is False
+    assert KsanaOpenAIServingChat._resolve_spaces_between_special_tokens(k3_req) is False
+    k3_cfg = RequestConverter(k3_serving.config).convert_chat_completion(k3_req)["sampling_config"]
+    assert k3_cfg["spaces_between_special_tokens"] is False

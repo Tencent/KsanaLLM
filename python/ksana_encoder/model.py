@@ -19,6 +19,8 @@ from urllib.request import urlopen
 
 from .status import RET_RUNTIME_FAILED
 
+_STDLIB_URLOPEN = urlopen
+
 try:
     from utilize.logger import get_logger
     logger = get_logger("ksana_encoder")
@@ -169,8 +171,11 @@ def load_image_bytes(record: Dict[str, Any], *, max_bytes=None) -> bytes:
                 if via_proxy:
                     from utilize.image_proxy import image_proxy_urlopen
                     response = image_proxy_urlopen(url, timeout=30)
-                else:
+                elif urlopen is not _STDLIB_URLOPEN:
                     response = urlopen(url, timeout=30)
+                else:
+                    from utilize.image_proxy import direct_urlopen
+                    response = direct_urlopen(url, timeout=30)
                 with response:
                     data = response.read() if max_bytes is None else response.read(max_bytes + 1)
             except Exception as exc:

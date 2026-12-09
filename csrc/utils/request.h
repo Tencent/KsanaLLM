@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include "pd_v2/public/pd_v2_types.h"
@@ -28,6 +29,8 @@ namespace ksana_llm {
 
 // Internal startup work uses explicit metadata, independent of external request IDs.
 enum class InternalWarmupType : uint8_t { NONE = 0, GRAPH_WARMUP = 1, GRAPH_CAPTURE = 2 };
+
+using MatchedStop = std::variant<std::monostate, int, std::string>;
 
 struct SamplingConfig {
   int topk = 1;
@@ -67,6 +70,10 @@ struct SamplingConfig {
 
   // In generation phasse, when stop strings are meet, the request will be stopped and truncated
   std::vector<std::string> stop_strings;
+
+  // When true, matched stop tokens and stop strings are retained in output.
+  bool no_stop_trim = false;
+  bool include_stop_str_in_output = false;
 
   // Structured output constraints. At most one may be set for a request.
   std::string json_schema;
@@ -278,6 +285,9 @@ class Request {
   // 写入和流式快照读取均由 output_mutex 保护；写入后再通知输出线程。
   std::vector<std::string> finish_reasons;
 
+  // Per-choice matched stop token_id (int) or stop_string (std::string); monostate if unmatched.
+  std::vector<MatchedStop> matched_stops;
+
   // The intermediate result of beam_search
   std::vector<OutputTuple> beam_search_group;
 
@@ -419,6 +429,9 @@ struct KsanaPythonOutput {
 
   // 与 output_tokens 按 choice 对齐；空字符串表示该 choice 仍在生成。
   std::vector<std::string> finish_reasons;
+
+  // Per-choice matched stop token_id (int), stop_string (std::string), or None (monostate).
+  std::vector<MatchedStop> matched_stop;
 
   // The output tokens of this request.
   std::vector<std::vector<int>> output_tokens;

@@ -51,7 +51,6 @@ class EngineArgs:
     reasoning_parser: Optional[str] = None
     enable_auto_tool_choice: bool = False
     tool_parser_plugin: Optional[str] = None
-    chat_encoding: str = "auto"
     served_model_name: Optional[str] = None
     """Override model name returned by OpenAI API v1/models endpoint."""
     json_model_override_args: Optional[str] = None
@@ -299,28 +298,28 @@ class EngineArgs:
             type=str,
             default=None,
             help="Tool call parser to use for parsing tool calls in chat completion. "
-                 "Choices: ['mistral', 'internlm2', 'llama3_json', 'llama4_pythonic', "
-                 "'pythonic', 'deepseekv3', 'deepseek_v32', 'kimi_k2', 'kimi_k3']",
+                 "Choices: ['deepseekv3', 'deepseekv31', 'deepseekv32', 'deepseekv4', "
+                 "'deepseekv41', 'glm', 'glm45', 'glm47', 'hermes', 'hunyuan', "
+                 "'kimi_k2', 'kimi_k3', 'qwen', 'qwen25', 'qwen3_coder'] "
+                 "(deprecated aliases deepseek_v3, deepseek_v31, deepseek_v32, "
+                 "deepseek_v4, deepseek_v41, qwen35 also accepted)",
         )
         parser.add_argument(
             "--reasoning-parser",
             type=str,
             default=None,
             help="Reasoning parser to use for parsing reasoning content. "
-                 "Choices: ['deepseek_r1', 'deepseek_v3', 'qwen3', 'kimi_k2', "
-                 "'kimi_k3']",
+                 "Choices: ['arc_hunyuan_video_v1.1', 'arc_hunyuan_video_v2', "
+                 "'deepseek-r1', 'deepseek-v3', 'deepseek-v4', 'deepseek-v41', "
+                 "'glm45', 'hunyuan', 'kimi', 'kimi_k2', 'kimi_k3', 'qwen3', "
+                 "'qwen3-thinking'] "
+                 "(deprecated aliases deepseek_r1, deepseek_v3, deepseek_v4, "
+                 "deepseek_v41, qwen3_thinking also accepted)",
         )
         parser.add_argument(
             "--enable-auto-tool-choice",
             action="store_true",
             help="Enable automatic tool-call parsing.",
-        )
-        parser.add_argument(
-            "--chat-encoding",
-            type=str,
-            default="auto",
-            help="Chat encoding when KSANA_ENABLE_OPENAI_V2=1: auto, deepseek_v32, deepseek_v4, deepseek_v41, "
-                 "delegating or plain. auto maps --reasoning-parser/--tool-call-parser, else detects.",
         )
         parser.add_argument(
             "--tool-parser-plugin",
@@ -435,7 +434,6 @@ class EngineArgs:
         engine_args.enable_auto_tool_choice = args.enable_auto_tool_choice
         if args.tool_parser_plugin is not None:
             engine_args.tool_parser_plugin = args.tool_parser_plugin
-        engine_args.chat_encoding = args.chat_encoding
         if args.chat_template is not None:
             engine_args.chat_template = args.chat_template
         if args.chat_template_content_format is not None:

@@ -238,13 +238,15 @@ class FakeWorkloadBalancer : public WorkloadBalancerInterface {
   std::vector<WorkloadQuota> scheduling_order;
 };
 
-// Keep Request objects alive: InferRequest holds references into Request.
+// Keep KsanaPythonInput and Request objects alive: Request/InferRequest hold references into them.
+std::vector<std::shared_ptr<KsanaPythonInput>> g_alive_inputs;
 std::vector<std::shared_ptr<Request>> g_alive_requests;
 
 std::shared_ptr<InferRequest> MakeReq(int64_t req_id, int token_num = 10) {
   auto input = std::make_shared<KsanaPythonInput>();
   auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
   auto request = std::make_shared<Request>(input, req_ctx);
+  g_alive_inputs.push_back(input);
   g_alive_requests.push_back(request);
   auto infer_req = std::make_shared<InferRequest>(request, 0);
   infer_req->req_id = req_id;
@@ -272,6 +274,7 @@ class EventDrivenScheduleProcessorWhiteBox : public testing::Test {
  protected:
   void SetUp() override {
     g_alive_requests.clear();
+    g_alive_inputs.clear();
     FastPathController::GetInstance().ResetForTesting();
     cache_ = std::make_shared<NoopCacheManager>();
     hook_ = std::make_shared<FakeHookManager>();
@@ -310,6 +313,8 @@ class EventDrivenScheduleProcessorWhiteBox : public testing::Test {
 
   void TearDown() override {
     proc_.reset();
+    g_alive_requests.clear();
+    g_alive_inputs.clear();
     FastPathController::GetInstance().ResetForTesting();
   }
 
@@ -2273,6 +2278,7 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, AddInferRequestRejectNotifiesBeamGr
   auto request = std::make_shared<Request>(input, req_ctx);
   auto request_waiter = std::make_shared<Waiter>(1);
   request->waiter = request_waiter;
+  g_alive_inputs.push_back(input);
   g_alive_requests.push_back(request);
 
   std::vector<std::shared_ptr<InferRequest>> beam_group;

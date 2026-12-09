@@ -15,17 +15,19 @@
 namespace ksana_llm {
 
 Status SamplingConfig::VerifyArgs() {
-  if (topp == 0.f) {
-    topp = 1.f;
-  }
-  if (temperature == 0.f) {
-    temperature = 1.f;
-  }
   // The TopkSampling kernel of TensorRT requires that `1 <= topk <= 1024`.
   // Refer to
   // https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/samplingTopKKernels.cu#L377
   if (topk < 1 || topk > 1024) {
     return Status(RET_INVALID_ARGUMENT, fmt::format("topk should be between 1 and 1024, but {} was provided", topk));
+  }
+  if (topp == 0.f) {
+    topp = 1.f;
+  }
+  if (temperature == 0.f) {
+    topk = 1;
+    topp = 1.f;
+    temperature = 1.f;
   }
   if ((encoder_no_repeat_ngram_size > 0) + (decoder_no_repeat_ngram_size > 0) + (no_repeat_ngram_size > 0) > 1) {
     return Status(RET_INVALID_ARGUMENT,
@@ -109,6 +111,7 @@ Request::Request(int64_t cross_node_req_id, std::vector<int> input_tokens_in, Sa
       input_refit_embedding(owned_ref_targets_->input_refit_embedding),
       output_group(OutputGroupSize(sampling_config_in)),
       finish_reasons(output_group.size()),
+      matched_stops(output_group.size()),
       output_tokens(std::get<0>(output_group[0])),
       logprobs(std::get<1>(output_group[0])),
       return_cache_stat(false),
@@ -147,6 +150,7 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
       input_refit_embedding(ksana_python_input->input_refit_embedding),
       output_group(OutputGroupSize(ksana_python_input->sampling_config)),
       finish_reasons(output_group.size()),
+      matched_stops(output_group.size()),
       beam_search_group(),
       output_tokens(std::get<0>(output_group[0])),
       logprobs(std::get<1>(output_group[0])),
@@ -215,6 +219,10 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
     }
   }
 
+  if (!sampling_config.stop_strings.empty()) {
+    has_stop_strings = true;
+  }
+
   ApplyStructuredGeneratorConfig(this);
 }
 
@@ -243,13 +251,23 @@ KsanaPythonOutput::KsanaPythonOutput(std::shared_ptr<Request> req) {
       draft_verify_ct = std::stoi(req->req_ctx->at("mtp_verify_ct"));
     }
   }
-  for (size_t i = 0; i < req->output_group.size(); ++i) {
-    const auto& [output, req_logprobs, total_score] = req->output_group[i];
-    std::vector<int> req_output = {output.begin() + input_tokens.size(), output.end()};
-    output_tokens.emplace_back(req_output);
-    finish_reasons.push_back(req->finish_reasons[i]);
-    if (req->sampling_config.logprobs_num > 0 || req->input_top_logprobs_num > 0) {
-      logprobs.emplace_back(req_logprobs);
+  {
+    std::lock_guard<std::mutex> lock(req->output_mutex);
+    for (size_t i = 0; i < req->output_group.size(); ++i) {
+      const auto& [output, req_logprobs, total_score] = req->output_group[i];
+      const size_t offset = std::min(input_tokens.size(), output.size());
+      std::vector<int> req_output = {output.begin() + offset, output.end()};
+      output_tokens.emplace_back(req_output);
+      finish_reasons.push_back(i < req->finish_reasons.size() ? req->finish_reasons[i] : "");
+      matched_stop.push_back(i < req->matched_stops.size() ? req->matched_stops[i] : MatchedStop{});
+      if (req->sampling_config.logprobs_num > 0 || req->input_top_logprobs_num > 0) {
+        if (req->sampling_config.logprobs_num > 0 && req->input_top_logprobs_num == 0 &&
+            req_logprobs.size() > req_output.size()) {
+          logprobs.emplace_back(req_logprobs.begin(), req_logprobs.begin() + req_output.size());
+        } else {
+          logprobs.emplace_back(req_logprobs);
+        }
+      }
     }
   }
   if (req->return_cache_stat) {

@@ -11,8 +11,8 @@ import json
 import pytest
 
 from openaiapi.openai_protocol import (
-    ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
+    ToolChoice,
 )
 from openaiapi.request_converter import RequestConverter
 
@@ -53,9 +53,7 @@ def test_badcase_tool_choice_projects_to_structured_generation(case):
     request = ChatCompletionRequest.model_validate(build_request(case))
 
     if case.tool_choice == "named":
-        assert isinstance(
-            request.tool_choice, ChatCompletionNamedToolChoiceParam
-        )
+        assert isinstance(request.tool_choice, ToolChoice)
         assert request.tool_choice.function.name == "tool_0"
     else:
         assert request.tool_choice == case.tool_choice

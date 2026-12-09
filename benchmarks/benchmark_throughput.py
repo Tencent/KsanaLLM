@@ -745,6 +745,7 @@ def construct_request_data(tokenizer: Union[None, AutoTokenizer], prompt: str,
             "stop_token_ids": args.stop_token_ids,
             "ignore_eos": args.ignore_eos,
             "skip_special_tokens": False,
+            "no_stop_trim": True,
             "stream": args.stream,
         }
         # Enable do_sample only when sampling parameters are set

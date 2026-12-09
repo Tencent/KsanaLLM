@@ -1,5 +1,7 @@
 # Serving Chat V2 方案设计
 
+> **[已归档 / Superseded]**：`serving_chat_v2.py`、`encodings/` 与 `output_parsers/` 已在 Stage 5（`KSAN-957`）彻底移除，OpenAIAPI 已收敛为 `KsanaOpenAIServingChat` 单一主链路。现行架构与设计请查阅 [openaiapi-architecture-design.md](./openaiapi-architecture-design.md) 及 [ksana-specific-design.md](./ksana-specific-design.md)。
+
 > 版本：1.0｜更新日期：2026-11-16｜对应任务：KSAN-700（实施）、KSAN-697（调研与设计）
 > 本文描述 `/v1/chat/completions` 的第二版实现，启用方式为 `KSANA_ENABLE_OPENAI_V2=1`，默认仍为 v1。文中的类名、文件和行为都以本 MR 的代码为准。
 

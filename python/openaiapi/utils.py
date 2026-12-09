@@ -3,26 +3,59 @@
 # ==============================================================================
 """Shared helpers for OpenAI-compatible serving modules."""
 
-from collections.abc import Iterator
-from typing import Any, Iterable, Optional, Tuple
+import copy
+from typing import Any, Iterable, Optional
+
+import orjson
 
 # OpenAI content-part types that indicate a multimodal request.
 MULTIMODAL_CONTENT_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 
 
-def materialize_message_iterables(messages: Iterable[Any]) -> None:
-    """Replace pydantic's one-shot ValidatorIterators in message fields with lists.
+def message_to_dict(message: Any) -> dict[str, Any]:
+    """Convert a chat message (Pydantic BaseModel or dict) into a plain dict."""
+    if isinstance(message, dict):
+        return copy.deepcopy(message)
+    if hasattr(message, "model_dump"):
+        return message.model_dump(exclude_none=True)
+    return dict(message)
 
-    Chat request messages are openai TypedDicts whose Iterable fields (content,
-    tool_calls) pydantic v2 validates lazily. Downstream encoders deepcopy or
-    JSON-serialize messages, so normalize them in place once.
-    """
-    for message in messages:
-        if not isinstance(message, dict):
+
+def messages_to_dicts(messages: Optional[Iterable[Any]]) -> list[dict[str, Any]]:
+    """Convert request message objects into deep-copied plain dicts."""
+    if not messages:
+        return []
+    return [message_to_dict(message) for message in messages]
+
+
+def parse_tool_call_arguments(arguments: Any) -> Any:
+    """Parse JSON-encoded tool call arguments into a Python object."""
+    if not isinstance(arguments, str):
+        return arguments
+    try:
+        return orjson.loads(arguments)
+    except (orjson.JSONDecodeError, ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid JSON in tool call arguments: {exc}") from exc
+
+
+def normalize_assistant_tool_call_arguments(
+    message: dict[str, Any], *, strict: bool = True
+) -> None:
+    """Normalize assistant history tool call arguments in-place."""
+    if message.get("role") != "assistant" or not isinstance(
+        message.get("tool_calls"), list
+    ):
+        return
+    for item in message["tool_calls"]:
+        function = item.get("function") if isinstance(item, dict) else None
+        if not isinstance(function, dict):
             continue
-        for key, value in list(message.items()):
-            if isinstance(value, Iterator):
-                message[key] = list(value)
+        if "arguments" in function and isinstance(function["arguments"], str):
+            try:
+                function["arguments"] = parse_tool_call_arguments(function["arguments"])
+            except ValueError:
+                if strict:
+                    raise
 
 
 def normalize_kimi_k3_thinking_kwargs(kwargs: dict[str, Any], reasoning_effort=None) -> None:
@@ -43,15 +76,7 @@ def normalize_kimi_k3_thinking_kwargs(kwargs: dict[str, Any], reasoning_effort=N
 
 
 def is_multimodal_messages(messages: Iterable[Any]) -> bool:
-    """Return True if any message contains a multimodal content part.
-
-    A message is considered multimodal when its ``content`` is a list that
-    contains at least one part whose ``type`` is in
-    :data:`MULTIMODAL_CONTENT_TYPES`. Plain string content is never multimodal.
-
-    Iteration is guarded because ``content`` may be a pydantic ValidatorIterator
-    (one-shot) after v2 parsing.
-    """
+    """Return True if any message contains a multimodal content part."""
     if not messages:
         return False
 
@@ -73,7 +98,6 @@ def is_multimodal_messages(messages: Iterable[Any]) -> bool:
                 if part_type in MULTIMODAL_CONTENT_TYPES:
                     return True
         except Exception:  # pylint: disable=broad-except
-            # Iteration failed (e.g. already-consumed iterator); skip.
             continue
 
     return False
@@ -83,29 +107,26 @@ def get_enable_thinking_from_request(
     request: Any,
     reasoning_parser_name: Optional[str] = None,
 ) -> bool:
-    """Extract the think flag from request chat_template_kwargs.
-
-    This parameter is only useful for models that support enable_thinking
-    (qwen3, glm45, kimi_k3) or thinking (deepseek_v3, kimi_k2, kimi_k3) flags.
-    """
+    """Extract the think flag from request chat_template_kwargs."""
     if not reasoning_parser_name:
         return False
+    canonical = reasoning_parser_name.replace("-", "_")
     chat_template_kwargs = getattr(request, "chat_template_kwargs", None)
-    if reasoning_parser_name in ("deepseek_v3", "deepseek_v4", "deepseek_v41"):
+    if canonical in ("deepseek_v3", "deepseek_v4", "deepseek_v41"):
         return (
             chat_template_kwargs is not None
             and chat_template_kwargs.get("thinking") is True
         )
-    if reasoning_parser_name == "kimi_k2":
+    if canonical == "kimi_k2":
         return (
             not chat_template_kwargs
             or chat_template_kwargs.get("thinking") is not False
         )
-    if reasoning_parser_name == "kimi_k3":
+    if canonical == "kimi_k3":
         kwargs = dict(chat_template_kwargs or {})
         normalize_kimi_k3_thinking_kwargs(kwargs, getattr(request, "reasoning_effort", None))
         return kwargs.get("thinking") is not False
-    if reasoning_parser_name in ("qwen3", "glm45"):
+    if canonical in ("qwen3", "glm45"):
         return (
             not chat_template_kwargs
             or chat_template_kwargs.get("enable_thinking") is not False
@@ -113,7 +134,25 @@ def get_enable_thinking_from_request(
     return True
 
 
-def split_content_and_tool_calls(delta_message: Any) -> Tuple[Any, Any]:
+def get_effective_tools(request: Any) -> list[Any]:
+    """Collect request-level and message-level (system/developer) tool definitions."""
+    tools = list(getattr(request, "tools", None) or ())
+    messages = getattr(request, "messages", None) or ()
+    indices = getattr(request, "_message_tools_indices", None)
+    iterable = (
+        (messages[idx] for idx in indices if 0 <= idx < len(messages))
+        if indices is not None
+        else messages
+    )
+    for msg in iterable:
+        role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+        msg_tools = msg.get("tools") if isinstance(msg, dict) else getattr(msg, "tools", None)
+        if isinstance(role, str) and role.lower() in ("system", "developer") and msg_tools:
+            tools.extend(msg_tools)
+    return tools
+
+
+def split_content_and_tool_calls(delta_message: Any) -> tuple[Any, Any]:
     """Split a delta carrying both content and tool_calls into ``(head, tail)``.
 
     ``head`` preserves all explicitly set, non-None fields except ``tool_calls``

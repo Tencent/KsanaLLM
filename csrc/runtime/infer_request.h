@@ -325,6 +325,9 @@ class InferRequest {
   // 当前 choice 的终止原因；写入时持有 output_mutex，与流式快照读取互斥。
   std::string &finish_reason;
 
+  // 当前 choice 命中的 stop token id 或 stop string；未命中为 monostate。
+  MatchedStop &matched_stop;
+
   // whether the request is aborted.
   std::atomic<bool> &aborted;
 

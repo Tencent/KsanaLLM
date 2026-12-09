@@ -91,8 +91,20 @@ TEST_F(RequestTest, SamplingConfig) {
   EXPECT_TRUE(sampling_config.VerifyArgs().OK());
   EXPECT_EQ(sampling_config.temperature, 1.f);
 
+  // temperature == 0.f with sampling parameters must normalize to greedy.
+  sampling_config.topk = 20;
+  sampling_config.topp = 0.8f;
+  sampling_config.temperature = 0.f;
+  EXPECT_TRUE(sampling_config.VerifyArgs().OK());
+  EXPECT_EQ(sampling_config.topk, 1);
+  EXPECT_EQ(sampling_config.topp, 1.f);
+  EXPECT_EQ(sampling_config.temperature, 1.f);
+
+  // Out-of-range topk must still be rejected even when temperature == 0.f.
   sampling_config.topk = 0;
+  sampling_config.temperature = 0.f;
   EXPECT_EQ(sampling_config.VerifyArgs().GetCode(), RET_INVALID_ARGUMENT);
+  sampling_config.temperature = 1.f;
 
   sampling_config.topk = 1234;
   EXPECT_EQ(sampling_config.VerifyArgs().GetCode(), RET_INVALID_ARGUMENT);
@@ -923,6 +935,66 @@ TEST_F(RequestTest, StreamingAlwaysPublishesAnEmptyFinalSnapshot) {
   EXPECT_EQ(final_output.finish_reasons, (std::vector<std::string>{"stop"}));
   KsanaPythonOutput ended;
   EXPECT_EQ(iterator.GetNext(ended).GetCode(), RET_STOP_ITERATION);
+}
+
+TEST_F(RequestTest, KsanaPythonOutputCopiesMatchedStopAndAlignsLogprobs) {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->input_tokens = {10, 11};
+  input->sampling_config.num_return_sequences = 3;
+  input->sampling_config.logprobs_num = 1;
+  auto req = std::make_shared<Request>(input, nullptr);
+
+  // Choice 0: matched int stop_token_id, trimmed token + extra pre-trim logprob defensively clipped.
+  std::get<0>(req->output_group[0]) = {10, 11, 42};
+  std::get<1>(req->output_group[0]) = {{{42, -0.1f}}, {{2, -0.2f}}};
+  req->finish_reasons[0] = "stop";
+  req->matched_stops[0] = 2;
+
+  // Choice 1: matched string stop_string.
+  std::get<0>(req->output_group[1]) = {10, 11, 43};
+  std::get<1>(req->output_group[1]) = {{{43, -0.1f}}};
+  req->finish_reasons[1] = "stop";
+  req->matched_stops[1] = std::string("STOP");
+
+  // Choice 2: unmatched (length).
+  std::get<0>(req->output_group[2]) = {10, 11, 44};
+  std::get<1>(req->output_group[2]) = {{{44, -0.1f}}};
+  req->finish_reasons[2] = "length";
+
+  KsanaPythonOutput full(req);
+  ASSERT_EQ(full.matched_stop.size(), 3u);
+  ASSERT_TRUE(std::holds_alternative<int>(full.matched_stop[0]));
+  EXPECT_EQ(std::get<int>(full.matched_stop[0]), 2);
+  ASSERT_TRUE(std::holds_alternative<std::string>(full.matched_stop[1]));
+  EXPECT_EQ(std::get<std::string>(full.matched_stop[1]), "STOP");
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(full.matched_stop[2]));
+  ASSERT_EQ(full.logprobs.size(), 3u);
+  EXPECT_EQ(full.logprobs[0].size(), 1u);
+  EXPECT_EQ(full.logprobs[1].size(), 1u);
+}
+
+TEST_F(RequestTest, StreamingIteratorPublishesMatchedStopAndAlignedLogprobs) {
+  auto fixture = MakeStreamingRequestForPutWaitTest();
+  fixture.ksana_python_input->sampling_config.logprobs_num = 1;
+  fixture.request->sampling_config.logprobs_num = 1;
+  fixture.request->global_cache_put_pending.store(false);
+  fixture.request->output_tokens = {1, 2, 3, 42};
+  fixture.request->logprobs = {{{42, -0.1f}}, {{99, -0.2f}}};
+  fixture.request->finish_reasons[0] = "stop";
+  fixture.request->matched_stops[0] = 99;
+  fixture.request->finisheds = {true};
+  fixture.request->step_waiter = std::make_shared<Waiter>(0);
+
+  StreamingIterator iterator(fixture.request, fixture.ksana_python_input);
+  KsanaPythonOutput final_output;
+  ASSERT_TRUE(iterator.GetNext(final_output).OK());
+  EXPECT_EQ(final_output.output_tokens, (std::vector<std::vector<int>>{{42}}));
+  EXPECT_EQ(final_output.finish_reasons, (std::vector<std::string>{"stop"}));
+  ASSERT_EQ(final_output.matched_stop.size(), 1u);
+  ASSERT_TRUE(std::holds_alternative<int>(final_output.matched_stop[0]));
+  EXPECT_EQ(std::get<int>(final_output.matched_stop[0]), 99);
+  ASSERT_EQ(final_output.logprobs.size(), 1u);
+  EXPECT_EQ(final_output.logprobs[0].size(), 1u);
 }
 
 }  // namespace ksana_llm

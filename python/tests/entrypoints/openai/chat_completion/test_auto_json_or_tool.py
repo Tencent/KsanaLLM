@@ -4,9 +4,6 @@
 
 import pytest
 
-from openaiapi.reasoning import ReasoningParserManager
-from openaiapi.tool_parsers import ToolParserManager
-
 from . import kimi_k3_utils as kimi
 from .utils import WEATHER_TOOL, make_request, make_serving
 
@@ -22,18 +19,12 @@ RESPONSE_FORMATS = [
 ]
 
 
-def _serving(monkeypatch):
-    reasoning = ReasoningParserManager.get_reasoning_parser("deepseek_v41")
+def _serving():
     # 与真实 V4.1 词表一致，</think> 是单个 token；其余文字按字符编码。
     tokenizer = kimi.FakeTokenizer()
     tokenizer.controls = {"</think>": THINK_END_ID}
-    monkeypatch.setattr(reasoning, "think_start_token_id", THINK_END_ID - 1)
-    monkeypatch.setattr(reasoning, "think_end_token_ids", [THINK_END_ID])
-    serving = make_serving(reasoning_parser=reasoning,
-                           tool_parser=ToolParserManager.get_tool_parser("deepseek_v41"))
+    serving = make_serving(reasoning_parser="deepseek_v41", tool_parser="deepseek_v41")
     serving.tokenizer = tokenizer
-    serving.config.tool_call_parser = "deepseek_v41"
-    serving.config.reasoning_parser = "deepseek_v41"
     return serving
 
 
@@ -45,13 +36,13 @@ def _serving(monkeypatch):
             "finish_reason": "tool_calls"}),
     (ANSWER, {"content": ANSWER, "tools": [], "finish_reason": "stop"}),
 ])
-async def test_v41_auto_json_tool_call_or_answer(monkeypatch, response_format, thinking, body, expected):
-    serving = _serving(monkeypatch)
+async def test_v41_auto_json_tool_call_or_answer(response_format, thinking, body, expected):
+    serving = _serving()
     request = make_request(tools=[WEATHER_TOOL], tool_choice="auto", response_format=response_format,
                            chat_template_kwargs={"thinking": thinking})
     assert serving._uses_model_structural_tag(request)
     # 与服务入口一致：DSML 解析器保留特殊 token，</think> 留在解码文本中。
-    request = serving.tool_parser().adjust_request(request)
+    request = serving._adjust_request_for_tool_parser(request, "deepseek_v41")
     ids = serving.tokenizer.encode(("reason</think>" if thinking else "") + body)
 
     response = await kimi.full(serving, request, [ids])

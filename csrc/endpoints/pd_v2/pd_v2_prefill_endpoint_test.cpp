@@ -313,6 +313,8 @@ TEST_F(PdV2PrefillEndpointTest, OnIncomingAdmitsAndSubmits) {
   EXPECT_EQ(submitted->sampling_config.topk, 5);
   EXPECT_EQ(submitted->sampling_config.max_new_tokens, 4);
   EXPECT_EQ(submitted->sampling_config.stop_token_ids, (std::vector<int>{2, 3}));
+  EXPECT_TRUE(submitted->sampling_config.no_stop_trim);
+  EXPECT_TRUE(submitted->sampling_config.include_stop_str_in_output);
   EXPECT_TRUE(static_cast<bool>(submitted->waiter));
 }
 

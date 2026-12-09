@@ -12,14 +12,31 @@ def test_backend_reason_survives_token_decoding_and_truncation(tokens, reason):
     assert RequestConverter()._determine_finish_reason(output) == reason
 
 
-def test_each_chat_choice_uses_its_own_tokens():
-    output = SimpleNamespace(input_tokens=[10, 11], output_tokens=[[4, 1], [4, 5]],
-                             finish_reasons=["stop", "length"])
-    response = RequestConverter().format_chat_completion_response(
-        "test-request", "test-model", output, num_choices=2,
-        decode_func=lambda tokens, _: "answer",
+@pytest.mark.asyncio
+async def test_each_chat_choice_uses_its_own_tokens():
+    from .utils import Status, Timing, make_request, make_serving
+
+    serving = make_serving()
+    request = make_request(n=2, tool_choice="none")
+    output = SimpleNamespace(
+        input_tokens=[10, 11],
+        output_tokens=[[65, 66], [67, 68]],
+        finish_reasons=["stop", "length"],
+        finish_status=Status(),
+        prefix_cache_hit_tokens=0,
+        logprobs=None,
+    )
+    response = await serving._build_chat_response(
+        [(Status(), output, Timing())],
+        "test-request",
+        "test-model",
+        request,
+        request.messages,
+        serving.tokenizer,
+        [2],
     )
     assert [choice.finish_reason for choice in response.choices] == ["stop", "length"]
+    assert [choice.message.content for choice in response.choices] == ["AB", "CD"]
 
 
 def test_old_output_defaults_to_stop():
@@ -48,7 +65,7 @@ async def test_stream_multichoice_logprobs_follow_each_candidate(missing_second)
 
     text = ['', '']
     probabilities = [[], []]
-    async for chunk in serving._chat_completion_stream_generator(
+    async for chunk in serving._generate_chat_stream(
             outputs(), 'test', 'model', serving.tokenizer, request_logprobs=True,
             request=request, conversation=request.messages):
         if '[DONE]' in chunk:
@@ -75,7 +92,7 @@ async def test_serving_full_stream_choices_have_identical_termination(repeated):
     output = SimpleNamespace(input_tokens=[10, 11], output_tokens=[[65, 1], [66, 67]],
                              finish_reasons=["stop", "length"], finish_status=Status(),
                              prefix_cache_hit_tokens=0, logprobs=None)
-    full = await serving._chat_completion_full_generator(
+    full = await serving._build_chat_response(
         [(Status(), output, Timing())], 'test', 'model', request, request.messages,
         serving.tokenizer, [2])
     assert [(choice.index, choice.finish_reason) for choice in full.choices] == [(0, 'stop'), (1, 'length')]
@@ -85,7 +102,7 @@ async def test_serving_full_stream_choices_have_identical_termination(repeated):
     async def outputs():
         for _ in range(3 if repeated else 1):
             yield output
-    chunks = [chunk async for chunk in serving._chat_completion_stream_generator(
+    chunks = [chunk async for chunk in serving._generate_chat_stream(
         outputs(), 'test', 'model', serving.tokenizer, request=request, conversation=request.messages)]
     assert chunks[-1] == 'data: [DONE]\n\n'
     reasons = {}
@@ -113,7 +130,7 @@ async def test_stream_choice_unchanged_does_not_finish_another_growing_choice():
             yield SimpleNamespace(input_tokens=[10, 11], output_tokens=groups,
                                   finish_reasons=reasons, finish_status=Status(), logprobs=None)
     reasons = []
-    async for chunk in serving._chat_completion_stream_generator(
+    async for chunk in serving._generate_chat_stream(
             outputs(), 'test', 'model', serving.tokenizer, request=request, conversation=request.messages):
         if '[DONE]' in chunk:
             continue
@@ -136,7 +153,7 @@ async def test_full_multichoice_logprobs_follow_each_candidate(missing_second):
     output = SimpleNamespace(input_tokens=[10, 11], output_tokens=[[65], [66]],
                              finish_reasons=["length", "length"], finish_status=Status(),
                              prefix_cache_hit_tokens=0, logprobs=logprobs)
-    response = await serving._chat_completion_full_generator(
+    response = await serving._build_chat_response(
         [(Status(), output, Timing())], 'test', 'model', request, request.messages,
         serving.tokenizer, [2])
     assert [choice.message.content for choice in response.choices] == ['A', 'B']
@@ -164,7 +181,7 @@ async def test_unchanged_pending_choice_keeps_later_content():
                               finish_status=Status(), logprobs=None)
     text = ["", ""]
     reasons = []
-    async for chunk in serving._chat_completion_stream_generator(
+    async for chunk in serving._generate_chat_stream(
             outputs(), 'test', 'model', serving.tokenizer, request=request, conversation=request.messages):
         if '[DONE]' in chunk:
             continue
@@ -197,7 +214,7 @@ async def test_stream_uses_only_the_final_reasons_after_iterator_ends():
         ended = True
     text = ["", ""]
     reasons = []
-    async for chunk in serving._chat_completion_stream_generator(
+    async for chunk in serving._generate_chat_stream(
             outputs(), 'test', 'model', serving.tokenizer, request=request, conversation=request.messages):
         if '[DONE]' in chunk:
             assert ended
@@ -226,7 +243,7 @@ async def test_reason_only_final_snapshot_does_not_repeat_content():
             yield SimpleNamespace(output_tokens=[[65]], finish_reasons=[reason],
                                   finish_status=Status(), logprobs=None)
     text, reasons = '', []
-    async for chunk in serving._chat_completion_stream_generator(
+    async for chunk in serving._generate_chat_stream(
             outputs(), 'test', 'model', serving.tokenizer, request=request, conversation=request.messages):
         if '[DONE]' in chunk:
             continue
@@ -252,7 +269,7 @@ async def test_final_usage_counts_all_choices_once():
         yield SimpleNamespace(output_tokens=[[65], [66, 67]], finish_reasons=['stop', 'length'],
                               finish_status=Status(), logprobs=None)
     usages = []
-    async for chunk in serving._chat_completion_stream_generator(
+    async for chunk in serving._generate_chat_stream(
             outputs(), 'test', 'model', serving.tokenizer, request=request, conversation=request.messages,
             prompt_tokens_count=[2]):
         if '[DONE]' in chunk:
@@ -268,29 +285,42 @@ async def test_final_usage_counts_all_choices_once():
 
 
 @pytest.mark.asyncio
-async def test_tool_prefix_flushes_once_after_the_iterator_ends():
+async def test_tool_prefix_flushes_once_after_the_iterator_ends(monkeypatch):
     import json
 
-    from openaiapi.openai_protocol import DeltaMessage
+    from openaiapi.function_call.base_format_detector import BaseFormatDetector
+    from openaiapi.function_call.core_types import StreamingParseResult
+    from openaiapi.function_call.function_call_parser import FunctionCallParser
 
     from .utils import WEATHER_TOOL, Status, make_request, make_serving
     ended = False
 
-    class Parser:
-        structural_tag_model = None
+    class Parser(BaseFormatDetector):
         flushes = 0
 
-        def __init__(self):
-            self.prev_tool_call_arr = []
+        def has_tool_call(self, text):
+            del text
+            return False
 
-        def extract_tool_calls_streaming(self, **kwargs):
-            return DeltaMessage(content=kwargs['delta_text'])
+        def detect_and_parse(self, text, tools):
+            del tools
+            return StreamingParseResult(normal_text=text)
 
-        def flush_streaming(self, text):
+        def structure_info(self):
+            return lambda _name: None
+
+        def parse_streaming_increment(self, new_text, tools):
+            del tools
+            return StreamingParseResult(normal_text=new_text)
+
+        def finish(self, tools):
+            del tools
             assert ended
             type(self).flushes += 1
-            return DeltaMessage(content='tail')
-    serving = make_serving(tool_parser=Parser)
+            return StreamingParseResult(normal_text='tail')
+
+    monkeypatch.setitem(FunctionCallParser.ToolCallParserEnum, "test_flush_parser", Parser)
+    serving = make_serving(tool_parser="test_flush_parser")
     request = make_request(stream=True, tool_choice='auto', tools=[WEATHER_TOOL])
 
     async def outputs():
@@ -300,7 +330,7 @@ async def test_tool_prefix_flushes_once_after_the_iterator_ends():
                                   finish_status=Status(), logprobs=None)
         ended = True
     text, events = '', []
-    async for chunk in serving._chat_completion_stream_generator(
+    async for chunk in serving._generate_chat_stream(
             outputs(), 'test', 'model', serving.tokenizer, request=request, conversation=request.messages):
         if '[DONE]' in chunk:
             continue
@@ -324,18 +354,19 @@ async def test_tool_prefix_flushes_once_after_the_iterator_ends():
 async def test_qwen35_tool_finish_uses_backend_reason(reason, complete):
     """只在自然停止时映射 tool_calls；完整与截断输出都应保留 length。"""
     import json
-    from openaiapi.tool_parsers.qwen35_tool_parser import Qwen35ToolParser
+    from openaiapi.function_call.qwen3_coder_detector import Qwen3CoderDetector
     from .utils import WEATHER_TOOL, Status, Timing, make_request, make_serving
 
     text = "<tool_call><function=get_weather><parameter=city>Tokyo</parameter>"
     if complete:
         text += "</function></tool_call>"
-    serving = make_serving(tool_parser=Qwen35ToolParser)
+    serving = make_serving(tool_parser=Qwen3CoderDetector)
     request = make_request(tools=[WEATHER_TOOL], tool_choice=None)
     tokens = list(map(ord, text))
     output = SimpleNamespace(input_tokens=[1, 2], output_tokens=[tokens],
-                             finish_reasons=[reason], finish_status=Status(), logprobs=None)
-    response = await serving._chat_completion_full_generator(
+                             finish_reasons=[reason], finish_status=Status(),
+                             prefix_cache_hit_tokens=0, logprobs=None)
+    response = await serving._build_chat_response(
         [(Status(), output, Timing())], "test", "model", request,
         conversation=request.messages, tokenizer=serving.tokenizer, prompt_tokens_per_request=[2])
     expected = "tool_calls" if reason == "stop" else reason
@@ -344,7 +375,7 @@ async def test_qwen35_tool_finish_uses_backend_reason(reason, complete):
 
     async def outputs():
         yield output
-    chunks = [chunk async for chunk in serving._chat_completion_stream_generator(
+    chunks = [chunk async for chunk in serving._generate_chat_stream(
         outputs(), "test", "model", serving.tokenizer, request=request,
         conversation=[SimpleNamespace(role="user")])]
     events = [json.loads(chunk[6:]) for chunk in chunks if "[DONE]" not in chunk]

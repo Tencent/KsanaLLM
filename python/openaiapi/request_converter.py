@@ -9,21 +9,41 @@ From OpenAI Request to KsanaLLM Request
 import base64
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Type, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
 import numpy as np
 import orjson
-from openaiapi.openai_protocol import (ChatCompletionNamedToolChoiceParam, ChatCompletionRequest,
-                                       ChatCompletionResponse, ChatCompletionResponseChoice,
-                                       ChatCompletionResponseStreamChoice, ChatCompletionStreamResponse,
-                                       ChatCompletionTokenLogprob, ChatCompletionToolsParam, ChatMessage,
-                                       ChoiceLogprobs, CompletionLogProbs, CompletionRequest, CompletionResponse,
-                                       CompletionResponseChoice, CompletionResponseStreamChoice,
-                                       CompletionStreamResponse, DeltaMessage, EmbeddingRequest, EmbeddingResponse,
-                                       EmbeddingResponseData, MultimodalEmbeddingInput, SglangExtensionInfo,
-                                       TopLogprob, UsageInfo)
-from openaiapi.tool_parsers.structural_tag import build_model_tool_structural_tag
-from openaiapi.utils import is_multimodal_messages
+from openaiapi.engine_output import determine_finish_reason
+from openaiapi.sse_utils import format_chat_sse_chunk, serialize_delta_message
+from openaiapi.openai_protocol import (
+    ChatCompletionRequest,
+    ChatCompletionTokenLogprob,
+    ChoiceLogprobs,
+    CompletionLogProbs,
+    CompletionRequest,
+    CompletionResponse,
+    CompletionResponseChoice,
+    CompletionResponseStreamChoice,
+    CompletionStreamResponse,
+    DeltaMessage,
+    EmbeddingRequest,
+    EmbeddingResponse,
+    EmbeddingResponseData,
+    MultimodalEmbeddingInput,
+    SglangExtensionInfo,
+    Tool,
+    ToolChoice,
+    TopLogprob,
+    UsageInfo,
+)
+from openaiapi.function_call.function_call_parser import FunctionCallParser
+from openaiapi.function_call.parser_names import resolve_tool_call_parser_name
+from openaiapi.utils import (
+    get_effective_tools,
+    get_enable_thinking_from_request,
+    is_multimodal_messages,
+    messages_to_dicts,
+)
 from pydantic import BaseModel
 from utilize.logger import get_logger
 
@@ -42,7 +62,7 @@ class KsanaConfig:
     """Ksana配置"""
     default_model_name: str = "ksana-llm"
     default_temperature: float = 0.7
-    default_top_k: int = 1
+    default_top_k: int = 1024
     default_top_p: float = 1.0
     default_num_beams: int = 1
     default_num_return_sequences: int = 1
@@ -57,6 +77,9 @@ class KsanaConfig:
     token_estimation_factor: float = 4.0
 
 
+_UNSET = object()
+
+
 class RequestConverter:
     """
     统一的请求/响应转换器
@@ -69,11 +92,14 @@ class RequestConverter:
 
     def convert_chat_completion(
         self,
-        request: ChatCompletionRequest
+        request: ChatCompletionRequest,
+        *,
+        model_tool_constraint: Any = _UNSET,
     ) -> Dict[str, Any]:
         return self._convert_base_request(
             request,
-            api_type="chat"
+            api_type="chat",
+            model_tool_constraint=model_tool_constraint,
         )
 
     def convert_completion(
@@ -174,7 +200,9 @@ class RequestConverter:
     def _convert_base_request(
         self,
         request: Union[ChatCompletionRequest, CompletionRequest, EmbeddingRequest],
-        api_type: str
+        api_type: str,
+        *,
+        model_tool_constraint: Any = _UNSET,
     ) -> Dict[str, Any]:
         """
         基础请求转换逻辑
@@ -186,7 +214,9 @@ class RequestConverter:
 
         ksana_request = {
             "stream": getattr(request, 'stream', False),
-            "sampling_config": self._build_sampling_config(request)
+            "sampling_config": self._build_sampling_config(
+                request, model_tool_constraint=model_tool_constraint
+            )
         }
 
         if api_type == "chat":
@@ -206,93 +236,135 @@ class RequestConverter:
 
     def _build_sampling_config(
         self,
-        request: Union[ChatCompletionRequest, CompletionRequest, EmbeddingRequest]
+        request: Union[ChatCompletionRequest, CompletionRequest, EmbeddingRequest],
+        *,
+        model_tool_constraint: Any = _UNSET,
     ) -> Dict[str, Any]:
+        def resolve_param(attr: str, default: Any) -> Any:
+            value = getattr(request, attr, None)
+            return value if value is not None else default
 
-        config = {}
+        num_beams = resolve_param("num_beams", self.config.default_num_beams)
+        temperature = resolve_param("temperature", self.config.default_temperature)
+        do_sample = resolve_param("do_sample", self.config.default_do_sample)
+        if 0 <= temperature < 1e-6 and num_beams == 1:
+            do_sample = False
 
-        do_sample = getattr(request, 'do_sample', None)
-        temperature = getattr(request, 'temperature', None)
-        config["do_sample"] = do_sample if do_sample is not None else self.config.default_do_sample
-        config["temperature"] = temperature if temperature is not None else self.config.default_temperature
-        config["topp"] = getattr(request, 'top_p', None) or self.config.default_top_p
-        config["topk"] = getattr(request, 'top_k', None) or self.config.default_top_k
-
-        if 0 <= config["temperature"] < 1e-6:
-            config["do_sample"] = False
-            config["topk"] = 1
-
-        config["repetition_penalty"] = getattr(request, 'repetition_penalty', None) \
-            or self.config.default_repetition_penalty
-        config["length_penalty"] = getattr(request, 'length_penalty', self.config.default_length_penalty)
-        config["presence_penalty"] = getattr(request, 'presence_penalty', 0.0)
-        config["frequency_penalty"] = getattr(request, 'frequency_penalty', 0.0)
-
-        num_beams = getattr(request, 'num_beams', None)
-        config["num_beams"] = num_beams if num_beams is not None else self.config.default_num_beams
-
-        # OpenAI的n参数对应KsanaLLM的num_return_sequences
-        config["num_return_sequences"] = getattr(request, 'n', None)
-
-        no_repeat_ngram_size = getattr(request, 'no_repeat_ngram_size', None)
-        config["no_repeat_ngram_size"] = no_repeat_ngram_size if no_repeat_ngram_size is not None \
-            else self.config.default_no_repeat_ngram_size
-
-        encoder_no_repeat_ngram_size = getattr(request, 'encoder_no_repeat_ngram_size', None)
-        config["encoder_no_repeat_ngram_size"] = encoder_no_repeat_ngram_size \
-            if encoder_no_repeat_ngram_size is not None else self.config.default_encoder_no_repeat_ngram_size
-
-        decoder_no_repeat_ngram_size = getattr(request, 'decoder_no_repeat_ngram_size', None)
-        config["decoder_no_repeat_ngram_size"] = decoder_no_repeat_ngram_size \
-            if decoder_no_repeat_ngram_size is not None else self.config.default_decoder_no_repeat_ngram_size
+        config: Dict[str, Any] = {
+            "do_sample": do_sample,
+            "temperature": temperature,
+            "topp": resolve_param("top_p", self.config.default_top_p),
+            "topk": resolve_param("top_k", self.config.default_top_k),
+            "repetition_penalty": resolve_param(
+                "repetition_penalty", self.config.default_repetition_penalty
+            ),
+            "length_penalty": resolve_param(
+                "length_penalty", self.config.default_length_penalty
+            ),
+            "presence_penalty": resolve_param("presence_penalty", 0.0),
+            "frequency_penalty": resolve_param("frequency_penalty", 0.0),
+            "num_beams": num_beams,
+            # OpenAI 的 n 参数对应 KsanaLLM 的 num_return_sequences
+            "num_return_sequences": getattr(request, "n", None),
+            "no_repeat_ngram_size": resolve_param(
+                "no_repeat_ngram_size", self.config.default_no_repeat_ngram_size
+            ),
+            "encoder_no_repeat_ngram_size": resolve_param(
+                "encoder_no_repeat_ngram_size",
+                self.config.default_encoder_no_repeat_ngram_size,
+            ),
+            "decoder_no_repeat_ngram_size": resolve_param(
+                "decoder_no_repeat_ngram_size",
+                self.config.default_decoder_no_repeat_ngram_size,
+            ),
+        }
 
         # 输出控制 - 处理 logprobs 和 top_logprobs 的组合
-        logprobs = getattr(request, 'logprobs', None)
-        top_logprobs = getattr(request, 'top_logprobs', 0)
+        logprobs = getattr(request, "logprobs", None)
+        top_logprobs = getattr(request, "top_logprobs", 0)
         if isinstance(logprobs, bool):
-            config["logprobs"] = top_logprobs if logprobs and top_logprobs > 0 else 0
+            config["logprobs"] = (
+                top_logprobs
+                if logprobs and top_logprobs is not None and top_logprobs > 0
+                else 0
+            )
         elif logprobs is not None:
             config["logprobs"] = logprobs
         else:
             config["logprobs"] = self.config.default_logprobs
 
-        ignore_eos = getattr(request, 'ignore_eos', None)
-        config["ignore_eos"] = ignore_eos if ignore_eos is not None else self.config.default_ignore_eos
+        config["ignore_eos"] = resolve_param(
+            "ignore_eos", self.config.default_ignore_eos
+        )
+        config["echo"] = resolve_param("echo", False)
+        config["min_tokens"] = resolve_param("min_tokens", 0)
+        config["skip_special_tokens"] = resolve_param("skip_special_tokens", True)
+        spaces_between_special_tokens = resolve_param(
+            "spaces_between_special_tokens", True
+        )
+        ctk = getattr(request, "chat_template_kwargs", None)
+        if isinstance(ctk, dict) and ctk.get("spaces_between_special_tokens") is not None:
+            spaces_between_special_tokens = bool(ctk["spaces_between_special_tokens"])
+        config["spaces_between_special_tokens"] = spaces_between_special_tokens
+        config["no_stop_trim"] = resolve_param("no_stop_trim", False)
+        config["include_stop_str_in_output"] = resolve_param(
+            "include_stop_str_in_output", False
+        )
 
-        config["echo"] = getattr(request, 'echo', False)
-
-        config["min_tokens"] = getattr(request, 'min_tokens', 0)
-        config["skip_special_tokens"] = getattr(request, 'skip_special_tokens', True)
-        config["spaces_between_special_tokens"] = getattr(request, 'spaces_between_special_tokens', True)
-        config["include_stop_str_in_output"] = getattr(request, 'include_stop_str_in_output', False)
-
-        max_tokens = getattr(request, 'max_completion_tokens', None) or getattr(request, 'max_tokens', None)
-        if max_tokens:
+        get_effective_max_tokens_fn = getattr(request, "get_effective_max_tokens", None)
+        if callable(get_effective_max_tokens_fn):
+            max_tokens = get_effective_max_tokens_fn()
+        else:
+            max_completion_tokens = getattr(request, "max_completion_tokens", None)
+            max_tokens = (
+                max_completion_tokens
+                if max_completion_tokens is not None
+                else getattr(request, "max_tokens", None)
+            )
+        if max_tokens is not None:
             config["max_new_tokens"] = max_tokens
 
-        if hasattr(request, 'truncate_prompt_tokens') and request.truncate_prompt_tokens:
-            config["truncate_prompt_tokens"] = request.truncate_prompt_tokens
+        truncate_prompt_tokens = getattr(request, "truncate_prompt_tokens", None)
+        if truncate_prompt_tokens is not None:
+            config["truncate_prompt_tokens"] = truncate_prompt_tokens
 
-        if hasattr(request, 'seed') and request.seed is not None:
-            config["seed"] = request.seed
+        seed = getattr(request, "seed", None)
+        if seed is not None:
+            config["seed"] = seed
 
         # Beam search returns at most num_beams beams. Without it the engine samples one independent
         # sequence per return sequence (model_driver: one InferRequest per output_group slot), so OpenAI n
         # passes through instead of being cut to 1.
-        if config["num_beams"] > 1 and config["num_return_sequences"] > config["num_beams"]:
+        if (
+            config["num_beams"] > 1
+            and config["num_return_sequences"] is not None
+            and config["num_return_sequences"] > config["num_beams"]
+        ):
             config["num_return_sequences"] = config["num_beams"]
 
-        model_tool_structural_tag = self._get_model_tool_structural_tag(request)
-        json_tool = (None if model_tool_structural_tag is not None else
+        if model_tool_constraint is _UNSET:
+            model_tool_constraint = self._get_model_tool_constraint(request)
+        json_tool = (None if model_tool_constraint is not None else
                      self._get_guided_json_from_tool(request))
         response_format = getattr(request, 'response_format', None)
         structured_outputs = getattr(request, 'structured_outputs', None)
+        regex = getattr(request, 'regex', None)
+        ebnf = getattr(request, 'ebnf', None)
         structured_output_regex = getattr(request, 'structured_output_regex',
                                           None)
-        if model_tool_structural_tag is not None:
-            # 启用判断已处理 auto 的 JSON 正文格式（V4.1 为联合文法，其他模型不进入此分支）。
+        if model_tool_constraint is not None:
+            # Stage 2 FunctionCallParser.get_structure_constraint() handles auto/required/named
+            # as well as auto + JSON joint grammars (e.g. DeepSeek-V4.1).
+            constraint_kind, constraint_value = model_tool_constraint
             config["enable_structured_output"] = True
-            config["structural_tag"] = model_tool_structural_tag
+            if constraint_kind == "structural_tag":
+                config["structural_tag"] = self.convert_structural_tag2str(constraint_value)
+            elif constraint_kind == "json_schema":
+                config["json_schema"] = self.convert_json_schema2str(constraint_value)
+            elif constraint_kind == "full_assistant_ebnf":
+                config["grammar"] = constraint_value
+            else:
+                raise ValueError(f"Unsupported tool structure constraint type: {constraint_kind!r}")
         elif response_format is not None and response_format.type != "text":
             config["enable_structured_output"] = True
             if response_format.type == "json_schema":
@@ -313,6 +385,12 @@ class RequestConverter:
                 config["grammar"] = structured_outputs.grammar
             else:
                 config["structural_tag"] = self.convert_structural_tag2str(structured_outputs.structural_tag)
+        elif regex is not None:
+            config["enable_structured_output"] = True
+            config["regex"] = regex
+        elif ebnf is not None:
+            config["enable_structured_output"] = True
+            config["grammar"] = ebnf
         elif structured_output_regex is not None:
             config["enable_structured_output"] = True
             config["regex"] = structured_output_regex
@@ -329,26 +407,66 @@ class RequestConverter:
 
         return config
 
-    def _get_model_tool_structural_tag(self, request) -> Optional[str]:
-        return build_model_tool_structural_tag(
-            request,
-            tool_parser_name=getattr(self.config, "tool_call_parser", None),
-            reasoning_parser_name=getattr(self.config, "reasoning_parser", None),
-            enable_auto_tool_choice=getattr(
-                self.config, "enable_auto_tool_choice", False
-            ),
+    _effective_tools = staticmethod(get_effective_tools)
+
+    def _get_model_tool_constraint(self, request) -> Optional[Tuple[str, Any]]:
+        enable_auto = bool(getattr(self.config, "enable_auto_tool_choice", False))
+        tool_parser_name = getattr(self.config, "tool_call_parser", None)
+        tools = self._effective_tools(request)
+        tool_choice = getattr(request, "tool_choice", None)
+        if not enable_auto or not tools or not tool_parser_name or tool_choice == "none":
+            return None
+
+        normalized_choice = "auto" if tool_choice is None else tool_choice
+        resolved_name = resolve_tool_call_parser_name(tool_parser_name)
+        if resolved_name not in FunctionCallParser.ToolCallParserEnum:
+            return None
+
+        response_format = getattr(request, "response_format", None)
+        structured_outputs = getattr(request, "structured_outputs", None)
+        if (
+            normalized_choice == "auto"
+            and (response_format is None or getattr(response_format, "type", None) == "text")
+            and structured_outputs is not None
+            and getattr(structured_outputs, "structural_tag", None) is not None
+        ):
+            return None
+
+        reasoning_parser_name = getattr(self.config, "reasoning_parser", None)
+        thinking_mode = get_enable_thinking_from_request(request, reasoning_parser_name)
+        parallel_tool_calls = getattr(request, "parallel_tool_calls", True)
+        if parallel_tool_calls is None:
+            parallel_tool_calls = True
+
+        parser = FunctionCallParser(
+            list(tools),
+            tool_parser_name,
+            tokenizer=self.tokenizer,
+            tool_choice=normalized_choice,
         )
+        return parser.get_structure_constraint(
+            normalized_choice,
+            parallel_tool_calls=bool(parallel_tool_calls),
+            thinking_mode=bool(thinking_mode),
+            response_format=response_format,
+        )
+
+    def _get_model_tool_structural_tag(self, request) -> Optional[str]:
+        constraint = self._get_model_tool_constraint(request)
+        if constraint is not None and constraint[0] == "structural_tag":
+            return self.convert_structural_tag2str(constraint[1])
+        return None
 
     def _get_guided_json_from_tool(
             self, request) -> Optional[Union[str, dict, BaseModel]]:
         tool_choice = getattr(request, 'tool_choice', None)
-        tools = getattr(request, 'tools', None)
+        tools = self._effective_tools(request)
         # user has chosen to not use any tool
-        if tool_choice == "none" or tools is None:
+        if tool_choice == "none" or not tools:
             return None
 
         # user has chosen to use a named tool
-        if type(tool_choice) is ChatCompletionNamedToolChoiceParam:
+        if type(tool_choice) is ToolChoice:
             tool_name = tool_choice.function.name
             tools_by_name = {tool.function.name: tool.function for tool in tools}
             if tool_name not in tools_by_name:
@@ -362,57 +480,76 @@ class RequestConverter:
             # has to be constructed for a specific instantiation of a tool list
             # so that parameters of a function are correctly generated
             # based on the chosen function name
-            def get_tool_schema(tool: ChatCompletionToolsParam) -> dict:
-                return {
+            def extract_tool_schema_and_defs(
+                tool: Tool,
+            ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+                params = tool.function.parameters
+                tool_defs_by_key: dict[str, dict[str, Any]] = {}
+                if params and isinstance(params, dict):
+                    for key in ("$defs", "definitions"):
+                        if isinstance(params.get(key), dict):
+                            tool_defs_by_key[key] = params[key]
+                    if tool_defs_by_key:
+                        stripped_params = {
+                            k: v
+                            for k, v in params.items()
+                            if k not in ("$defs", "definitions")
+                        }
+                    else:
+                        stripped_params = params
+                else:
+                    stripped_params = params
+
+                schema = {
                     "properties": {
                         "name": {
                             "type": "string",
-                            "enum": [tool.function.name]
+                            "enum": [tool.function.name],
                         },
                         # parameters are always generated as '{}' in the final
                         # output if they are missing from the request
                         # (i.e. are None or '{}') so the schema is
                         # updated to produce an empty object in that case
-                        "parameters": tool.function.parameters
-                        if tool.function.parameters else {
+                        "parameters": stripped_params
+                        if stripped_params
+                        else {
                             "type": "object",
-                            "properties": {}
-                        }
+                            "properties": {},
+                        },
                     },
-                    "required": ["name", "parameters"]
+                    "required": ["name", "parameters"],
                 }
+                return schema, tool_defs_by_key
 
-            def get_tool_schema_defs(
-                    tools: list[ChatCompletionToolsParam]) -> dict:
-                all_defs = dict[str, dict[str, Any]]()
-                for tool in tools:
-                    if tool.function.parameters is None:
-                        continue
-                    defs = tool.function.parameters.pop("$defs", {})
-                    for def_name, def_schema in defs.items():
-                        if def_name in all_defs and all_defs[
-                                def_name] != def_schema:
+            any_of_schemas: list[dict[str, Any]] = []
+            all_defs: dict[str, dict[str, dict[str, Any]]] = {}
+            for tool in tools:
+                tool_schema, tool_defs_by_key = extract_tool_schema_and_defs(tool)
+                any_of_schemas.append(tool_schema)
+                for key, tool_defs in tool_defs_by_key.items():
+                    bucket = all_defs.setdefault(key, {})
+                    for def_name, def_schema in tool_defs.items():
+                        if def_name in bucket and bucket[def_name] != def_schema:
                             raise ValueError(
                                 f"Tool definition '{def_name}' has "
                                 "multiple schemas, which is not "
-                                "supported.")
-                        else:
-                            all_defs[def_name] = def_schema
-                return all_defs
+                                "supported."
+                            )
+                        bucket[def_name] = def_schema
 
-            json_schema = {
+            json_schema: dict[str, Any] = {
                 "type": "array",
                 "minItems": 1,
                 "items": {
                     "type": "object",
-                    "anyOf": [get_tool_schema(tool) for tool in tools]
-                }
+                    "anyOf": any_of_schemas,
+                },
             }
             if getattr(request, "parallel_tool_calls", True) is False:
                 json_schema["maxItems"] = 1
-            json_schema_defs = get_tool_schema_defs(tools)
-            if json_schema_defs:
-                json_schema["$defs"] = json_schema_defs
+            for key, bucket in all_defs.items():
+                if bucket:
+                    json_schema[key] = bucket
             return json_schema
 
         return None
@@ -429,7 +566,7 @@ class RequestConverter:
         # Forward messages only for multimodal requests (for plugin preprocessing).
         if (hasattr(request, 'messages') and request.messages
                 and is_multimodal_messages(request.messages)):
-            ksana_request["messages"] = request.messages
+            ksana_request["messages"] = messages_to_dicts(request.messages)
 
     def _handle_completion_input(
         self,
@@ -591,6 +728,10 @@ class RequestConverter:
 
             'stop_token_ids': ('sampling_config', 'stop_token_ids'),
             'stop_strings': ('sampling_config', 'stop_strings'),
+            'no_stop_trim': ('sampling_config', 'no_stop_trim'),
+            'include_stop_str_in_output': (
+                'sampling_config', 'include_stop_str_in_output'
+            ),
             'ignore_eos': ('sampling_config', 'ignore_eos'),
 
             'logprobs': ('sampling_config', 'logprobs'),
@@ -667,7 +808,13 @@ class RequestConverter:
             if not isinstance(ksana_logprobs, list) or len(ksana_logprobs) == 0:
                 return None
 
-            batch_logprobs = ksana_logprobs[0][-len(token_ids):]
+            positions = ksana_logprobs[0]
+            if not isinstance(positions, list):
+                return None
+            # `token_ids` may be omitted by callers that only have the raw
+            # logprobs; in that case keep every position instead of raising on
+            # len(None).
+            batch_logprobs = positions[-len(token_ids):] if token_ids else positions
 
             if not isinstance(batch_logprobs, list):
                 return None
@@ -723,6 +870,70 @@ class RequestConverter:
             logger.debug(f"Logprobs data: {ksana_logprobs}")
             return None
 
+    def _convert_ksana_logprobs_to_completion(
+        self,
+        ksana_logprobs: Any,
+        token_ids: Optional[List[int]] = None,
+        num_output_top_logprobs: int = 0,
+    ) -> Optional[CompletionLogProbs]:
+        """Convert Ksana logprobs to the ``/v1/completions`` shape."""
+        if not ksana_logprobs:
+            return None
+        try:
+            if not isinstance(ksana_logprobs, list) or not ksana_logprobs:
+                return None
+            positions = ksana_logprobs[0]
+            if not isinstance(positions, list):
+                return None
+            if token_ids:
+                positions = positions[-len(token_ids):]
+
+            tokens: List[str] = []
+            token_logprobs: List[Optional[float]] = []
+            top_logprobs: List[Optional[Dict[str, float]]] = []
+            text_offset: List[int] = []
+            offset = 0
+            for position_idx, position_logprobs in enumerate(positions):
+                if not isinstance(position_logprobs, list) or not position_logprobs:
+                    continue
+                selected_id, selected_logprob = position_logprobs[0]
+                if token_ids and position_idx < len(token_ids):
+                    for candidate_id, candidate_logprob in position_logprobs:
+                        if candidate_id == token_ids[position_idx]:
+                            selected_id, selected_logprob = (
+                                candidate_id,
+                                candidate_logprob,
+                            )
+                            break
+                token_text = self._decode_token(selected_id)
+                tokens.append(token_text)
+                token_logprobs.append(float(selected_logprob))
+                limit = (
+                    num_output_top_logprobs
+                    if num_output_top_logprobs > 0
+                    else len(position_logprobs)
+                )
+                top_logprobs.append(
+                    {
+                        self._decode_token(candidate_id): float(candidate_logprob)
+                        for candidate_id, candidate_logprob in position_logprobs[:limit]
+                    }
+                )
+                text_offset.append(offset)
+                offset += len(token_text)
+
+            if not tokens:
+                return None
+            return CompletionLogProbs(
+                text_offset=text_offset,
+                token_logprobs=token_logprobs,
+                tokens=tokens,
+                top_logprobs=top_logprobs,
+            )
+        except (IndexError, TypeError, ValueError, AttributeError) as error:
+            logger.error(f"Failed to convert completion logprobs: {error}")
+            return None
+
     def _decode_token(self, token_id: int) -> str:
         try:
             if self.tokenizer is not None:
@@ -732,220 +943,54 @@ class RequestConverter:
         except (AttributeError, TypeError, ValueError):
             return f"<token_{token_id}>"
 
-    @staticmethod
-    def _determine_finish_reason(ksana_output: Any, choice_index: int = 0) -> str:
-        """读取 C++ 停止判断给出的每个 choice 原因；旧输出默认返回 stop。"""
-        reasons = getattr(ksana_output, "finish_reasons", [])
-        return reasons[choice_index] if 0 <= choice_index < len(reasons) and reasons[choice_index] else "stop"
-
-    def format_chat_completion_response(
-        self,
-        request_id: str,
-        model_name: str,
-        ksana_output: Any,
-        prompt_text: str = "",
-        prompt_tokens: Optional[int] = None,
-        request_logprobs: bool = False,
-        max_tokens: Optional[int] = None,
-        decode_func: Optional[Callable] = None,
-        num_choices: int = 1,
-        processed_outputs: Optional[List[Any]] = None,
-        extracted_tool_calls: Optional[List[Any]] = None
-    ) -> ChatCompletionResponse:
-
-        try:
-            choices = []
-            total_completion_tokens = 0
-
-            # 处理多个choices
-            outputs_to_process = processed_outputs if processed_outputs else []
-            if not outputs_to_process and hasattr(ksana_output, 'output_tokens'):
-                if isinstance(ksana_output.output_tokens, list) and num_choices > 1:
-                    # 如果是列表且需要多个choice，取前num_choices个
-                    outputs_to_process = ksana_output.output_tokens[:num_choices]
-                else:
-                    # 单个输出或只需要一个choice
-                    outputs_to_process = [ksana_output.output_tokens] * num_choices
-
-            # 为每个choice生成响应
-            for choice_idx in range(num_choices):
-                output_text = ""
-                completion_tokens = 0
-                formatted_logprobs = None
-
-                # 获取当前choice的输出
-                if choice_idx < len(outputs_to_process):
-                    current_output = outputs_to_process[choice_idx]
-
-                    if decode_func:
-                        try:
-                            # 确保我们传递正确的格式给decode函数
-                            if isinstance(current_output, list):
-                                # 如果是嵌套列表，取第一个元素
-                                if len(current_output) > 0 and isinstance(current_output[0], list):
-                                    output_text = decode_func(current_output[0], False)
-                                else:
-                                    output_text = decode_func(current_output, False)
-                            else:
-                                output_text = decode_func(current_output, False)
-                        except (TypeError, ValueError, IndexError) as error:
-                            logger.warning(f"Decode function failed for choice {choice_idx}: {error}")
-                            # 回退到字符串转换
-                            if hasattr(current_output, 'text'):
-                                output_text = current_output.text
-                            else:
-                                output_text = str(current_output)
-                    elif hasattr(current_output, 'text'):
-                        output_text = current_output.text
-                    else:
-                        output_text = str(current_output)
-
-                    completion_tokens = self._count_tokens_accurate(output_text)
-
-                    # 处理logprobs
-                    if request_logprobs and hasattr(ksana_output, 'logprobs'):
-                        # 获取实际生成的token IDs（如果需要匹配）
-                        actual_token_ids = None
-                        if isinstance(current_output, list):
-                            actual_token_ids = current_output
-
-                        formatted_logprobs = self._convert_ksana_logprobs_to_openai(
-                            ksana_output.logprobs,
-                            token_ids=actual_token_ids,
-                            num_output_top_logprobs=getattr(request_logprobs, 'value', 5)
-                            if hasattr(request_logprobs, 'value') else 0
-                        )
-
-                # 获取当前choice的工具调用
-                current_tool_calls = None
-                if extracted_tool_calls and choice_idx < len(extracted_tool_calls):
-                    current_tool_calls = extracted_tool_calls[choice_idx]
-
-                # 确定finish_reason
-                if current_tool_calls:
-                    finish_reason = "tool_calls"
-                else:
-                    finish_reason = self._determine_finish_reason(
-                        ksana_output,
-                        choice_index=choice_idx,
-                    )
-
-                # 构建choice
-                choice = ChatCompletionResponseChoice(
-                    index=choice_idx,
-                    message=ChatMessage(
-                        role="assistant",
-                        content=output_text if not current_tool_calls else None,
-                        tool_calls=current_tool_calls
-                    ),
-                    logprobs=formatted_logprobs,
-                    finish_reason=finish_reason
-                )
-
-                choices.append(choice)
-                total_completion_tokens += completion_tokens
-
-            # 计算prompt tokens
-            if prompt_tokens is None:
-                prompt_tokens = self._count_tokens_accurate(prompt_text)
-
-            # 构建usage信息
-            usage = UsageInfo(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=total_completion_tokens,
-                total_tokens=prompt_tokens + total_completion_tokens
-            )
-
-            # 构建响应
-            response = ChatCompletionResponse(
-                id=request_id,
-                object="chat.completion",
-                created=int(time.time()),
-                model=model_name,
-                choices=choices,
-                usage=usage
-            )
-
-            return response
-
-        except (TypeError, ValueError, AttributeError) as error:
-            logger.error(f"Failed to format chat completion response: {error}")
-            return ChatCompletionResponse(
-                id=request_id,
-                object="chat.completion",
-                created=int(time.time()),
-                model=model_name,
-                choices=[ChatCompletionResponseChoice(
-                    index=0,
-                    message=ChatMessage(role="assistant", content=""),
-                    finish_reason="stop"
-                )],
-                usage=UsageInfo(prompt_tokens=0, completion_tokens=0, total_tokens=0)
-            )
+    _determine_finish_reason = staticmethod(determine_finish_reason)
 
     def format_chat_completion_stream_chunk(
         self,
         request_id: str,
         model_name: str,
-        #  content 是本条消息的内容
         content: Optional[str] = None,
-        #  role是本条消息的角色
         role: Optional[str] = None,
-        #  finish_reason是请求完成的原因
         finish_reason: Optional[str] = None,
         logprobs: Optional[Any] = None,
         usage: Optional[UsageInfo] = None,
         times: Optional[Any] = None,
         sglext: Optional[SglangExtensionInfo] = None,
         choice_index: int = 0,
-        #  delta_message是构建完成的增量消息
         delta_message: Optional[DeltaMessage] = None,
-        #  当前输出的 Token 数，用于 logprobs 的构建
         current_output_token: Optional[List[int]] = None,
-        #  logprobs 中 top logprobs 的数量
         num_output_top_logprobs: Optional[int] = None,
+        matched_stop: Union[None, int, str] = None,
     ) -> str:
-        """格式化Chat Completion流式响应块"""
-
+        """格式化Chat Completion流式响应块（委托 sse_utils 统一序列化）。"""
         try:
             if delta_message is not None:
-                delta = delta_message
+                delta_dict = serialize_delta_message(delta_message)
             else:
-                delta = DeltaMessage()
+                delta_dict = {}
                 if role:
-                    delta.role = role
+                    delta_dict["role"] = role
                 if content is not None:
-                    delta.content = content
+                    delta_dict["content"] = content
 
             formatted_logprobs = None
             if logprobs is not None:
                 formatted_logprobs = self._convert_ksana_logprobs_to_openai(
-                    logprobs,
-                    current_output_token,
-                    num_output_top_logprobs)
+                    logprobs, current_output_token, num_output_top_logprobs
+                )
 
-            # 构建choice
-            choice = ChatCompletionResponseStreamChoice(
-                index=choice_index,
-                delta=delta,
+            return format_chat_sse_chunk(
+                request_id,
+                model_name,
+                delta_dict=delta_dict,
+                choice_index=choice_index,
+                finish_reason=finish_reason,
                 logprobs=formatted_logprobs,
-                finish_reason=finish_reason
-            )
-
-            chunk = ChatCompletionStreamResponse(
-                id=request_id,
-                object="chat.completion.chunk",
-                created=int(time.time()),
-                model=model_name,
-                choices=[choice],
+                matched_stop=matched_stop,
                 usage=usage,
                 times=times,
+                sglext=sglext,
             )
-            if sglext is not None:
-                chunk.sglext = sglext
-
-            return f"data: {orjson.dumps(chunk.model_dump(exclude_unset=True)).decode()}\n\n"
-
         except (AttributeError, TypeError, ValueError) as error:
             logger.error(f"Failed to format stream chunk: {error}")
             return "data: {}\n\n"
@@ -958,14 +1003,20 @@ class RequestConverter:
         finish_reason: Optional[str] = None,
         logprobs: Optional[Any] = None,
         usage: Optional[UsageInfo] = None,
-        choice_index: int = 0
+        choice_index: int = 0,
+        token_ids: Optional[List[int]] = None,
+        num_output_top_logprobs: int = 0,
     ) -> str:
         """格式化Completion流式响应块"""
 
         try:
             formatted_logprobs = None
             if logprobs is not None:
-                formatted_logprobs = self._convert_ksana_logprobs_to_openai(logprobs)
+                formatted_logprobs = self._convert_ksana_logprobs_to_completion(
+                    logprobs,
+                    token_ids=token_ids,
+                    num_output_top_logprobs=num_output_top_logprobs,
+                )
             # 构建choice
             choice = CompletionResponseStreamChoice(
                 index=choice_index,
@@ -1019,12 +1070,15 @@ class RequestConverter:
 
             logprobs = None
             if request_logprobs and request_logprobs > 0:
-                # TODO: 实现Completion API的logprobs格式转换
-                logprobs = CompletionLogProbs(
-                    text_offset=[],
-                    token_logprobs=[],
-                    tokens=[],
-                    top_logprobs=[]
+                output_tokens = (
+                    ksana_output.output_tokens[0]
+                    if getattr(ksana_output, "output_tokens", None)
+                    else None
+                )
+                logprobs = self._convert_ksana_logprobs_to_completion(
+                    getattr(ksana_output, "logprobs", None),
+                    token_ids=output_tokens,
+                    num_output_top_logprobs=request_logprobs,
                 )
 
             choice = CompletionResponseChoice(

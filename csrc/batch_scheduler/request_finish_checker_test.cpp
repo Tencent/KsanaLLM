@@ -48,7 +48,14 @@ TEST(RequestFinishCheckerTest, CompactAndOrdinaryScorePlaceholdersRetireWithTheS
       config.max_token_len = 64;
       EXPECT_TRUE(IsRequestFinished(req, config));
       EXPECT_EQ(req->finish_reason, eos == 0 ? "stop" : "length");
-      EXPECT_EQ(req->output_tokens.size() - req->input_tokens.size(), 1u);
+      if (eos == 0) {
+        ASSERT_TRUE(std::holds_alternative<int>(req->matched_stop));
+        EXPECT_EQ(std::get<int>(req->matched_stop), 0);
+        EXPECT_EQ(req->output_tokens.size() - req->input_tokens.size(), 0u);
+      } else {
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(req->matched_stop));
+        EXPECT_EQ(req->output_tokens.size() - req->input_tokens.size(), 1u);
+      }
       EXPECT_EQ(req->GetRemainingWorkload().prefill_token_num, 0u);
       EXPECT_EQ(req->GetRemainingWorkload().generated_token_num, 1u);
       EXPECT_FALSE(req->HasInflightTask());
@@ -78,6 +85,96 @@ TEST(RequestFinishCheckerTest, FinishReasonWriteWaitsForOutputSnapshot) {
   EXPECT_EQ(state, std::future_status::timeout);
   EXPECT_TRUE(writer.get());
   EXPECT_EQ(req->finish_reason, "length");
+}
+
+TEST(RequestFinishCheckerTest, TrimsStopTokenAndAlignsLogprobsByDefault) {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->input_tokens = {1, 2};
+  input->sampling_config.stop_token_ids = {99};
+  input->sampling_config.logprobs_num = 1;
+  auto request = std::make_shared<Request>(input, nullptr);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->output_tokens = {1, 2, 10, 11};
+  req->ResetPrefillingTokens();
+  auto workload = req->GetRemainingWorkload();
+  req->SetPlanningWorkload(workload);
+  req->SetPlanningTask();
+  req->LaunchPlanningTask();
+  req->generated_tokens = {99};
+  req->logprobs = {{{10, -0.1f}}, {{11, -0.2f}}, {{99, -0.3f}}};
+  ASSERT_TRUE(req->UpdateAfterInflightTaskFinished());
+  req->ResetInflightTask();
+
+  BatchSchedulerConfig config;
+  config.max_token_len = 64;
+  EXPECT_TRUE(IsRequestFinished(req, config));
+  EXPECT_EQ(req->finish_reason, "stop");
+  ASSERT_TRUE(std::holds_alternative<int>(req->matched_stop));
+  EXPECT_EQ(std::get<int>(req->matched_stop), 99);
+  EXPECT_EQ(req->output_tokens, (std::vector<int>{1, 2, 10, 11}));
+  EXPECT_EQ(req->logprobs.size(), 2u);
+
+  // Repeated check must remain idempotent and not pop additional tokens.
+  EXPECT_TRUE(IsRequestFinished(req, config));
+  EXPECT_EQ(req->output_tokens, (std::vector<int>{1, 2, 10, 11}));
+  EXPECT_EQ(req->logprobs.size(), 2u);
+}
+
+TEST(RequestFinishCheckerTest, NoStopTrimPreservesStopTokenAndLogprobs) {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->input_tokens = {1, 2};
+  input->sampling_config.stop_token_ids = {99};
+  input->sampling_config.no_stop_trim = true;
+  input->sampling_config.logprobs_num = 1;
+  auto request = std::make_shared<Request>(input, nullptr);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->output_tokens = {1, 2, 10};
+  req->ResetPrefillingTokens();
+  auto workload = req->GetRemainingWorkload();
+  req->SetPlanningWorkload(workload);
+  req->SetPlanningTask();
+  req->LaunchPlanningTask();
+  req->generated_tokens = {99};
+  req->logprobs = {{{10, -0.1f}}, {{99, -0.2f}}};
+  ASSERT_TRUE(req->UpdateAfterInflightTaskFinished());
+  req->ResetInflightTask();
+
+  BatchSchedulerConfig config;
+  config.max_token_len = 64;
+  EXPECT_TRUE(IsRequestFinished(req, config));
+  EXPECT_EQ(req->finish_reason, "stop");
+  ASSERT_TRUE(std::holds_alternative<int>(req->matched_stop));
+  EXPECT_EQ(std::get<int>(req->matched_stop), 99);
+  EXPECT_EQ(req->output_tokens, (std::vector<int>{1, 2, 10, 99}));
+  EXPECT_EQ(req->logprobs.size(), 2u);
+}
+
+TEST(RequestFinishCheckerTest, TrimsStopTokenWithoutTrimmingInputTopLogprobs) {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->input_tokens = {1, 2, 3};
+  input->sampling_config.stop_token_ids = {99};
+  TargetDescribe target;
+  target.slice_pos = {{0, 2}};
+  target.input_top_logprobs_num = 1;
+  input->request_target["logits"] = target;
+  auto request = std::make_shared<Request>(input, nullptr);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->ResetPrefillingTokens();
+  auto workload = req->GetRemainingWorkload();
+  req->SetPlanningWorkload(workload);
+  req->SetPlanningTask();
+  req->LaunchPlanningTask();
+  req->generated_tokens = {99};
+  req->logprobs = {{{1, -0.1f}}, {{2, -0.2f}}, {{3, -0.3f}}};
+  ASSERT_TRUE(req->UpdateAfterInflightTaskFinished());
+  req->ResetInflightTask();
+
+  BatchSchedulerConfig config;
+  config.max_token_len = 64;
+  EXPECT_TRUE(IsRequestFinished(req, config));
+  EXPECT_EQ(req->finish_reason, "stop");
+  EXPECT_EQ(req->output_tokens, (std::vector<int>{1, 2, 3}));
+  EXPECT_EQ(req->logprobs.size(), 3u);
 }
 
 }  // namespace ksana_llm

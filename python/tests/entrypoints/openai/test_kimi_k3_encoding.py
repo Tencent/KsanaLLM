@@ -14,7 +14,7 @@ import copy
 
 import pytest
 
-from openaiapi.encoding_kimi_k3 import (
+from openaiapi.chat_encoding.encoding_kimi_k3 import (
     apply_kimi_k3_chat_template,
     normalize_kimi_k3_tool_messages,
 )

@@ -14,9 +14,19 @@ from pydantic import ValidationError
 
 from openaiapi.openai_protocol import (
     ChatCompletionRequest,
+    CompletionRequest,
+    CompletionTokensDetails,
     DeltaFunctionCall,
     DeltaToolCall,
+    EmbeddingRequest,
+    FunctionResponse,
+    PromptTokensDetails,
+    Tool,
+    ToolCall,
+    ToolChoice,
+    UsageInfo,
 )
+from openaiapi.request_converter import KsanaConfig, RequestConverter
 
 
 WEATHER_TOOL = {
@@ -212,10 +222,6 @@ def test_stream_options_require_streaming():
     assert parsed.stream_options.include_usage is True
 
 
-@pytest.mark.xfail(
-    reason="DeltaToolCall.id is required even though continuation chunks omit it",
-    strict=True,
-)
 def test_tool_call_continuation_delta_can_omit_id():
     """【测试场景】：流式工具调用后续数据包 (Continuation Delta) 省略 id 字段支持。
 
@@ -235,3 +241,456 @@ def test_tool_call_continuation_delta_can_omit_id():
         "type": "function",
         "function": {"arguments": '"city":"Tokyo"}'},
     }
+
+
+def test_tool_choice_explicit_tracking():
+    """验证 `_tool_choice_explicit` 准确区分显式传入与自动补全默认值。"""
+    implicit_none = ChatCompletionRequest.model_validate(_request_data())
+    implicit_auto = ChatCompletionRequest.model_validate(_request_data(tools=[WEATHER_TOOL]))
+    explicit_none = ChatCompletionRequest.model_validate(
+        _request_data(tools=[WEATHER_TOOL], tool_choice="none")
+    )
+    explicit_auto = ChatCompletionRequest.model_validate(
+        _request_data(tools=[WEATHER_TOOL], tool_choice="auto")
+    )
+
+    assert implicit_none.tool_choice == "none"
+    assert implicit_none._tool_choice_explicit is False
+    assert implicit_auto.tool_choice == "auto"
+    assert implicit_auto._tool_choice_explicit is False
+    assert explicit_none._tool_choice_explicit is True
+    assert explicit_auto._tool_choice_explicit is True
+
+
+def test_function_key_order_preservation():
+    """验证 Function 通过 _capture_key_order / _serialize 保留客户端原始字段及 schema 键顺序。"""
+    raw_tool = {
+        "type": "function",
+        "function": {
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "zebra": {"type": "string"},
+                    "alpha": {"type": "integer"},
+                },
+                "required": ["zebra"],
+            },
+            "name": "custom_order_fn",
+            "description": "Preserve key order",
+        },
+    }
+    request = ChatCompletionRequest.model_validate(_request_data(tools=[raw_tool]))
+    dumped_full = request.tools[0].model_dump(mode="json", exclude_none=True)
+    dumped_unset = request.tools[0].model_dump(
+        mode="json", exclude_unset=True, exclude_none=True
+    )
+
+    assert list(dumped_unset["function"].keys()) == [
+        "parameters",
+        "name",
+        "description",
+    ]
+    assert list(dumped_full["function"].keys()) == [
+        "parameters",
+        "name",
+        "description",
+        "strict",
+    ]
+    assert list(dumped_full["function"]["parameters"]["properties"].keys()) == [
+        "zebra",
+        "alpha",
+    ]
+
+
+def test_tool_defer_loading_and_tool_call_id_defaults():
+    """验证 Tool.defer_loading 透传以及 ToolCall/DeltaToolCall.id 默认保持 None（对齐 SGLang）。"""
+    tool = Tool(
+        type="function",
+        function={"name": "f", "parameters": {"type": "object"}},
+        defer_loading=True,
+    )
+    assert tool.function.defer_loading is True
+    plain_tool = Tool(type="function", function={"name": "f"})
+    assert "defer_loading" not in plain_tool.model_dump()
+    assert "defer_loading" not in plain_tool.function.model_dump()
+
+    tc = ToolCall(function=FunctionResponse(name="f", arguments={"x": 1}))
+    assert tc.id is None
+    assert "index" not in tc.model_dump()
+
+    delta_tc = DeltaToolCall(index=0, function=DeltaFunctionCall(arguments="{}"))
+    assert delta_tc.id is None
+
+    req = ChatCompletionRequest.model_validate(
+        _request_data(
+            messages=[
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ],
+                },
+            ]
+        )
+    )
+    assert req.messages[1].tool_calls[0].id is None
+    assert "id" not in req.messages[1].tool_calls[0].model_dump(exclude_none=True)
+
+
+def test_message_level_tools_validated_consistently_in_check_tool_usage():
+    """验证 check_tool_usage 统一校验顶层 tools 与 system/developer 消息级 tools。"""
+    sys_tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+    req_named = ChatCompletionRequest.model_validate(
+        _request_data(
+            messages=[{"role": "developer", "content": None, "tools": [sys_tool]}, {"role": "user", "content": "q"}],
+            tool_choice={"type": "function", "function": {"name": "lookup"}},
+        )
+    )
+    assert isinstance(req_named.tool_choice, ToolChoice)
+    assert req_named.tool_choice.function.name == "lookup"
+
+    req_required = ChatCompletionRequest.model_validate(
+        _request_data(
+            messages=[{"role": "system", "content": None, "tools": [sys_tool]}, {"role": "user", "content": "q"}],
+            tools=[],
+            tool_choice="required",
+        )
+    )
+    assert req_required.tool_choice == "required"
+
+    with pytest.raises(ValidationError, match="does not match any"):
+        ChatCompletionRequest.model_validate(
+            _request_data(
+                messages=[{"role": "system", "content": None, "tools": [sys_tool]}, {"role": "user", "content": "q"}],
+                tool_choice={"type": "function", "function": {"name": "missing"}},
+            )
+        )
+
+    with pytest.raises(ValidationError, match="tools.*must be set"):
+        ChatCompletionRequest.model_validate(
+            _request_data(
+                messages=[{"role": "user", "content": "q", "tools": [sys_tool]}],
+                tool_choice={"type": "function", "function": {"name": "lookup"}},
+            )
+        )
+
+
+def test_reasoning_effort_normalization_and_validation():
+    """验证 reasoning / reasoning_effort（tier / float / int）归一化与非法值拦截。"""
+    req_none = ChatCompletionRequest.model_validate(
+        _request_data(reasoning_effort="none")
+    )
+    assert req_none.chat_template_kwargs == {
+        "thinking": False,
+        "enable_thinking": False,
+    }
+
+    req_float = ChatCompletionRequest.model_validate(
+        _request_data(reasoning_effort=0.5)
+    )
+    assert req_float.reasoning_effort == 0.5
+    assert req_float.chat_template_kwargs == {
+        "thinking": True,
+        "enable_thinking": True,
+    }
+
+    req_int = ChatCompletionRequest.model_validate(
+        _request_data(reasoning_effort=73)
+    )
+    assert req_int.reasoning_effort == 73
+    assert isinstance(req_int.reasoning_effort, int)
+
+    req_nested = ChatCompletionRequest.model_validate(
+        _request_data(
+            reasoning={"effort": "high", "enabled": False},
+            chat_template_kwargs={"thinking": False},
+        )
+    )
+    assert req_nested.reasoning_effort == "high"
+    assert req_nested.chat_template_kwargs == {
+        "thinking": False,
+        "enable_thinking": True,
+    }
+
+    with pytest.raises(ValidationError, match="boolean"):
+        ChatCompletionRequest.model_validate(_request_data(reasoning_effort=True))
+
+
+def test_top_level_response_format_schema_and_get_effective_max_tokens():
+    """验证 Ksana OpenAI 协议顶层 response_format.schema 归一化与 get_effective_max_tokens 边界行为。"""
+    req = ChatCompletionRequest.model_validate(
+        _request_data(
+            max_tokens=50,
+            max_completion_tokens=0,
+            response_format={
+                "type": "json_schema",
+                "schema": {
+                    "title": "Answer",
+                    "type": "object",
+                    "properties": {"x": {"type": "integer"}},
+                },
+            },
+        )
+    )
+    assert req.get_effective_max_tokens() == 0
+    assert req.response_format.json_schema.name == "Answer"
+    assert req.response_format.json_schema.schema_ == {
+        "title": "Answer",
+        "type": "object",
+        "properties": {"x": {"type": "integer"}},
+    }
+
+
+def test_sampling_config_preserves_zero_values():
+    """验证 temperature=0, top_p=0, top_k=0, max_completion_tokens=0 不被 truthy fallback 覆盖。"""
+    converter = RequestConverter(
+        KsanaConfig(default_temperature=0.7, default_top_p=0.9, default_top_k=40)
+    )
+    request = ChatCompletionRequest.model_validate(
+        _request_data(
+            temperature=0.0,
+            top_p=0.0,
+            top_k=0,
+            max_tokens=100,
+            max_completion_tokens=0,
+        )
+    )
+    sampling_config = converter.convert_chat_completion(request)["sampling_config"]
+
+    assert sampling_config["temperature"] == 0.0
+    assert sampling_config["topp"] == 0.0
+    assert sampling_config["topk"] == 0
+    assert sampling_config["max_new_tokens"] == 0
+
+
+def test_get_guided_json_from_tool_does_not_mutate_defs():
+    """验证 _get_guided_json_from_tool 提取 $defs 时不原地修改 request.tools[i].function.parameters。"""
+    tool_with_defs = {
+        "type": "function",
+        "function": {
+            "name": "create_order",
+            "parameters": {
+                "type": "object",
+                "$defs": {"Item": {"type": "object", "properties": {"id": {"type": "string"}}}},
+                "properties": {"item": {"$ref": "#/$defs/Item"}},
+            },
+        },
+    }
+    request = ChatCompletionRequest.model_validate(
+        _request_data(tools=[tool_with_defs], tool_choice="required")
+    )
+    converter = RequestConverter()
+
+    first = converter._get_guided_json_from_tool(request)
+    second = converter._get_guided_json_from_tool(request)
+
+    assert "$defs" in request.tools[0].function.parameters
+    assert "$defs" in first and first == second
+    assert "$defs" not in first["items"]["anyOf"][0]["properties"]["parameters"]
+
+
+def test_usage_info_and_legacy_endpoints_compatibility():
+    """验证 UsageInfo 详情字段序列化以及 /v1/completions 与 /v1/embeddings 转换零回归。"""
+    usage = UsageInfo(
+        prompt_tokens=10,
+        completion_tokens=5,
+        total_tokens=15,
+        prompt_tokens_details=PromptTokensDetails(cached_tokens=4),
+        completion_tokens_details=CompletionTokensDetails(reasoning_tokens=2),
+    )
+    dumped = usage.model_dump(exclude_none=True)
+    assert dumped["prompt_tokens_details"] == {"cached_tokens": 4}
+    assert dumped["completion_tokens_details"] == {"reasoning_tokens": 2}
+
+    converter = RequestConverter()
+    comp_req = CompletionRequest(prompt="hello", temperature=0.0, top_p=1.0, max_tokens=16)
+    comp_converted = converter.convert_completion(comp_req)
+    assert comp_converted["prompt"] == "hello"
+    assert comp_converted["sampling_config"]["temperature"] == 0.0
+    assert comp_converted["sampling_config"]["max_new_tokens"] == 16
+
+    emb_req = EmbeddingRequest(input=["a", "b"])
+    emb_converted = converter.convert_embedding(emb_req)
+    assert emb_converted["input"] == ["a", "b"]
+
+
+def test_ksana_message_basemodel_validation_and_normalization():
+    """验证 ChatCompletionRequest.messages 切换为 Ksana Pydantic BaseModel 后的解析与校验规则。"""
+    from openaiapi.openai_protocol import (
+        ChatCompletionMessageContentAudioURLPart,
+        ChatCompletionMessageContentImagePart,
+        ChatCompletionMessageGenericParam,
+        ChatCompletionMessageUserParam,
+    )
+
+    parsed = ChatCompletionRequest.model_validate(
+        {
+            "model": "test",
+            "messages": [
+                {"role": "SYSTEM", "content": "Be concise."},
+                {
+                    "role": "User",
+                    "content": [
+                        {"type": "text", "text": "Look and listen"},
+                        {"type": "image_url", "image_url": "https://example.com/a.png"},
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": "QUJD", "format": "wav"},
+                        },
+                    ],
+                },
+                {
+                    "role": "Assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "step 1"},
+                        {"type": "text", "text": "ok"},
+                    ],
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"city":"SZ"}'},
+                        }
+                    ],
+                },
+                {"role": "Tool", "tool_call_id": "call-1", "content": "sunny"},
+            ],
+        }
+    )
+
+    assert isinstance(parsed.messages[0], ChatCompletionMessageGenericParam)
+    assert parsed.messages[0].role == "system"
+    assert isinstance(parsed.messages[1], ChatCompletionMessageUserParam)
+    assert parsed.messages[1].role == "user"
+    assert isinstance(parsed.messages[1].content[1], ChatCompletionMessageContentImagePart)
+    assert parsed.messages[1].content[1].image_url.url == "https://example.com/a.png"
+    assert isinstance(parsed.messages[1].content[2], ChatCompletionMessageContentAudioURLPart)
+    assert parsed.messages[1].content[2].audio_url.url == "data:audio/wav;base64,QUJD"
+    assert parsed.messages[2].role == "assistant"
+    assert isinstance(parsed.messages[2].tool_calls, list)
+    assert parsed.messages[3].role == "tool"
+
+    # thinking content parts are only allowed in assistant messages
+    with pytest.raises(ValidationError, match="thinking content parts"):
+        ChatCompletionRequest.model_validate(
+            {
+                "model": "test",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "thinking", "thinking": "nope"}],
+                    }
+                ],
+            }
+        )
+
+    # assistant history tool calls require non-empty function.name
+    with pytest.raises(ValidationError, match="function.name"):
+        ChatCompletionRequest.model_validate(
+            {
+                "model": "test",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": ""}}
+                        ],
+                    }
+                ],
+            }
+        )
+
+
+def test_ksana_message_basemodel_multimodal_extensions_and_zero_warnings():
+    """验证 Ksana 多模态扩展字段兼容、无警告 model_dump 与历史 tool_call 计数。"""
+    import warnings
+    from openaiapi.openai_protocol import (
+        ChatCompletionMessageContentAnthropicImagePart,
+        ChatCompletionMessageContentImageEmbedsPart,
+        ChatCompletionMessageContentVideoPart,
+    )
+    from openaiapi.transformers_utils.chat_utils import get_history_tool_calls_cnt
+
+    req = ChatCompletionRequest.model_validate(
+        {
+            "model": "test",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "video_url",
+                            "video_url": "https://example.com/v.mp4",
+                            "nframes": 8,
+                            "min_frames": 4,
+                            "max_frames": 16,
+                        },
+                        {"type": "image_embeds", "image_embeds": "base64-embeds"},
+                        {"type": "image", "image": "https://example.com/shorthand.png"},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                        {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "1"},
+                {"role": "tool", "tool_call_id": "c2", "content": "2"},
+            ],
+        }
+    )
+
+    parts = req.messages[0].content
+    assert isinstance(parts[0], ChatCompletionMessageContentVideoPart)
+    assert parts[0].video_url.url == "https://example.com/v.mp4"
+    assert parts[0].model_dump(exclude_none=True)["nframes"] == 8
+    assert isinstance(parts[1], ChatCompletionMessageContentImageEmbedsPart)
+    assert parts[1].image_embeds == "base64-embeds"
+    assert isinstance(parts[2], ChatCompletionMessageContentAnthropicImagePart)
+    assert get_history_tool_calls_cnt(req.messages) == 2
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("error")
+        dumped = req.model_dump(by_alias=True)
+    assert not caught
+    assert dumped["messages"][1]["tool_calls"][0]["function"]["name"] == "a"
+
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest.model_validate(
+            _request_data(
+                messages=[{"role": "user", "content": [{"image_url": {"url": "https://example.com/a.png"}}]}]
+            )
+        )
+
+
+def test_sampling_config_defaults_and_zero_temp_greedy():
+    """Verify omitted top_k does not downgrade do_sample=True and temperature=0 disables sampling."""
+    from openaiapi.openai_adapter import OpenAIConfig
+
+    assert OpenAIConfig().default_top_k == 1024
+    assert KsanaConfig().default_top_k == 1024
+
+    converter = RequestConverter(OpenAIConfig())
+
+    req_sample = ChatCompletionRequest.model_validate(
+        _request_data(do_sample=True, temperature=0.2, top_p=1.0)
+    )
+    sc_sample = converter.convert_chat_completion(req_sample)["sampling_config"]
+    assert sc_sample["do_sample"] is True
+    assert sc_sample["temperature"] == 0.2
+    assert sc_sample["topk"] == 1024
+
+    for temp in (0.0, 1e-7):
+        req_greedy = ChatCompletionRequest.model_validate(
+            _request_data(do_sample=True, temperature=temp, top_k=20)
+        )
+        sc_greedy = converter.convert_chat_completion(req_greedy)["sampling_config"]
+        assert sc_greedy["do_sample"] is False
+        assert sc_greedy["temperature"] == temp
+        assert sc_greedy["topk"] == 20

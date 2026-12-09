@@ -19,7 +19,7 @@ from fastapi import Request, HTTPException
 from fastapi.responses import JSONResponse
 
 from openaiapi.openai_adapter import (
-    ErrorType, 
+    ErrorType,
     KsanaOpenAIServing, OpenAIConfig
 )
 from openaiapi.openai_protocol import (
@@ -33,14 +33,14 @@ logger = get_logger(__name__)
 
 
 class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
-    
+
     def __init__(self, llm_server, config: Optional[OpenAIConfig] = None):
         super().__init__(llm_server, config)
-    
+
     async def create_completion(self, request: Request) -> Union[JSONResponse, Any]:
         try:
             request_dict = await request.json()
-            
+
             prompt = request_dict.get("prompt")
             if not prompt:
                 return self.create_error_response(
@@ -48,7 +48,7 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                     ErrorType.BAD_REQUEST_ERROR,
                     HTTPStatus.BAD_REQUEST
                 )
-            
+
             try:
                 completion_request = CompletionRequest(**request_dict)
             except (TypeError, ValueError, KeyError) as e:
@@ -57,19 +57,19 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                     ErrorType.VALIDATION_ERROR,
                     HTTPStatus.BAD_REQUEST
                 )
-            
+
             # check model
             model_check_result = await self._check_model(completion_request)
             if model_check_result is not None:
                 return model_check_result
-            
+
             if self.tokenizer is None:
                 return self.create_error_response(
                     "Tokenizer not available",
                     ErrorType.INTERNAL_SERVER_ERROR,
                     HTTPStatus.INTERNAL_SERVER_ERROR
                 )
-            
+
             try:
                 if isinstance(prompt, str):
                     prompt_inputs = [await self._tokenize_prompt_input_async(
@@ -82,7 +82,7 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                             ErrorType.BAD_REQUEST_ERROR,
                             HTTPStatus.BAD_REQUEST
                         )
-                    
+
                     prompt_inputs = await self._tokenize_prompt_input_or_inputs_async(
                         completion_request, self.tokenizer, prompt
                     )
@@ -105,10 +105,10 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                     ErrorType.INTERNAL_SERVER_ERROR,
                     HTTPStatus.INTERNAL_SERVER_ERROR
                 )
-            
+
             # 转换为 Ksana 格式
             converter = RequestConverter(self.config, tokenizer=self.tokenizer)
-            
+
             try:
                 ksana_request = converter.convert_to_ksana_format(
                     request_dict,
@@ -121,14 +121,14 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                     ErrorType.VALIDATION_ERROR,
                     HTTPStatus.BAD_REQUEST
                 )
-            
+
             req_ctx = self._get_trace_context(request) if request else None
-            
+
             request_id = self._base_request_id(request, f"cmpl-{uuid.uuid4().hex}")
-            
+
             if len(prompt_inputs) > 0:
                 self._log_inputs(request_id, prompt_inputs[0], None)
-            
+
             try:
                 status, output, _plugin_timing_metrics = await self.llm_server.model.generate(
                     request_dict=ksana_request,
@@ -142,17 +142,17 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                     ErrorType.INTERNAL_SERVER_ERROR,
                     HTTPStatus.INTERNAL_SERVER_ERROR
                 )
-            
+
             if not status.OK():
                 return self.create_error_response(
                     status.GetMessage(),
                     ErrorType.INTERNAL_SERVER_ERROR,
                     HTTPStatus.INTERNAL_SERVER_ERROR
                 )
-            
+
             # 处理响应
             model_name = self._get_model_name(completion_request.model)
-            
+
             if completion_request.stream:
                 # 流式响应
                 return self._completion_stream_generator(
@@ -169,9 +169,9 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                     request_logprobs=completion_request.logprobs,
                     decode_func=self.llm_server.pre_post_processor.decode
                 )
-                
+
                 return JSONResponse(content=response.model_dump(exclude_none=True))
-            
+
         except HTTPException:
             raise
         except (RuntimeError, SystemError, MemoryError) as e:
@@ -181,7 +181,7 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                 ErrorType.INTERNAL_SERVER_ERROR,
                 HTTPStatus.INTERNAL_SERVER_ERROR
             )
-    
+
     async def _completion_stream_generator(
         self,
         ksana_output_iterator,
@@ -195,7 +195,8 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
         try:
             converter = RequestConverter(self.config, tokenizer=self.tokenizer)
             sent_length = 0
-            
+            sent_token_count = 0
+
             async for ksana_python_output in ksana_output_iterator:
                 if ksana_python_output is None:
                     # 结束流
@@ -206,22 +207,29 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                         finish_reason="stop"
                     )
                     break
-                
+
                 for request_output in ksana_python_output.output_tokens:
                     try:
                         full_text = self.llm_server.pre_post_processor.decode(request_output, True)
-                        
+                        new_token_ids = list(request_output)[sent_token_count:]
+                        sent_token_count = len(request_output)
+
                         if full_text and len(full_text) > sent_length:
                             delta_text = full_text[sent_length:]
                             sent_length = len(full_text)
-                            
+
                             if delta_text:
                                 yield converter.format_completion_stream_chunk(
                                     request_id=request_id,
                                     model_name=model_name,
                                     content=delta_text,
-                                    logprobs=getattr(ksana_python_output, 'logprobs', None) \
-                                        if request.logprobs else None
+                                    logprobs=(
+                                        getattr(ksana_python_output, 'logprobs', None)
+                                        if request.logprobs
+                                        else None
+                                    ),
+                                    token_ids=new_token_ids,
+                                    num_output_top_logprobs=int(request.logprobs or 0),
                                 )
                     except (UnicodeDecodeError, ValueError, AttributeError) as e:
                         logger.exception(e)

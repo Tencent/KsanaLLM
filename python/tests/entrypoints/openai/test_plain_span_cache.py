@@ -1,29 +1,11 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 #
 # ==============================================================================
-"""Unit tests for PlainSpanTokenCache and DsmlPromptTokenizer span caching/batching."""
+"""Unit tests for PlainSpanTokenCache bounded LRU and batch-miss encoding."""
 
 import pytest
 
-from openaiapi.dsml_prompt_tokenizer import DsmlPromptTokenizer
 from openaiapi.plain_span_token_cache import PlainSpanCacheConfig, PlainSpanTokenCache, SpanEntry
-
-ADDED = ["</think>", "<｜User｜>", "<｜Assistant｜>", "｜DSML｜", "<｜ref｜>", "<｜/ref｜>"]
-
-
-@pytest.fixture(name="tokenizer", scope="module")
-def byte_tokenizer():
-    """Fast tokenizer with byte-level BPE and DeepSeek-like added tokens."""
-    from tokenizers import Tokenizer, decoders, models, pre_tokenizers  # pylint: disable=import-outside-toplevel
-    from transformers import PreTrainedTokenizerFast  # pylint: disable=import-outside-toplevel
-
-    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
-    backend = Tokenizer(models.BPE(vocab={char: i for i, char in enumerate(alphabet)}, merges=[]))
-    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
-    backend.decoder = decoders.ByteLevel()
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
-    tokenizer.add_tokens(ADDED)
-    return tokenizer
 
 
 def test_packed_immutable_values_and_unique_misses():
@@ -145,7 +127,7 @@ def test_put_bypass_returns_none():
     assert list(cache.get(b"x" * 16)) == [1]
 
 
-def test_config_from_env_and_tokenizer_get_wiring(monkeypatch, tokenizer):
+def test_config_from_env(monkeypatch):
     for var in (
         "KSANA_TOKENIZER_CACHE_ENABLED",
         "KSANA_TOKENIZER_BATCH_ENABLED",
@@ -175,16 +157,10 @@ def test_config_from_env_and_tokenizer_get_wiring(monkeypatch, tokenizer):
     monkeypatch.setenv("KSANA_TOKENIZER_CACHE_ENABLED", "1")
     monkeypatch.setenv("KSANA_TOKENIZER_BATCH_ENABLED", "true")
     monkeypatch.setenv("KSANA_TOKENIZER_CACHE_MIN_BYTES", "64")
-    from openaiapi import dsml_prompt_tokenizer  # pylint: disable=import-outside-toplevel
-    dsml_prompt_tokenizer._cached.cache_clear()  # pylint: disable=protected-access
-    try:
-        prompt_tok = DsmlPromptTokenizer.get(tokenizer)
-        assert prompt_tok is not None
-        assert prompt_tok._cache.config.enabled is True  # pylint: disable=protected-access
-        assert prompt_tok._cache.config.batch_enabled is True  # pylint: disable=protected-access
-        assert prompt_tok._cache.config.min_bytes == 64  # pylint: disable=protected-access
-    finally:
-        dsml_prompt_tokenizer._cached.cache_clear()  # pylint: disable=protected-access
+    enabled_cfg = PlainSpanCacheConfig.from_env()
+    assert enabled_cfg.enabled is True
+    assert enabled_cfg.batch_enabled is True
+    assert enabled_cfg.min_bytes == 64
 
 
 def test_batch_result_count_mismatch_is_rejected():
@@ -202,41 +178,3 @@ def test_span_entry_overflow_fallback():
     cache = PlainSpanTokenCache(PlainSpanCacheConfig(enabled=True, min_bytes=0))
     assert cache.put(b"hello", [1, -1, 3]) is not None
     assert cache.get(b"hello") == (1, -1, 3)
-
-
-@pytest.mark.parametrize("cache_enabled", [False, True])
-@pytest.mark.parametrize("batch_enabled", [False, True])
-def test_dsml_prompt_tokenizer_cache_and_batch_match_baseline(tokenizer, cache_enabled, batch_enabled):
-    baseline = DsmlPromptTokenizer(
-        tokenizer, PlainSpanCacheConfig(enabled=False, batch_enabled=False)
-    )
-    optimized = DsmlPromptTokenizer(
-        tokenizer,
-        PlainSpanCacheConfig(enabled=cache_enabled, min_bytes=0, batch_enabled=batch_enabled),
-    )
-
-    conversation = [
-        {"role": "system", "content": "shared system policy " * 20},
-        {"role": "user", "content": "中文 🔧 </think> <｜User｜> question 1"},
-    ]
-    escaped = optimized.escape(conversation)
-    prompt = (
-        f"<｜User｜>{escaped[0]['content']}</think>"
-        f"<｜Assistant｜>ok<｜User｜>{escaped[1]['content']}"
-    )
-
-    expected_ids, expected_text = baseline.encode_with_text(prompt)
-    actual_ids, actual_text = optimized.encode_with_text(prompt)
-    assert actual_ids == expected_ids
-    assert actual_text == expected_text
-    entries_after_first = len(optimized._cache._entries)  # pylint: disable=protected-access
-
-    # Follow-up turn reuses cached system & first user spans, only encoding the new tail
-    follow_up = prompt + "<｜Assistant｜>new turn response text"
-    assert optimized.encode_with_text(follow_up) == baseline.encode_with_text(follow_up)
-
-    if cache_enabled:
-        assert entries_after_first == 3
-        assert len(optimized._cache._entries) == entries_after_first + 1  # pylint: disable=protected-access
-    else:
-        assert len(optimized._cache._entries) == 0  # pylint: disable=protected-access

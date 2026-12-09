@@ -5,8 +5,8 @@ or review that introduced a regression.
 
 | Directory | Scope |
 | --- | --- |
-| `reasoning/` | Reasoning parsers, streaming boundaries, and thinking-mode selection. |
-| `tool_parsers/` | Tool parsers and model-specific structural-tag builders. |
+| `parser/` | Reasoning parsers, streaming boundaries, and thinking-mode selection. |
+| `function_call/` | Tool call detectors, `FunctionCallParser`, and structural-tag builders. |
 | `entrypoints/openai/` | Message encoding, request conversion, and error responses. |
 | `entrypoints/openai/chat_completion/` | Serving, preprocessing, streaming, and parser handoff. |
 | `tool_use/` | Tool request validation and sanitized multi-turn regression cases. |
@@ -24,8 +24,8 @@ or review that introduced a regression.
 - Keep serving fixtures out of parser-only tests. Use package-relative imports
   for helpers in the same test package.
 
-Kimi K3 follows these rules: parser cases live in `reasoning/` and
-`tool_parsers/`, structural-tag cases live in `tool_parsers/`, and encoding and
+Kimi K3 follows these rules: parser cases live in `parser/` and
+`function_call/`, structural-tag cases live in `function_call/`, and encoding and
 serving cases live under `entrypoints/openai/`. Its serving helpers are in
 `entrypoints/openai/chat_completion/kimi_k3_utils.py`.
 
@@ -35,7 +35,7 @@ From the repository root, with the OpenAI API test dependencies installed:
 
 ```bash
 PYTHONPATH=python:python/tests python -m pytest --noconftest -q \
-  python/tests/reasoning python/tests/tool_parsers \
+  python/tests/parser python/tests/function_call \
   python/tests/tool_use python/tests/entrypoints/openai
 ```
 

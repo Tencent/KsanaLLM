@@ -9,7 +9,8 @@ import pytest
 from tool_use.badcases.cases import BAD_CASES_BY_ID
 
 from .corpus_utils import make_corpus_request
-from .utils import IMPLS, RecordingToolParser, full_response, make_serving
+from .utils import cleanup_test_parser_registries  # noqa: F401  # pylint: disable=unused-import
+from .utils import RecordingToolParser, full_response, make_serving
 
 
 pytestmark = pytest.mark.filterwarnings(
@@ -32,9 +33,8 @@ REQUIRED_TOOL_CASE_IDS = (
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("impl", IMPLS)
 @pytest.mark.parametrize("case_id", NAMED_TOOL_CASE_IDS)
-async def test_badcase_named_tool_projects_selected_call(case_id, impl):
+async def test_badcase_named_tool_projects_selected_call(case_id):
     """【测试场景】：指定命名工具调用 (Named Tool Choice) 响应映射。
 
     【背景与目的】：
@@ -45,7 +45,7 @@ async def test_badcase_named_tool_projects_selected_call(case_id, impl):
     request = make_corpus_request(case_id)
 
     response = await full_response(
-        make_serving(impl=impl),
+        make_serving(),
         '{"query":"Tokyo"}',
         request,
     )
@@ -61,9 +61,8 @@ async def test_badcase_named_tool_projects_selected_call(case_id, impl):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("impl", IMPLS)
 @pytest.mark.parametrize("case_id", REQUIRED_TOOL_CASE_IDS)
-async def test_badcase_required_tool_projects_parallel_calls(case_id, impl):
+async def test_badcase_required_tool_projects_parallel_calls(case_id):
     """【测试场景】：强制工具调用 (`tool_choice="required"`) 下的并行工具调用生成与 ID 唯一性。
 
     【背景与目的】：
@@ -81,11 +80,10 @@ async def test_badcase_required_tool_projects_parallel_calls(case_id, impl):
         ]
     )
 
-    response = await full_response(make_serving(impl=impl), model_output, request)
+    response = await full_response(make_serving(), model_output, request)
 
     choice = response.choices[0]
-    # v2 folds the stream, which has no content here; v1's non-streaming path returns "".
-    assert choice.message.content == ("" if impl == "v1" else None)
+    assert choice.message.content == ""
     assert [call.function.name for call in choice.message.tool_calls] == [
         "tool_0",
         last_tool_name,
@@ -98,8 +96,7 @@ async def test_badcase_required_tool_projects_parallel_calls(case_id, impl):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("impl", IMPLS)
-async def test_badcase_tool_choice_none_bypasses_auto_parser(impl):
+async def test_badcase_tool_choice_none_bypasses_auto_parser():
     """【测试场景】：禁用工具调用 (`tool_choice="none"`) 时绕过工具解析器。
 
     【背景与目的】：
@@ -110,7 +107,7 @@ async def test_badcase_tool_choice_none_bypasses_auto_parser(impl):
     request = make_corpus_request("kimi_k26_toolnone_returntool")
 
     response = await full_response(
-        make_serving(tool_parser=RecordingToolParser, impl=impl),
+        make_serving(tool_parser=RecordingToolParser),
         "unexpected|call",
         request,
     )

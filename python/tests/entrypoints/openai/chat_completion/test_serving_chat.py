@@ -14,6 +14,7 @@ from openaiapi.openai_protocol import (
     DeltaToolCall,
 )
 from . import kimi_k3_utils as kimi
+from .utils import cleanup_test_parser_registries  # noqa: F401  # pylint: disable=unused-import
 from .utils import (
     Output,
     RecordingToolParser,
@@ -44,7 +45,7 @@ def test_deepseek_v41_conversion_reuses_validated_tool_history(monkeypatch):
         pytest.fail("DeepSeek V4.1 must reuse the validated request")
 
     monkeypatch.setattr(type(request), "model_dump", forbid_dump)
-    converted = serving._convert_to_ksana_request(request)
+    converted = serving._build_ksana_chat_request(request)
     assert converted["stream"] is True
     assert converted["sampling_config"]["max_new_tokens"] == 128
     assert converted["sampling_config"]["seed"] == 42
@@ -135,7 +136,7 @@ async def test_embedding_cache_hit_count_in_full_and_stream_usage():
     n2_req = _request(n=2)
     n2_output = Output("ok", embedding_cache_hit_count=3)
     n2_output.output_tokens = [[ord("o"), ord("k")], [ord("n"), ord("o")]]
-    n2_response = await serving._chat_completion_full_generator(
+    n2_response = await serving._build_chat_response(
         [(Status(), n2_output, Timing())],
         request_id="chatcmpl-mm-n2",
         model_name="test-model",
@@ -154,7 +155,7 @@ async def test_embedding_cache_hit_count_in_full_and_stream_usage():
 
     chunks = [
         chunk
-        async for chunk in serving._chat_completion_stream_generator(
+        async for chunk in serving._generate_chat_stream(
             outputs(),
             request_id="chatcmpl-mm",
             model_name="test-model",
@@ -196,7 +197,7 @@ async def test_full_response_preserves_each_output_status():
         (Status(False, "engine failed"), Output("ignored"), Timing()),
     ]
 
-    response = await serving._chat_completion_full_generator(
+    response = await serving._build_chat_response(
         outputs,
         request_id="chatcmpl-test",
         model_name="test-model",
@@ -300,10 +301,10 @@ async def test_auto_tool_choice_extracts_reasoning_before_tool_calls():
     )
 
     choice = response.choices[0]
-    assert RecordingToolParser.received == [("visible|call", request)]
+    assert RecordingToolParser.received == ["visible|call"]
     assert choice.message.reasoning_content == "private"
     assert choice.message.content == "visible"
-    assert choice.message.tool_calls[0].id == "parser-call-id"
+    assert choice.message.tool_calls[0].id
     assert choice.message.tool_calls[0].function.name == "get_weather"
     assert json.loads(choice.message.tool_calls[0].function.arguments) == {
         "city": "Tokyo"
@@ -327,7 +328,7 @@ async def test_auto_tool_choice_preserves_plain_model_content():
     response = await _full_response(serving, "plain answer", request)
 
     choice = response.choices[0]
-    assert RecordingToolParser.received == [("plain answer", request)]
+    assert RecordingToolParser.received == ["plain answer"]
     assert choice.message.content == "plain answer"
     assert choice.message.tool_calls == []
     assert choice.finish_reason == "stop"
@@ -353,7 +354,7 @@ async def test_plain_stream_emits_role_content_finish_and_done():
 
     chunks = [
         chunk
-        async for chunk in serving._chat_completion_stream_generator(
+        async for chunk in serving._generate_chat_stream(
             outputs(),
             request_id="chatcmpl-test",
             model_name="test-model",
@@ -386,8 +387,7 @@ async def test_plain_stream_emits_role_content_finish_and_done():
     assert chunks[-1] == "data: [DONE]\n\n"
 
 
-@pytest.mark.asyncio
-async def test_stream_chunk_serializes_reasoning_and_tool_delta():
+def test_stream_chunk_serializes_reasoning_and_tool_delta():
     """【测试场景】：流式增量分块中同时包含思考、正文、工具调用增量及 Token 用量的序列化。
 
     【背景与目的】：
@@ -411,7 +411,7 @@ async def test_stream_chunk_serializes_reasoning_and_tool_delta():
         ],
     )
 
-    chunk = await serving._generate_stream_chunk(
+    chunk = serving._generate_stream_chunk(
         "chatcmpl-test",
         "test-model",
         serving.tokenizer,
@@ -435,19 +435,22 @@ async def test_stream_chunk_serializes_reasoning_and_tool_delta():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('parser_name', ['kimi_k3', 'deepseek_v32', 'deepseek_v4'])
-async def test_custom_encode_paths_materialize_message_iterables(parser_name, monkeypatch):
-    """【测试场景】：DSV/Kimi 自定义编码路径消费 assistant.tool_calls 迭代器。
+async def test_custom_encode_paths_preserve_message_lists_without_iterators(parser_name, monkeypatch):
+    """【测试场景】：DSV/Kimi 自定义编码路径消费 Ksana BaseModel 消息无迭代器副作用。
 
     【背景与目的】：
-    与 vLLM 相同，Pydantic 可能把 tool_calls 留成一次性 ValidatorIterator。
-    这两条路径绕开 parse_chat_messages_futures，在本分支调用 maybe_serialize_tool_calls。
+    ChatCompletionRequest.messages 采用 Ksana Pydantic BaseModel（显式 List[...]），
+    从根因消除 ValidatorIterator；下游适配器按需转为普通 dict 后传给各编码器。
     """
-    import openaiapi.openai_adapter as adapter
+    import openaiapi.chat_encoding.encoding_dsv32 as encoding_dsv32
+    import openaiapi.chat_encoding.encoding_dsv4 as encoding_dsv4
     req = kimi.request(messages=[
         {'role': 'assistant', 'content': [{'type': 'text', 'text': 'calculate'}], 'tool_calls': [
             {'id': 'call-0', 'type': 'function', 'function': {'name': 'calc', 'arguments': '{"x":1}'}}]},
         {'role': 'tool', 'tool_call_id': 'call-0', 'content': '1'},
     ])
+    assert isinstance(req.messages[0].content, list)
+    assert isinstance(req.messages[0].tool_calls, list)
     serving = kimi._make_serving()
     serving.config = OpenAIConfig(tool_call_parser=parser_name)
     serving.use_kimi_k3_encoding = parser_name == 'kimi_k3'
@@ -461,9 +464,9 @@ async def test_custom_encode_paths_materialize_message_iterables(parser_name, mo
         return [7, 8, 9]
 
     monkeypatch.setattr(serving.tokenizer, 'apply_chat_template', template)
-    monkeypatch.setattr(adapter, 'encode_messages', template)
-    monkeypatch.setattr(adapter.encoding_dsv4, 'encode_messages', template)
-    await kimi.preprocess(serving, req)
+    monkeypatch.setattr(encoding_dsv32, 'encode_messages', template)
+    monkeypatch.setattr(encoding_dsv4, 'encode_messages', template)
+    kimi.preprocess(serving, req)
     for conversation in captured:
         assistant = next(msg for msg in conversation if msg['role'] == 'assistant')
         assert assistant['content'] == 'calculate'
@@ -472,15 +475,21 @@ async def test_custom_encode_paths_materialize_message_iterables(parser_name, mo
         assert (json.loads(arguments) if isinstance(arguments, str) else arguments) == {'x': 1}
 
 
-def test_request_parsing_materializes_message_iterators():
-    """【测试场景】：请求解析后 assistant 的 content/tool_calls 已物化为普通 list。
+def test_request_messages_use_ksana_basemodels_without_iterators():
+    """【测试场景】：Ksana BaseModel 消息解析原生输出普通 list，无 ValidatorIterator。
 
     【背景与目的】：
-    openai TypedDict 把 content/tool_calls 声明成 Iterable[...]，pydantic v2
-    会留下一次性 ValidatorIterator；DeepSeek/Kimi 编码器会 deepcopy 或 JSON
-    序列化消息，直接抛 TypeError。本用例验证 ChatCompletionRequest 的
-    after-validator 在解析完成时就把它们物化。
+    使用 ChatCompletionMessageUserParam / ChatCompletionMessageGenericParam（显式 List[...]）
+    替代 openai TypedDict 后，Pydantic v2 直接产出普通 list 与 BaseModel 实例，
+    支持多次遍历、deepcopy 与 model_dump() + json.dumps()，无需额外的物化补丁。
     """
+    from collections.abc import Iterator
+    from openaiapi.openai_protocol import (
+        ChatCompletionMessageGenericParam,
+        ChatCompletionMessageUserParam,
+        ToolCall,
+    )
+
     req = kimi.request(messages=[
         {'role': 'user', 'content': 'hi'},
         {'role': 'assistant', 'content': [], 'tool_calls': [
@@ -488,12 +497,16 @@ def test_request_parsing_materializes_message_iterators():
              'function': {'name': 'calc', 'arguments': '{"x":1}'}}]},
         {'role': 'tool', 'tool_call_id': 'call-0', 'content': '1'},
     ])
-    assert isinstance(req.messages[1]['content'], list)
-    assert req.messages[1]['content'] == []
-    assert isinstance(req.messages[1]['tool_calls'], list)
-    # 下游编码器实际会做的两个操作，物化后都不能再抛 TypeError。
+    assert isinstance(req.messages[0], ChatCompletionMessageUserParam)
+    assert isinstance(req.messages[1], ChatCompletionMessageGenericParam)
+    assert isinstance(req.messages[1].content, list)
+    assert not isinstance(req.messages[1].content, Iterator)
+    assert req.messages[1].content == []
+    assert isinstance(req.messages[1].tool_calls, list)
+    assert not isinstance(req.messages[1].tool_calls, Iterator)
+    assert isinstance(req.messages[1].tool_calls[0], ToolCall)
     copy.deepcopy(req.messages)
-    json.dumps(req.messages)
+    json.dumps([msg.model_dump(exclude_none=True) for msg in req.messages])
 
 
 @pytest.mark.asyncio
@@ -509,8 +522,10 @@ async def test_final_reasoning_chunk_is_processed_for_existing_deepseek_parser()
     s.tokenizer.controls = {**s.tokenizer.controls, **{text: 100_100 + i for i, text in enumerate([
         '<think>', '</think>', '<｜tool▁calls▁begin｜>', '<｜tool▁calls▁end｜>',
         '<｜tool▁call▁begin｜>', '<｜tool▁call▁end｜>', '<｜tool▁sep｜>'])}}
-    s.config = OpenAIConfig(tool_call_parser='deepseek_v3', reasoning_parser='deepseek_v3',
-                           enable_auto_tool_choice=True)
+    s.config = OpenAIConfig(
+        tool_call_parser='deepseek_v3', reasoning_parser='deepseek_v3',
+        enable_auto_tool_choice=True,
+    )
     s.tool_call_id_type = 'random'
     s._init_parsers()
     req = kimi.request(tools=kimi.TOOLS, stream=True, chat_template_kwargs={'thinking': True})
@@ -527,38 +542,137 @@ async def test_final_reasoning_chunk_is_processed_for_existing_deepseek_parser()
     assert result['tools'][0]['arguments'] == {'x': 1}
 
 
+def test_extract_echo_text_accepts_basemodel_messages():
+    """【测试场景】：echo=True 展平兼容 BaseModel 多分片消息。"""
+    from openaiapi.serving_chat import KsanaOpenAIServingChat
+
+    req = kimi.request(messages=[
+        {"role": "user", "content": [
+            {"type": "text", "text": "hello"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "text", "text": "world"},
+        ]}
+    ])
+    dumped = req.messages[0].model_dump(exclude_none=True)
+    assert KsanaOpenAIServingChat._extract_echo_text(dumped["content"]) == "hello\nworld"
+
+
+@pytest.mark.asyncio
+async def test_handle_streaming_request_prepull_returns_400_on_initial_value_error():
+    """【测试场景】：流式首块预拉取遇到 ValueError 返回 HTTP 400 JSONResponse。"""
+    from fastapi.responses import JSONResponse
+
+    s = kimi._make_serving()
+    req = kimi.request(stream=True)
+    adapted_req, req = s._convert_to_internal_request(req)
+
+    class _StatusOK:
+        def OK(self):  # pylint: disable=invalid-name
+            return True
+
+    async def ok_generate(*_args, **_kwargs):
+        yield "ok"
+
+    async def fake_execute(*_args, **_kwargs):
+        return [(_StatusOK(), ok_generate(), None)]
+
+    async def failing_stream(*_args, **_kwargs):
+        raise ValueError("context length exceeded")
+        yield ""  # pragma: no cover
+
+    s._execute_chat_requests = fake_execute
+    s._generate_chat_stream = failing_stream
+
+    resp = await s._handle_streaming_request(adapted_req, req)
+    assert isinstance(resp, JSONResponse)
+    assert resp.status_code == 400
+    assert "context length exceeded" in resp.body.decode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_handle_streaming_request_prepull_preserves_first_and_remaining_chunks():
+    """【测试场景】：流式首块预拉取不丢失也不乱序任何 SSE 分块。"""
+    s = kimi._make_serving()
+    req = kimi.request(stream=True)
+    adapted_req, req = s._convert_to_internal_request(req)
+
+    class _StatusOK:
+        def OK(self):  # pylint: disable=invalid-name
+            return True
+
+    async def ok_generate(*_args, **_kwargs):
+        yield "raw"
+
+    async def fake_execute(*_args, **_kwargs):
+        return [(_StatusOK(), ok_generate(), None)]
+
+    async def fake_stream(*_args, **_kwargs):
+        yield "data: first\n\n"
+        yield "data: second\n\n"
+        yield "data: [DONE]\n\n"
+
+    s._execute_chat_requests = fake_execute
+    s._generate_chat_stream = fake_stream
+
+    gen = await s._handle_streaming_request(adapted_req, req)
+    chunks = [chunk async for chunk in gen]
+    assert chunks == ["data: first\n\n", "data: second\n\n", "data: [DONE]\n\n"]
+
+
+def test_process_reasoning_stream_respects_separate_reasoning():
+    """【测试场景】：_process_reasoning_stream 根据 separate_reasoning 决定是否拆分思考文本。"""
+    from openaiapi.parser.reasoning_parser import ReasoningParser
+    from openaiapi.serving_chat import KsanaOpenAIServingChat
+
+    s = kimi._make_serving()
+    rp_sep = ReasoningParser("deepseek_r1", tokenizer=s.tokenizer)
+    r_text, n_text = KsanaOpenAIServingChat._process_reasoning_stream(
+        rp_sep, "<think>step</think>ans", finishing=True, separate_reasoning=True
+    )
+    assert r_text == "step"
+    assert n_text == "ans"
+
+    r_disabled, n_disabled = KsanaOpenAIServingChat._process_reasoning_stream(
+        rp_sep, "<think>step</think>ans", finishing=True, separate_reasoning=False
+    )
+    assert r_disabled is None
+    assert n_disabled == "<think>step</think>ans"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_logprobs", [False, True])
 async def test_stream_splits_chunk_with_both_content_and_tool_calls(with_logprobs):
     """【测试场景】：流式输出中同一 step 同时出现 content 和 tool_calls 时拆分为两次发送。"""
-    class CombinedToolParser:
-        def __init__(self, _tokenizer=None):
-            self.prev_tool_call_arr = []
+    from openaiapi.function_call.base_format_detector import BaseFormatDetector
+    from openaiapi.function_call.core_types import StreamingParseResult, ToolCallItem
 
-        def adjust_request(self, request):
-            return request
+    class CombinedToolDetector(BaseFormatDetector):
+        def has_tool_call(self, text: str) -> bool:
+            return bool(text)
 
-        def extract_tool_calls_streaming(self, *_args, **_kwargs):
-            self.prev_tool_call_arr.append({"name": "get_weather", "arguments": '{"city":"Paris"}'})
-            return DeltaMessage(
-                content="Before tool",
-                tool_calls=[
-                    DeltaToolCall(
-                        index=0,
-                        id="call-0",
-                        type="function",
-                        function=DeltaFunctionCall(
-                            name="get_weather",
-                            arguments='{"city":"Paris"}',
-                        ),
+        def detect_and_parse(self, text: str, tools):
+            del text, tools
+            return StreamingParseResult()
+
+        def parse_streaming_increment(self, new_text: str, tools):
+            del tools
+            if not new_text:
+                return StreamingParseResult()
+            return StreamingParseResult(
+                normal_text="Before tool",
+                calls=[
+                    ToolCallItem(
+                        tool_index=0,
+                        name="get_weather",
+                        parameters='{"city":"Paris"}',
                     )
                 ],
             )
 
-        def flush_streaming(self, _current_text):
-            return None
+        def structure_info(self):
+            return lambda _name: None
 
-    serving = _make_serving(tool_parser=CombinedToolParser)
+    serving = _make_serving(tool_parser=CombinedToolDetector)
     request = _request(
         tools=[WEATHER_TOOL],
         stream=True,
@@ -572,16 +686,16 @@ async def test_stream_splits_chunk_with_both_content_and_tool_calls(with_logprob
 
     chunks = [
         chunk
-        async for chunk in serving._chat_completion_stream_generator(
+        async for chunk in serving._generate_chat_stream(  # pylint: disable=protected-access
             outputs(),
             request_id="chatcmpl-split",
             model_name="test-model",
             tokenizer=serving.tokenizer,
+            request_logprobs=with_logprobs,
             request=request,
             conversation=request.messages,
             prompt_tokens_count=[3],
             plugin_timing_metrics=Timing(),
-            request_logprobs=with_logprobs,
         )
     ]
     payloads = [
@@ -610,32 +724,33 @@ async def test_stream_splits_chunk_with_both_content_and_tool_calls(with_logprob
 @pytest.mark.parametrize("indices,expect_tool_chunk", [((0, 1), True), ((1,), False)])
 async def test_stream_splits_chunk_respects_parallel_tool_calls_false(indices, expect_tool_chunk):
     """【测试场景】：拆分 content 与 tool_calls 时遵守 parallel_tool_calls=False 过滤语义。"""
-    class MultiCallToolParser:
-        def __init__(self, _tokenizer=None):
-            self.prev_tool_call_arr = []
+    from openaiapi.function_call.base_format_detector import BaseFormatDetector
+    from openaiapi.function_call.core_types import StreamingParseResult, ToolCallItem
 
-        def adjust_request(self, request):
-            return request
+    class MultiCallToolDetector(BaseFormatDetector):
+        def has_tool_call(self, text: str) -> bool:
+            return bool(text)
 
-        def extract_tool_calls_streaming(self, *_args, **_kwargs):
-            self.prev_tool_call_arr.append({"name": "get_weather", "arguments": "{}"})
-            return DeltaMessage(
-                content="body",
-                tool_calls=[
-                    DeltaToolCall(
-                        index=idx,
-                        id=f"call-{idx}",
-                        type="function",
-                        function=DeltaFunctionCall(name="get_weather", arguments="{}"),
-                    )
+        def detect_and_parse(self, text: str, tools):
+            del text, tools
+            return StreamingParseResult()
+
+        def parse_streaming_increment(self, new_text: str, tools):
+            del tools
+            if not new_text:
+                return StreamingParseResult()
+            return StreamingParseResult(
+                normal_text="body",
+                calls=[
+                    ToolCallItem(tool_index=idx, name="get_weather", parameters="{}")
                     for idx in indices
                 ],
             )
 
-        def flush_streaming(self, _current_text):
-            return None
+        def structure_info(self):
+            return lambda _name: None
 
-    serving = _make_serving(tool_parser=MultiCallToolParser)
+    serving = _make_serving(tool_parser=MultiCallToolDetector)
     request = _request(tools=[WEATHER_TOOL], stream=True, parallel_tool_calls=False)
 
     async def outputs():
@@ -643,7 +758,7 @@ async def test_stream_splits_chunk_respects_parallel_tool_calls_false(indices, e
 
     chunks = [
         chunk
-        async for chunk in serving._chat_completion_stream_generator(
+        async for chunk in serving._generate_chat_stream(  # pylint: disable=protected-access
             outputs(),
             request_id="chatcmpl-parallel-split",
             model_name="test-model",
@@ -670,48 +785,56 @@ async def test_stream_splits_chunk_respects_parallel_tool_calls_false(indices, e
 
 @pytest.mark.asyncio
 async def test_stream_splits_final_reasoning_with_content_and_tool_calls():
-    """【测试场景】：流结束 flush_streaming 阶段同时产生 reasoning_content、content 与 tool_calls 时拆分发送。"""
-    class FlushCombinedReasoningParser:
-        def __init__(self, _tokenizer=None):
-            self._in_reasoning = True
+    """【测试场景】：流结束阶段同时产生 reasoning_content、content 与 tool_calls 时拆分发送。"""
+    from openaiapi.function_call.base_format_detector import BaseFormatDetector
+    from openaiapi.function_call.core_types import StreamingParseResult, ToolCallItem
+    from openaiapi.parser.reasoning_parser import (
+        BaseReasoningFormatDetector,
+        StreamingParseResult as ReasoningParseResult,
+    )
 
-        def extract_reasoning_content_streaming(self, *_args):
-            return DeltaMessage(reasoning_content="r")
-
-        def is_reasoning_end(self, _ids):
-            return False
-
-        def extract_content_ids(self, _ids):
-            return []
-
-        def flush_streaming(self):
-            return DeltaMessage(reasoning_content="tail_r", content="tail_c")
-
-    class FlushToolParser:
-        def __init__(self, _tokenizer=None):
-            self.prev_tool_call_arr = []
-
-        def adjust_request(self, request):
-            return request
-
-        def extract_tool_calls_streaming(self, *_args, **_kwargs):
-            self.prev_tool_call_arr.append({"name": "get_weather", "arguments": "{}"})
-            return DeltaMessage(
-                content="tail_c",
-                tool_calls=[
-                    DeltaToolCall(
-                        index=0,
-                        id="call-0",
-                        type="function",
-                        function=DeltaFunctionCall(name="get_weather", arguments="{}"),
-                    )
-                ],
+    class FlushCombinedReasoningDetector(BaseReasoningFormatDetector):
+        def __init__(self, stream_reasoning: bool = True, force_reasoning: bool = False, **_kw):
+            super().__init__(
+                think_start_token="<reason>",
+                think_end_token="</reason>",
+                stream_reasoning=stream_reasoning,
+                force_reasoning=force_reasoning,
             )
 
-        def flush_streaming(self, _current_text):
-            return None
+        def detect_and_parse(self, text: str) -> ReasoningParseResult:
+            del text
+            return ReasoningParseResult(reasoning_text="tail_r", normal_text="tail_c")
 
-    serving = _make_serving(reasoning_parser=FlushCombinedReasoningParser, tool_parser=FlushToolParser)
+        def parse_streaming_increment(self, new_text: str) -> ReasoningParseResult:
+            if not new_text:
+                return ReasoningParseResult()
+            return ReasoningParseResult(reasoning_text="tail_r", normal_text="tail_c")
+
+    class FlushToolDetector(BaseFormatDetector):
+        def has_tool_call(self, text: str) -> bool:
+            return bool(text)
+
+        def detect_and_parse(self, text: str, tools):
+            del text, tools
+            return StreamingParseResult()
+
+        def parse_streaming_increment(self, new_text: str, tools):
+            del tools
+            if not new_text:
+                return StreamingParseResult()
+            return StreamingParseResult(
+                normal_text="tail_c",
+                calls=[ToolCallItem(tool_index=0, name="get_weather", parameters="{}")],
+            )
+
+        def structure_info(self):
+            return lambda _name: None
+
+    serving = _make_serving(
+        reasoning_parser=FlushCombinedReasoningDetector,
+        tool_parser=FlushToolDetector,
+    )
     request = _request(tools=[WEATHER_TOOL], stream=True)
 
     async def outputs():
@@ -719,7 +842,7 @@ async def test_stream_splits_final_reasoning_with_content_and_tool_calls():
 
     chunks = [
         chunk
-        async for chunk in serving._chat_completion_stream_generator(
+        async for chunk in serving._generate_chat_stream(  # pylint: disable=protected-access
             outputs(),
             request_id="chatcmpl-flush-split",
             model_name="test-model",
@@ -737,7 +860,8 @@ async def test_stream_splits_final_reasoning_with_content_and_tool_calls():
     ]
     for delta in deltas:
         assert not (delta.get("content") and delta.get("tool_calls"))
-    assert {"reasoning_content": "tail_r", "content": "tail_c"} in deltas
+    assert {"reasoning_content": "tail_r"} in deltas
+    assert {"content": "tail_c"} in deltas
     tool_deltas = [d for d in deltas if d.get("tool_calls")]
     assert len(tool_deltas) == 1
     assert "content" not in tool_deltas[0]
@@ -746,37 +870,49 @@ async def test_stream_splits_final_reasoning_with_content_and_tool_calls():
 
 @pytest.mark.asyncio
 async def test_final_reasoning_flush_without_tool_calls_omits_empty_tool_calls():
-    """【测试场景】：flush_streaming 仅产生正文而无工具调用时，不附带空 tool_calls 键。"""
-    class FlushReasoningOnlyParser:
-        def __init__(self, _tokenizer=None):
-            self._in_reasoning = True
+    """【测试场景】：流结束仅产生思考与正文而无工具调用时，不附带空 tool_calls 键。"""
+    from openaiapi.function_call.base_format_detector import BaseFormatDetector
+    from openaiapi.function_call.core_types import StreamingParseResult
+    from openaiapi.parser.reasoning_parser import (
+        BaseReasoningFormatDetector,
+        StreamingParseResult as ReasoningParseResult,
+    )
 
-        def extract_reasoning_content_streaming(self, *_args):
-            return DeltaMessage(reasoning_content="r")
+    class PlainReasoningDetector(BaseReasoningFormatDetector):
+        def __init__(self, stream_reasoning: bool = True, force_reasoning: bool = False, **_kw):
+            super().__init__(
+                think_start_token="<reason>",
+                think_end_token="</reason>",
+                stream_reasoning=stream_reasoning,
+                force_reasoning=force_reasoning,
+            )
 
-        def is_reasoning_end(self, _ids):
+        def detect_and_parse(self, text: str) -> ReasoningParseResult:
+            del text
+            return ReasoningParseResult(reasoning_text="tail_r", normal_text="tail_c")
+
+        def parse_streaming_increment(self, new_text: str) -> ReasoningParseResult:
+            if not new_text:
+                return ReasoningParseResult()
+            return ReasoningParseResult(reasoning_text="tail_r", normal_text="tail_c")
+
+    class PlainToolDetector(BaseFormatDetector):
+        def has_tool_call(self, text: str) -> bool:
+            del text
             return False
 
-        def extract_content_ids(self, _ids):
-            return []
+        def detect_and_parse(self, text: str, tools):
+            del text, tools
+            return StreamingParseResult()
 
-        def flush_streaming(self):
-            return DeltaMessage(reasoning_content="tail_r", content="tail_c")
+        def parse_streaming_increment(self, new_text: str, tools):
+            del tools
+            return StreamingParseResult(normal_text=new_text)
 
-    class PlainFlushToolParser:
-        def __init__(self, _tokenizer=None):
-            self.prev_tool_call_arr = []
+        def structure_info(self):
+            return lambda _name: None
 
-        def adjust_request(self, request):
-            return request
-
-        def extract_tool_calls_streaming(self, *_args, **_kwargs):
-            return DeltaMessage(content="tail_c")
-
-        def flush_streaming(self, _current_text):
-            return None
-
-    serving = _make_serving(reasoning_parser=FlushReasoningOnlyParser, tool_parser=PlainFlushToolParser)
+    serving = _make_serving(reasoning_parser=PlainReasoningDetector, tool_parser=PlainToolDetector)
     request = _request(tools=[WEATHER_TOOL], stream=True)
 
     async def outputs():
@@ -784,7 +920,7 @@ async def test_final_reasoning_flush_without_tool_calls_omits_empty_tool_calls()
 
     chunks = [
         chunk
-        async for chunk in serving._chat_completion_stream_generator(
+        async for chunk in serving._generate_chat_stream(  # pylint: disable=protected-access
             outputs(),
             request_id="chatcmpl-flush-no-tools",
             model_name="test-model",
@@ -800,5 +936,86 @@ async def test_final_reasoning_flush_without_tool_calls_omits_empty_tool_calls()
         for chunk in chunks
         if chunk.startswith("data: {")
     ]
-    assert {"reasoning_content": "tail_r", "content": "tail_c"} in deltas
+    assert {"reasoning_content": "tail_r"} in deltas
+    assert {"content": "tail_c"} in deltas
     assert all("tool_calls" not in delta for delta in deltas)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_logprobs", [False, True])
+async def test_stream_splits_chunk_on_encoding_output_with_reasoning_and_logprobs(
+    monkeypatch, with_logprobs
+):
+    """【测试场景】：encoding_output 路径单步返回 reasoning/content/tool_calls 时按两片输出并正确附着 logprobs。"""
+    class _FakeEncodingOutput:
+        def new_output_parser(self, _request, *, parse_tool_calls: bool):
+            del parse_tool_calls
+            return object()
+
+        def parse_stream_delta(self, _parser, token_ids, **_kwargs):
+            if not token_ids:
+                return None, False
+            return (
+                DeltaMessage(
+                    reasoning_content="why",
+                    content="Sure.",
+                    tool_calls=[
+                        DeltaToolCall(
+                            index=0,
+                            id="call-0",
+                            type="function",
+                            function=DeltaFunctionCall(
+                                name="get_weather",
+                                arguments='{"city":"Paris"}',
+                            ),
+                        )
+                    ],
+                ),
+                True,
+            )
+
+    serving = _make_serving()
+    monkeypatch.setattr(serving, "_encoding_output", _FakeEncodingOutput)
+    request = _request(
+        tools=[WEATHER_TOOL],
+        stream=True,
+        logprobs=with_logprobs,
+        top_logprobs=1 if with_logprobs else None,
+    )
+    ksana_logprobs = [[[(ord("x"), -0.2)]]] if with_logprobs else None
+
+    async def outputs():
+        yield Output("x", logprobs=ksana_logprobs)
+
+    chunks = [
+        chunk
+        async for chunk in serving._generate_chat_stream(  # pylint: disable=protected-access
+            outputs(),
+            request_id="chatcmpl-recipe-split",
+            model_name="test-model",
+            tokenizer=serving.tokenizer,
+            request_logprobs=with_logprobs,
+            request=request,
+            conversation=request.messages,
+            prompt_tokens_count=[3],
+            plugin_timing_metrics=Timing(),
+        )
+    ]
+    payloads = [
+        json.loads(chunk.removeprefix("data: "))
+        for chunk in chunks
+        if chunk.startswith("data: {")
+    ]
+    deltas = [payload["choices"][0]["delta"] for payload in payloads]
+    for delta in deltas:
+        assert not (delta.get("content") and delta.get("tool_calls"))
+
+    content_idx = next(i for i, d in enumerate(deltas) if d.get("content") == "Sure.")
+    tool_idx = next(i for i, d in enumerate(deltas) if d.get("tool_calls"))
+    assert content_idx < tool_idx
+    assert deltas[content_idx] == {"reasoning_content": "why", "content": "Sure."}
+    assert list(deltas[tool_idx].keys()) == ["tool_calls"]
+    if with_logprobs:
+        assert payloads[content_idx]["choices"][0]["logprobs"] is not None
+        assert payloads[tool_idx]["choices"][0]["logprobs"] is None
+    assert payloads[-1]["choices"][0]["finish_reason"] == "tool_calls"

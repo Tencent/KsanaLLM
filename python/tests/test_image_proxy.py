@@ -207,3 +207,31 @@ def test_proxy_redaction_hides_credentials(proxy, expected):
     redacted = _redact_proxy(proxy)
     assert redacted == expected
     assert "secret" not in redacted and "u:p@" not in redacted
+
+
+def test_build_ssl_context_falls_back_when_default_ca_empty(monkeypatch, tmp_path):
+    import ssl
+    from types import SimpleNamespace
+    from utilize import image_proxy
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    empty_dir = tmp_path / "empty_certs"
+    empty_dir.mkdir()
+    monkeypatch.setattr(
+        ssl,
+        "get_default_verify_paths",
+        lambda: SimpleNamespace(cafile=None, capath=str(empty_dir)),
+    )
+    ca_file = tmp_path / "ca.pem"
+    ca_file.write_text("dummy", encoding="utf-8")
+    monkeypatch.setattr(image_proxy, "_SYSTEM_CA_FILES", (str(ca_file),))
+    captured = {}
+
+    def _fake_ctx(*, cafile=None):
+        captured["cafile"] = cafile
+        return "fake-ssl-ctx"
+
+    monkeypatch.setattr(ssl, "create_default_context", _fake_ctx)
+    assert image_proxy.build_ssl_context() == "fake-ssl-ctx"
+    assert captured["cafile"] == str(ca_file)

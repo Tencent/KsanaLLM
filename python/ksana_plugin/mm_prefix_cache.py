@@ -14,9 +14,8 @@ import hashlib
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 from urllib.error import URLError
-from urllib.request import urlopen
 
-from utilize.image_proxy import image_proxy_urlopen
+from utilize.image_proxy import direct_urlopen, image_proxy_urlopen
 
 # 起点取 2^30。加上最多 2^30-1 的哈希后正好是有符号 32 位最大值，词表只要小于这个起点就不会撞号。
 MM_PAD_SHIFT_VALUE = 1 << 30
@@ -74,9 +73,9 @@ def read_image_content_bytes(ele: dict) -> bytes:
     if media.startswith(("http://", "https://")):
         try:
             if ele.get("image") is not None or ele.get("image_url") is not None:
-                response = image_proxy_urlopen(media, timeout=10, default_open=urlopen)
+                response = image_proxy_urlopen(media, timeout=10)
             else:
-                response = urlopen(media, timeout=10)
+                response = direct_urlopen(media, timeout=10)
             with response as resp:
                 return resp.read()
         except (OSError, URLError) as exc:

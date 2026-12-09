@@ -88,12 +88,22 @@ bool StreamingIterator::AddOutput(ksana_llm::KsanaPythonOutput& ksana_python_out
 
   for (size_t i = 0; i < request_->output_group.size(); i++) {
     OutputTuple& output = request_->output_group[i];
-    ksana_python_output.finish_reasons.push_back(request_->finish_reasons[i]);
+    ksana_python_output.finish_reasons.push_back(
+        i < request_->finish_reasons.size() ? request_->finish_reasons[i] : "");
+    ksana_python_output.matched_stop.push_back(
+        i < request_->matched_stops.size() ? request_->matched_stops[i] : MatchedStop{});
     const auto& output_tokens = std::get<0>(output);
-    ksana_python_output.output_tokens.emplace_back(output_tokens.begin() + request_->input_tokens.size(),
-                                                   output_tokens.end());
+    const size_t offset = std::min(request_->input_tokens.size(), output_tokens.size());
+    ksana_python_output.output_tokens.emplace_back(output_tokens.begin() + offset, output_tokens.end());
     if (return_logprobs_) {
-      ksana_python_output.logprobs.push_back(std::get<1>(output));
+      const auto& req_logprobs = std::get<1>(output);
+      const size_t generated_len = ksana_python_output.output_tokens.back().size();
+      if (request_->sampling_config.logprobs_num > 0 && request_->input_top_logprobs_num == 0 &&
+          req_logprobs.size() > generated_len) {
+        ksana_python_output.logprobs.emplace_back(req_logprobs.begin(), req_logprobs.begin() + generated_len);
+      } else {
+        ksana_python_output.logprobs.push_back(req_logprobs);
+      }
     }
   }
   if (!request_->cache_stat.empty()) {

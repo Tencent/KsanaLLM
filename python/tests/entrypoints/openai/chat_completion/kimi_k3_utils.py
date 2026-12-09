@@ -8,9 +8,10 @@ from types import SimpleNamespace
 from openaiapi.openai_adapter import OpenAIConfig
 from openaiapi.openai_protocol import ChatCompletionRequest
 from openaiapi.serving_chat import KsanaOpenAIServingChat
+from openaiapi.utils import messages_to_dicts
 
 from .utils import Status as OkStatus
-from .utils import Timing, make_serving_v2
+from .utils import Timing
 
 
 OPEN_TOKEN = "<|open|>"
@@ -141,18 +142,15 @@ class Output:
         self.finish_status = OkStatus()
 
 
-def _make_serving(impl="v1", *, enable_auto_tool_choice=True):
+def _make_serving(*, enable_auto_tool_choice=True):
     """装配真实 Serving 逻辑及 Kimi 解析器，使用假分词器和引擎配置，不加载模型或启动服务。"""
     tokenizer = FakeTokenizer()
-    if impl == "v2":
-        return make_serving_v2(tokenizer, tool_call_parser="kimi_k3", reasoning_parser_name="kimi_k3",
-                               enable_auto_tool_choice=enable_auto_tool_choice, model_name="test")
     serving = KsanaOpenAIServingChat.__new__(KsanaOpenAIServingChat)
     serving.tokenizer = tokenizer
     serving.config = OpenAIConfig(
         tool_call_parser="kimi_k3",
         reasoning_parser="kimi_k3",
-        enable_auto_tool_choice=True,
+        enable_auto_tool_choice=enable_auto_tool_choice,
     )
     serving.llm_server = SimpleNamespace(
         engine_args=SimpleNamespace(trust_remote_code=True, max_token_len=4096)
@@ -248,21 +246,8 @@ def _stream_semantics(chunks, num_choices):
     return values
 
 
-def is_v2(serving):
-    return not isinstance(serving, KsanaOpenAIServingChat)
-
-
-def tool_parser_cls(serving):
-    return serving.encoding.tool_parser_cls if is_v2(serving) else serving.tool_parser
-
-
-def make_entry_serving(impl, tokenizer, generate, *, enable_auto_tool_choice):
+def make_entry_serving(tokenizer, generate, *, enable_auto_tool_choice):
     """Serving built through its public constructor; ``generate`` stands in for the engine."""
-    if impl == "v2":
-        serving = make_serving_v2(tokenizer, tool_call_parser="kimi_k3", reasoning_parser_name="kimi_k3",
-                                  enable_auto_tool_choice=enable_auto_tool_choice, model_name="test")
-        serving.llm_server.model.generate = generate
-        return serving
     server = SimpleNamespace(
         tokenizer=tokenizer, model=SimpleNamespace(generate=generate),
         engine_args=SimpleNamespace(trust_remote_code=True, served_model_name='test', max_token_len=4096))
@@ -273,12 +258,9 @@ def make_entry_serving(impl, tokenizer, generate, *, enable_auto_tool_choice):
 
 async def full(serving, request, choices):
     """将预先构造的模型 token 交给真实非流式响应生成器，跳过模型推理本身。"""
-    if is_v2(serving):
-        serving.llm_server.model.snapshots = [Output(choices)]
-        return await serving.create_chat_completion(request.model_copy(update={"stream": False}))
-    return await serving._chat_completion_full_generator(
+    return await serving._build_chat_response(
         [(OkStatus(), Output(choices), Timing())], 'review-full', 'test',
-        request, request.messages, serving.tokenizer, [3])
+        request, messages_to_dicts(request.messages), serving.tokenizer, [3])
 
 
 async def stream_chunks(serving, request, snapshots):
@@ -286,17 +268,12 @@ async def stream_chunks(serving, request, snapshots):
 
     单候选分两步生成 [a, b] 时，应传 [[[a]], [[a, b]]]，不是 [[[a]], [[b]]]。
     """
-    if is_v2(serving):
-        serving.llm_server.model.snapshots = [Output(choices) for choices in snapshots]
-        result = await serving.create_chat_completion(request.model_copy(update={"stream": True}))
-        return [chunk async for chunk in result]
-
     async def outputs():
         for choices in snapshots:
             yield Output(choices)
-    return [chunk async for chunk in serving._chat_completion_stream_generator(
+    return [chunk async for chunk in serving._generate_chat_stream(
         outputs(), 'review-stream', 'test', serving.tokenizer, False, request,
-        request.messages, [3], Timing())]
+        messages_to_dicts(request.messages), [3], Timing())]
 
 
 async def stream(serving, request, snapshots):
@@ -310,12 +287,11 @@ def request(**kwargs):
     return ChatCompletionRequest.model_validate_json(json.dumps(data))
 
 
-async def preprocess(serving, req):
+def preprocess(serving, req):
     """走真实请求预处理，让模板参数、历史消息和提示词截断逻辑参与测试。"""
-    return await serving._preprocess_chat(
+    return serving._process_messages(
         req, serving.tokenizer, req.messages, chat_template=None,
-        chat_template_content_format='auto', tool_parser=tool_parser_cls(serving),
-        chat_template_kwargs=req.chat_template_kwargs,
+        chat_template_content_format='auto', chat_template_kwargs=req.chat_template_kwargs,
         truncate_prompt_tokens=req.truncate_prompt_tokens)
 
 
