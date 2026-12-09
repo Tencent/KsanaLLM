@@ -69,8 +69,13 @@ endforeach()
 if(TRITON_KERNEL_PATH)
   file(MAKE_DIRECTORY "${TRITON_KERNEL_PATH}")
 else()
+  # Only reached when this file is configured standalone: the parent project
+  # always sets TRITON_KERNEL_PATH from CMakeLists.txt, including the /sm<SM>
+  # component. Keep this fallback build-local so it cannot silently diverge from
+  # the parent's choice if it is ever reached from a full build.
   get_filename_component(_ksana_triton_kernel_path "${CMAKE_BINARY_DIR}/../triton_kernel_files" ABSOLUTE)
   file(MAKE_DIRECTORY "${_ksana_triton_kernel_path}")
+  message(STATUS "LLM_kernels: TRITON_KERNEL_PATH unset, using build-local ${_ksana_triton_kernel_path}")
 endif()
 
 # =============================================================================

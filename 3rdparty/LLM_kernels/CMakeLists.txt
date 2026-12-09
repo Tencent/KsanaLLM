@@ -93,7 +93,12 @@ execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD OUTPUT_VARIABLE COMMI
 link_directories(/usr/lib64)
 
 set(CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake ${CMAKE_SOURCE_DIR}/cmake)
-set(THIRD_PARTY_PATH ${CMAKE_BINARY_DIR}/third_party)
+# Inherit the parent project's THIRD_PARTY_PATH when built via add_subdirectory,
+# so one hoisted dependency tree serves both trees. Falls back to a build-local
+# directory when this file is configured standalone.
+if(NOT THIRD_PARTY_PATH)
+  set(THIRD_PARTY_PATH ${CMAKE_BINARY_DIR}/third_party)
+endif()
 
 # set compiler flags
 set(CXX_STD "17" CACHE STRING "C++ standard")

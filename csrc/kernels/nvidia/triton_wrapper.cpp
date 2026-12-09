@@ -179,25 +179,102 @@ TritonWrapper::TritonWrapper(std::unordered_map<std::string, std::vector<std::st
   InitKernelsDir();
 }
 
+namespace {
+
+// "sm90", "sm120" — mirrors the /sm<SM> component CMakeLists.txt appends to the
+// SHARED triton kernel roots. Empty when the device cannot be queried, in which
+// case callers fall back to the flat layout rather than guessing.
+std::string CurrentDeviceSmSuffix() {
+  const int sm = GetCurrentDeviceSmVersion();
+  if (sm <= 0) {
+    return "";
+  }
+  return fmt::format("sm{}", sm);
+}
+
+// True when the directory holds at least one job subdirectory with a kernel
+// artifact, i.e. it is a real generated tree and not a directory CMake created
+// as a side effect of resolving a path.
+bool HasKernelTree(const std::string& dir) {
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec)) {
+    return false;
+  }
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code entry_ec;
+    if (!it->is_directory(entry_ec)) {
+      continue;
+    }
+    const std::string name = it->path().filename().string();
+    if (name == "md5_sum" || name == ".generating" || (!name.empty() && name.front() == '.')) {
+      continue;
+    }
+    for (fs::directory_iterator sub(it->path(), entry_ec), sub_end; !entry_ec && sub != sub_end;
+         sub.increment(entry_ec)) {
+      if (sub->is_regular_file(entry_ec)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 void TritonWrapper::InitKernelsDir() {
   // Pick a single kernel directory by priority. We intentionally select ONE
   // directory (never a union across directories) so that all kernels come from
   // the same build, avoiding an inconsistent mix.
   //
   // Same tree as cmake TRITON_KERNEL_PATH, cwd-independent:
-  //   1. ${KSANA_TRITON_KERNEL_PATH}/triton_kernel_files  (runtime env)
-  //   2. TRITON_KERNEL_PATH                                (absolute path baked by cmake)
+  //   1. ${KSANA_TRITON_KERNEL_PATH}/sm<SM>/triton_kernel_files  (shared roots)
+  //      plus the flat ${KSANA_TRITON_KERNEL_PATH}/triton_kernel_files, which is
+  //      what KSANA_TRITON_NO_SM_SUFFIX=1 and a caller-provided layout use.
+  //   2. TRITON_KERNEL_PATH                                      (baked by cmake)
+  //
+  // The architecture component exists because the "kernels already generated"
+  // stamp hashes the kernel source only and carries no architecture, and the
+  // generator compiles for whichever card it lands on. Keep this in step with
+  // the TRITON_KERNEL_PATH block in CMakeLists.txt.
+  //
+  // The /sm<SM> candidate is only taken when it actually contains kernels. A
+  // directory that merely exists is not enough: CI downloads a flat tarball into
+  // build/triton_kernel_files while CMake may also have created
+  // build/sm90/triton_kernel_files, and preferring the empty one broke every
+  // Triton test.
   const char* env_path = std::getenv("KSANA_TRITON_KERNEL_PATH");
   if (env_path != nullptr && env_path[0] != '\0') {
+    const std::string sm = CurrentDeviceSmSuffix();
+    if (!sm.empty()) {
+      const std::string with_sm = fmt::format("{}/{}/triton_kernel_files", env_path, sm);
+      if (HasKernelTree(with_sm)) {
+        kernels_dir_ = with_sm;
+        KLLM_LOG_INFO << "Using triton kernel dir from KSANA_TRITON_KERNEL_PATH: " << kernels_dir_;
+        return;
+      }
+    }
     kernels_dir_ = fmt::format("{}/triton_kernel_files", env_path);
-    KLLM_LOG_INFO << "Using triton kernel dir from KSANA_TRITON_KERNEL_PATH: " << kernels_dir_;
+    KLLM_LOG_INFO << "Using triton kernel dir from KSANA_TRITON_KERNEL_PATH (flat layout): " << kernels_dir_;
     return;
   }
 
 #ifndef TRITON_KERNEL_PATH
 #  error "TRITON_KERNEL_PATH must be compiled in from cmake (absolute default kernel dir)"
 #endif
+  // Assign the baked default FIRST. It is the answer whenever nothing better is
+  // available: no CUDA device (unit tests, packaging hosts) means no architecture
+  // to append, and an unassigned kernels_dir_ would be the empty string here.
   kernels_dir_ = TRITON_KERNEL_PATH;
+  // Then prefer a populated per-architecture sibling, which is the layout cmake
+  // writes for the shared roots. The baked path may already carry /sm<N> itself,
+  // in which case the probe below simply finds nothing and the default stands.
+  const std::string sm = CurrentDeviceSmSuffix();
+  if (!sm.empty()) {
+    const std::string with_sm = fmt::format("{}/{}/triton_kernel_files", TRITON_KERNEL_PATH, sm);
+    if (HasKernelTree(with_sm)) {
+      kernels_dir_ = with_sm;
+    }
+  }
   KLLM_LOG_INFO << "KSANA_TRITON_KERNEL_PATH is not set; using compiled TRITON_KERNEL_PATH: " << kernels_dir_;
 }
 

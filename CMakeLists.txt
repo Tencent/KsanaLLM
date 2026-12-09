@@ -244,6 +244,14 @@ if(NOT WITH_CUDA AND NOT WITH_ACL AND NOT WITH_TOPS AND NOT WITH_KUNLUN AND NOT 
   message(FATAL_ERROR "No platform selected")
 endif()
 
+# sccache: launcher must be set before the first language check (HIP before
+# project(), where the language is initialized), path normalization after the
+# roots are known, before the first target exists. Explicit path: cmake/ is not
+# on CMAKE_MODULE_PATH yet on the CUDA/Kunlun branches.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ccache.cmake)
+ksana_sccache_enable_launcher()
+ksana_sccache_enable_path_remap()
+
 set(USE_CXX11_ABI, "False")
 
 # prepare ABI version
@@ -277,28 +285,59 @@ endif()
 
 set(CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-set(THIRD_PARTY_PATH ${CMAKE_BINARY_DIR}/third_party)
 
-# Set TritonKernel Path. Same selection as TritonWrapper::InitKernelsDir:
-#   1. ${KSANA_TRITON_KERNEL_PATH}/triton_kernel_files  (if env is non-empty)
-#   2. ${CMAKE_BINARY_DIR}/../triton_kernel_files        (otherwise)
-# Never write $HOME/.cache. FORCE so a leftover CACHE from a previous layout
-# cannot keep generating into the wrong tree.
-set(TRITON_KERNEL_DIRNAME "triton_kernel_files")
-if(DEFINED ENV{KSANA_TRITON_KERNEL_PATH} AND NOT "$ENV{KSANA_TRITON_KERNEL_PATH}" STREQUAL "")
-  get_filename_component(_ksana_triton_kernel_path
-    "$ENV{KSANA_TRITON_KERNEL_PATH}/${TRITON_KERNEL_DIRNAME}" ABSOLUTE)
+# Where third-party dependencies land. Overridable on purpose: deleting a build
+# directory otherwise throws away 24 downloads plus the Mooncake and DeepGEMM
+# builds, which measured 359s of a 485s configure. Point both at a per-host
+# directory outside the build tree to keep one prebuilt copy across build trees.
+#
+# Resolution order, same convention as KSANA_TRITON_KERNEL_PATH:
+#   1. -DTHIRD_PARTY_PATH=... / -DKSANA_FETCHCONTENT_DIR=...
+#   2. env KSANA_DEPS_DIR -> ${KSANA_DEPS_DIR}/third_party and ${KSANA_DEPS_DIR}/_deps
+#   3. env KSANA_CACHE_ROOT -> ${KSANA_CACHE_ROOT}/deps[<suffix>]/...
+#   4. $HOME/.cache/KsanaLLM/deps[<suffix>]/...  (outside every build tree, so
+#      deleting a build no longer discards the 24 downloads and the Mooncake and
+#      DeepGEMM builds, measured 359s of a 485s configure)
+#
+# The default carries a per-generator suffix. Every FetchContent sub-build stores
+# its generator in its own CMakeCache, so a tree built with Makefiles cannot be
+# reused by Ninja -- cmake fails with "generator : Ninja does not match the
+# generator used previously". Sharing one default made the documented `-G Ninja`
+# fail out of the box on any host that had ever built with Makefiles.
+# Makefiles keeps the unsuffixed path so existing caches are not orphaned; every
+# other generator gets its own subtree.
+if(CMAKE_GENERATOR MATCHES "Makefiles")
+  set(_ksana_gen_suffix "")
 else()
-  get_filename_component(_ksana_triton_kernel_path
-    "${CMAKE_BINARY_DIR}/../${TRITON_KERNEL_DIRNAME}" ABSOLUTE)
+  string(TOLOWER "${CMAKE_GENERATOR}" _ksana_gen_tag)
+  string(REGEX REPLACE "[^a-z0-9]+" "-" _ksana_gen_tag "${_ksana_gen_tag}")
+  string(REGEX REPLACE "^-+|-+$" "" _ksana_gen_tag "${_ksana_gen_tag}")
+  set(_ksana_gen_suffix "-${_ksana_gen_tag}")
 endif()
-set(TRITON_KERNEL_PATH "${_ksana_triton_kernel_path}" CACHE PATH "Path to TritonKernel files" FORCE)
-message(STATUS "Setting TRITON_KERNEL_PATH: ${TRITON_KERNEL_PATH}")
-execute_process(COMMAND ${CMAKE_COMMAND} -E make_directory ${TRITON_KERNEL_PATH})
-# setup.py packaging may not have KSANA_TRITON_KERNEL_PATH; it copies from this record.
-file(WRITE "${CMAKE_BINARY_DIR}/triton_kernel_path.txt" "${TRITON_KERNEL_PATH}\n")
-# Bake cmake TRITON_KERNEL_PATH (absolute) into C++ as the runtime default.
-add_compile_definitions("TRITON_KERNEL_PATH=\"${TRITON_KERNEL_PATH}\"")
+if(DEFINED ENV{KSANA_DEPS_DIR} AND NOT "$ENV{KSANA_DEPS_DIR}" STREQUAL "")
+  get_filename_component(_ksana_deps_root "$ENV{KSANA_DEPS_DIR}" ABSOLUTE)
+elseif(DEFINED ENV{KSANA_CACHE_ROOT} AND NOT "$ENV{KSANA_CACHE_ROOT}" STREQUAL "")
+  get_filename_component(_ksana_deps_root
+    "$ENV{KSANA_CACHE_ROOT}/deps${_ksana_gen_suffix}" ABSOLUTE)
+elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+  get_filename_component(_ksana_deps_root
+    "$ENV{HOME}/.cache/KsanaLLM/deps${_ksana_gen_suffix}" ABSOLUTE)
+else()
+  set(_ksana_deps_root "${CMAKE_BINARY_DIR}")
+endif()
+set(_ksana_default_third_party "${_ksana_deps_root}/third_party")
+set(_ksana_default_fetch "${_ksana_deps_root}/_deps")
+set(THIRD_PARTY_PATH "${_ksana_default_third_party}" CACHE PATH
+  "Where third-party dependencies are downloaded, built and installed")
+set(KSANA_FETCHCONTENT_DIR "${_ksana_default_fetch}" CACHE PATH
+  "Where FetchContent stages its downloads; hoist alongside THIRD_PARTY_PATH to share")
+# FORCE: derived, so it must follow KSANA_FETCHCONTENT_DIR on every reconfigure
+# instead of keeping whatever the first configure stored.
+set(FETCHCONTENT_BASE_DIR "${KSANA_FETCHCONTENT_DIR}" CACHE PATH
+  "FetchContent staging directory (derived from KSANA_FETCHCONTENT_DIR)" FORCE)
+message(STATUS "THIRD_PARTY_PATH: ${THIRD_PARTY_PATH}")
+message(STATUS "FETCHCONTENT_BASE_DIR: ${FETCHCONTENT_BASE_DIR}")
+message(STATUS "Generator: ${CMAKE_GENERATOR} (dependency tree selected accordingly)")
 
 find_package(Git REQUIRED)
 
@@ -379,6 +418,73 @@ elseif(WITH_DCU)
   # dedicate for Hygon DCU
   find_package(RCCL REQUIRED)
 endif()
+
+# Set TritonKernel Path. Same selection as TritonWrapper::InitKernelsDir so
+# cmake and runtime always agree on ONE directory.
+#   1. ${KSANA_TRITON_KERNEL_PATH}/triton_kernel_files  (env non-empty; used as-is)
+#   2. ${KSANA_CACHE_ROOT}/triton[/sm<SM>]/triton_kernel_files     (shared root)
+#   3. $HOME/.cache/KsanaLLM/triton[/sm<SM>]/triton_kernel_files   (default)
+#
+# The /sm<SM> component only applies to the shared defaults (2, 3). A caller that
+# sets KSANA_TRITON_KERNEL_PATH has already chosen a layout — CI points it at a
+# build directory that a downloaded tarball fills flat — so appending a segment
+# there would send the generator to a different (empty) directory than the one
+# the artifacts actually live in. Verified the hard way: every Triton test then
+# fails with "Failed to find triton kernel artifact ... under .../sm90/...".
+#
+# Why the defaults carry the architecture at all: the "kernels already generated"
+# stamp hashes the kernel SOURCE only and carries no architecture, and the
+# generator compiles for whichever card it runs on. One host building two
+# architectures into one shared root would have the second build trust the
+# first build's stamp and pick up cubins for the wrong arch.
+# Set KSANA_TRITON_NO_SM_SUFFIX=1 to keep the flat layout (single-arch hosts).
+# FORCE so a leftover CACHE from a previous layout cannot keep generating into
+# the wrong tree.
+set(TRITON_KERNEL_DIRNAME "triton_kernel_files")
+set(_ksana_triton_sm "")
+# Empty-but-defined counts as unset, so "KSANA_TRITON_NO_SM_SUFFIX=" does not
+# silently move the tree; only a non-empty value other than 0/OFF opts out.
+set(_ksana_no_sm_env "$ENV{KSANA_TRITON_NO_SM_SUFFIX}")
+if(NOT _ksana_no_sm_env STREQUAL ""
+   AND NOT _ksana_no_sm_env STREQUAL "0"
+   AND NOT _ksana_no_sm_env STREQUAL "OFF")
+  set(_ksana_triton_flat TRUE)
+else()
+  set(_ksana_triton_flat FALSE)
+endif()
+if(NOT _ksana_triton_flat AND NOT "${SM}" STREQUAL "")
+  # "90a" -> "90", "80,86,89" -> "80-86-89": one directory per build, not per card.
+  set(_ksana_triton_sm "${SM}")
+  string(REPLACE "," "-" _ksana_triton_sm "${_ksana_triton_sm}")
+  string(REGEX REPLACE "[^0-9-]" "" _ksana_triton_sm "${_ksana_triton_sm}")
+  if(NOT _ksana_triton_sm STREQUAL "")
+    set(_ksana_triton_sm "/sm${_ksana_triton_sm}")
+  endif()
+endif()
+if(DEFINED ENV{KSANA_TRITON_KERNEL_PATH} AND NOT "$ENV{KSANA_TRITON_KERNEL_PATH}" STREQUAL "")
+  get_filename_component(_ksana_triton_kernel_path
+    "$ENV{KSANA_TRITON_KERNEL_PATH}/${TRITON_KERNEL_DIRNAME}" ABSOLUTE)
+elseif(DEFINED ENV{KSANA_CACHE_ROOT} AND NOT "$ENV{KSANA_CACHE_ROOT}" STREQUAL "")
+  get_filename_component(_ksana_triton_kernel_path
+    "$ENV{KSANA_CACHE_ROOT}/triton${_ksana_triton_sm}/${TRITON_KERNEL_DIRNAME}" ABSOLUTE)
+elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+  get_filename_component(_ksana_triton_kernel_path
+    "$ENV{HOME}/.cache/KsanaLLM/triton${_ksana_triton_sm}/${TRITON_KERNEL_DIRNAME}" ABSOLUTE)
+else()
+  get_filename_component(_ksana_triton_kernel_path
+    "${CMAKE_BINARY_DIR}/../${TRITON_KERNEL_DIRNAME}" ABSOLUTE)
+endif()
+set(TRITON_KERNEL_PATH "${_ksana_triton_kernel_path}" CACHE PATH "Path to TritonKernel files" FORCE)
+message(STATUS "Setting TRITON_KERNEL_PATH: ${TRITON_KERNEL_PATH}")
+execute_process(COMMAND ${CMAKE_COMMAND} -E make_directory ${TRITON_KERNEL_PATH})
+# setup.py packaging may not have KSANA_TRITON_KERNEL_PATH; it copies from this record.
+file(WRITE "${CMAKE_BINARY_DIR}/triton_kernel_path.txt" "${TRITON_KERNEL_PATH}\n")
+# Bake cmake TRITON_KERNEL_PATH (absolute) into C++ as the runtime default.
+add_compile_definitions("TRITON_KERNEL_PATH=\"${TRITON_KERNEL_PATH}\"")
+
+# TRITON_KERNEL_PATH depends on SM, so the sccache shared-path check can only run
+# now (it needs both the final path and the base directories).
+ksana_sccache_check_shared_paths()
 
 if(WITH_BOOST)
   include(external/boost)

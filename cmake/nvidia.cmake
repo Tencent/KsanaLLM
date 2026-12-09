@@ -136,8 +136,8 @@ set(ENABLE_DEEPSEEK_DEEPGEMM_FLAG ${ENABLE_DEEPSEEK_DEEPGEMM_FLAG} CACHE INTERNA
 
 find_package(Git QUIET)
 if(GIT_FOUND AND ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
-    set(DEEPGEMM_SOURCE_DIR ${CMAKE_BINARY_DIR}/third_party/DeepGEMM-sm120)
-    file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/third_party)
+    set(DEEPGEMM_SOURCE_DIR ${THIRD_PARTY_PATH}/DeepGEMM-sm120)
+    file(MAKE_DIRECTORY ${THIRD_PARTY_PATH})
 
     if(NOT EXISTS ${DEEPGEMM_SOURCE_DIR})
         message(STATUS "Cloning DeepGEMM repository...")
@@ -147,7 +147,7 @@ if(GIT_FOUND AND ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
             # sm120_tf32_hc_prenorm_gemm, fp8_fp4/bf16 gemm) — the deepseek-ai
             # original dispatches only arch 9/10 and is unusable on sm120.
             COMMAND ${GIT_EXECUTABLE} clone https://github.com/vllm-project/DeepGEMM.git ${DEEPGEMM_SOURCE_DIR}
-            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/third_party
+            WORKING_DIRECTORY ${THIRD_PARTY_PATH}
             RESULT_VARIABLE GIT_CLONE_RESULT
         )
         if(NOT GIT_CLONE_RESULT EQUAL 0)
@@ -308,15 +308,15 @@ set(ENABLE_DEEPSEEK_DEEPGEMM_FLAG ${ENABLE_DEEPSEEK_DEEPGEMM_FLAG} CACHE INTERNA
 
 find_package(Git QUIET)
 if(GIT_FOUND AND ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
-    set(DEEPGEMM_SOURCE_DIR ${CMAKE_BINARY_DIR}/third_party/DeepGEMM)
-    file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/third_party)
+    set(DEEPGEMM_SOURCE_DIR ${THIRD_PARTY_PATH}/DeepGEMM)
+    file(MAKE_DIRECTORY ${THIRD_PARTY_PATH})
 
     if(NOT EXISTS ${DEEPGEMM_SOURCE_DIR})
         message(STATUS "Cloning DeepGEMM repository...")
         # No --recursive: submodules are initialized after the checkout below.
         execute_process(
             COMMAND ${GIT_EXECUTABLE} clone https://github.com/deepseek-ai/DeepGEMM.git ${DEEPGEMM_SOURCE_DIR}
-            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/third_party
+            WORKING_DIRECTORY ${THIRD_PARTY_PATH}
             RESULT_VARIABLE GIT_CLONE_RESULT
         )
         if(NOT GIT_CLONE_RESULT EQUAL 0)

@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include "kernels/nvidia/indexer_candidate_test_utils.h"
+#include "device/nvidia/cuda_utils.h"
 
 namespace ksana_llm {
 
@@ -89,7 +90,67 @@ TEST_F(TritonWrapperInitKernelsDirTest, PrefersExplicitEnvOverride) {
   triton_path_env_.Set("/opt/custom/ksana");
 
   TritonWrapper wrapper;
+  // No /sm<N> subdirectory exists under the override, so the flat layout wins.
   EXPECT_EQ(wrapper.GetKernelsDir(), "/opt/custom/ksana/triton_kernel_files");
+}
+
+// The shared triton roots carry a /sm<N> component (see CMakeLists.txt) because
+// the skip stamp hashes kernel source only and the generator compiles for
+// whichever card it lands on. The runtime must prefer it when it holds kernels,
+// for the ARCHITECTURE OF THE RUNNING DEVICE -- so the directory name has to be
+// derived from the device here, not hardcoded: CI runs this suite on hosts whose
+// GPU pool may be empty, where the flat layout is the correct answer.
+TEST_F(TritonWrapperInitKernelsDirTest, PrefersArchSubdirectoryWhenPopulated) {
+  const int sm_version = GetCurrentDeviceSmVersion();
+  if (sm_version <= 0) {
+    GTEST_SKIP() << "no CUDA device: there is no architecture to select";
+  }
+  const fs::path cwd = MakeIsolatedCwd();
+  const fs::path root = cwd.parent_path() / "arch_root";
+  const fs::path arch_dir =
+      root / (std::string("sm") + std::to_string(sm_version)) / "triton_kernel_files";
+  // Flat tree populated too, so a wrong pick is visible rather than falling
+  // through to an empty directory.
+  const fs::path flat_job = root / "triton_kernel_files" / "demo";
+  fs::create_directories(flat_job);
+  std::ofstream(flat_job / "k.cubin") << "flat";
+  const fs::path job = arch_dir / "demo";
+  fs::create_directories(job);
+  std::ofstream(job / "k.cubin") << "x";
+  ScopedCwd in_cwd(cwd);
+  triton_path_env_.Set(root.string());
+
+  TritonWrapper wrapper;
+  EXPECT_EQ(wrapper.GetKernelsDir(), arch_dir.string());
+}
+
+// Regression: CI downloads a flat tarball into <root>/triton_kernel_files while
+// cmake also creates an EMPTY <root>/sm90/triton_kernel_files. Preferring the
+// empty directory made every Triton test fail with "Failed to find triton
+// kernel artifact". Only a directory that actually holds kernels may win.
+TEST_F(TritonWrapperInitKernelsDirTest, EmptyArchSubdirectoryFallsBackToFlat) {
+  const fs::path cwd = MakeIsolatedCwd();
+  const fs::path root = cwd.parent_path() / "empty_arch_root";
+  const fs::path flat_job = root / "triton_kernel_files" / "demo";
+  fs::create_directories(flat_job);
+  std::ofstream(flat_job / "k.cubin") << "x";
+  fs::create_directories(root / "sm90" / "triton_kernel_files");
+  ScopedCwd in_cwd(cwd);
+  triton_path_env_.Set(root.string());
+
+  TritonWrapper wrapper;
+  EXPECT_EQ(wrapper.GetKernelsDir(), (root / "triton_kernel_files").string());
+}
+
+TEST_F(TritonWrapperInitKernelsDirTest, FallsBackToFlatWhenNoArchSubdirectory) {
+  const fs::path cwd = MakeIsolatedCwd();
+  const fs::path root = cwd.parent_path() / "flat_root";
+  fs::create_directories(root / "triton_kernel_files");
+  ScopedCwd in_cwd(cwd);
+  triton_path_env_.Set(root.string());
+
+  TritonWrapper wrapper;
+  EXPECT_EQ(wrapper.GetKernelsDir(), (root / "triton_kernel_files").string());
 }
 
 TEST_F(TritonWrapperInitKernelsDirTest, FallsBackToCompiledDefaultWhenEnvUnset) {
