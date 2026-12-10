@@ -13,7 +13,7 @@
 #include "cache_manager/cache_layout/deepseek_v41_cache_layout.h"
 #include "device/device_context.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
-#include "test.h"
+#include "tests/batch_meta_test_helper.h"
 
 namespace ksana_llm {
 namespace {
@@ -63,10 +63,7 @@ class CompressorMetaTest : public testing::Test {
 
   template <typename T>
   std::vector<T> Download(const Tensor& tensor) {
-    StreamSynchronize(device_->GetH2DStream());
-    std::vector<T> values(tensor.GetElementNumber());
-    if (!values.empty()) Memcpy(values.data(), tensor.GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
-    return values;
+    return testing_utils::Download<T>(tensor, device_->GetH2DStream());
   }
 
   RuntimeConfig runtime_;
@@ -76,7 +73,7 @@ class CompressorMetaTest : public testing::Test {
   std::shared_ptr<DeviceContext> device_;
   CompressorSlotResource slots_;
   CompressorMeta meta_;
-  CompressorBatchMeta batch_;
+  CompressorBatchMeta& batch_ = meta_.batch;
 };
 
 TEST_F(CompressorMetaTest, RejectsCompressRatiosShorterThanGlobalLayerRange) {
@@ -93,7 +90,7 @@ TEST_F(CompressorMetaTest, AcceptsGlobalLayerRangeEndingAtCompressRatiosSize) {
   v4_.compress_ratios = {1, 2};
   CompressorCacheLayout layout(model_, runtime_);
   meta_.Init(runtime_, model_, 1, 1, layout);
-  meta_.Partition({}, 0, batch_);
+  meta_.Partition({}, 0);
   EXPECT_EQ(batch_.state_blocks, static_cast<int64_t>(runtime_.SlotPoolCapacity()));
 }
 
@@ -104,11 +101,11 @@ TEST_F(CompressorMetaTest, MixedRequestsKeepOrderAndReplayGeometry) {
   requests[3].infer_stage = InferStage::kDecode;  // Multi-token decode stays in the same batch.
   requests[3].fa_cached_token_num = 4;
   for (int64_t id : {10, 11, 13}) slots_.Alloc(id);
-  meta_.Partition(requests, 0, batch_);
+  meta_.Partition(requests, 0);
   ASSERT_EQ(batch_.type, CompressorBatchMeta::Type::kDecode);
-  ASSERT_EQ(batch_.token_num, 5u);
+  ASSERT_EQ(batch_.token_num, runtime_.max_step_token_num);
   ASSERT_EQ(batch_.requests, (std::vector<const ForwardRequest*>{&requests[0], &requests[1], &requests[3]}));
-  meta_.Prepare(batch_, &slots_, device_->GetH2DStream());
+  meta_.Prepare(&slots_, device_->GetH2DStream());
   EXPECT_EQ(Download<int64_t>(batch_.positions_tensor), (std::vector<int64_t>{3, 0, 1, 3, 4}));
   EXPECT_EQ(Download<int64_t>(batch_.positions_minus1_tensor), (std::vector<int64_t>{2, -1, 0, 2, 3}));
   EXPECT_EQ(Download<int32_t>(batch_.query_start_loc_tensor), (std::vector<int32_t>{0, 1, 3, 5}));
@@ -130,116 +127,50 @@ TEST_F(CompressorMetaTest, MixedRequestsKeepOrderAndReplayGeometry) {
   const float sentinel = 123.0f;
   Memcpy(state_ptr, &sentinel, sizeof(sentinel), MEMCPY_HOST_TO_DEVICE);
   requests = {Request(10, 5, 4)};
-  meta_.ResetCursor();
-  meta_.Partition(requests, 0, batch_);
-  meta_.Prepare(batch_, &slots_, device_->GetH2DStream());
+  meta_.Partition(requests, 0);
+  EXPECT_FALSE(batch_.prepared);
+  meta_.Prepare(&slots_, device_->GetH2DStream());
+  meta_.Prepare(nullptr, device_->GetH2DStream());
   EXPECT_EQ(Download<int64_t>(batch_.positions_tensor), (std::vector<int64_t>{4}));
   EXPECT_EQ(batch_.positions_tensor.GetPtr<void>(), positions_ptr);
   EXPECT_EQ(batch_.layer_state_ptr_tensor.GetPtr<float*>()[0], state_ptr);
   float saved = 0;
   Memcpy(&saved, state_ptr, sizeof(saved), MEMCPY_DEVICE_TO_HOST);
   EXPECT_EQ(saved, sentinel);
+  requests = {Request(10, runtime_.max_step_token_num, 0)};
+  meta_.Partition(requests, 0);
+  meta_.Prepare(&slots_, device_->GetH2DStream());
+  EXPECT_EQ(Download<int64_t>(batch_.positions_tensor), (std::vector<int64_t>{0, 1, 2, 3, 4}));
+  EXPECT_EQ(Download<int32_t>(batch_.query_start_loc_tensor), (std::vector<int32_t>{0, 5}));
+  EXPECT_EQ(batch_.positions_tensor.GetPtr<void>(), positions_ptr);
 }
 
-TEST_F(CompressorMetaTest, PartitionsReserveDisjointViewsUntilReset) {
+TEST_F(CompressorMetaTest, EmptyPartitionsResetQueryStartsAndPreserveCapacity) {
   Init();
-  std::vector<ForwardRequest> requests{Request(10, 2, 1), Request(11, 3, 1, 1), Request(12, 2, 0, 1)};
-  for (int64_t id : {10, 11, 12}) slots_.Alloc(id);
-  CompressorBatchMeta first, second;
-  meta_.Partition(requests, 0, first);
-  meta_.Partition(requests, 1, second);
-  ASSERT_EQ(first.token_num, 1u);
-  ASSERT_EQ(second.token_num, 4u);
-  auto expect_offset = [](const Tensor& first_view, const Tensor& second_view) {
-    EXPECT_EQ(second_view.GetPtr<uint8_t>(), first_view.GetPtr<uint8_t>() + first_view.GetTotalBytes());
-  };
-  expect_offset(first.positions_tensor, second.positions_tensor);
-  expect_offset(first.positions_minus1_tensor, second.positions_minus1_tensor);
-  expect_offset(first.state_slot_tensor, second.state_slot_tensor);
-  expect_offset(first.c1_out_loc_tensor, second.c1_out_loc_tensor);
-  expect_offset(first.c2_out_loc_tensor, second.c2_out_loc_tensor);
-  expect_offset(first.query_start_loc_tensor, second.query_start_loc_tensor);
-  expect_offset(first.token_to_req_tensor, second.token_to_req_tensor);
-  EXPECT_EQ(first.layer_state_ptr_tensor.GetPtr<void>(), second.layer_state_ptr_tensor.GetPtr<void>());
-
-  // Preparing in reverse order must still preserve both batches, including local request indices.
-  meta_.Prepare(second, &slots_, device_->GetH2DStream());
-  meta_.Prepare(first, &slots_, device_->GetH2DStream());
-  EXPECT_EQ(Download<int64_t>(first.positions_tensor), (std::vector<int64_t>{1}));
-  EXPECT_EQ(Download<int64_t>(second.positions_tensor), (std::vector<int64_t>{1, 2, 0, 1}));
-  EXPECT_EQ(Download<int64_t>(first.positions_minus1_tensor), (std::vector<int64_t>{0}));
-  EXPECT_EQ(Download<int64_t>(second.positions_minus1_tensor), (std::vector<int64_t>{0, 1, -1, 0}));
-  const int64_t ring = first.ring_size;
-  const int64_t slot0 = slots_.Get(10) * 2 * ring, slot1 = slots_.Get(11) * 2 * ring;
-  const int64_t slot2 = slots_.Get(12) * 2 * ring;
-  EXPECT_EQ(Download<int64_t>(first.state_slot_tensor), (std::vector<int64_t>{slot0 + 1}));
-  EXPECT_EQ(Download<int64_t>(second.state_slot_tensor),
-            (std::vector<int64_t>{slot1 + 1, slot1 + 2 % ring, slot2, slot2 + 1}));
-  EXPECT_EQ(Download<int64_t>(first.c1_out_loc_tensor), (std::vector<int64_t>{13}));
-  EXPECT_EQ(Download<int64_t>(second.c1_out_loc_tensor), (std::vector<int64_t>{13, 14, 12, 13}));
-  EXPECT_EQ(Download<int64_t>(first.c2_out_loc_tensor), (std::vector<int64_t>{6}));
-  EXPECT_EQ(Download<int64_t>(second.c2_out_loc_tensor), (std::vector<int64_t>{6, -1, -1, 6}));
-  EXPECT_EQ(Download<int32_t>(first.query_start_loc_tensor), (std::vector<int32_t>{0, 1}));
-  EXPECT_EQ(Download<int32_t>(second.query_start_loc_tensor), (std::vector<int32_t>{0, 2, 4}));
-  EXPECT_EQ(Download<int32_t>(first.token_to_req_tensor), (std::vector<int32_t>{0}));
-  EXPECT_EQ(Download<int32_t>(second.token_to_req_tensor), (std::vector<int32_t>{0, 0, 1, 1}));
-
-  meta_.ResetCursor();
-  meta_.Partition(requests, 0, batch_);
-  EXPECT_EQ(batch_.positions_tensor.GetPtr<void>(), first.positions_tensor.GetPtr<void>());
-  EXPECT_EQ(batch_.query_start_loc_tensor.GetPtr<void>(), first.query_start_loc_tensor.GetPtr<void>());
-  EXPECT_EQ(batch_.token_to_req_tensor.GetPtr<void>(), first.token_to_req_tensor.GetPtr<void>());
-  EXPECT_EQ(batch_.layer_state_ptr_tensor.GetPtr<void>(), first.layer_state_ptr_tensor.GetPtr<void>());
-}
-
-TEST_F(CompressorMetaTest, CumulativeTokenViewsFillCapacityAndResetReusesStorage) {
-  Init();
-  const std::vector<ForwardRequest> first_requests{Request(10, 2, 0)}, second_requests{Request(11, 3, 0)};
-  CompressorBatchMeta first;
-  meta_.Partition(first_requests, 0, first);
-  ASSERT_NO_THROW(meta_.Partition(second_requests, 0, batch_));
-  EXPECT_EQ(batch_.positions_tensor.GetPtr<int64_t>(), first.positions_tensor.GetPtr<int64_t>() + 2);
-  EXPECT_EQ(batch_.query_start_loc_tensor.GetPtr<int32_t>(), first.query_start_loc_tensor.GetPtr<int32_t>() + 2);
-  EXPECT_EQ(batch_.token_num, 3u);
-  EXPECT_EQ(first.token_num + batch_.token_num, runtime_.max_step_token_num);
-
-  meta_.ResetCursor();
-  const std::vector<ForwardRequest> requests{Request(12, runtime_.max_step_token_num, 0)};
-  ASSERT_NO_THROW(meta_.Partition(requests, 0, batch_));
-  EXPECT_EQ(batch_.token_num, runtime_.max_step_token_num);
-  EXPECT_EQ(batch_.positions_tensor.GetPtr<void>(), first.positions_tensor.GetPtr<void>());
-  EXPECT_EQ(batch_.query_start_loc_tensor.GetPtr<void>(), first.query_start_loc_tensor.GetPtr<void>());
-}
-
-TEST_F(CompressorMetaTest, EmptyPartitionsConsumeQueryStartsAndResetRestoresCapacity) {
-  Init();
-  const size_t query_capacity = runtime_.max_step_token_num + runtime_.max_batch_size + 1;
-  meta_.Partition({}, 0, batch_);
+  meta_.Partition({}, 0);
   const auto* query_base = batch_.query_start_loc_tensor.GetPtr<int32_t>();
   const auto* positions_base = batch_.positions_tensor.GetPtr<int64_t>();
-  for (size_t partition = 1; partition < query_capacity; ++partition) {
-    ASSERT_NO_THROW(meta_.Partition({}, 0, batch_));
-    EXPECT_EQ(batch_.query_start_loc_tensor.GetPtr<int32_t>(), query_base + partition);
+  for (size_t step = 0; step < runtime_.max_step_token_num + runtime_.max_batch_size + 1; ++step) {
+    ASSERT_NO_THROW(meta_.Partition({}, 0));
+    EXPECT_EQ(batch_.query_start_loc_tensor.GetPtr<int32_t>(), query_base);
     EXPECT_EQ(batch_.positions_tensor.GetPtr<int64_t>(), positions_base);
   }
-  meta_.ResetCursor();
   const std::vector<ForwardRequest> requests{Request(10, 1, 0)};
-  ASSERT_NO_THROW(meta_.Partition(requests, 0, batch_));
+  ASSERT_NO_THROW(meta_.Partition(requests, 0));
   EXPECT_EQ(batch_.token_num, 1u);
-  EXPECT_EQ(batch_.query_start_loc_tensor.GetPtr<int32_t>(), query_base);
+  EXPECT_EQ(batch_.positions_tensor.GetPtr<int64_t>(), positions_base);
 }
 
 TEST_F(CompressorMetaTest, EmptyGroupAndC1OnlyDoNotRequireSlots) {
   v4_.compress_ratios = {1, 1};
   Init();
   std::vector<ForwardRequest> requests{Request(10, 2, 0)};
-  meta_.Partition(requests, 1, batch_);
-  meta_.Prepare(batch_, nullptr, device_->GetH2DStream());
+  meta_.Partition(requests, 1);
+  meta_.Prepare(nullptr, device_->GetH2DStream());
   EXPECT_EQ(batch_.token_num, 0u);
   EXPECT_EQ(Download<int32_t>(batch_.query_start_loc_tensor), (std::vector<int32_t>{0}));
-  meta_.ResetCursor();
-  meta_.Partition(requests, 0, batch_);
-  meta_.Prepare(batch_, nullptr, device_->GetH2DStream());
+  meta_.Partition(requests, 0);
+  meta_.Prepare(nullptr, device_->GetH2DStream());
   EXPECT_EQ(Download<int64_t>(batch_.positions_tensor), (std::vector<int64_t>{0, 1}));
   EXPECT_EQ(batch_.state_blocks, 0);
 }
@@ -253,9 +184,9 @@ TEST_F(CompressorMetaTest, PcpC2ShardIncludesCrossRankPairAndReplicatesOnlyLates
   slots_.Alloc(10);
   slots_.Alloc(11);
   auto& stream = device_->GetH2DStream();
-  meta_.Partition(requests, 0, batch_);
-  meta_.Prepare(batch_, &slots_, stream);
-  meta_.PreparePcp(batch_, 6, 2, 1, stream);
+  meta_.Partition(requests, 0);
+  meta_.Prepare(&slots_, stream);
+  meta_.PreparePcp(6, 2, 1, stream);
 
   EXPECT_EQ(batch_.pcp_owned_begin, 3u);
   EXPECT_EQ(batch_.pcp_owned_rows, 3u);
@@ -270,7 +201,7 @@ TEST_F(CompressorMetaTest, PcpC2ShardIncludesCrossRankPairAndReplicatesOnlyLates
   std::vector<int64_t> expected_copies;
   for (size_t row = 6 - std::min<size_t>(6, batch_.ring_size); row < 6; ++row) {
     expected_copies.push_back(row);
-    expected_copies.push_back(batch_.state_slot_host[row]);
+    expected_copies.push_back(batch_.state_slot_host.GetPtr<int64_t>()[row]);
   }
   EXPECT_EQ(Download<int64_t>(batch_.pcp_state_copies), expected_copies);
 }
@@ -305,9 +236,8 @@ TEST_P(CompressorStateRingMappingTest, EverySlotLayerAndRingRowHasUniqueInBounds
     std::vector<ForwardRequest> requests{Request(id, ring, 0)};
     requests.front().atb_kv_cache_base_blk_ids.resize(
         (ring + runtime_.attn_backend_config.block_token_num - 1) / runtime_.attn_backend_config.block_token_num, 0);
-    meta_.ResetCursor();
-    meta_.Partition(requests, 0, batch_);
-    meta_.Prepare(batch_, &slots_, device_->GetH2DStream());
+    meta_.Partition(requests, 0);
+    meta_.Prepare(&slots_, device_->GetH2DStream());
     ASSERT_EQ(batch_.state_blocks, static_cast<int64_t>(capacity * c2_layers.size()));
     ASSERT_EQ(batch_.ring_size, ring);
     const auto indices = Download<int64_t>(batch_.state_slot_tensor);

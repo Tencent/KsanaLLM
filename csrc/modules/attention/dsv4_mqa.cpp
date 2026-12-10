@@ -25,9 +25,6 @@
 
 namespace ksana_llm {
 
-namespace {
-}  // namespace
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Constructor
 // ─────────────────────────────────────────────────────────────────────────────
@@ -236,7 +233,7 @@ Status Dsv4Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreation
   const size_t hidden_units = attn_config.layer_info.base_cfg->hidden_units;
   const size_t per_rank_max_tokens =
       cp_size > 1 ? DivRoundUp<size_t>(max_token_num, cp_size) + 2 * static_cast<size_t>(runtime_config.max_batch_size)
-                 : max_token_num;
+                  : max_token_num;
   const size_t cp_full_tokens = cp_size > 1 ? cp_size * per_rank_max_tokens : 0;
   // This rank's own row count after ScatterToLocal -- zero-sized when cp_size <= 1, matching
   // cp_full_tokens above (the cp_local_* buffers below were previously allocated unconditionally).
@@ -308,8 +305,8 @@ Status Dsv4Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreation
   // max_step_token_num fell below max_seq_len / kC128Ratio, e.g. under chunked prefill where a
   // single long request's aligned_c128_max can exceed one chunk's max_step_token_num.
   constexpr size_t kSwaSize = 128;  // MqaSharedAttentionMeta::kSwaSize
-  const size_t aligned_c128_max_worst = RoundUp<size_t>(
-      runtime_config.max_seq_len / MqaSharedAttentionMeta::kC128Ratio, MqaSharedAttentionMeta::kTopkBlockSize);
+  const size_t aligned_c128_max_worst = RoundUp<size_t>(runtime_config.max_seq_len / MqaSharedAttentionMeta::kC128Ratio,
+                                                        MqaSharedAttentionMeta::kTopkBlockSize);
   const size_t index_topk = attn_config.layer_info.dsa->index_topk;
   const size_t swa_bytes = cp_local_tokens * kSwaSize * GetTypeSize(TYPE_INT32);
   const size_t c128_bytes = cp_local_tokens * aligned_c128_max_worst * GetTypeSize(TYPE_INT32);
@@ -417,9 +414,8 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
 
   // Only the full-batch (non add-card) layout needs the rows outside this group's range zeroed so
   // the node-wide AllReduce composes each row from exactly the owning group's contribution.
-  const bool need_zero_padding =
-      !dp_grouping_active_ && forwarding_context.GetModelCommunicator() != nullptr &&
-      (dp_token_offset > 0 || dp_total_tokens < total_tokens);
+  const bool need_zero_padding = !dp_grouping_active_ && forwarding_context.GetModelCommunicator() != nullptr &&
+                                 (dp_token_offset > 0 || dp_total_tokens < total_tokens);
 
   // Idle rank (no own-group tokens in this batch): skip all attention computation, contributing an
   // empty (0-row) local slice to the post-attention all_gather. (wo_a/wo_b on the raw input would
@@ -455,9 +451,8 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
       Tensor empty_x = x_tensors[0].GetView({0, hidden_units}, 0);
       Tensor empty_q_a = x_tensors[0].GetView({0, static_cast<size_t>(q_lora_rank_)}, 0);
       Tensor empty_kv_a = x_tensors[0].GetView({0, static_cast<size_t>(head_dim_)}, 0);
-      STATUS_CHECK_RETURN(cp_communicator->AllGatherKv(empty_x, cp_full_x_tensors_idle[0],
-                                                       flash_meta_idle.token_reverse_index,
-                                                       flash_meta_idle.cp_max_rank_tokens));
+      STATUS_CHECK_RETURN(cp_communicator->AllGatherKv(
+          empty_x, cp_full_x_tensors_idle[0], flash_meta_idle.token_reverse_index, flash_meta_idle.cp_max_rank_tokens));
       STATUS_CHECK_RETURN(cp_communicator->AllGatherKv(empty_q_a, cp_full_q_a_tensors_idle[0],
                                                        flash_meta_idle.token_reverse_index,
                                                        flash_meta_idle.cp_max_rank_tokens));
@@ -566,14 +561,12 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
       MemcpyAsync(decode_x_dst.GetPtr<void>(), decode_x_src.GetPtr<void>(), decode_x_src.GetTotalBytes(),
                   MEMCPY_DEVICE_TO_DEVICE, forwarding_context.GetContext()->device->GetPrimaryComputeStream());
 
-      Tensor decode_q_a_src =
-          q_a_tensors[0].GetView({dp_decode_tokens, static_cast<size_t>(q_lora_rank_)},
-                                 dp_context_tokens * static_cast<size_t>(q_lora_rank_));
+      Tensor decode_q_a_src = q_a_tensors[0].GetView({dp_decode_tokens, static_cast<size_t>(q_lora_rank_)},
+                                                     dp_context_tokens * static_cast<size_t>(q_lora_rank_));
       c4_indexer_q_a_input = cp_full_q_a_tensors[0].GetView(
           {full_context_tokens + dp_decode_tokens, static_cast<size_t>(q_lora_rank_)}, 0);
-      Tensor decode_q_a_dst =
-          c4_indexer_q_a_input.GetView({dp_decode_tokens, static_cast<size_t>(q_lora_rank_)},
-                                       full_context_tokens * static_cast<size_t>(q_lora_rank_));
+      Tensor decode_q_a_dst = c4_indexer_q_a_input.GetView({dp_decode_tokens, static_cast<size_t>(q_lora_rank_)},
+                                                           full_context_tokens * static_cast<size_t>(q_lora_rank_));
       MemcpyAsync(decode_q_a_dst.GetPtr<void>(), decode_q_a_src.GetPtr<void>(), decode_q_a_src.GetTotalBytes(),
                   MEMCPY_DEVICE_TO_DEVICE, forwarding_context.GetContext()->device->GetPrimaryComputeStream());
     }
@@ -617,9 +610,8 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
   if (cp_active && compress_ratio_ == 4) {
     // CP-local mode: topk_indices rows shrink to this rank's local tokens (dp_total_tokens) instead
     // of the full group width; the K side (attended history) is still global.
-    const size_t topk_rows = CpLocalIndexerEnabled()
-                                 ? dp_total_tokens
-                                 : full_context_tokens + (dp_decode_tokens > 0 ? dp_decode_tokens : 0);
+    const size_t topk_rows =
+        CpLocalIndexerEnabled() ? dp_total_tokens : full_context_tokens + (dp_decode_tokens > 0 ? dp_decode_tokens : 0);
     full_topk_indices = cp_full_topk_tensors[0].GetView({topk_rows, topk_indices_tensor.shape[1]}, 0);
   }
   if (c4_indexer_) {
@@ -630,8 +622,8 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
       CREATE_BUFFER_SCOPE(cp_full_workspace_tensors, dsv4_attn_buffer_.cp_full_workspace_buffer);
       STATUS_CHECK_RETURN(c4_indexer_->Forward(
           c4_indexer_x_input, c4_indexer_q_a_input, /*workspace*/ cp_full_workspace_tensors[0],
-          cp_full_q_indexer_tensors, full_topk_indices, forwarding_context,
-          CpLocalIndexerEnabled() ? &dp_x : nullptr, CpLocalIndexerEnabled() ? &q_a_tensors[0] : nullptr));
+          cp_full_q_indexer_tensors, full_topk_indices, forwarding_context, CpLocalIndexerEnabled() ? &dp_x : nullptr,
+          CpLocalIndexerEnabled() ? &q_a_tensors[0] : nullptr));
       // full_topk_indices' decode rows (appended past full_context_tokens, see
       // c4_indexer_x_input/c4_indexer_q_a_input's comment) are this rank's OWN decode retrieval
       // indices, freshly computed above -- but RunDsv4Attention<PagedDsv4AttentionLayer>'s decode
@@ -647,12 +639,10 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
         // decode rows sit at full_context_tokens in the full-seq tensor, but at dp_context_tokens in
         // CP-local mode (where full_topk_indices rows are this rank's local [prefill + decode]).
         const size_t decode_src_offset = CpLocalIndexerEnabled() ? dp_context_tokens : full_context_tokens;
-        Tensor decode_topk_src =
-            full_topk_indices.GetView({dp_decode_tokens, topk_indices_tensor.shape[1]},
-                                      decode_src_offset * topk_indices_tensor.shape[1]);
-        Tensor decode_topk_dst =
-            topk_indices_tensor.GetView({dp_decode_tokens, topk_indices_tensor.shape[1]},
-                                        dp_context_tokens * topk_indices_tensor.shape[1]);
+        Tensor decode_topk_src = full_topk_indices.GetView({dp_decode_tokens, topk_indices_tensor.shape[1]},
+                                                           decode_src_offset * topk_indices_tensor.shape[1]);
+        Tensor decode_topk_dst = topk_indices_tensor.GetView({dp_decode_tokens, topk_indices_tensor.shape[1]},
+                                                             dp_context_tokens * topk_indices_tensor.shape[1]);
         MemcpyAsync(decode_topk_dst.GetPtr<void>(), decode_topk_src.GetPtr<void>(), decode_topk_src.GetTotalBytes(),
                     MEMCPY_DEVICE_TO_DEVICE, forwarding_context.GetContext()->device->GetPrimaryComputeStream());
       }
@@ -662,9 +652,9 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
       // Output kv_compressed_output_tensor [T_dp, head_dim] and topk_indices [T_dp, index_topk] stored in
       // pre-allocated buffer.
       CREATE_BUFFER_SCOPE(q_indexer_tensors, dsv4_attn_buffer_.q_indexer_buffer);
-      STATUS_CHECK_RETURN(c4_indexer_->Forward(
-          dp_x, q_a_tensors[0],
-          /*workspace*/ hidden_buffer_tensors_1[0], q_indexer_tensors, topk_indices_tensor, forwarding_context));
+      STATUS_CHECK_RETURN(c4_indexer_->Forward(dp_x, q_a_tensors[0],
+                                               /*workspace*/ hidden_buffer_tensors_1[0], q_indexer_tensors,
+                                               topk_indices_tensor, forwarding_context));
     }
   }
 
@@ -968,10 +958,12 @@ Status Dsv4Mqa::RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta&
   inputs.attn_sink = &attn_sink_weight_;
   inputs.raw_out_loc = &mqa_input_info.raw_out_loc_tensor;
   inputs.swa_indices = &mqa_input_info.swa_block_indices_tensor;
+#if defined(HAS_SM120) || defined(HAS_SM120A)
   if (mqa_input_info.sm120_swa_indices_tensor.GetPtr<void>(false) != nullptr) {
     inputs.prepared_swa_indices = &mqa_input_info.sm120_swa_indices_tensor;
     inputs.prepared_swa_lengths = &mqa_input_info.sm120_swa_lengths_tensor;
   }
+#endif
   if (compress_ratio_ > 0) {
     inputs.layer_extra_kv_cache = &layer_kv_cache_ptr;
     if (compress_ratio_ == 4) {

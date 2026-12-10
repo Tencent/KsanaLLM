@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
+#include "layers/batch_meta_upload.h"
 #include "runtime/forward_request.h"
 #include "utils/tensor.h"
 
@@ -39,8 +40,6 @@ struct CompressorBatchMeta {
 
   int64_t state_blocks = 0;
 
-  CompressorSlotResource* slot_resource_ = nullptr;
-
   Tensor positions_tensor;
   Tensor positions_minus1_tensor;
   Tensor state_slot_tensor;
@@ -50,13 +49,13 @@ struct CompressorBatchMeta {
   Tensor token_to_req_tensor;
   Tensor layer_state_ptr_tensor;
 
-  std::vector<int64_t> positions_host;
-  std::vector<int64_t> positions_minus1_host;
-  std::vector<int64_t> state_slot_host;
-  std::vector<int64_t> c1_out_loc_host;
-  std::vector<int64_t> c2_out_loc_host;
-  std::vector<int32_t> query_start_loc_host;
-  std::vector<int32_t> token_to_req_host;
+  Tensor positions_host;
+  Tensor positions_minus1_host;
+  Tensor state_slot_host;
+  Tensor c1_out_loc_host;
+  Tensor c2_out_loc_host;
+  Tensor query_start_loc_host;
+  Tensor token_to_req_host;
 
   C2PcpRange pcp_prefill;
   C2PcpRange pcp_decode;
@@ -65,24 +64,32 @@ struct CompressorBatchMeta {
   size_t pcp_owned_rows = 0;
   Tensor pcp_state_copies;
   std::vector<int64_t> pcp_state_copies_host;
+
+  void Reset() { *this = CompressorBatchMeta(); }
 };
 
 // Owns token metadata and the C2 ring across forward steps. Batch tensors are views;
 // this object and its meta must outlive the asynchronous copies and layer calls.
 class CompressorMeta {
  public:
+  CompressorBatchMeta batch;
+  CompressorSlotResource* slot_resource = nullptr;
+
   void Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config, int layer_num_on_node,
             int layer_start_on_node, BaseModelCacheLayout& cache_layout);
 
   void ResetCursor();
 
-  void Partition(const std::vector<ForwardRequest>& requests, uint32_t attn_dp_group_id, CompressorBatchMeta& meta);
+  // Starts a new batch, resetting owned metadata and upload cursors.
+  void Partition(const std::vector<ForwardRequest>& requests, uint32_t attn_dp_group_id);
 
   // Enqueues preparation once per Partition; repeated calls are no-ops.
-  void Prepare(CompressorBatchMeta& meta, CompressorSlotResource* slot_resource, Stream& stream);
-  void PreparePcp(CompressorBatchMeta& meta, size_t full_prefill, size_t cp_size, size_t cp_rank, Stream& stream);
+  void Prepare(CompressorSlotResource* slot_resource, Stream& stream);
+  void PreparePcp(size_t full_prefill, size_t cp_size, size_t cp_rank, Stream& stream);
 
  private:
+  BatchMetaUpload upload_;
+
   Tensor positions_tensor_;
   Tensor positions_minus1_tensor_;
   Tensor state_slot_tensor_;

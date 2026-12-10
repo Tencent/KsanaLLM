@@ -59,11 +59,7 @@ void AttentionMetaCreator::InitStandardSharedAttentionMeta(StandardSharedAttenti
     shared_meta.decode_group_token_capacity = max_token_num;
   }
   shared_meta.decode_rotary_mask_ones_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
-#ifdef ENABLE_KUNLUN
   const bool use_standard_block_table = config_.model_config.dsv41_attn == nullptr;
-#else
-  constexpr bool use_standard_block_table = true;
-#endif
   size_t block_table_capacity = 0;
   if (use_standard_block_table) {
     block_table_capacity =

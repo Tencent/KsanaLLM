@@ -37,7 +37,8 @@ void Dsv4IndexerShardMeta::Prepare(const Dsv4IndexerBatchMeta& batch, Dsv4Indexe
   if (!enabled_) return;
   if (batch.type == Dsv4IndexerBatchMeta::Type::kDecode) {
     const int64_t work =
-        std::accumulate(ratio.seq_lens_host.begin(), ratio.seq_lens_host.end(), static_cast<int64_t>(0));
+        std::accumulate(ratio.seq_lens_host.GetPtr<int32_t>(),
+                        ratio.seq_lens_host.GetPtr<int32_t>() + ratio.seq_lens_host.GetElementNumber(), int64_t{0});
     if (ratio.max_seq_kv < kMinDecodeKv || work < kMinDecodeWork) return;
   } else {
     KLLM_CHECK(batch.type == Dsv4IndexerBatchMeta::Type::kPrefill);
@@ -45,7 +46,8 @@ void Dsv4IndexerShardMeta::Prepare(const Dsv4IndexerBatchMeta& batch, Dsv4Indexe
     // KV gathering can dominate skewed prefill even when summed causal lengths are small.
     if (ratio.max_seq_kv < kMinPrefillKv) {
       const int64_t work =
-          std::accumulate(ratio.seq_lens_host.begin(), ratio.seq_lens_host.end(), static_cast<int64_t>(0));
+          std::accumulate(ratio.seq_lens_host.GetPtr<int32_t>(),
+                          ratio.seq_lens_host.GetPtr<int32_t>() + ratio.seq_lens_host.GetElementNumber(), int64_t{0});
       if (work < kMinPrefillWork) return;
     }
   }
@@ -71,7 +73,7 @@ void Dsv4IndexerShardMeta::PrepareLayout(const Dsv4IndexerBatchMeta& batch, Dsv4
       const size_t end = std::min(token_end, static_cast<size_t>(q_lod[shard.request_begin + i + 1]));
       ratio.chunk_lod_host[i + 1] = end - shard.token_begin;
       // Right-aligned MQA must end at the fragment's last query, not at the full MTP request's end.
-      ratio.chunk_lod_host[shard.request_num + 1 + i] = ratio.seq_lens_host[end - 1];
+      ratio.chunk_lod_host[shard.request_num + 1 + i] = ratio.seq_lens_host.GetPtr<int32_t>()[end - 1];
     }
     ratio.chunk_lod_tensor.shape = {ratio.chunk_lod_host.size()};
     return;

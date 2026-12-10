@@ -6,8 +6,13 @@
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "models/base/attention_meta/dsa_attention_meta_builder.h"
 #ifdef ENABLE_CUDA
+#  include "cache_manager/cache_layout/deepseek_v41_cache_layout.h"
+#  include "csrc/kernels/nvidia/flash_sparse_mla/flash_sparse_mla.h"
 #  include "device/device_context.h"
 #  include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta_creator.h"
+#  include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
+#  include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.h"
+#  include "utils/singleton.h"
 #endif
 #include "tests/test.h"
 
@@ -57,8 +62,8 @@ TEST(StaticBlockTableCapacityFormulaTest, CoversSpeculativeLookaheadAndAvoidsQua
 // Use the real typed metas/builders without model files or the process-global config parser.
 class BlockMetadataCreatorForTest : public DeepSeekV3AttentionMetaCreator {
  public:
-  using DeepSeekV3AttentionMetaCreator::DeepSeekV3AttentionMetaCreator;
   using AttentionMetaCreator::InitStandardSharedAttentionMeta;
+  using DeepSeekV3AttentionMetaCreator::DeepSeekV3AttentionMetaCreator;
 };
 
 class BlockMetadataReservationTest : public testing::Test {
@@ -96,8 +101,8 @@ class BlockMetadataReservationTest : public testing::Test {
   }
 
   void InitCreator(size_t threshold = 3, size_t dense_budget = 3) {
-    const AttentionMetaCreator::Config config{
-        model_, runtime_, 2, dense_budget, 128, threshold, true, 0, 0, nullptr, context_, false};
+    const AttentionMetaCreator::Config config{model_, runtime_, 2, dense_budget, 128,      threshold,
+                                              true,   0,        0, nullptr,      context_, false};
     creator_ = std::make_unique<BlockMetadataCreatorForTest>(config);
     shared_ = DeepSeekV3SharedAttentionMeta{};
     creator_->InitStandardSharedAttentionMeta(shared_);
@@ -130,9 +135,9 @@ class BlockMetadataReservationTest : public testing::Test {
     }
     shared_.dsa.expanded_block_table.shape = {0};
 
-    auto config = AttentionBuilderConfig{model_, runtime_, true, false, 0, 2, 64, cache_types_, layer_offsets_,
-                                         0, 0, context_, cache_event_, rotary_event_, RunMode::kMain, false,
-                                         nullptr, graph_capturing};
+    auto config = AttentionBuilderConfig{model_,       runtime_,      true,           false, 0,       2,
+                                         64,           cache_types_,  layer_offsets_, 0,     0,       context_,
+                                         cache_event_, rotary_event_, RunMode::kMain, false, nullptr, graph_capturing};
     auto upload = [&](StandardAttentionMeta& meta) {
       attention_meta_builder_detail::PrepareKVCacheBlockTable(meta, shared_, config, 2, 2);
       if (auto* dsa = meta.GetDSA()) PrepareDSAExpandedBlockTable(*dsa, shared_.dsa, meta, config);
@@ -187,8 +192,9 @@ TEST_F(BlockMetadataReservationTest, Dsv4SkipsLegacyKvPointerAllocationAndUpload
   auto request = Request({1}, 0, 1, true);
   StandardAttentionMeta meta;
   meta.dp_reqs = {&request};
-  auto config = AttentionBuilderConfig{model_, runtime_, true, false, 0, 2, 64, cache_types_, layer_offsets_,
-                                       0, 0, context_, cache_event_, rotary_event_};
+  auto config =
+      AttentionBuilderConfig{model_, runtime_, true,         false,        0, 2, 64, cache_types_, layer_offsets_, 0,
+                             0,      context_, cache_event_, rotary_event_};
   EXPECT_NO_THROW(attention_meta_builder_detail::PrepareKVCacheBlocks(meta, shared_, config));
   EXPECT_EQ(shared_.kv_list.shape, std::vector<size_t>{0});
   EXPECT_EQ(shared_.kv_cache_offset.shape, std::vector<size_t>{0});
@@ -196,6 +202,222 @@ TEST_F(BlockMetadataReservationTest, Dsv4SkipsLegacyKvPointerAllocationAndUpload
   EXPECT_TRUE(meta.kv_cache_offset.shape.empty());
   EXPECT_EQ(meta.kv_list.GetPtr<void>(false), nullptr);
   EXPECT_EQ(meta.kv_cache_offset.GetPtr<void>(false), nullptr);
+}
+
+TEST_F(BlockMetadataReservationTest, Dsv41KeepsCachePointersWithoutAllocatingStandardBlockTables) {
+  Dsv4AttnConfig v4;
+  Dsv41AttnConfig v41;
+  model_.dsv4_attn = &v4;
+  model_.dsv41_attn = &v41;
+  runtime_.eagle3_step_num = 0;
+  InitCreator();
+  ASSERT_EQ(shared_.block_table_capacity, 0u);
+  ASSERT_EQ(shared_.block_table.GetPtr<void>(false), nullptr);
+  const std::vector<int64_t> cache_pointers{7, 100, 100, 200, 200};
+  std::copy(cache_pointers.begin(), cache_pointers.end(), shared_.layer_kv_cache_ptr.GetPtr<int64_t>());
+
+  auto request = Request({1, 2}, 16, 2);
+  FlashAttentionMeta flash;
+  PagedAttentionMeta page;
+  flash.dp_reqs = page.dp_reqs = {&request};
+  auto config =
+      AttentionBuilderConfig{model_, runtime_, true,         false,        0, 2, 64, cache_types_, layer_offsets_, 0,
+                             0,      context_, cache_event_, rotary_event_};
+  DeepSeekV41FlashAttentionMetaBuilder flash_builder(config);
+  DeepSeekV41PagedAttentionMetaBuilder paged_builder(config);
+  flash_builder.OnPrepareKVCacheBlockTable(flash, shared_);
+  paged_builder.OnPrepareKVCacheBlockTable(page, shared_);
+  EXPECT_TRUE(shared_.layer_kv_cache_ptr_initialized);
+  EXPECT_EQ(Read<int64_t>(shared_.layer_kv_cache_ptr), cache_pointers);
+  EXPECT_EQ(shared_.block_table_capacity, 0u);
+  EXPECT_EQ(shared_.block_table.GetPtr<void>(false), nullptr);
+  EXPECT_EQ(flash.block_table.GetPtr<void>(false), nullptr);
+  EXPECT_EQ(page.block_table.GetPtr<void>(false), nullptr);
+  EXPECT_TRUE(flash.block_table_host.empty());
+  EXPECT_TRUE(page.block_table_host.empty());
+}
+
+TEST_F(BlockMetadataReservationTest, Dsv41CreatorReusesRoutedViewsAcrossMainAndDSparkBatches) {
+  Dsv4AttnConfig v4;
+  v4.sliding_window = 128;
+  v4.compress_ratios = {0, 0};
+  Dsv41AttnConfig v41;
+  DsparkConfig draft;
+  draft.dspark_block_size = 4;
+  model_.dsv4_attn = &v4;
+  model_.dsv41_attn = &v41;
+  model_.dspark = &draft;
+  model_.mla = nullptr;
+  model_.head_num = 16;
+  model_.size_per_head = 512;
+  runtime_.eagle3_step_num = 0;
+  runtime_.enable_speculative_decoding = true;
+  runtime_.mtp_step_num = 2;
+  runtime_.max_batch_size = 8;
+  runtime_.max_chunked_kv_tokens = 64;
+  runtime_.attn_backend_config.kv_cache_dtype = TYPE_FP8_DS_MLA;
+  auto& env = *Singleton<Environment>::GetInstance();
+  struct EnvironmentGuard {
+    Environment& env;
+    std::shared_ptr<BaseModelConfig> model;
+    RuntimeConfig runtime;
+    ~EnvironmentGuard() {
+      env.SetBaseModelConfig(model);
+      env.SetRuntimeConfig(runtime);
+    }
+  } guard{env, env.GetBaseModelConfig(), {}};
+  env.GetRuntimeConfig(guard.runtime);
+  env.SetBaseModelConfig(std::shared_ptr<BaseModelConfig>(&model_, [](BaseModelConfig*) {}));
+  env.SetRuntimeConfig(runtime_);
+  PipelineConfig pipeline;
+  pipeline.lower_layer_idx = 0;
+  pipeline.upper_layer_idx = 1;
+  auto layout = std::make_shared<BaseModelCacheLayout>();
+  layout->RegisterBlockCacheLayout("SWA-cache",
+                                   std::make_shared<DeepSeekV41SwaCacheLayout>(model_, pipeline, runtime_));
+  layout->RegisterBlockCacheLayout("C2-state",
+                                   std::make_shared<DeepSeekV41CompressorStateLayout>(model_, pipeline, runtime_));
+  DeepSeekV41AttentionMetaCreator creator({model_, runtime_, 2, 128, 128, 3, true, 0, 0, layout, context_});
+  auto owner = creator.CreateSharedAttentionMeta();
+  auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(*owner);
+  shared.layer_kv_cache_ptr_initialized = true;
+  void* cache_table = shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>();
+  ASSERT_NE(cache_table, nullptr);
+  // The decode limit is cached for the process; respect a limit established by an earlier test.
+  const size_t decode_width = std::min<size_t>(2, GetDecodeTokenNumThreshold());
+  std::vector<ForwardRequest> requests{Request({1}, 0, 3, true), Request({2}, 0, 1, true, 1),
+                                       Request({3}, 4, decode_width), Request({4}, 4, 1)};
+  for (auto& request : requests) {
+    request.swa_kv_cache_blocks = {request.atb_kv_cache_base_blk_ids.front()};
+    request.swa_kv_cache_block_idx_offsets = {0};
+  }
+  std::vector<int32_t> expected_slots{16, 17, 18, 52};
+  if (decode_width == 2) expected_slots.push_back(53);
+  expected_slots.push_back(68);
+  void* first_positions = nullptr;
+  for (RunMode mode : {RunMode::kMain, RunMode::kDSpark, RunMode::kMain}) {
+    shared.input_length.shape = {0};
+    shared.rotary_embedding_pos.shape = {0};
+    shared.rotary_embedding_mask.shape = {0};
+    shared.dp_dst_flexible_kv_cache_tensor.shape = {0};
+    shared.SetRunMode(mode);
+    auto metas = creator.BuildAttentionMetas(requests, 0, shared);
+    auto& flash = *metas.flash_meta;
+    EXPECT_EQ(shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>(), cache_table);
+    EXPECT_EQ(shared.mqa_v41.batch.token_num, 4 + decode_width);
+    ASSERT_EQ(metas.page_metas.size(), decode_width == 2 ? 2u : 1u);
+    auto config = AttentionBuilderConfig{model_, runtime_, true,         false,          0,
+                                         2,      64,       cache_types_, layer_offsets_, 0,
+                                         0,      context_, cache_event_, rotary_event_,  mode};
+    DeepSeekV41FlashAttentionMetaBuilder flash_builder(config);
+    DeepSeekV41PagedAttentionMetaBuilder paged_builder(config);
+    flash_builder.Build(flash, shared, 0);
+    EXPECT_EQ(shared.shared_indexer.decode.prepared, mode == RunMode::kMain);
+    for (auto& page : metas.page_metas) paged_builder.Build(*page, shared);
+    StreamSynchronize(context_->device->GetH2DStream());
+    EXPECT_TRUE(shared.mqa_v41.batch.prepared);
+    EXPECT_TRUE(shared.mqa_v41.prefill.prepared);
+    EXPECT_EQ(shared.mqa_v41.prefill.type, Dsv41MqaBatchMeta::Type::kPrefill);
+    EXPECT_EQ(shared.mqa_v41.prefill.c1_num_splits.GetElementNumber(), 2u);
+    const auto& decode_mqa = shared.mqa_v41.decode;
+    EXPECT_TRUE(decode_mqa.prepared);
+    EXPECT_EQ(decode_mqa.type, Dsv41MqaBatchMeta::Type::kDecode);
+    EXPECT_EQ(decode_mqa.token_num, decode_width + 1);
+    EXPECT_EQ(decode_mqa.requests.size(), 2u);
+    EXPECT_EQ(decode_mqa.c1_num_splits.GetElementNumber(), decode_mqa.token_num + 1);
+    // Builds without the SM90 FlashMLA scheduler have zero-sized scheduler storage.
+    if (llm_kernels::nvidia::GetDecodingSchedMetaSize() > 0) {
+      EXPECT_NE(decode_mqa.c1_tile_scheduler_metadata.GetPtr<void>(),
+                shared.mqa_v41.prefill.c1_tile_scheduler_metadata.GetPtr<void>());
+    } else {
+      EXPECT_EQ(decode_mqa.c1_tile_scheduler_metadata.GetPtr<void>(), nullptr);
+      EXPECT_EQ(shared.mqa_v41.prefill.c1_tile_scheduler_metadata.GetPtr<void>(), nullptr);
+    }
+    const auto& raw_out_loc = shared.mqa_v41.batch.raw_out_loc_host;
+    EXPECT_EQ(std::vector<int32_t>(raw_out_loc.GetPtr<int32_t>(),
+                                   raw_out_loc.GetPtr<int32_t>() + raw_out_loc.GetElementNumber()),
+              expected_slots);
+    if (mode == RunMode::kDSpark) {
+      EXPECT_FALSE(shared.shared_compressor_v41.batch.prepared);
+      EXPECT_TRUE(shared.shared_indexer.prefill.requests.empty());
+      EXPECT_TRUE(shared.shared_indexer.decode.requests.empty());
+      continue;
+    }
+    EXPECT_TRUE(shared.shared_compressor_v41.batch.prepared);
+    EXPECT_TRUE(shared.shared_indexer.prefill.prepared);
+    EXPECT_EQ(shared.shared_indexer.prefill.requests, flash.dp_reqs);
+    EXPECT_EQ(shared.shared_indexer.prefill.token_num, 3u);
+    if (first_positions == nullptr) first_positions = shared.shared_indexer.prefill.positions_tensor.GetPtr<void>();
+    EXPECT_EQ(shared.shared_indexer.prefill.positions_tensor.GetPtr<void>(), first_positions);
+    const auto& indexer = shared.shared_indexer.decode;
+    EXPECT_TRUE(indexer.prepared);
+    EXPECT_EQ(indexer.requests, (std::vector<ForwardRequest*>{&requests[2], &requests[3]}));
+    EXPECT_EQ(indexer.token_num, decode_width + 1);
+    EXPECT_EQ(indexer.block_table_tensor.shape[0], indexer.token_num);
+    EXPECT_EQ(indexer.layer_kv_cache_ptr_tensor.GetPtr<void>(), cache_table);
+  }
+}
+
+TEST_F(BlockMetadataReservationTest, Dsv41PartitionsMatchStandardDpAndAddCardCpRouting) {
+  Dsv4AttnConfig v4;
+  v4.sliding_window = 128;
+  Dsv41AttnConfig v41;
+  model_.dsv4_attn = &v4;
+  model_.dsv41_attn = &v41;
+  model_.head_num = 16;
+  model_.size_per_head = 512;
+  runtime_.max_batch_size = 8;
+  runtime_.max_chunked_kv_tokens = 64;
+  runtime_.attn_backend_config.kv_cache_dtype = TYPE_FP8_DS_MLA;
+  std::vector<ForwardRequest> requests{Request({1}, 0, 3, true), Request({2}, 4, 2), Request({3}, 0, 5, true, 1),
+                                       Request({4}, 4, 1, false, 1)};
+  for (auto& request : requests) {
+    request.swa_kv_cache_blocks = {request.atb_kv_cache_base_blk_ids.front()};
+    request.swa_kv_cache_block_idx_offsets = {0};
+  }
+  for (bool global_prefill : {false, true}) {
+    SCOPED_TRACE(global_prefill);
+    runtime_.parallel_basic_config.attn_cp_size = global_prefill ? 2 : 1;
+    runtime_.parallel_basic_config.decode_grouping = 1;
+    InitCreator();
+    PipelineConfig pipeline;
+    pipeline.lower_layer_idx = 0;
+    pipeline.upper_layer_idx = 1;
+    BaseModelCacheLayout layout;
+    layout.RegisterBlockCacheLayout("SWA-cache",
+                                    std::make_shared<DeepSeekV41SwaCacheLayout>(model_, pipeline, runtime_));
+    MqaV41SharedAttentionMeta mqa;
+    mqa.Init(runtime_, model_, 2, 0, layout);
+    Dsv4IndexerMeta indexer;
+    indexer.Init(runtime_, model_, 2, 128, 0);
+    for (uint32_t group : {0u, 1u, 2u}) {
+      SCOPED_TRACE(group);
+      auto routed = creator_->AttentionMetaCreator::BuildAttentionMetas(requests, group, shared_);
+      std::vector<ForwardRequest*> expected_decode;
+      for (const auto& page : routed.page_metas) {
+        expected_decode.insert(expected_decode.end(), page->dp_reqs.begin(), page->dp_reqs.end());
+      }
+      mqa.Partition(requests, group, false);
+      indexer.Partition(requests, group);
+      const auto& batch = mqa.batch;
+      const auto& prefill = indexer.prefill;
+      const auto& decode = indexer.decode;
+      EXPECT_EQ(mqa.prefill.requests, (std::vector<const ForwardRequest*>(routed.flash_meta->dp_reqs.begin(),
+                                                                          routed.flash_meta->dp_reqs.end())));
+      EXPECT_EQ(mqa.decode.requests,
+                (std::vector<const ForwardRequest*>(expected_decode.begin(), expected_decode.end())));
+      EXPECT_EQ(prefill.requests, routed.flash_meta->dp_reqs);
+      EXPECT_EQ(decode.requests, expected_decode);
+      EXPECT_EQ(mqa.decode.token_offset, mqa.prefill.token_num);
+      EXPECT_EQ(batch.token_num, mqa.prefill.token_num + mqa.decode.token_num);
+      EXPECT_EQ(mqa.prefill.token_num, prefill.token_num);
+      EXPECT_EQ(mqa.decode.token_num, decode.token_num);
+      std::vector<const ForwardRequest*> expected_batch(routed.flash_meta->dp_reqs.begin(),
+                                                        routed.flash_meta->dp_reqs.end());
+      expected_batch.insert(expected_batch.end(), expected_decode.begin(), expected_decode.end());
+      EXPECT_EQ(batch.requests, expected_batch);
+    }
+  }
 }
 
 TEST_F(BlockMetadataReservationTest, StaticLinearCapacityFitsBoundaryLookaheadAndPreservesSentinels) {
@@ -263,9 +485,8 @@ TEST_F(BlockMetadataReservationTest, MixedBucketsCoexistAndCapacitySurvivesSmall
   void* const initial_ptr = shared_.block_table.GetPtr<void>();
   EXPECT_EQ(shared_.block_table_capacity, 24u);  // 4 * 6, not 4 * (4 * 6) = 96.
 
-  std::vector<ForwardRequest> reqs{Request({10, 11, 12, 13, 14, 15}, 0, 35, true),
-                                   Request({20, 21, 22, 23}, 32, 3), Request({40, 41}, 16, 1),
-                                   Request({50, 51, 52, 53, 54, 55}, 32, 3, false, 1)};
+  std::vector<ForwardRequest> reqs{Request({10, 11, 12, 13, 14, 15}, 0, 35, true), Request({20, 21, 22, 23}, 32, 3),
+                                   Request({40, 41}, 16, 1), Request({50, 51, 52, 53, 54, 55}, 32, 3, false, 1)};
   auto metas = creator_->BuildAttentionMetas(reqs, 0, shared_);
   Upload(metas);
   ASSERT_EQ(metas.page_metas.size(), 2u);
@@ -307,8 +528,7 @@ TEST_F(BlockMetadataReservationTest, EagerOverflowLogsWarningGrowsBufferAndPrese
   ASSERT_EQ(metas.page_metas.size(), 2u);
   EXPECT_EQ(Read<int32_t>(metas.page_metas[0]->block_table), (std::vector<int32_t>{20, 21, 22, 23}));
   EXPECT_EQ(Read<int32_t>(metas.page_metas[1]->block_table), (std::vector<int32_t>{40, 41, 42, 43, 44}));
-  EXPECT_EQ(Read<int32_t>(metas.page_metas[1]->eagle3_draft_block_table),
-            (std::vector<int32_t>{80, 82, 84, 86, 88}));
+  EXPECT_EQ(Read<int32_t>(metas.page_metas[1]->eagle3_draft_block_table), (std::vector<int32_t>{80, 82, 84, 86, 88}));
   EXPECT_GE(shared_.block_table_capacity, 9u);
   EXPECT_EQ(Read<int32_t>(table_guard).front(), 0x5a5a5a5a);
   EXPECT_EQ(Read<int32_t>(table_guard).back(), 0x5a5a5a5a);

@@ -350,9 +350,9 @@ class SparseMlaIndexerTestModel : public CommonModel {
         std::vector<int32_t> seen;
         for (size_t c = 0; c < kTopkCols; ++c) {
           if (row[c] == -1) continue;
-            // Decode the emitted index the same way the consumer does before comparing it
-            // with a logical length: Kunlun emits logical positions, CUDA emits
-            // (physical_block << 6) | slot.
+          // Decode the emitted index the same way the consumer does before comparing it
+          // with a logical length: Kunlun emits logical positions, CUDA emits
+          // (physical_block << 6) | slot.
 #  ifdef ENABLE_KUNLUN
           const int32_t logical = row[c];
 #  else
@@ -713,7 +713,7 @@ class SparseMlaIndexerV41TestModel : public CommonModel {
   // layers additionally check the published hierarchical candidate table.
   Status RunIndexer(SparseMlaIndexer& indexer, const std::vector<ForwardRequest>& forward_reqs,
                     const bool verify_candidates, const int32_t block_id, bool use_full_rotary_pos = false,
-                    bool poison_rotary_tail = false, bool reuse_input = false) {
+                    bool poison_rotary_tail = false, bool reuse_input = false, bool drop_decode_page_metas = false) {
     auto& mi = *forwarding_context_->GetModelInput();
     mi.ParseFromRequests(forward_reqs);
     // The attention meta builders upload tensors on the H2D stream.
@@ -793,6 +793,11 @@ class SparseMlaIndexerV41TestModel : public CommonModel {
       Memcpy(padded_rotary_pos.GetPtr<int64_t>() + rows, tail.data(), tail.size() * sizeof(int64_t),
              MEMCPY_HOST_TO_DEVICE);
       rotary_override = &padded_rotary_pos;
+    }
+    if (drop_decode_page_metas && mi.dp_decode_tokens > 0) {
+      // The merged V4.1 indexer must only depend on its shared batch metadata.
+      EXPECT_FALSE(mi.page_metas.empty());
+      mi.page_metas.clear();
     }
     const Status status =
         indexer.Forward(x, qr, reduce_buffer_tensors[0], /*context_use_dsa=*/true, topk_indices, *forwarding_context_,
@@ -1049,7 +1054,7 @@ class SparseMlaIndexerInputReuseTest : public SparseMlaIndexerV41Test {
  protected:
   size_t GetTestHiddenUnits() const override { return 5120; }
 
-  void CheckInputReuse() {
+  void CheckInputReuse(bool drop_decode_page_metas = false) {
     auto weight = std::make_shared<SparseMlaIndexerWeight>(*model_config, runtime_config, 0, context);
     for (int layer : {0, 1}) weight->AddIndexerWeights(*model_config, layer);
     auto model =
@@ -1076,7 +1081,7 @@ class SparseMlaIndexerInputReuseTest : public SparseMlaIndexerV41Test {
       ASSERT_TRUE(model->RunIndexer(indexer, requests, source, block).OK());
       const auto q_reference = model->last_projected_q_;
       const auto topk_reference = model->last_topk_indices_host_;
-      ASSERT_TRUE(model->RunIndexer(indexer, requests, source, block, false, false, true).OK());
+      ASSERT_TRUE(model->RunIndexer(indexer, requests, source, block, false, false, true, drop_decode_page_metas).OK());
       EXPECT_EQ(model->last_projected_q_, q_reference);
       EXPECT_EQ(model->last_topk_indices_host_, topk_reference);
     };
@@ -1093,6 +1098,12 @@ class SparseMlaIndexerInputReuseTest : public SparseMlaIndexerV41Test {
     slots->Alloc(second.req_id);
     compare(*model->source_indexer_, {second, request}, GetCompressRatio() == 1);
     compare(*model->consumer_indexer_, {second, request}, false);
+    // Cached requests with different verification widths share one decode batch.
+    second.forwarding_tokens->insert(second.forwarding_tokens->end(), {781, 782});
+    second.kv_cached_token_num = 33;
+    second.force_paged_attention = true;
+    compare(*model->source_indexer_, {second, request}, GetCompressRatio() == 1);
+    compare(*model->consumer_indexer_, {second, request}, false);
   }
 };
 
@@ -1104,6 +1115,9 @@ class SparseMlaIndexerC2InputReuseTest : public SparseMlaIndexerInputReuseTest {
 
 TEST_F(SparseMlaIndexerInputReuseTest, ProjectedQAndTopkMatchDedicatedStorageAcrossMixedSteps) { CheckInputReuse(); }
 TEST_F(SparseMlaIndexerC2InputReuseTest, ProjectedQAndTopkMatchDedicatedStorageAcrossMixedSteps) { CheckInputReuse(); }
+
+TEST_F(SparseMlaIndexerInputReuseTest, MergedDecodeWithoutPageMetasMatchesPagedBatch) { CheckInputReuse(true); }
+TEST_F(SparseMlaIndexerC2InputReuseTest, MergedDecodeWithoutPageMetasMatchesPagedBatch) { CheckInputReuse(true); }
 
 class SparseMlaIndexerHierarchicalTest : public SparseMlaIndexerV41Test {};
 
@@ -1219,6 +1233,11 @@ class SparseMlaIndexerKunlunTest : public SparseMlaIndexerV41Test, public testin
     model_->SetInflightResourceManager(resources_.get());
     const auto swa_layout = block_cache_layout_->GetBlockCacheLayout("SWA-cache");
     swa_cache_ = Tensor(LOCATION_DEVICE, TYPE_BYTES, {16 * swa_layout->GetBlockCacheSize()});
+    // Production binds the SWA pool at startup, before any batch metadata is prepared.
+    auto* mqa_v41 = model_->forwarding_context_->GetModelInput()->GetSharedAttentionMeta().GetMqaV41();
+    ASSERT_NE(mqa_v41, nullptr);
+    const Status status = mqa_v41->ResolveSwaBasePointers(swa_cache_.GetPtr<void>(), 16);
+    ASSERT_TRUE(status.OK()) << status.GetMessage();
   }
 
   ForwardRequest MakeRequest(std::vector<int>& storage, std::vector<FlexibleCachedCopyTask>& flex,
@@ -1299,19 +1318,19 @@ TEST_P(SparseMlaIndexerKunlunTest, ForwardV41PrefillAndDecodeSharesSourceCache) 
     ASSERT_NE(pointers.GetPtr<void>(), nullptr);
     if (step == 0) cache_ptr = pointers.GetPtr<void>();
     EXPECT_EQ(pointers.GetPtr<void>(), cache_ptr);
-    const auto& flash =
-        static_cast<const DeepSeekV41FlashAttentionMeta&>(model_->forwarding_context_->GetModelInput()->GetFlashMeta());
+    const auto& flash = model_->forwarding_context_->GetModelInput()->GetFlashMeta();
     EXPECT_TRUE(flash.block_table_host.empty());
     EXPECT_EQ(flash.block_table.GetElementNumber(), 0u);
     for (const auto& page : model_->forwarding_context_->GetModelInput()->page_metas) {
       EXPECT_TRUE(page->block_table_host.empty());
       EXPECT_EQ(page->block_table.GetElementNumber(), 0u);
-      EXPECT_GT(static_cast<const DeepSeekV41PagedAttentionMeta&>(*page).indexer.block_table_tensor.GetElementNumber(),
-                0u);
+      EXPECT_TRUE(shared.shared_indexer.decode.prepared);
+      EXPECT_GT(shared.shared_indexer.decode.block_table_tensor.GetElementNumber(), 0u);
     }
+    if (step == 0) EXPECT_TRUE(shared.shared_indexer.decode.requests.empty());
     EXPECT_EQ(shared.block_table.GetElementNumber(), 0u);
     EXPECT_EQ(shared.block_table.GetPtr<void>(false), nullptr);
-    EXPECT_EQ(pointers.GetPtr<void>(), flash.indexer.layer_kv_cache_ptr_tensor.GetPtr<void>());
+    EXPECT_EQ(pointers.GetPtr<void>(), shared.shared_indexer.prefill.layer_kv_cache_ptr_tensor.GetPtr<void>());
     EXPECT_GT(pointers.GetPtr<int64_t>()[0], 0);
     EXPECT_TRUE(shared.layer_kv_cache_ptr_initialized);
     EXPECT_EQ(pointers.GetPtr<void*>()[1], pointers.GetPtr<void*>()[3]);
@@ -1327,7 +1346,11 @@ TEST_P(SparseMlaIndexerKunlunTest, BindsCachePointersBeforeFirstFill) {
   InitModel();
   auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(
       model_->forwarding_context_->GetModelInput()->GetSharedAttentionMeta());
-  shared.dsa.layer_indexer_kv_cache_ptr = Tensor();
+  // The creator exposes the owner's cache table before the first batch fills its entries.
+  const void* cache_table = shared.shared_indexer.layer_kv_cache_ptr_tensor.GetPtr<void>();
+  ASSERT_NE(cache_table, nullptr);
+  EXPECT_EQ(shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>(), cache_table);
+  EXPECT_FALSE(shared.layer_kv_cache_ptr_initialized);
   std::vector<int> storage(kHierPrefillTokens, 233);
   std::vector<FlexibleCachedCopyTask> flex;
   EmbeddingSlice embedding;
@@ -1335,6 +1358,8 @@ TEST_P(SparseMlaIndexerKunlunTest, BindsCachePointersBeforeFirstFill) {
   slots_->Alloc(request.req_id);
   ASSERT_TRUE(RunSource({request}).OK());
   ASSERT_NE(shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>(), nullptr);
+  EXPECT_EQ(shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>(), cache_table);
+  EXPECT_EQ(shared.shared_indexer.prefill.layer_kv_cache_ptr_tensor.GetPtr<void>(), cache_table);
   EXPECT_GT(shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<int64_t>()[0], 0);
   EXPECT_TRUE(shared.layer_kv_cache_ptr_initialized);
 }
@@ -1367,21 +1392,26 @@ TEST_P(SparseMlaIndexerKunlunTest, SingleMixedExtendBucketAcrossPagesKeepsCausal
   const auto source_output = model_->last_topk_indices_host_;
   auto& input = *model_->forwarding_context_->GetModelInput();
   ASSERT_EQ(input.page_metas.size(), 1u);
-  for (size_t i = 0; i < input.page_metas.size(); ++i) {
-    const auto& page = static_cast<const DeepSeekV41PagedAttentionMeta&>(*input.page_metas[i]);
-    EXPECT_EQ(page.q_seq_len, 6u);
-    EXPECT_EQ(page.indexer.token_num, 10u);
-    EXPECT_EQ(page.dp_reqs.size(), 3u);
-    EXPECT_EQ(page.indexer.query_lod_host, (std::vector<int32_t>{0, 6, 9, 10}));
-    EXPECT_EQ(page.indexer.layer_kv_cache_ptr_tensor.GetPtr<void>(),
-              input.GetSharedAttentionMeta().GetDSA()->layer_indexer_kv_cache_ptr.GetPtr<void>());
-    for (size_t ratio = 1; ratio <= 2; ++ratio) {
-      std::vector<int32_t> lengths;
-      for (size_t extend : extends) {
-        for (size_t t = 1; t <= extend; ++t) lengths.push_back((63 + t) / ratio);
-      }
-      EXPECT_EQ(page.indexer.ratio_metas[ratio - 1].seq_lens_host, lengths);
+  const auto& decode =
+      static_cast<const DeepSeekV41SharedAttentionMeta&>(input.GetSharedAttentionMeta()).shared_indexer.decode;
+  EXPECT_EQ(input.page_metas.front()->q_seq_len, 6u);
+  EXPECT_EQ(input.page_metas.front()->dp_reqs.size(), 3u);
+  EXPECT_TRUE(decode.prepared);
+  EXPECT_EQ(decode.requests, input.page_metas.front()->dp_reqs);
+  EXPECT_EQ(decode.token_num, 10u);
+  EXPECT_EQ(decode.query_lod_host, (std::vector<int32_t>{0, 6, 9, 10}));
+  EXPECT_EQ(decode.layer_kv_cache_ptr_tensor.GetPtr<void>(),
+            input.GetSharedAttentionMeta().GetDSA()->layer_indexer_kv_cache_ptr.GetPtr<void>());
+  for (size_t ratio = 1; ratio <= 2; ++ratio) {
+    std::vector<int32_t> lengths;
+    for (size_t extend : extends) {
+      for (size_t t = 1; t <= extend; ++t) lengths.push_back((63 + t) / ratio);
     }
+    const auto& seq_lens = decode.ratio_metas[ratio - 1].seq_lens_host;
+    ASSERT_EQ(seq_lens.GetElementNumber(), lengths.size());
+    EXPECT_EQ(
+        std::vector<int32_t>(seq_lens.GetPtr<int32_t>(), seq_lens.GetPtr<int32_t>() + seq_lens.GetElementNumber()),
+        lengths);
   }
   std::vector<std::vector<uint8_t>> caches;
   for (size_t i = 0; i < requests.size(); ++i) {

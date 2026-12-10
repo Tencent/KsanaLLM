@@ -133,7 +133,7 @@ decode 行号从 full_flash_tokens 开始，连续追加 decode_tokens 行
 构造顺序必须与 module 侧一致：
 
 ```text
-Dsv41MqaMeta::PartitionReplay(flash 请求 + 各 page 请求,
+MqaV41SharedAttentionMeta::PartitionReplay(flash 请求 + 各 page 请求,
                               query_starts, query_lens, replay_floors)
 ```
 
@@ -144,11 +144,11 @@ Dsv41MqaMeta::PartitionReplay(flash 请求 + 各 page 请求,
 
 decode 的 floor 必须为 0：decode 行需要看自己的完整历史窗口（最多 128），套上 flash 的 floor 会把历史整段替换成零行。
 
-indexer 侧按 flash / paged 分桶，因此只给 flash tail 建独立 indexer batch，decode 沿用原 paged meta；混合批里 indexer 的写偏移等于 `dp_context_tokens`（tail 行数）。
+indexer 侧只给 flash tail 建独立 indexer batch，合并的 decode batch 由 `shared_indexer.decode` 持有，tail shared meta 借用原批次的 decode 视图；混合批里 indexer 的写偏移等于 `dp_context_tokens`（tail 行数）。
 
 ### 4.3 绝对坐标与窗口
 
-`Dsv41MqaMeta::Prepare` 对 tail 行使用**绝对坐标**：
+`MqaV41SharedAttentionMeta::Prepare` 对 tail 行使用**绝对坐标**：
 
 ```text
 positions_host = [query_start, query_start + extend)        绝对位置（RoPE 用）
@@ -223,11 +223,11 @@ master 的 `b8fca643` 把 attention meta 从 model 层抽到 `csrc/layers/kunlun
 
 | 职责 | 落点 |
 | --- | --- |
-| tail 的 SWA 窗口 / positions / kv_len / zero floor | `Dsv41MqaMeta::PartitionReplay` + `Prepare` |
+| tail 的 SWA 窗口 / positions / kv_len / zero floor | `MqaV41SharedAttentionMeta::PartitionReplay` + `Prepare` |
 | tail 的 indexer chunk / LOD / 绝对位置 | `Dsv4IndexerMeta::PartitionReplay` |
 | 旧"层间复用 slot/token"方案 | **已删除**（`dsv4_swa_kunlun.*`、`kunlun_bucket_seq` 等） |
 
-tail 持有**独立的** owner 实例（`DeepSeekV41TailAttentionMetadata::Init` 内部各自 `Init` 一份 `Dsv41MqaMeta` / `Dsv4IndexerMeta`），与 full batch 的 owner 互不影响，因此 backing 只需按一个批次容量分配。
+tail 持有**独立的** owner 实例（`DeepSeekV41TailAttentionMetadata::Init` 内部各自 `Init` 一份 `MqaV41SharedAttentionMeta` / `Dsv4IndexerMeta`），与 full batch 的 owner 互不影响，因此 backing 只需按一个批次容量分配。
 
 ### 5.2 计算路径只用 kernel，不用 DMA
 
@@ -247,7 +247,7 @@ H2D metadata 上传仍用 `MemcpyAsync` + event（kernel 无法读 host 指针�
 
 ### 5.4 容量
 
-`Dsv41MqaMeta` / `Dsv4IndexerMeta` 的 backing 只按**单批次**容量分配（早期为兼容双视图做过 2× 预留，已移除）：每个 owner 每 forward 只 partition 一次，tail 有独立实例。
+`MqaV41SharedAttentionMeta` / `Dsv4IndexerMeta` 的 backing 只按**单批次**容量分配（早期为兼容双视图做过 2× 预留，已移除）：每个 owner 每 forward 只 partition 一次，tail 有独立实例。
 
 ## 6. 配置与约束
 
@@ -279,7 +279,7 @@ H2D metadata 上传仍用 `MemcpyAsync` + event（kernel 无法读 host 指针�
 | # | 现象 | 根因 | 修复 |
 | --- | --- | --- | --- |
 | 1 | 预热 `kernel exception`（layer 24 首个 index-source 层） | tail 的 indexer 用了自己 owner 里**从未解析的 host 指针表**，kernel 拿到空 cache 基址 | tail 复用 full batch 已解析的 `layer_indexer_kv_cache_ptr`，并加非空校验 |
-| 2 | `Dsv41MqaMeta: missing SWA cache block` | 新 meta 的 `Prepare` 无 floor 概念，直接 `PoolRow(prefix-127)`，而该块已被 encoder replay 释放 | 引入 `swa_floors`：低于 floor 的列指向零行，`kv_len` 保持绝对值 |
+| 2 | `MqaV41SharedAttentionMeta: missing SWA cache block` | 新 meta 的 `Prepare` 无 floor 概念，直接 `PoolRow(prefix-127)`，而该块已被 encoder replay 释放 | 引入 `swa_floors`：低于 floor 的列指向零行，`kv_len` 保持绝对值 |
 | 3 | 普通 decode 批次清掉别人 KV | floor 用 `offsets.front()*block_token_num` 反推，而 decode 窗口天然 `front()>0` | 增加 `zero_row_reserved_` 门控，只有零块已预留才启用 floor/清零 |
 | 4 | 每 step 每层多一次 kernel launch | 零行清零写在每层 attention 前 | 改为 per-layer 持久标志，每层进程内清一次 |
 | 5 | 清零只对第一个 late 层生效（评审引入的回归） | 标志放在 batch meta（每 step 重置），而每层地址不同 | 标志移到 `Dsv41MqaLayerMeta`，只在 `Init` 复位 |

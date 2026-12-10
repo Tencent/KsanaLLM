@@ -96,10 +96,12 @@ struct MqaSharedAttentionMeta {
   Tensor swa_block_indices_tensor;   // DEVICE, INT32, [max_token_num, kSwaSize]
   Tensor c128_block_indices_tensor;  // DEVICE, INT32, [max_token_num, aligned_max_c128_seq_len]
   Tensor c128_topk_lengths_tensor;   // DEVICE, INT32, [max_batch_size]
+#if defined(HAS_SM120) || defined(HAS_SM120A)
   // Backing storage belongs to the same model-input owner as the original indices.
   Tensor sm120_swa_indices_tensor;
   Tensor sm120_swa_lengths_tensor;
   bool reuse_sm120_swa_metadata = false;
+#endif
 
   // tile_scheduler_metadatas (one entry per q_seq_len [1..threshold], plus one extra for flash prefill)
   std::vector<Tensor> c4_tile_scheduler_metadatas;
@@ -245,9 +247,11 @@ struct MqaAttentionMeta {
   // Tensor views of the shared backing tensors
   Tensor raw_out_loc_tensor;
   Tensor swa_block_indices_tensor;
+#if defined(HAS_SM120) || defined(HAS_SM120A)
   // Disjoint slices for this flash/paged group, never shared with C1/C2 top-k.
   Tensor sm120_swa_indices_tensor;
   Tensor sm120_swa_lengths_tensor;
+#endif
   Tensor c128_block_indices_tensor;
   Tensor c128_topk_lengths_tensor;
 
@@ -280,8 +284,10 @@ struct MqaAttentionMeta {
   std::vector<uint64_t> swa_post_copy_dst_host;
 
   void Reset() {
+#if defined(HAS_SM120) || defined(HAS_SM120A)
     sm120_swa_indices_tensor = Tensor{};
     sm120_swa_lengths_tensor = Tensor{};
+#endif
     raw_out_loc_host.clear();
     has_non_contiguous_swa = false;
     swa_buffer_region_start = 0;

@@ -33,9 +33,6 @@ namespace ksana_llm {
 
 namespace {
 
-// Window width of every SWA layer; Dsv41MqaMeta builds its window rows with the same constant.
-constexpr int64_t kSwaWindow = 128;
-
 // Fused Q-norm + RoPE + XB Q output + paged SWA KV write over explicit positions and write slots. Q in-place XB cast.
 Status FusedRopeKvWrite(const Dsv4AttentionInputs& inputs, void* swa_cache, const int64_t* positions,
                         const int64_t* slots, const float* cos_sin_cache, int num_heads, int head_dim,
@@ -99,26 +96,26 @@ Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context
   KLLM_CHECK_WITH_INFO(row_offset + size_t(token_num) <= meta.token_num,
                        "SWA forward: row range does not match the batch meta token count");
   size_t request_offset = 0;
-  size_t batch_num = meta.kv_len_host.size();
+  size_t batch_num = meta.kv_len_host.GetElementNumber();
   int64_t max_seq_q = meta.max_seq_q;
   int64_t max_seq_kv = meta.max_seq_kv;
   std::vector<int32_t> q_lod;
-  const int32_t* host_q_lod = meta.query_start_loc_host.data();
+  const int32_t* host_q_lod = meta.query_start_loc_host.GetPtr<int32_t>();
   if (row_offset != 0 || size_t(token_num) != meta.token_num) {
     // Splits are at request boundaries (prefill first, decode last). Normalize
     // only the host Q lod; all device fields remain zero-copy offset views.
-    const auto begin = std::lower_bound(meta.query_start_loc_host.begin(), meta.query_start_loc_host.end(), row_offset);
-    const auto end = std::lower_bound(begin, meta.query_start_loc_host.end(), row_offset + token_num);
-    KLLM_CHECK_WITH_INFO(begin != meta.query_start_loc_host.end() && static_cast<size_t>(*begin) == row_offset &&
-                             end != meta.query_start_loc_host.end() &&
-                             static_cast<size_t>(*end) == row_offset + token_num,
+    const auto q_lod_end = host_q_lod + meta.query_start_loc_host.GetElementNumber();
+    const auto begin = std::lower_bound(host_q_lod, q_lod_end, row_offset);
+    const auto end = std::lower_bound(begin, q_lod_end, row_offset + token_num);
+    KLLM_CHECK_WITH_INFO(begin != q_lod_end && static_cast<size_t>(*begin) == row_offset &&
+                             end != q_lod_end && static_cast<size_t>(*end) == row_offset + token_num,
                          "SWA forward: row splits must align with request boundaries in the batch meta");
-    request_offset = begin - meta.query_start_loc_host.begin();
+    request_offset = begin - host_q_lod;
     batch_num = end - begin;
     max_seq_q = 1;
     for (auto it = begin; it != end; ++it) max_seq_q = std::max<int64_t>(max_seq_q, *(it + 1) - *it);
-    max_seq_kv = *std::max_element(meta.kv_len_host.begin() + request_offset,
-                                   meta.kv_len_host.begin() + request_offset + batch_num);
+    max_seq_kv = *std::max_element(meta.kv_len_host.GetPtr<int32_t>() + request_offset,
+                                   meta.kv_len_host.GetPtr<int32_t>() + request_offset + batch_num);
     if (row_offset > 0) {
       q_lod.assign(begin, end + 1);
       for (auto& value : q_lod) value -= row_offset;
@@ -169,7 +166,7 @@ Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context
       /*max_logits=*/nullptr, /*lse=*/nullptr, batch_num, max_seq_q, max_seq_kv,
       /*max_seq_com_kv=*/topk_columns, num_heads, head_dim, host_q_lod, static_cast<int>(batch_num + 1),
       row_offset == 0 ? meta.query_start_loc_tensor.GetPtr<int32_t>() : nullptr,
-      meta.kv_len_host.data() + request_offset, static_cast<int>(batch_num),
+      meta.kv_len_host.GetPtr<int32_t>() + request_offset, static_cast<int>(batch_num),
       meta.kv_len_tensor.GetPtr<int32_t>() + request_offset, scale, !meta.noncausal, meta.window_width,
       /*compress_ratio=*/std::max(layer.compress_ratio, uint32_t{1}), /*com_topk=*/topk_columns,
       inputs.attn_sink->GetPtr<float>(), layer.swa_rows, has_compressed_kv ? layer.compressed_rows : -1,
@@ -228,7 +225,8 @@ std::shared_ptr<Dsv4KunlunPcpScratch> AcquirePcpScratch(int rank, int64_t max_ro
   auto scratch = std::make_shared<Dsv4KunlunPcpScratch>();
   scratch->q_compact =
       std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_BF16,
-                               std::vector<size_t>{size_t(max_rows), size_t(num_heads), size_t(head_dim)});
+                               std::vector<size_t>{static_cast<size_t>(max_rows), static_cast<size_t>(num_heads),
+                                                   static_cast<size_t>(head_dim)});
   registry[key] = scratch;
   return scratch;
 }
@@ -247,7 +245,7 @@ Status ForwardPcpWriteOnly(const Dsv4AttentionInputs& inputs, Tensor* expanded_q
   KLLM_CHECK_WITH_INFO(inputs.mqa_meta != nullptr && inputs.kv != nullptr, "PCP write needs the batch meta and kv");
   const auto& meta = *inputs.mqa_meta;
   const auto& layer = meta.layers->at(layer_index);
-  KLLM_CHECK_WITH_INFO(size_t(token_num) == meta.token_num,
+  KLLM_CHECK_WITH_INFO(static_cast<size_t>(token_num) == meta.token_num,
                        "PCP write: the gathered token set must be the batch's full prefill set (no decode rows)");
 
   STATUS_CHECK_RETURN(FusedRopeKvWrite(inputs, layer.swa_cache, meta.positions_tensor.GetPtr<int64_t>(),
@@ -282,18 +280,18 @@ Status AttendPcp(const Dsv4AttentionInputs& inputs, const Tensor& q, Tensor* out
   auto* attn_ctx = static_cast<xdnn::Context*>(context->device->ext->GetMultiStreamContext());
   const int64_t max_kv = (row_offset == 0 && size_t(rows) == meta.pcp_rows)
                              ? meta.pcp_max_kv
-                             : *std::max_element(meta.pcp_kv_len_host.begin() + row_offset,
-                                                 meta.pcp_kv_len_host.begin() + row_offset + rows);
+                             : *std::max_element(meta.pcp_kv_len_host.GetPtr<int32_t>() + row_offset,
+                                                 meta.pcp_kv_len_host.GetPtr<int32_t>() + row_offset + rows);
   // The Q lod passes the base, not row_offset: valid only while pcp_q_lod_host stays one query per row.
   const int ret = XpuHybridAttention<xbfloat16_t, int32_t>(
       attn_ctx, q.GetPtr<xbfloat16_t>(), reinterpret_cast<const xbfloat16_t*>(layer.swa_cache),
-      meta.pcp_win_indices_tensor.GetPtr<int32_t>() + row_offset * Dsv41MqaBatchMeta::kSwaWindow,
+      meta.pcp_win_indices_tensor.GetPtr<int32_t>() + row_offset * kDsv41SwaSize,
       has_com ? reinterpret_cast<const xbfloat16_t*>(layer.compressed_cache) : nullptr,
       has_com ? inputs.extra_indices->GetPtr<int32_t>() : nullptr, output->GetPtr<bfloat16>(),
       /*max_logits=*/nullptr, /*lse=*/nullptr, rows, /*max_seq_q=*/1, std::max<int64_t>(max_kv, 1),
       /*max_seq_com_kv=*/topk_columns, num_heads, head_dim, meta.pcp_q_lod_host.data(), static_cast<int>(rows + 1),
-      /*qlod_device=*/nullptr, meta.pcp_kv_len_host.data() + row_offset, static_cast<int>(rows),
-      meta.pcp_kv_len_tensor.GetPtr<int32_t>() + row_offset, scale, /*is_causal=*/true, Dsv41MqaBatchMeta::kSwaWindow,
+      /*qlod_device=*/nullptr, meta.pcp_kv_len_host.GetPtr<int32_t>() + row_offset, static_cast<int>(rows),
+      meta.pcp_kv_len_tensor.GetPtr<int32_t>() + row_offset, scale, /*is_causal=*/true, kDsv41SwaSize,
       /*compress_ratio=*/std::max<int64_t>(layer.compress_ratio, 1), /*com_topk=*/topk_columns,
       inputs.attn_sink->GetPtr<float>(), layer.swa_rows,
       /*total_com_cache_token_num=*/has_com ? layer.compressed_rows : -1,

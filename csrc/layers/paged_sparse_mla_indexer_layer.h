@@ -79,9 +79,7 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
     size_t kpool_write_loc_host_count = 0;
     // True when wide-row output should fold negative/out-of-range slots to 0 during publish.
     bool fold_int8_slots = false;
-#ifdef ENABLE_KUNLUN
     const Dsv4IndexerBatchMeta* indexer_meta = nullptr;
-#endif
   };
   virtual Status Forward(const PagedSparseMlaIndexerParams& params, Tensor* output,
                          const LayerExecContext& exec_ctx = {});

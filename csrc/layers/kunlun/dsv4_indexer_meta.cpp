@@ -37,6 +37,7 @@ void Upload(const std::vector<T>& host, Tensor& tensor, Stream& stream) {
 void Dsv4IndexerMeta::Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config,
                            int layer_num_on_node, size_t max_table_block_num, int rank) {
   shard_meta_.Init(runtime_config, rank);
+  global_prefill_ = runtime_config.parallel_basic_config.IsAddCardDpGrouping();
   pcp_enabled_ = runtime_config.parallel_basic_config.attn_cp_size > 1;
   max_token_num_ = runtime_config.max_step_token_num;
   max_batch_size_ = runtime_config.max_batch_size;
@@ -54,65 +55,57 @@ void Dsv4IndexerMeta::Init(const RuntimeConfig& runtime_config, const BaseModelC
                                ? runtime_config.max_chunked_kv_tokens
                                : std::max(runtime_config.max_step_token_num, runtime_config.max_seq_len);
   attn_head_dim_ = model_config.size_per_head;
-  positions_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT64, {max_token_num_});
-  block_table_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ * max_table_block_num_});
-  expanded_block_table_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_ * max_table_block_num_});
-  request_seq_lens_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_batch_size_});
-  batch_indices_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
+  // Only the leading INT64 positions can add padding: at most 4 bytes per
+  // nonempty bucket, whose count is bounded by the cumulative token capacity.
+  upload_.Init({{&positions_tensor_, TYPE_INT64, max_token_num_},
+                {&block_table_tensor_, TYPE_INT32, max_batch_size_ * max_table_block_num_},
+                {&expanded_block_table_tensor_, TYPE_INT32, max_token_num_ * max_table_block_num_},
+                {&request_seq_lens_tensor_, TYPE_INT32, max_batch_size_},
+                {&batch_indices_tensor_, TYPE_INT32, max_token_num_},
+                {&ratio_storage_[0].seq_lens_tensor, TYPE_INT32, max_token_num_},
+                {&ratio_storage_[1].seq_lens_tensor, TYPE_INT32, max_token_num_}},
+               sizeof(int32_t) * max_token_num_);
   for (size_t i = 0; i < ratio_storage_.size(); ++i) {
     max_chunked_q_tokens_[i] = ComputeIndexerMaxQChunkSize(runtime_config.max_seq_len / (i + 1), max_token_num_);
-    auto& storage = ratio_storage_[i];
-    storage.seq_lens_tensor = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
-    // C2 packs its uncompressed K LOD into the same allocation; the tail owns an independent instance.
-    storage.chunk_lod_tensor =
+    ratio_storage_[i].chunk_lod_tensor =
         Tensor(LOCATION_DEVICE, TYPE_INT32, {ChunkLodCapacity(i, max_token_num_, max_batch_size_)});
   }
-  layer_kv_cache_ptr_tensor_ = Tensor(LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(2 * layer_num_on_node)});
+  layer_kv_cache_ptr_tensor = Tensor(LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(2 * layer_num_on_node)});
   ResetCursor();
 }
 
 void Dsv4IndexerMeta::ResetCursor() {
-  for (Tensor* tensor : {&positions_tensor_, &block_table_tensor_, &expanded_block_table_tensor_,
-                         &request_seq_lens_tensor_, &batch_indices_tensor_}) {
-    tensor->shape = {0};
-  }
-  for (auto& storage : ratio_storage_) {
-    for (Tensor* tensor : {&storage.seq_lens_tensor, &storage.chunk_lod_tensor}) {
-      tensor->shape = {0};
-    }
-  }
+  prefill.Reset();
+  decode.Reset();
+  upload_.Reset({&positions_tensor_, &block_table_tensor_, &expanded_block_table_tensor_, &request_seq_lens_tensor_,
+                 &batch_indices_tensor_, &ratio_storage_[0].seq_lens_tensor, &ratio_storage_[0].chunk_lod_tensor,
+                 &ratio_storage_[1].seq_lens_tensor, &ratio_storage_[1].chunk_lod_tensor});
 }
 
-void Dsv4IndexerMeta::Partition(const std::vector<ForwardRequest>& requests, uint32_t attn_dp_group_id,
-                                Dsv4IndexerBatchMeta& prefill, std::vector<Dsv4IndexerBatchMeta>& decode) {
+void Dsv4IndexerMeta::Partition(const std::vector<ForwardRequest>& requests, uint32_t attn_dp_group_id) {
+  ResetCursor();
   std::vector<ForwardRequest*> prefill_requests;
   std::vector<ForwardRequest*> decode_requests;
-  decode.clear();
+  prefill_requests.reserve(requests.size());
+  decode_requests.reserve(requests.size());
   for (const auto& request : requests) {
-    if (request.attn_dp_group_id != attn_dp_group_id) continue;
-    auto* request_ptr = const_cast<ForwardRequest*>(&request);
-    if (request.GetType() == ForwardRequestType::kFlash) {
-      prefill_requests.push_back(request_ptr);
-    } else {
-      decode_requests.push_back(request_ptr);
-    }
+    const bool is_prefill = request.GetType() == ForwardRequestType::kFlash;
+    if (!(global_prefill_ && is_prefill) && request.attn_dp_group_id != attn_dp_group_id) continue;
+    (is_prefill ? prefill_requests : decode_requests).push_back(const_cast<ForwardRequest*>(&request));
   }
   BindBatchViews(prefill_requests, Dsv4IndexerBatchMeta::Type::kPrefill, prefill);
-  if (!decode_requests.empty()) {
-    decode.emplace_back();
-    BindBatchViews(decode_requests, Dsv4IndexerBatchMeta::Type::kDecode, decode.front());
-  }
+  BindBatchViews(decode_requests, Dsv4IndexerBatchMeta::Type::kDecode, decode);
 }
 
 void Dsv4IndexerMeta::BindBatchViews(const std::vector<ForwardRequest*>& requests, Dsv4IndexerBatchMeta::Type type,
-                                   Dsv4IndexerBatchMeta& meta, const std::vector<int32_t>& query_lens) {
-  meta = Dsv4IndexerBatchMeta();
+                                     Dsv4IndexerBatchMeta& meta, const std::vector<int32_t>& query_lens) {
+  meta.Reset();
   meta.type = type;
   meta.attn_head_dim = attn_head_dim_;
   meta.requests = requests;
   meta.query_lens = query_lens;
   for (size_t i = 0; i < meta.ratio_metas.size(); ++i) meta.ratio_metas[i].compress_ratio = i + 1;
-  meta.layer_kv_cache_ptr_tensor = layer_kv_cache_ptr_tensor_;
+  meta.layer_kv_cache_ptr_tensor = layer_kv_cache_ptr_tensor;
   // An empty prefill bucket has no block table (zero pages), but retains the shared cache pointer view.
   if (requests.empty()) return;
 
@@ -142,39 +135,50 @@ void Dsv4IndexerMeta::BindBatchViews(const std::vector<ForwardRequest*>& request
                   pages, max_table_block_num_, requests.size(), meta.token_num, max_batch_size_));
   // `backing.shape[0]` is the write cursor, cleared by ResetCursor, so the capacity is passed explicitly:
   // Tensor::GetView does not bounds check and an overflow would silently reuse the next tensor's memory.
-  auto view = [](Tensor& backing, size_t capacity, const std::vector<size_t>& shape) {
+  auto view = [&](Tensor& backing, size_t capacity, const std::vector<size_t>& shape, auto& host) {
     size_t elements = 1;
     for (size_t dim : shape) {
       elements *= dim;
     }
     KLLM_CHECK_WITH_INFO(backing.shape[0] + elements <= capacity,
                          "Dsv4IndexerMeta view cursor exceeds its backing capacity");
-    Tensor result = backing.GetView(shape, backing.shape[0]);
+    Tensor result = upload_.GetView(backing, shape, host);
     backing.shape[0] += elements;
     return result;
   };
   const size_t block_table_elements = max_batch_size_ * max_table_block_num_;
   const size_t expanded_table_elements = max_token_num_ * max_table_block_num_;
-  meta.positions_tensor = view(positions_tensor_, max_token_num_, {meta.token_num});
-  meta.block_table_tensor = view(block_table_tensor_, block_table_elements, {requests.size(), pages});
+  meta.positions_tensor = view(positions_tensor_, max_token_num_, {meta.token_num}, meta.positions_host);
+  meta.block_table_tensor =
+      view(block_table_tensor_, block_table_elements, {requests.size(), pages}, meta.block_table_host);
   if (type == Dsv4IndexerBatchMeta::Type::kDecode) {
-    meta.expanded_block_table_tensor =
-        meta.token_num == requests.size()
-            ? meta.block_table_tensor
-            : view(expanded_block_table_tensor_, expanded_table_elements, {meta.token_num, pages});
-    meta.request_seq_lens_tensor = view(request_seq_lens_tensor_, max_batch_size_, {requests.size()});
+    meta.expanded_block_table_tensor = meta.token_num == requests.size()
+                                           ? meta.block_table_tensor
+                                           : view(expanded_block_table_tensor_, expanded_table_elements,
+                                                  {meta.token_num, pages}, meta.expanded_block_table_host);
+    meta.request_seq_lens_tensor =
+        view(request_seq_lens_tensor_, max_batch_size_, {requests.size()}, meta.request_seq_lens_host);
   }
-  meta.batch_indices_tensor = view(batch_indices_tensor_, max_token_num_, {meta.token_num});
+  meta.batch_indices_tensor = view(batch_indices_tensor_, max_token_num_, {meta.token_num}, meta.batch_indices_host);
   for (size_t i = 0; i < meta.ratio_metas.size(); ++i) {
     auto& ratio_meta = meta.ratio_metas[i];
     auto& storage = ratio_storage_[i];
     const size_t chunk_lod_elements = ChunkLodCapacity(i, max_token_num_, max_batch_size_);
-    ratio_meta.seq_lens_tensor = view(storage.seq_lens_tensor, max_token_num_, {meta.token_num});
+    auto lod_view = [&](size_t count) {
+      auto& backing = storage.chunk_lod_tensor;
+      KLLM_CHECK_WITH_INFO(backing.shape[0] + count <= chunk_lod_elements,
+                           "Dsv4IndexerMeta view cursor exceeds its backing capacity");
+      Tensor result = backing.GetView({count}, backing.shape[0]);
+      backing.shape[0] += count;
+      return result;
+    };
+    ratio_meta.seq_lens_tensor =
+        view(storage.seq_lens_tensor, max_token_num_, {meta.token_num}, ratio_meta.seq_lens_host);
     if (type == Dsv4IndexerBatchMeta::Type::kDecode) {
       if (i == 0) {
-        meta.query_lod_tensor = view(storage.chunk_lod_tensor, chunk_lod_elements, {requests.size() + 1});
+        meta.query_lod_tensor = lod_view(requests.size() + 1);
         if (shard_meta_.Enabled()) {
-          ratio_meta.chunk_lod_tensor = view(storage.chunk_lod_tensor, chunk_lod_elements, {2 * requests.size() + 1});
+          ratio_meta.chunk_lod_tensor = lod_view(2 * requests.size() + 1);
         }
       }
       continue;
@@ -184,7 +188,7 @@ void Dsv4IndexerMeta::BindBatchViews(const std::vector<ForwardRequest*>& request
     // SetPcpPrefillRows, so reserve the per-token worst case for the full (pre-PCP) token count.
     const size_t lod_capacity =
         pcp_enabled_ ? MaxChunkLodEntriesPerToken(i) * meta.token_num : ratio_meta.chunk_lod_host.size();
-    ratio_meta.chunk_lod_tensor = view(storage.chunk_lod_tensor, chunk_lod_elements, {lod_capacity});
+    ratio_meta.chunk_lod_tensor = lod_view(lod_capacity);
   }
 }
 
@@ -214,11 +218,14 @@ void Dsv4IndexerMeta::SetPcpPrefillRows(Dsv4IndexerBatchMeta& meta, const std::v
   meta.pcp_local = true;
   meta.token_num = local_row;
   meta.positions_tensor.shape = {local_row};
+  meta.positions_host.shape = {local_row};
   meta.batch_indices_tensor.shape = {local_row};
+  meta.batch_indices_host.shape = {local_row};
   for (auto& ratio : meta.ratio_metas) {
     ratio.chunks.clear();
     ratio.chunk_lod_host.clear();
     ratio.seq_lens_tensor.shape = {local_row};
+    ratio.seq_lens_host.shape = {local_row};
     PreparePrefillChunks(meta, ratio);
     KLLM_CHECK(ratio.chunk_lod_host.size() <= ratio.chunk_lod_tensor.GetElementNumber());
     ratio.chunk_lod_tensor.shape = {ratio.chunk_lod_host.size()};
@@ -281,59 +288,60 @@ void Dsv4IndexerMeta::PreparePrefillChunks(const Dsv4IndexerBatchMeta& meta, Dsv
 }
 
 void Dsv4IndexerMeta::Prepare(Dsv4IndexerBatchMeta& meta, Stream& stream) {
-  if (meta.requests.empty()) return;
+  if (meta.prepared || meta.requests.empty()) return;
   const size_t pages = meta.block_table_tensor.shape[1];
-  meta.positions_host.clear();
-  meta.batch_indices_host.clear();
-  meta.block_table_host.assign(meta.requests.size() * pages, -1);
-  meta.expanded_block_table_host.clear();
-  meta.request_seq_lens_host.clear();
+  auto* positions = meta.positions_host.GetPtr<int64_t>();
+  auto* batch_indices = meta.batch_indices_host.GetPtr<int32_t>();
+  auto* block_table = meta.block_table_host.GetPtr<int32_t>();
   meta.query_lod_host = {0};
+  std::fill_n(block_table, meta.block_table_host.GetElementNumber(), -1);
+  size_t row = 0;
   for (auto& ratio_meta : meta.ratio_metas) {
-    ratio_meta.seq_lens_host.clear();
     ratio_meta.max_seq_kv = 0;
   }
   auto add_token = [&](size_t request, size_t position) {
-    meta.positions_host.push_back(position);
+    positions[row] = position;
     for (auto& ratio_meta : meta.ratio_metas) {
       const int32_t visible = (position + 1) / ratio_meta.compress_ratio;
-      ratio_meta.seq_lens_host.push_back(visible);
+      ratio_meta.seq_lens_host.GetPtr<int32_t>()[row] = visible;
       ratio_meta.max_seq_kv = std::max(ratio_meta.max_seq_kv, visible);
     }
-    meta.batch_indices_host.push_back(request);
+    batch_indices[row++] = request;
   };
   for (size_t r = 0; r < meta.requests.size(); ++r) {
     const auto* request = meta.requests[r];
     const auto& blocks = request->atb_kv_cache_base_blk_ids;
-    std::copy(blocks.begin(), blocks.end(), meta.block_table_host.begin() + r * pages);
+    std::copy(blocks.begin(), blocks.end(), block_table + r * pages);
     if (meta.type != Dsv4IndexerBatchMeta::Type::kDecode) continue;
     const size_t seq = request->forwarding_tokens->size();
     const size_t extend = meta.query_lens.empty() ? request->GetInputIdsLength() : meta.query_lens[r];
-    meta.request_seq_lens_host.push_back(static_cast<int32_t>(seq));
+    meta.request_seq_lens_host.GetPtr<int32_t>()[r] = static_cast<int32_t>(seq);
     meta.query_lod_host.push_back(meta.query_lod_host.back() + static_cast<int32_t>(extend));
     for (size_t pos = seq - extend; pos < seq; ++pos) {
       add_token(r, pos);
       if (meta.token_num != meta.requests.size()) {
-        meta.expanded_block_table_host.insert(meta.expanded_block_table_host.end(),
-                                              meta.block_table_host.begin() + r * pages,
-                                              meta.block_table_host.begin() + (r + 1) * pages);
+        std::copy_n(block_table + r * pages, pages,
+                    meta.expanded_block_table_host.GetPtr<int32_t>() + (row - 1) * pages);
       }
     }
   }
   for (const auto& span : meta.prefill_spans) {
     for (size_t pos = span.begin; pos < span.end; ++pos) add_token(span.request, pos);
   }
-  if (meta.type == Dsv4IndexerBatchMeta::Type::kDecode) Upload(meta.query_lod_host, meta.query_lod_tensor, stream);
-  Upload(meta.positions_host, meta.positions_tensor, stream);
-  Upload(meta.block_table_host, meta.block_table_tensor, stream);
-  Upload(meta.expanded_block_table_host, meta.expanded_block_table_tensor, stream);
-  Upload(meta.request_seq_lens_host, meta.request_seq_lens_tensor, stream);
-  Upload(meta.batch_indices_host, meta.batch_indices_tensor, stream);
   for (auto& ratio_meta : meta.ratio_metas) {
     shard_meta_.Prepare(meta, ratio_meta);
-    Upload(ratio_meta.seq_lens_host, ratio_meta.seq_lens_tensor, stream);
     Upload(ratio_meta.chunk_lod_host, ratio_meta.chunk_lod_tensor, stream);
   }
+  if (meta.type == Dsv4IndexerBatchMeta::Type::kDecode) Upload(meta.query_lod_host, meta.query_lod_tensor, stream);
+  upload_.Upload({{meta.positions_tensor, meta.positions_host},
+                  {meta.block_table_tensor, meta.block_table_host},
+                  {meta.expanded_block_table_tensor, meta.expanded_block_table_host},
+                  {meta.request_seq_lens_tensor, meta.request_seq_lens_host},
+                  {meta.batch_indices_tensor, meta.batch_indices_host},
+                  {meta.ratio_metas[0].seq_lens_tensor, meta.ratio_metas[0].seq_lens_host},
+                  {meta.ratio_metas[1].seq_lens_tensor, meta.ratio_metas[1].seq_lens_host}},
+                 stream);
+  meta.prepared = true;
 }
 
 }  // namespace ksana_llm

@@ -1,5 +1,6 @@
 // Copyright 2026 Tencent Inc. All rights reserved.
 #pragma once
+#if defined(HAS_SM120) || defined(HAS_SM120A)
 #include <climits>
 #include "csrc/kernels/nvidia/others/flashinfer/main/v2/sparse_mla_sm120/llm_sm120_cake_mla.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/rope.h"
@@ -61,3 +62,4 @@ inline Status ForwardDsv4Cake(const Dsv4AttentionInputs& inputs, Tensor* output,
   return Status();
 }
 }  // namespace ksana_llm
+#endif

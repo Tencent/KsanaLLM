@@ -56,21 +56,21 @@ struct Dsv41AttnBuffer {
 
   // ── PCP (cp_size > 1) full-sequence scratch, mirroring Dsv4AttnBuffer's cp_* fields (see that
   // struct's comments for the sizing rationale; same formulas, V4.1 shapes) ──
-  TensorBuffer* cp_full_x_buffer = nullptr;             // [cp_full_tokens, hidden]
-  TensorBuffer* cp_full_q_a_buffer = nullptr;           // Full Q A on CUDA, gathered C2 projection on Kunlun.
-  TensorBuffer* cp_full_kv_a_buffer = nullptr;          // [cp_full_tokens, head_dim]
-  TensorBuffer* cp_full_rotary_pos_buffer = nullptr;    // [cp_full_tokens] int64
-  TensorBuffer* cp_full_q_buffer = nullptr;             // Full Q on CUDA, rank-local Q on Kunlun.
-  TensorBuffer* cp_full_workspace_buffer = nullptr;     // [cp_full_tokens, hidden] (indexer/compressor)
-  TensorBuffer* cp_full_expanded_q_buffer = nullptr;    // [cp_full_tokens, 64 * head_dim]
+  TensorBuffer* cp_full_x_buffer = nullptr;           // [cp_full_tokens, hidden]
+  TensorBuffer* cp_full_q_a_buffer = nullptr;         // Full Q A on CUDA, gathered C2 projection on Kunlun.
+  TensorBuffer* cp_full_kv_a_buffer = nullptr;        // [cp_full_tokens, head_dim]
+  TensorBuffer* cp_full_rotary_pos_buffer = nullptr;  // [cp_full_tokens] int64
+  TensorBuffer* cp_full_q_buffer = nullptr;           // Full Q on CUDA, rank-local Q on Kunlun.
+  TensorBuffer* cp_full_workspace_buffer = nullptr;   // [cp_full_tokens, hidden] (indexer/compressor)
+  TensorBuffer* cp_full_expanded_q_buffer = nullptr;  // [cp_full_tokens, 64 * head_dim]
   // This rank's own rows after ScatterToLocal. cp_local_expanded_q_buffer is its own allocation
   // (ScatterToLocal reads cp_full_expanded_q_buffer in the same call); the two buffers below alias
   // into cp_full_expanded_q_buffer's capacity (different source tensors, no read/write hazard).
   TensorBuffer* cp_local_expanded_q_buffer = nullptr;    // [cp_local_tokens, 64 * head_dim]
   TensorBuffer* cp_local_topk_indices_buffer = nullptr;  // [cp_local_tokens, index_topk] int32
   TensorBuffer* cp_local_rotary_pos_buffer = nullptr;    // [cp_local_tokens] int64
-  // SWA block indices for this rank's own rows (ScatterToLocal of mqa_meta.swa_block_indices_tensor).
-  TensorBuffer* cp_local_swa_block_indices_buffer = nullptr;  // [cp_local_tokens, kSwaSize] int32
+  // SWA block indices for this rank's own rows (ScatterToLocal of mqa_meta.window_indices_tensor).
+  TensorBuffer* cp_local_swa_block_indices_buffer = nullptr;  // [cp_local_tokens, kDsv41SwaSize] int32
   // DecoderLayer's scatter/gather dance scratch. Trunk-sized when CP is on; zero-sized when
   // cp_size <= 1 (never touched -- the consumer sits under cp_active_this_step).
   TensorBuffer* cp_local_hidden_buffer = nullptr;      // [cp_trunk_tokens, hidden]
@@ -103,12 +103,11 @@ class Dsv41Mqa {
 
   Status ProjectInputs(const Tensor& x, const Tensor& qkv_x, Dsv41InputBuffer& projected);
 
-  template <typename LayerT, typename MetaT>
-  Status RunDsv4Attention(LayerT* attention_layer, StandardAttentionMeta& model_input_info, MetaT& mqa_input_info,
-                          Tensor& q_tensor, Tensor& kv_tensor, Tensor& attn_output, Tensor& topk_indices_tensor,
-                          size_t token_count, size_t token_offset, size_t topk_offset, size_t q_stride,
-                          size_t kv_stride, Tensor* layer_kv_cache_ptr = nullptr,
-                          Tensor* layer_swa_kv_cache_ptr_tensor = nullptr);
+  template <typename LayerT>
+  Status RunDsv4Attention(LayerT* attention_layer, Dsv41MqaBatchMeta& mqa_input_info, Tensor& q_tensor,
+                          Tensor& kv_tensor, Tensor& attn_output, Tensor& topk_indices_tensor, size_t token_count,
+                          size_t token_offset, size_t topk_offset, size_t q_stride, size_t kv_stride,
+                          Tensor* layer_kv_cache_ptr = nullptr, Tensor* layer_swa_kv_cache_ptr_tensor = nullptr);
 
 #ifdef ENABLE_KUNLUN
   size_t decode_tp_size_ = 1;
@@ -132,10 +131,10 @@ class Dsv41Mqa {
 #else
   // PCP two-phase (mirrors Dsv4Mqa::RunDsv4AttentionCP): write over the CP group's full gathered
   // new-token set, ScatterToLocal this rank's zigzag rows, attend. It takes the per-axis metas
-  // directly (FlashAttentionMeta / MqaV41AttentionMeta); the Kunlun variant (ENABLE_KUNLUN branch
+  // directly (FlashAttentionMeta / Dsv41MqaBatchMeta); the Kunlun variant (ENABLE_KUNLUN branch
   // above) goes through Dsv41MqaBatchMeta instead (see ForwardKunlunPcp).
   Status RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicator, FlashAttentionMeta& flash_meta,
-                            MqaV41AttentionMeta& mqa_meta, Tensor& full_q, Tensor& full_kv, Tensor& full_rotary_pos,
+                            Dsv41MqaBatchMeta& mqa_meta, Tensor& full_q, Tensor& full_kv, Tensor& full_rotary_pos,
                             Tensor& full_topk_indices, Tensor& attn_output, Tensor& layer_kv_cache_ptr,
                             Tensor& layer_swa_kv_cache_ptr_tensor, size_t full_token_count, size_t local_token_count,
                             ForwardingContext& forwarding_context);

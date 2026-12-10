@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -93,12 +94,78 @@ Tensor Upload(const std::vector<T>& host, DataType dtype, const std::vector<size
 template <typename T>
 std::vector<T> Download(const Tensor& tensor, Stream& stream) {
   std::vector<T> host(tensor.GetElementNumber());
-  MemcpyAsync(host.data(), tensor.GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST, stream);
+  if (!host.empty()) {
+    if (tensor.location == LOCATION_HOST) {
+      std::copy_n(tensor.GetPtr<T>(), host.size(), host.data());
+    } else {
+      MemcpyAsync(host.data(), tensor.GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST, stream);
+    }
+  }
   StreamSynchronize(stream);
   return host;
 }
 
 #endif
+
+#ifdef ENABLE_CUDA
+void InitMqaSchedulers(DeepSeekV41SharedAttentionMeta& shared) {
+  for (auto* schedulers : {&shared.mqa_v41.c0_tile_scheduler_metadatas, &shared.mqa_v41.c1_tile_scheduler_metadatas,
+                           &shared.mqa_v41.c2_tile_scheduler_metadatas}) {
+    for (auto& scheduler : *schedulers) scheduler = Tensor(LOCATION_DEVICE, TYPE_INT32, {1, 32, 1});
+  }
+}
+
+void BindFullMqaDecodeRows(DeepSeekV41SharedAttentionMeta& shared, size_t prefill_tokens,
+                           const std::vector<int32_t>& decode_slots, Stream& stream) {
+  auto& batch = shared.mqa_v41.batch;
+  batch.Reset();
+  batch.token_num = prefill_tokens + decode_slots.size();
+  shared.mqa_v41.prefill.token_num = prefill_tokens;
+  batch.prepared = true;
+  batch.raw_out_loc_host = Tensor(LOCATION_HOST, TYPE_INT32, {batch.token_num});
+  auto* raw_out_loc = batch.raw_out_loc_host.GetPtr<int32_t>();
+  std::fill_n(raw_out_loc, prefill_tokens, -9);
+  std::copy(decode_slots.begin(), decode_slots.end(), raw_out_loc + prefill_tokens);
+  std::vector<int32_t> indices(batch.token_num * 128, -1);
+  for (size_t row = 0; row < decode_slots.size(); ++row) {
+    for (size_t column = 0; column < 128; ++column) {
+      indices[(prefill_tokens + row) * 128 + column] = decode_slots[row] * 128 + column;
+    }
+  }
+  batch.window_indices_tensor = Upload(indices, TYPE_INT32, {batch.token_num, 128}, stream);
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+  if (shared.mqa_v41.reuse_sm120_swa_metadata) {
+    // Synthetic decode rows are already prefix-valid, with all 128 columns present.
+    batch.sm120_swa_indices_tensor = batch.window_indices_tensor;
+    std::vector<int32_t> lengths(batch.token_num, 0);
+    std::fill(lengths.begin() + prefill_tokens, lengths.end(), 128);
+    batch.sm120_swa_lengths_tensor = Upload(lengths, TYPE_INT32, {batch.token_num}, stream);
+  }
+#  endif
+  auto& decode = shared.mqa_v41.decode;
+  decode = Dsv41MqaBatchMeta();
+  decode.prepared = true;
+  decode.token_num = decode_slots.size();
+  decode.token_offset = prefill_tokens;
+  decode.raw_out_loc_host = batch.raw_out_loc_host.GetView({decode.token_num}, prefill_tokens);
+  decode.window_indices_tensor = batch.window_indices_tensor.GetView({decode.token_num, 128}, prefill_tokens * 128);
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+  if (shared.mqa_v41.reuse_sm120_swa_metadata && decode.token_num > 0) {
+    decode.sm120_swa_indices_tensor =
+        batch.sm120_swa_indices_tensor.GetView({decode.token_num, 128}, prefill_tokens * 128);
+    decode.sm120_swa_lengths_tensor = batch.sm120_swa_lengths_tensor.GetView({decode.token_num}, prefill_tokens);
+  }
+#  endif
+}
+#endif
+
+RuntimeConfig TailRuntimeConfig() {
+  RuntimeConfig runtime{};
+  runtime.max_seq_len = 8192;
+  runtime.max_chunked_kv_tokens = 8192;
+  runtime.attn_backend_config.block_token_num = 256;
+  return runtime;
+}
 
 template <typename T = int64_t>
 std::vector<T> RowRange(T begin, T end) {
@@ -139,6 +206,42 @@ Tensor HostIntTensor(std::initializer_list<int32_t> values) {
   return tensor;
 }
 
+// Synthetic full-prefill metadata used by the tail row/gather tests. The layer
+// suite separately checks request-to-metadata generation against the legacy path.
+void BindFullIndexerTrace(FlashAttentionMeta& full, DeepSeekV41SharedAttentionMeta& shared, size_t prefix,
+                          size_t extend) {
+  auto& meta = shared.shared_indexer.prefill;
+  meta.token_num = extend;
+  meta.requests = full.dp_reqs;
+  meta.prepared = true;
+  meta.block_table_tensor = Tensor(LOCATION_DEVICE, TYPE_INT32, {full.dp_reqs.size(), (prefix + extend + 255) / 256});
+  meta.layer_kv_cache_ptr_tensor = shared.dsa.layer_indexer_kv_cache_ptr;
+  meta.positions_host = Tensor(LOCATION_HOST, TYPE_INT64, {extend});
+  meta.batch_indices_host = Tensor(LOCATION_HOST, TYPE_INT32, {extend});
+  for (size_t row = 0; row < extend; ++row) {
+    meta.positions_host.GetPtr<int64_t>()[row] = prefix + row;
+    meta.batch_indices_host.GetPtr<int32_t>()[row] = 0;
+  }
+  for (size_t i = 0; i < meta.ratio_metas.size(); ++i) {
+    auto& ratio = meta.ratio_metas[i];
+    ratio.compress_ratio = i + 1;
+    ratio.max_seq_kv = (prefix + extend) / (i + 1);
+    ratio.seq_lens_host = Tensor(LOCATION_HOST, TYPE_INT32, {extend});
+    ratio.cu_seq_len_k_start_host = Tensor(LOCATION_HOST, TYPE_INT32, {extend});
+    ratio.cu_seq_len_k_end_host = Tensor(LOCATION_HOST, TYPE_INT32, {extend});
+    ratio.compressed_seq_len_offset_tensor = Tensor(LOCATION_DEVICE, TYPE_UINT64, {2});
+    for (size_t row = 0; row < extend; ++row) {
+      const int32_t visible = (prefix + row + 1) / (i + 1);
+      ratio.seq_lens_host.GetPtr<int32_t>()[row] = visible;
+      ratio.cu_seq_len_k_start_host.GetPtr<int32_t>()[row] = 0;
+      ratio.cu_seq_len_k_end_host.GetPtr<int32_t>()[row] = visible;
+    }
+    ratio.chunk_token_starts_host = HostIntTensor({0, static_cast<int32_t>(extend)});
+    ratio.chunk_kv_token_ranges_host = HostIntTensor({0, static_cast<int32_t>(ratio.max_seq_kv)});
+    ratio.chunk_max_compressed_kv_lens_host = HostIntTensor({static_cast<int32_t>(ratio.max_seq_kv)});
+  }
+}
+
 bool CanRunMhcAotKernel(const std::string& kernel_name, const std::unordered_map<std::string, std::string>& keys,
                         std::string& skip_reason) {
   int device = 0;
@@ -166,7 +269,7 @@ class DeepSeekV41LateLayerTailTest : public testing::Test {
 };
 
 TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceSharesOnlyAuditedStreamTopology) {
-  RuntimeConfig runtime{};
+  RuntimeConfig runtime = TailRuntimeConfig();
   PipelineConfig pipeline{};
   runtime.enable_decoder_swa_bounded_replay = true;
 #if defined(ENABLE_CUDA) && !defined(HAS_SM120) && !defined(HAS_SM120A)
@@ -177,14 +280,14 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceSharesOnlyAuditedStreamTopolog
   const auto expect_private = [&](const RuntimeConfig& changed) {
     EXPECT_FALSE(CanShareV41TailWorkspace(changed, pipeline));
   };
-  for (size_t ParallelismBasicConfig::*field :
+  for (size_t ParallelismBasicConfig::* field :
        {&ParallelismBasicConfig::attn_cp_size, &ParallelismBasicConfig::attn_data_parallel_size,
         &ParallelismBasicConfig::expert_world_size}) {
     auto changed = runtime;
     changed.parallel_basic_config.*field = 2;
     expect_private(changed);
   }
-  for (bool RuntimeConfig::*flag :
+  for (bool RuntimeConfig::* flag :
        {&RuntimeConfig::enable_cuda_graph, &RuntimeConfig::enable_shared_expert_moe_dispatch_overlap,
         &RuntimeConfig::enable_shared_expert_moe_overlap}) {
     auto changed = runtime;
@@ -270,21 +373,6 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceRejectsPartialOverlapAndWrappe
   const auto* near_max = reinterpret_cast<void*>(std::numeric_limits<uintptr_t>::max() - 3);
   EXPECT_THROW(V41TailWorkspace::CheckDisjoint(near_max, 8, low, 64), std::runtime_error);
   EXPECT_THROW(V41TailWorkspace::CheckDisjoint(low, 64, near_max, 8), std::runtime_error);
-}
-
-TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceChecksEntireRestoreDestination) {
-  auto parent = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, std::vector<size_t>{64},
-                                         reinterpret_cast<void*>(0x1020));
-  V41TailWorkspace workspace;
-  workspace.Init(8, 8, parent);
-  Tensor rows(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1, 2}, reinterpret_cast<void*>(0x2000));
-  Tensor full(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {8, 2}, reinterpret_cast<void*>(0x1000));
-  EXPECT_THROW(workspace.ValidateRestore(rows, full, 8, 1), std::runtime_error);
-  full = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {8, 2}, reinterpret_cast<void*>(0x0fe0));
-  EXPECT_NO_THROW(workspace.ValidateRestore(rows, full, 8, 1));
-  rows = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1, 2}, reinterpret_cast<void*>(0x1024));
-  EXPECT_THROW(workspace.ValidateRestore(rows, full, 8, 1), std::runtime_error);
-  EXPECT_EQ(full.shape, (std::vector<size_t>{8, 2}));
 }
 
 TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceFollowsOwnerBackingReplacement) {
@@ -407,64 +495,18 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailChunksRetainSourceCoordinatesAndRejectI
   }
 }
 
-#ifdef ENABLE_CUDA
-TEST_F(DeepSeekV41LateLayerTailTest, TailIndexerPreservesFullCompressedHistoryAndChunkCoordinates) {
-  IndexerAttentionMeta full;
-  full.total_dp_input_ids_len = 6;
-  full.cu_seq_len_end_host = {101, 102, 103, 21, 22, 23};
-  full.cu_seq_len_k_start_host = {0, 0, 0, 103, 103, 103};
-  full.cu_seq_len_k_end_host = {101, 102, 103, 124, 125, 126};
-  full.batch_indices_host = {0, 0, 0, 1, 1, 1};
-  full.cu_seq_len_blocks_host = {13, 13, 13, 3, 3, 3};
-  full.compressed_seq_len_offset_host = {0, 103, 126};
-  full.compressed_seq_len_offset_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {3});
-  full.max_compressed_seq_len = 103;
-  IndexerSharedAttentionMeta full_shared;
-  full_shared.chunk_token_starts_host = HostIntTensor({0, 0, 6});
-  full_shared.chunk_kv_token_ranges_host = HostIntTensor({0, 0, 0, 126});
-  full_shared.chunk_max_compressed_kv_lens_host = HostIntTensor({0, 103});
-  LateLayerTailLayout layout;
-  layout.token_indices = {1, 2, 5};
-  layout.total_tail_tokens = 3;
-  IndexerAttentionMeta tail;
-  IndexerSharedAttentionMeta tail_shared;
-  tail_shared.chunk_token_starts_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {4});
-  tail_shared.chunk_kv_token_ranges_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {6});
-  tail_shared.chunk_max_compressed_kv_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {3});
-  ASSERT_TRUE(BuildV41TailIndexerHost(full, full_shared, layout, tail, tail_shared).OK());
-  EXPECT_EQ(tail.total_dp_input_ids_len, 3u);
-  EXPECT_EQ(tail.cu_seq_len_end_host, (std::vector<int>{102, 103, 23}));
-  EXPECT_EQ(tail.cu_seq_len_k_start_host, (std::vector<int>{0, 0, 103}));
-  EXPECT_EQ(tail.cu_seq_len_k_end_host, (std::vector<int>{102, 103, 126}));
-  EXPECT_EQ(tail.batch_indices_host, (std::vector<int>{0, 0, 1}));
-  EXPECT_EQ(tail.cu_seq_len_blocks_host, (std::vector<int>{13, 13, 3}));
-  EXPECT_EQ(tail.compressed_seq_len_offset_host, full.compressed_seq_len_offset_host);
-  EXPECT_EQ(tail.compressed_seq_len_offset_tensor.GetPtr<void>(), full.compressed_seq_len_offset_tensor.GetPtr<void>());
-  EXPECT_EQ(tail.max_compressed_seq_len, full.max_compressed_seq_len);
-  ASSERT_EQ(tail_shared.chunk_token_starts_host.shape[0], 2u);
-  EXPECT_EQ(tail_shared.chunk_token_starts_host.GetPtr<int32_t>()[1], 3);
-  EXPECT_EQ(tail_shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[1], 126);
-  EXPECT_EQ(full_shared.chunk_token_starts_host.GetPtr<int32_t>()[2], 6);
-  full.cu_seq_len_k_end_host[5] = 127;
-  tail_shared.chunk_token_starts_host.shape = {4};
-  tail_shared.chunk_kv_token_ranges_host.shape = {6};
-  tail_shared.chunk_max_compressed_kv_lens_host.shape = {3};
-  EXPECT_FALSE(BuildV41TailIndexerHost(full, full_shared, layout, tail, tail_shared).OK());
-}
-#endif
-
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
 TEST_F(DeepSeekV41LateLayerTailTest, ShortBatchSkipsTailBeforePreparingBackendMetadata) {
   DeviceContext device(1);
   DeepSeekV41TailAttentionMetadata tail;
   tail.shared = std::make_unique<DeepSeekV41SharedAttentionMeta>();
-  tail.flash = std::make_unique<DeepSeekV41FlashAttentionMeta>();
+  tail.flash = std::make_unique<FlashAttentionMeta>();
   EventCreateWithFlags(&tail.ready_event, EVENT_DISABLE_TIMING);
   Stream& stream = device.GetH2DStream();
   for (size_t extend : {size_t{1}, size_t{64}, size_t{128}}) {
     SCOPED_TRACE(extend);
     auto req = MakePrefillRequest(512 + extend, 512);
-    DeepSeekV41FlashAttentionMeta full;
+    FlashAttentionMeta full;
     full.dp_reqs = {&req};
     full.total_dp_input_ids_len = extend;
     ASSERT_TRUE(tail.Build(full, *tail.shared, RuntimeConfig{}, stream).OK());
@@ -475,7 +517,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, ShortBatchSkipsTailBeforePreparingBackendMe
 #endif
 
 TEST_F(DeepSeekV41LateLayerTailTest, TailCapacityCoversMixedRowsAndRespectsStepBudget) {
-  RuntimeConfig runtime{};
+  RuntimeConfig runtime = TailRuntimeConfig();
   runtime.max_batch_size = 4;
   runtime.max_step_token_num = 8192;
   EXPECT_LE(3 * 128 + GetDecodeTokenNumThreshold(), DeepSeekV41TailAttentionMetadata::TokenCapacity(runtime));
@@ -533,7 +575,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, CpTailBuildMatchesTheNonCpBuildRowForRow) {
   context->global = std::make_shared<GlobalContext>(1, 1, 4, nullptr);
   context->device = std::make_shared<DeviceContext>(1);
 
-  RuntimeConfig runtime{};
+  RuntimeConfig runtime = TailRuntimeConfig();
   runtime.inter_data_type = TYPE_FP32;
   runtime.max_step_token_num = 512;
   runtime.max_batch_size = 2;
@@ -548,6 +590,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, CpTailBuildMatchesTheNonCpBuildRowForRow) {
   dsa.index_topk = 4;
   Dsv41AttnConfig v41;
   v41.candidate_source_layer_id = 20;
+  v41.candidate_block_size = 8;
   v41.candidate_topk_blocks = 3;
   Dsv4AttnConfig v4;
   v4.sliding_window = 128;
@@ -579,7 +622,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, CpTailBuildMatchesTheNonCpBuildRowForRow) {
     runtime.parallel_basic_config.attn_cp_size = cp_size;
     DeepSeekV41SharedAttentionMeta full_shared;
     TailCacheLayout layout(model, runtime);
-    full_shared.shared_mqa_v41.Init(runtime, model, /*layer_num_on_node=*/2, /*layer_start_on_node=*/0, layout);
+    full_shared.mqa_v41.Init(runtime, model, /*layer_num_on_node=*/2, /*layer_start_on_node=*/0, layout);
     full_shared.shared_indexer.Init(runtime, model, /*layer_num_on_node=*/2, /*max_table_block_num=*/kPoolBlocks,
                                     /*rank=*/0);
     full_shared.layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {5});
@@ -587,6 +630,8 @@ TEST_F(DeepSeekV41LateLayerTailTest, CpTailBuildMatchesTheNonCpBuildRowForRow) {
     TailCacheLayout tail_layout(model, runtime);
     tail.Init(runtime, model, full_shared, /*rank=*/0, /*layer_num_on_node=*/2, /*layer_start_on_node=*/0,
               /*max_table_block_num=*/kPoolBlocks, &tail_layout);
+    EXPECT_TRUE(full_shared.mqa_v41.ResolveSwaBasePointers(swa_pool.GetPtr<void>(), kPoolBlocks).OK());
+    EXPECT_TRUE(tail.shared->mqa_v41.NeedsSwaBasePointers());
 
     ForwardRequest req = MakePrefillRequest(100 + kExtend);
     req.kv_cached_token_num = 100;
@@ -595,11 +640,11 @@ TEST_F(DeepSeekV41LateLayerTailTest, CpTailBuildMatchesTheNonCpBuildRowForRow) {
     req.swa_block_base_addr = swa_pool.GetPtr<void>();
     req.swa_pool_block_num = kPoolBlocks;
 
-    DeepSeekV41FlashAttentionMeta full;
+    FlashAttentionMeta full;
     full.dp_reqs = {&req};
     // The only difference between the two builds: under CP this field holds this rank's share.
     full.total_dp_input_ids_len = flash_rows;
-    full.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 7});
+
     return tail.Build(full, full_shared, runtime, h2d, nullptr);
   };
 
@@ -648,8 +693,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, CpTailBuildMatchesTheNonCpBuildRowForRow) {
   // that zigzag-splits the full forwarding_tokens length instead of the new-token count) instead of
   // letting every rank run the same wrong tail silently.
   DeepSeekV41TailAttentionMetadata inflated_plain;
-  const Status inflated_plain_built =
-      build_once(/*cp_size=*/1, /*flash_rows=*/kExtend + 1, inflated_plain, h2d_plain);
+  const Status inflated_plain_built = build_once(/*cp_size=*/1, /*flash_rows=*/kExtend + 1, inflated_plain, h2d_plain);
   if (!inflated_plain_built.OK()) StreamSynchronize(h2d_plain);
   ASSERT_FALSE(inflated_plain_built.OK());
 
@@ -672,7 +716,7 @@ namespace {
 
 constexpr size_t kGuardPrefix = 100;  // cached prefix of the flash request
 constexpr size_t kGuardExtend = 300;  // its new tokens: above the window, so the tail keeps 128 rows
-constexpr size_t kGuardTailRows = MqaV41SharedAttentionMeta::kSwaSize;
+constexpr size_t kGuardTailRows = kDsv41SwaSize;
 constexpr size_t kGuardDecodeTokens = 3;  // 2 + 1 rows from two paged decode buckets
 constexpr size_t kGuardMixedRows = kGuardTailRows + kGuardDecodeTokens;
 constexpr size_t kGuardCapacity = 512;  // roomy capacity for the guards that do not constrain it
@@ -686,6 +730,7 @@ struct GuardModelConfigs {
   GuardModelConfigs() {
     dsa.index_topk = 4;
     v41.candidate_source_layer_id = 20;
+    v41.candidate_block_size = 8;
     v41.candidate_topk_blocks = 3;
     v4.sliding_window = 128;
     v4.compress_ratios = {0, 0};
@@ -699,7 +744,7 @@ struct GuardModelConfigs {
 };
 
 RuntimeConfig MakeGuardRuntime(size_t cp_size, size_t max_step_tokens) {
-  RuntimeConfig runtime{};
+  RuntimeConfig runtime = TailRuntimeConfig();
   runtime.inter_data_type = TYPE_FP32;
   runtime.max_step_token_num = max_step_tokens;
   runtime.max_batch_size = 4;
@@ -721,7 +766,7 @@ ForwardRequest MakeGuardDecodeRequest(size_t decode_len) {
   return req;
 }
 
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
 constexpr int kGuardPoolBlocks = 8;
 
 class GuardCacheLayout : public BaseModelCacheLayout {
@@ -734,21 +779,21 @@ class GuardCacheLayout : public BaseModelCacheLayout {
                              std::make_shared<DeepSeekV41SwaCacheLayout>(model_config, pipeline, runtime_config));
   }
 };
-#endif
+#  endif
 
 // Runs one full tail Build with every guard-relevant input explicit: `flash_rows` is what
 // full_flash.total_dp_input_ids_len carries, `max_step_tokens` becomes the tail's independent
 // token capacity, and `with_decode` appends two paged buckets.
 class TailGuardHarness {
  public:
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
   TailGuardHarness() {
     context = std::make_shared<Context>();
     context->global = std::make_shared<GlobalContext>(1, 1, 4, nullptr);
     context->device = std::make_shared<DeviceContext>(1);
     swa_pool = Tensor(LOCATION_DEVICE, TYPE_BF16, {kGuardPoolBlocks, 128, 512});
   }
-#endif
+#  endif
 
   Status Build(size_t cp_size, size_t flash_rows, size_t max_step_tokens, bool with_decode,
                DeepSeekV41TailAttentionMetadata& tail, Stream& h2d) {
@@ -761,21 +806,20 @@ class TailGuardHarness {
     ForwardRequest decode_one = MakeGuardDecodeRequest(1);
 
     DeepSeekV41SharedAttentionMeta full_shared;
-    DeepSeekV41FlashAttentionMeta full;
+    FlashAttentionMeta full;
     full.dp_reqs = {&req};
     // The field under test: the requests themselves sum to kGuardExtend new tokens.
     full.total_dp_input_ids_len = flash_rows;
-    full.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 7});
 
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
     req.swa_kv_cache_blocks = {0, 1, 2, 3, 4, 5, 6};
     req.swa_kv_cache_block_idx_offsets = {0, 1, 2, 3, 4, 5, 6};
     req.swa_block_base_addr = swa_pool.GetPtr<void>();
     req.swa_pool_block_num = kGuardPoolBlocks;
 
     GuardCacheLayout full_layout(configs.model, runtime);
-    full_shared.shared_mqa_v41.Init(runtime, configs.model, /*layer_num_on_node=*/2,
-                                    /*layer_start_on_node=*/0, full_layout);
+    full_shared.mqa_v41.Init(runtime, configs.model, /*layer_num_on_node=*/2,
+                             /*layer_start_on_node=*/0, full_layout);
     full_shared.shared_indexer.Init(runtime, configs.model, /*layer_num_on_node=*/2,
                                     /*max_table_block_num=*/kGuardPoolBlocks, /*rank=*/0);
     full_shared.layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {5});
@@ -783,81 +827,68 @@ class TailGuardHarness {
     GuardCacheLayout tail_layout(configs.model, runtime);
     tail.Init(runtime, configs.model, full_shared, /*rank=*/0, /*layer_num_on_node=*/2,
               /*layer_start_on_node=*/0, /*max_table_block_num=*/kGuardPoolBlocks, &tail_layout);
-#else
+    EXPECT_TRUE(full_shared.mqa_v41.ResolveSwaBasePointers(swa_pool.GetPtr<void>(), kGuardPoolBlocks).OK());
+    EXPECT_TRUE(tail.shared->mqa_v41.NeedsSwaBasePointers());
+#  else
     req.swa_kv_cache_blocks = {7, 8};
     req.swa_kv_cache_block_idx_offsets = {0, 1};
-    full_shared.mla.tile_scheduler_metadatas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                                                          std::vector<size_t>{1, 32, 1});
-    full_shared.mqa_v41.c1_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
-    full_shared.mqa_v41.c2_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+    InitMqaSchedulers(full_shared);
     full_shared.mqa_v41.block_token_num = 256;
     full_shared.layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {3});
     full_shared.dsa.layer_indexer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {3});
     tail.Init(runtime, configs.model, full_shared);
-    // Host traces of the source layers' indexer metadata, as the standard builders leave them.
-    for (int ratio : {1, 2}) {
-      auto& indexer = ratio == 1 ? full.c1_indexer : full.c2_indexer;
-      auto& shared = ratio == 1 ? full_shared.c1_indexer : full_shared.c2_indexer;
-      indexer.total_dp_input_ids_len = kGuardExtend;
-      indexer.max_compressed_seq_len = (kGuardPrefix + kGuardExtend) / ratio;
-      indexer.compressed_seq_len_offset_host = {0, indexer.max_compressed_seq_len};
-      indexer.compressed_seq_len_offset_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {2});
-      for (size_t t = 0; t < kGuardExtend; ++t) {
-        const int visible = static_cast<int>((kGuardPrefix + t + 1) / ratio);
-        indexer.cu_seq_len_end_host.push_back(visible);
-        indexer.cu_seq_len_k_start_host.push_back(0);
-        indexer.cu_seq_len_k_end_host.push_back(visible);
-        indexer.batch_indices_host.push_back(0);
-        indexer.cu_seq_len_blocks_host.push_back((visible + 7) / 8);
-      }
-      shared.chunk_token_starts_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
-      shared.chunk_kv_token_ranges_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
-      shared.chunk_max_compressed_kv_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
-      shared.chunk_token_starts_host.GetPtr<int32_t>()[0] = 0;
-      shared.chunk_token_starts_host.GetPtr<int32_t>()[1] = static_cast<int32_t>(kGuardExtend);
-      shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[0] = 0;
-      shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[1] = indexer.max_compressed_seq_len;
-      shared.chunk_max_compressed_kv_lens_host.GetPtr<int32_t>()[0] = indexer.max_compressed_seq_len;
-      shared.compress_ratio = ratio;
-    }
-#endif
+    // Host traces of the source layers' layer-owned indexer metadata.
+    BindFullIndexerTrace(full, full_shared, kGuardPrefix, kGuardExtend);
+#  endif
 
     std::vector<std::unique_ptr<PagedAttentionMeta>> pages;
     if (with_decode) {
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
       for (ForwardRequest* decode : {&decode_two, &decode_one}) {
         decode->swa_kv_cache_blocks = {0, 1};
         decode->swa_kv_cache_block_idx_offsets = {0, 1};
         decode->swa_block_base_addr = swa_pool.GetPtr<void>();
         decode->swa_pool_block_num = kGuardPoolBlocks;
       }
-#endif
-      auto two = std::make_unique<DeepSeekV41PagedAttentionMeta>();
+      auto& indexer = full_shared.shared_indexer;
+      indexer.BindBatchViews({&decode_two, &decode_one}, Dsv4IndexerBatchMeta::Type::kDecode, indexer.decode);
+      indexer.Prepare(indexer.decode, h2d);
+      StreamSynchronize(h2d);
+#  endif
+      auto two = std::make_unique<PagedAttentionMeta>();
       two->q_seq_len = 2;
       two->total_dp_input_ids_len = 2;
       two->dp_reqs = {&decode_two};
-#ifndef ENABLE_KUNLUN
-      two->mqa_v41.raw_out_loc_host = {31, 32};
-#endif
       pages.push_back(std::move(two));
-      auto one = std::make_unique<DeepSeekV41PagedAttentionMeta>();
+      auto one = std::make_unique<PagedAttentionMeta>();
       one->q_seq_len = 1;
       one->total_dp_input_ids_len = 1;
       one->dp_reqs = {&decode_one};
-#ifndef ENABLE_KUNLUN
-      one->mqa_v41.raw_out_loc_host = {51};
-#endif
       pages.push_back(std::move(one));
+#  ifdef ENABLE_CUDA
+      BindFullMqaDecodeRows(full_shared, kGuardExtend, {31, 32, 51}, h2d);
+#  endif
     }
-    return tail.Build(full, full_shared, runtime, h2d, with_decode ? &pages : nullptr);
+    const Status built = tail.Build(full, full_shared, runtime, h2d, with_decode ? &pages : nullptr);
+#  ifdef ENABLE_KUNLUN
+    if (built.OK() && tail.prepared && with_decode) {
+      const auto& decode = tail.shared->shared_indexer.decode;
+      EXPECT_TRUE(decode.prepared);
+      EXPECT_EQ(decode.token_num, kGuardDecodeTokens);
+      EXPECT_EQ(decode.block_table_tensor.GetPtr<void>(),
+                full_shared.shared_indexer.decode.block_table_tensor.GetPtr<void>());
+      EXPECT_EQ(decode.query_lod_host, (std::vector<int32_t>{0, 2, 3}));
+    }
+#  endif
+    return built;
   }
 
  private:
   GuardModelConfigs configs;
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
   std::shared_ptr<Context> context;
   Tensor swa_pool;
-#endif
+#  endif
 };
 
 }  // namespace
@@ -925,8 +956,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailBuildFlashCountMustMatchTheRequestsOuts
 
   for (size_t rows : {kGuardExtend + 1, kGuardExtend - 1}) {
     DeepSeekV41TailAttentionMetadata mismatched;
-    const Status mismatch =
-        harness.Build(/*cp_size=*/1, rows, kGuardCapacity, /*with_decode=*/false, mismatched, h2d);
+    const Status mismatch = harness.Build(/*cp_size=*/1, rows, kGuardCapacity, /*with_decode=*/false, mismatched, h2d);
     if (!mismatch.OK()) StreamSynchronize(h2d);
     ASSERT_FALSE(mismatch.OK());
     EXPECT_NE(mismatch.ToString().find("disagree about this batch"), std::string::npos);
@@ -969,8 +999,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, MixedTailRowsFollowTheGlobalFlashRowSpaceWi
 
   // cp_size 2 with the flash field narrowed to this rank's half: the mixed layout must not move.
   DeepSeekV41TailAttentionMetadata cp;
-  const Status cp_built =
-      harness.Build(/*cp_size=*/2, kGuardExtend / 2, kGuardCapacity, /*with_decode=*/true, cp, h2d);
+  const Status cp_built = harness.Build(/*cp_size=*/2, kGuardExtend / 2, kGuardCapacity, /*with_decode=*/true, cp, h2d);
   if (!cp_built.OK()) StreamSynchronize(h2d);
   ASSERT_TRUE(cp_built.OK()) << cp_built.ToString();
   EXPECT_TRUE(cp.prepared);
@@ -982,7 +1011,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, MixedTailRowsFollowTheGlobalFlashRowSpaceWi
 
 #ifdef ENABLE_CUDA
 TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceRows) {
-  RuntimeConfig runtime{};
+  RuntimeConfig runtime = TailRuntimeConfig();
   runtime.inter_data_type = TYPE_BF16;
   runtime.max_step_token_num = 512;
   runtime.max_batch_size = 2;
@@ -992,16 +1021,14 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceR
   dsa.index_topk = 4;
   Dsv41AttnConfig attention;
   attention.candidate_source_layer_id = 20;
+  attention.candidate_block_size = 8;
   attention.candidate_topk_blocks = 3;
   BaseModelConfig model;
   model.vocab_size = 1000;
   model.dsa = &dsa;
   model.dsv41_attn = &attention;
   DeepSeekV41SharedAttentionMeta full_shared;
-  full_shared.mla.tile_scheduler_metadatas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                                                        std::vector<size_t>{1, 32, 1});
-  full_shared.mqa_v41.c1_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
-  full_shared.mqa_v41.c2_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+  InitMqaSchedulers(full_shared);
   full_shared.mqa_v41.block_token_num = 256;
 #  if defined(HAS_SM120) || defined(HAS_SM120A)
   full_shared.mqa_v41.reuse_sm120_swa_metadata = true;
@@ -1010,6 +1037,18 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceR
   full_shared.dsa.layer_indexer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {3});
   DeepSeekV41TailAttentionMetadata tail;
   tail.Init(runtime, model, full_shared);
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+  ASSERT_TRUE(tail.shared->mqa_v41.reuse_sm120_swa_metadata);
+  void* lengths_backing = tail.shared->mqa_v41.sm120_swa_lengths_tensor.GetPtr<void>();
+  ASSERT_EQ(tail.shared->mqa_v41.sm120_swa_lengths_tensor.GetElementNumber(), tail.token_capacity);
+  DeepSeekV41TailAttentionMetadata fallback_tail;
+  full_shared.mqa_v41.reuse_sm120_swa_metadata = false;
+  fallback_tail.Init(runtime, model, full_shared);
+  full_shared.mqa_v41.reuse_sm120_swa_metadata = true;
+  EXPECT_FALSE(fallback_tail.shared->mqa_v41.reuse_sm120_swa_metadata);
+  EXPECT_EQ(fallback_tail.shared->mqa_v41.sm120_swa_lengths_tensor.GetPtr<void>(false), nullptr);
+#  endif
+  const size_t swa_capacity = tail.shared->mqa_v41.raw_out_loc_tensor.GetElementNumber();
   void* indices_backing = tail.token_indices.GetPtr<void>();
   void* rotary_backing = tail.shared->rotary_embedding_pos.GetPtr<void>();
   void* topk_backing = tail.tail_topk_indices.GetPtr<void>();
@@ -1025,49 +1064,49 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceR
     auto req = MakePrefillRequest(100 + extend, 0, 100);
     req.swa_kv_cache_blocks = {7, 8};
     req.swa_kv_cache_block_idx_offsets = {0, 1};
-    DeepSeekV41FlashAttentionMeta full;
+    FlashAttentionMeta full;
     full.dp_reqs = {&req};
     full.total_dp_input_ids_len = extend;
-    full.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 2});
-    for (int ratio : {1, 2}) {
-      auto& indexer = ratio == 1 ? full.c1_indexer : full.c2_indexer;
-      auto& shared = ratio == 1 ? full_shared.c1_indexer : full_shared.c2_indexer;
-      indexer.total_dp_input_ids_len = extend;
-      indexer.max_compressed_seq_len = (100 + extend) / ratio;
-      indexer.compressed_seq_len_offset_host = {0, indexer.max_compressed_seq_len};
-      indexer.compressed_seq_len_offset_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {2});
-      for (size_t t = 0; t < extend; ++t) {
-        const int visible = (101 + t) / ratio;
-        indexer.cu_seq_len_end_host.push_back(visible);
-        indexer.cu_seq_len_k_start_host.push_back(0);
-        indexer.cu_seq_len_k_end_host.push_back(visible);
-        indexer.batch_indices_host.push_back(0);
-        indexer.cu_seq_len_blocks_host.push_back((visible + 7) / 8);
-      }
-      shared.chunk_token_starts_host = HostIntTensor({0, static_cast<int32_t>(extend)});
-      shared.chunk_kv_token_ranges_host = HostIntTensor({0, static_cast<int32_t>(indexer.max_compressed_seq_len)});
-      shared.chunk_max_compressed_kv_lens_host = HostIntTensor({static_cast<int32_t>(indexer.max_compressed_seq_len)});
-      shared.compress_ratio = ratio;
-    }
+
+    BindFullIndexerTrace(full, full_shared, 100, extend);
     auto decode_two = MakeDecodeRequest(604, 2);
     auto decode_one = MakeDecodeRequest(599, 1);
     std::vector<std::unique_ptr<PagedAttentionMeta>> pages;
     if (extend != 5) {
-      for (const auto& entry :
-           {std::pair<ForwardRequest*, std::vector<int32_t>>{&decode_two, {31, 32}}, {&decode_one, {51}}}) {
-        auto page = std::make_unique<DeepSeekV41PagedAttentionMeta>();
-        page->q_seq_len = page->total_dp_input_ids_len = entry.second.size();
-        page->dp_reqs = {entry.first};
-        page->mqa_v41.raw_out_loc_host = entry.second;
+      for (auto* request : {&decode_two, &decode_one}) {
+        auto page = std::make_unique<PagedAttentionMeta>();
+        page->q_seq_len = page->total_dp_input_ids_len = request->GetInputIdsLength();
+        page->dp_reqs = {request};
         pages.push_back(std::move(page));
       }
     }
     const size_t decoded = pages.empty() ? 0 : 3;
+    const std::vector<int32_t> decode_slots = decoded ? std::vector<int32_t>{31, 32, 51} : std::vector<int32_t>{};
+    BindFullMqaDecodeRows(full_shared, extend, decode_slots, h2d);
+    auto& source_decode_indexer = full_shared.shared_indexer.decode;
+    source_decode_indexer = Dsv4IndexerBatchMeta();
+    source_decode_indexer.prepared = true;
+    source_decode_indexer.token_num = decoded;
+    if (decoded > 0) {
+      source_decode_indexer.block_table_tensor = Upload(decode_slots, TYPE_INT32, {decoded, 1}, h2d);
+    }
     const Status built = tail.Build(full, full_shared, runtime, h2d, &pages);
     if (!built.OK()) StreamSynchronize(h2d);
     ASSERT_TRUE(built.OK()) << built.ToString();
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+    const Status fallback_built = fallback_tail.Build(full, full_shared, runtime, h2d, &pages);
+    if (!fallback_built.OK()) StreamSynchronize(h2d);
+    ASSERT_TRUE(fallback_built.OK()) << fallback_built.ToString();
+    EXPECT_EQ(tail.shared->mqa_v41.sm120_swa_lengths_tensor.GetPtr<void>(), lengths_backing);
+#  endif
+    EXPECT_EQ(tail.shared->mqa_v41.raw_out_loc_tensor.GetElementNumber(), swa_capacity);
     if (extend <= 128) {
       EXPECT_FALSE(tail.prepared);
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+      EXPECT_EQ(tail.shared->mqa_v41.prefill.sm120_swa_indices_tensor.GetPtr<void>(false), nullptr);
+      EXPECT_EQ(tail.shared->mqa_v41.prefill.sm120_swa_lengths_tensor.GetPtr<void>(false), nullptr);
+      EXPECT_FALSE(fallback_tail.prepared);
+#  endif
       continue;
     }
     ASSERT_TRUE(tail.prepared);
@@ -1075,27 +1114,80 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceR
     EXPECT_EQ(tail.token_indices.GetPtr<void>(), indices_backing);
     EXPECT_EQ(tail.shared->rotary_embedding_pos.GetPtr<void>(), rotary_backing);
     EXPECT_EQ(tail.tail_topk_indices.GetPtr<void>(), topk_backing);
-    auto& tail_flash = static_cast<DeepSeekV41FlashAttentionMeta&>(*tail.flash);
-    EXPECT_EQ(tail_flash.block_table.GetPtr<void>(), full.block_table.GetPtr<void>());
+    auto& tail_flash = *tail.flash;
+    EXPECT_EQ(tail_flash.block_table.GetPtr<void>(false), nullptr);
+    EXPECT_EQ(tail.shared->block_table.GetPtr<void>(false), nullptr);
+    EXPECT_EQ(tail.shared->shared_indexer.prefill.block_table_tensor.GetPtr<void>(),
+              full_shared.shared_indexer.prefill.block_table_tensor.GetPtr<void>());
     EXPECT_EQ(tail.shared->layer_kv_cache_ptr.GetPtr<void>(), full_shared.layer_kv_cache_ptr.GetPtr<void>());
-    EXPECT_EQ(tail_flash.c1_indexer.compressed_seq_len_offset_tensor.GetPtr<void>(),
-              full.c1_indexer.compressed_seq_len_offset_tensor.GetPtr<void>());
-    EXPECT_EQ(tail.shared->c2_indexer.cu_seq_len_end_tensor.GetPtr<void>(false), nullptr);
+    EXPECT_EQ(tail.shared->shared_indexer.prefill.ratio_metas[0].compressed_seq_len_offset_tensor.GetPtr<void>(),
+              full_shared.shared_indexer.prefill.ratio_metas[0].compressed_seq_len_offset_tensor.GetPtr<void>());
+    EXPECT_NE(tail.shared->shared_indexer.prefill.ratio_metas[1].seq_lens_tensor.GetPtr<void>(false), nullptr);
     EXPECT_EQ(tail.full_tokens, extend + decoded);
-    EXPECT_EQ(tail.shared->c1_indexer.dp_decode_tokens, decoded);
+    EXPECT_EQ(tail.shared->shared_indexer.prefill.token_num, tail.layout.total_tail_tokens);
     EXPECT_EQ(tail.input_ids.shape[0], tail.layout.total_tail_tokens + decoded);
     EXPECT_EQ(tail_flash.rotary_embedding_pos.shape[0], tail.layout.total_tail_tokens);
+    EXPECT_TRUE(tail.shared->mqa_v41.prefill.prepared);
+    EXPECT_EQ(tail.shared->mqa_v41.prefill.type, Dsv41MqaBatchMeta::Type::kPrefill);
+    EXPECT_EQ(tail.shared->mqa_v41.prefill.token_num, tail.layout.total_tail_tokens);
+    EXPECT_EQ(tail.shared->mqa_v41.prefill.c1_num_splits.GetElementNumber(), 2u);
     if (decoded) {
+      const auto& decode = tail.shared->mqa_v41.decode;
+      EXPECT_TRUE(decode.prepared);
+      EXPECT_EQ(decode.token_num, decoded);
+      EXPECT_EQ(decode.window_indices_tensor.GetPtr<void>(),
+                full_shared.mqa_v41.decode.window_indices_tensor.GetPtr<void>());
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+      EXPECT_EQ(decode.sm120_swa_indices_tensor.GetPtr<void>(),
+                full_shared.mqa_v41.decode.sm120_swa_indices_tensor.GetPtr<void>());
+      EXPECT_EQ(decode.sm120_swa_lengths_tensor.GetPtr<void>(),
+                full_shared.mqa_v41.decode.sm120_swa_lengths_tensor.GetPtr<void>());
+#  endif
+      const auto& decode_indexer = tail.shared->shared_indexer.decode;
+      EXPECT_TRUE(decode_indexer.prepared);
+      EXPECT_EQ(decode_indexer.token_num, decoded);
+      EXPECT_EQ(decode_indexer.block_table_tensor.GetPtr<void>(),
+                source_decode_indexer.block_table_tensor.GetPtr<void>());
       ASSERT_GE(tail.raw_out_loc_host.size(), tail.layout.total_tail_tokens + decoded);
       EXPECT_EQ((std::vector<int32_t>(tail.raw_out_loc_host.end() - decoded, tail.raw_out_loc_host.end())),
                 (std::vector<int32_t>{31, 32, 51}));
     }
+    StreamWaitEvent(compute, tail.ready_event);
 #  if defined(HAS_SM120) || defined(HAS_SM120A)
-    StreamSynchronize(h2d);
-    EXPECT_EQ(tail_flash.mqa_v41.sm120_swa_indices_tensor.GetPtr<void>(),
-              tail_flash.mqa_v41.swa_block_indices_tensor.GetPtr<void>());
-    EXPECT_EQ(Download<int32_t>(tail_flash.mqa_v41.sm120_swa_lengths_tensor, compute), RowRange<int32_t>(1, 129));
+    StreamWaitEvent(compute, fallback_tail.ready_event);
+    const auto& prefill = tail.shared->mqa_v41.prefill;
+    ASSERT_EQ(prefill.sm120_swa_indices_tensor.shape, prefill.window_indices_tensor.shape);
+    EXPECT_EQ(prefill.sm120_swa_indices_tensor.GetPtr<void>(), prefill.window_indices_tensor.GetPtr<void>());
+    ASSERT_EQ(prefill.sm120_swa_lengths_tensor.shape, (std::vector<size_t>{prefill.token_num}));
+    EXPECT_EQ(prefill.sm120_swa_lengths_tensor.GetPtr<void>(), lengths_backing);
+    const auto prepared_indices = Download<int32_t>(prefill.sm120_swa_indices_tensor, compute);
+    const auto prepared_lengths = Download<int32_t>(prefill.sm120_swa_lengths_tensor, compute);
+    // The raw fallback and prepared path must expose the same ordered valid cache slots,
+    // including the replay floor's partial windows; compaction poisons the remaining columns.
+    const auto& fallback_prefill = fallback_tail.shared->mqa_v41.prefill;
+    EXPECT_EQ(fallback_prefill.sm120_swa_indices_tensor.GetPtr<void>(false), nullptr);
+    EXPECT_EQ(fallback_prefill.sm120_swa_lengths_tensor.GetPtr<void>(false), nullptr);
+    EXPECT_EQ(Download<int32_t>(fallback_prefill.window_indices_tensor, compute), tail.swa_indices_host);
+    for (size_t row = 0; row < prefill.token_num; ++row) {
+      const auto begin = tail.swa_indices_host.begin() + row * 128;
+      std::vector<int32_t> valid;
+      std::copy_if(begin, begin + 128, std::back_inserter(valid), [](int32_t index) { return index >= 0; });
+      EXPECT_EQ(prepared_lengths[row], valid.size());
+      valid.resize(128, -1);
+      EXPECT_TRUE(std::equal(valid.begin(), valid.end(), prepared_indices.begin() + row * 128)) << "row " << row;
+    }
 #  endif
+    const auto& replay_batch = tail.shared->mqa_v41.batch;
+    EXPECT_TRUE(replay_batch.prepared);
+    EXPECT_EQ(replay_batch.token_num, tail.layout.total_tail_tokens + decoded);
+    EXPECT_EQ(Download<int32_t>(replay_batch.raw_out_loc_host, compute), tail.raw_out_loc_host);
+    const auto replay_indices = Download<int32_t>(replay_batch.window_indices_tensor, compute);
+    for (size_t row = 0; row < decoded; ++row) {
+      for (size_t column = 0; column < 128; ++column) {
+        EXPECT_EQ(replay_indices[(tail.layout.total_tail_tokens + row) * 128 + column],
+                  decode_slots[row] * 128 + column);
+      }
+    }
     const auto source_topk = RowRange<int32_t>(0, (extend + decoded) * 4);
     const auto source_candidates = RowRange<int32_t>(1000, 1000 + (extend + decoded) * 3);
     Tensor full_topk = Upload(source_topk, TYPE_INT32, {extend + decoded, 4}, compute);
@@ -1117,7 +1209,22 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceR
         EXPECT_EQ(result_candidates[row * 3 + column], source_candidates[tail.token_indices_host[row] * 3 + column]);
       }
     }
-    EXPECT_EQ(full.c1_indexer.total_dp_input_ids_len, extend);
+    EXPECT_EQ(full_shared.shared_indexer.prefill.token_num, extend);
+    EXPECT_EQ(full_shared.mqa_v41.batch.token_num, extend + decoded);
+    if (decoded) {
+      // A stale or incomplete source batch must not provide another step's decode suffix.
+      auto& source_batch = full_shared.mqa_v41.batch;
+      for (int invalid = 0; invalid < 4; ++invalid) {
+        source_batch.prepared = invalid != 0;
+        source_batch.token_num = extend + decoded - (invalid == 1);
+        source_batch.raw_out_loc_host.shape = {extend + decoded - (invalid == 2)};
+        full_shared.mqa_v41.prefill.token_num = extend - (invalid == 3);
+        const Status rejected = tail.Build(full, full_shared, runtime, h2d, &pages);
+        StreamSynchronize(h2d);
+        EXPECT_FALSE(rejected.OK());
+        EXPECT_FALSE(tail.prepared);
+      }
+    }
   }
   tail.Reset();
   EXPECT_FALSE(tail.prepared);
@@ -1140,7 +1247,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, SourceAttentionPostThenTailFfnPrePreservesR
     GTEST_SKIP() << skip_reason;
   }
 #  endif
-  RuntimeConfig runtime{};
+  RuntimeConfig runtime = TailRuntimeConfig();
   runtime.inter_data_type = TYPE_BF16;
   runtime.max_step_token_num = kRows;
   auto context = MakeContext();
@@ -1209,7 +1316,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, CompactHeadPreservesSampledRowsWithMatching
     GTEST_SKIP() << skip_reason;
   }
 #  endif
-  RuntimeConfig runtime{};
+  RuntimeConfig runtime = TailRuntimeConfig();
   runtime.inter_data_type = TYPE_BF16;
   runtime.max_step_token_num = kRows;
   auto context = MakeContext();
@@ -1252,13 +1359,13 @@ TEST_F(DeepSeekV41LateLayerTailTest, CompactHeadPreservesSampledRowsWithMatching
 }
 
 TEST_F(DeepSeekV41LateLayerTailTest, UnsupportedReadersSkipTailAcrossPrefillAndDecodeGroups) {
-  RuntimeConfig runtime{};
+  RuntimeConfig runtime = TailRuntimeConfig();
   BaseModelConfig model;
   DeepSeekV41AttentionMetaCreator creator({model, runtime, 0, 0, 0, GetDecodeTokenNumThreshold(), false, 0});
   DeepSeekV41SharedAttentionMeta shared;
   // Rejection must happen before Build(), which requires initialized backend buffers.
   shared.late_layer_tail = std::make_unique<DeepSeekV41TailAttentionMetadata>();
-  DeepSeekV41FlashAttentionMeta flash;
+  FlashAttentionMeta flash;
   Event event;
   const std::vector<std::string> kv_types;
   const std::unordered_map<std::string, std::vector<KvCacheLayerOffsets>> kv_offsets;
@@ -1290,6 +1397,9 @@ class DeepSeekV41GlobalTailTest : public DeepSeekV41LateLayerTailTest {
     DeepSeekV41LateLayerTailTest::SetUp();
     full_shared.late_layer_tail = std::make_unique<DeepSeekV41TailAttentionMetadata>();
     auto& tail = *full_shared.late_layer_tail;
+    runtime.max_seq_len = 8192;
+    runtime.max_chunked_kv_tokens = 8192;
+    runtime.attn_backend_config.block_token_num = 256;
     runtime.max_step_token_num = 512;
     runtime.max_batch_size = 4;
     runtime.parallel_basic_config.tensor_parallel_size = 4;
@@ -1301,17 +1411,14 @@ class DeepSeekV41GlobalTailTest : public DeepSeekV41LateLayerTailTest {
     model.dsa = &dsa;
     model.dsv41_attn = &attention;
 #  ifdef ENABLE_CUDA
-    full_shared.mla.tile_scheduler_metadatas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                                                          std::vector<size_t>{1, 32, 1});
-    full_shared.mqa_v41.c1_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
-    full_shared.mqa_v41.c2_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+    InitMqaSchedulers(full_shared);
     full_shared.mqa_v41.block_token_num = 256;
     tail.Init(runtime, model, full_shared);
 #  else
     // Only global row buffers are needed; avoid constructing Kunlun attention layers.
     tail.token_capacity = DeepSeekV41TailAttentionMetadata::TokenCapacity(runtime);
     tail.shared = std::make_unique<DeepSeekV41SharedAttentionMeta>();
-    tail.flash = std::make_unique<DeepSeekV41FlashAttentionMeta>();
+    tail.flash = std::make_unique<FlashAttentionMeta>();
     tail.trunk_token_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {tail.token_capacity});
     tail.input_ids = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {tail.token_capacity});
     tail.token_indices = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {tail.token_capacity});
@@ -1325,7 +1432,7 @@ class DeepSeekV41GlobalTailTest : public DeepSeekV41LateLayerTailTest {
   Dsv41AttnConfig attention;
   BaseModelConfig model;
   DeepSeekV41SharedAttentionMeta full_shared;
-  DeepSeekV41FlashAttentionMeta empty_flash;
+  FlashAttentionMeta empty_flash;
   ScopedStream transfers;
 };
 
@@ -1352,8 +1459,6 @@ TEST_F(DeepSeekV41GlobalTailTest, MixedPrefillAndDecodePreservesTrunkAndLogitsRo
   ASSERT_TRUE(tail.Build(empty_flash, full_shared, runtime, transfers.stream, nullptr, &reqs).OK());
   EXPECT_EQ(tail.full_tokens, 208u);
   EXPECT_EQ(tail.trunk_tail_tokens, 136u);
-  EXPECT_EQ(tail.trunk_token_starts, (std::vector<int32_t>{72, 200, 201, 202, 207}));
-  EXPECT_EQ(tail.trunk_tail_lens, (std::vector<int32_t>{128, 1, 1, 5, 1}));
   EXPECT_EQ(tail.trunk_group_offsets, (std::vector<int32_t>{0, 130, 136, 136}));
   EXPECT_EQ(Download<int32_t>(tail.trunk_token_indices, transfers.stream), RowRange<int32_t>(72, 208));
   for (auto& req : reqs) req.own_logits_row_num = 1;
@@ -1403,30 +1508,17 @@ TEST_F(DeepSeekV41LateLayerTailTest, SharedTailWorkspaceMatchesPrivateRowsAfterG
     const Tensor private_full = private_rows;
     for (int step = 0; step < 4; ++step) {
       SCOPED_TRACE(step);
-      DeepSeekV41TailAttentionMetadata tail;
-      tail.full_tokens = full_tokens;
-      if (step == 1) {
-        for (int i = 0; i < 10; ++i) tail.layout.token_indices.push_back(i);
-        tail.layout.tail_lens = {10};
-      } else if (step != 2) {
-        tail.layout.token_indices = {2, 3, 7, 8, 9};
-        tail.layout.tail_lens = {2, 3};
-      }
-      tail.layout.total_tail_tokens = tail.layout.token_indices.size();
-      tail.token_indices_host.assign(tail.layout.token_indices.begin(), tail.layout.token_indices.end());
-      tail.token_indices_host.insert(tail.token_indices_host.end(), {10, 11});
-      const size_t compact_tokens = tail.token_indices_host.size();
-      tail.trunk_tail_tokens = compact_tokens;
-      tail.trunk_tail_lens = tail.layout.tail_lens;
-      tail.trunk_tail_lens.push_back(2);
-      tail.trunk_token_starts = step == 1 ? std::vector<int32_t>{0, 10}
-                                          : (step == 2 ? std::vector<int32_t>{10} : std::vector<int32_t>{2, 7, 10});
-      const std::vector<int> row_indices(tail.token_indices_host.begin(), tail.token_indices_host.end());
+      shared_rows = shared_full;
+      private_rows = private_full;
+      std::vector<int> row_indices =
+          step == 1 ? RowRange<int>(0, 10) : (step == 2 ? std::vector<int>{} : std::vector<int>{2, 3, 7, 8, 9});
+      row_indices.insert(row_indices.end(), {10, 11});
+      const size_t compact_tokens = row_indices.size();
       std::vector<uint8_t> input(full_tokens * row_bytes);
       for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<uint8_t>((i * 17 + step * 31) % 251 + 1);
-      std::vector<uint8_t> expected(input.size(), 0);
-      for (int row : row_indices) {
-        std::copy_n(input.begin() + row * row_bytes, row_bytes, expected.begin() + row * row_bytes);
+      std::vector<uint8_t> expected(compact_tokens * row_bytes);
+      for (size_t row = 0; row < compact_tokens; ++row) {
+        std::copy_n(input.begin() + row_indices[row] * row_bytes, row_bytes, expected.begin() + row * row_bytes);
       }
       MemcpyAsync(indices.GetPtr<void>(), row_indices.data(), row_indices.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
                   compute);
@@ -1446,11 +1538,8 @@ TEST_F(DeepSeekV41LateLayerTailTest, SharedTailWorkspaceMatchesPrivateRowsAfterG
         rows.shape[0] = compact_tokens;
         // Intervening layers may replace every scratch byte after copy-back has consumed it.
         MemsetAsync(workspace.GetTensor().GetPtr<void>(), 0xa5, logical_bytes, compute);
-        const Tensor& full = pair.first == &shared_rows ? shared_full : private_full;
-        workspace.ValidateRestore(rows, full, full_tokens, compact_tokens);
-        tail.RestoreRows(rows, full, workspace.GetTensor(), compute);
       }
-      std::vector<uint8_t> shared_result(input.size()), private_result(input.size()), guard(guard_bytes);
+      std::vector<uint8_t> shared_result(expected.size()), private_result(expected.size()), guard(guard_bytes);
       MemcpyAsync(shared_result.data(), shared_rows.GetPtr<void>(), shared_result.size(), MEMCPY_DEVICE_TO_HOST,
                   compute);
       MemcpyAsync(private_result.data(), private_rows.GetPtr<void>(), private_result.size(), MEMCPY_DEVICE_TO_HOST,
@@ -1462,53 +1551,12 @@ TEST_F(DeepSeekV41LateLayerTailTest, SharedTailWorkspaceMatchesPrivateRowsAfterG
       EXPECT_EQ(private_result, expected);
       EXPECT_EQ(guard, canary);
       EXPECT_EQ(shared_rows.GetPtr<void>(), shared_full.GetPtr<void>());
-      EXPECT_EQ(shared_rows.shape, shared_full.shape);
+      EXPECT_EQ(shared_rows.shape, (std::vector<size_t>{compact_tokens, geometry.second}));
+      EXPECT_EQ(private_rows.shape, shared_rows.shape);
     }
   }
 }
 
-TEST_F(DeepSeekV41LateLayerTailTest, RestoreRowsPreservesOwningBufferAndPackedOutputPositions) {
-  DeepSeekV41TailAttentionMetadata tail;
-  tail.layout.token_indices = {2, 3, 7, 8, 9};
-  tail.layout.tail_lens = {2, 3};
-  tail.layout.total_tail_tokens = 5;
-  tail.trunk_token_starts = {2, 7, 10};
-  tail.trunk_tail_lens = {2, 3, 2};
-  tail.trunk_tail_tokens = 7;
-  tail.full_tokens = 12;
-  Tensor rows(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {12, 2});
-  Tensor workspace(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {7 * 2 * sizeof(float)});
-  Tensor full = rows;
-  void* original = rows.GetPtr<void>();
-  Stream compute;
-  struct StreamGuard {
-    Stream& stream;
-    ~StreamGuard() {
-      StreamSynchronize(stream);
-      stream.Destroy();
-    }
-  } stream_guard{compute};
-  for (int step = 0; step < 2; ++step) {
-    rows.shape = {7, 2};
-    std::vector<float> compact(14);
-    for (size_t i = 0; i < compact.size(); ++i) compact[i] = static_cast<float>(step * 100 + i + 1);
-    MemcpyAsync(rows.GetPtr<void>(), compact.data(), compact.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE, compute);
-    tail.RestoreRows(rows, full, workspace, compute);
-    std::vector<float> restored(24);
-    MemcpyAsync(restored.data(), rows.GetPtr<void>(), restored.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST, compute);
-    StreamSynchronize(compute);
-    EXPECT_EQ(rows.GetPtr<void>(), original);
-    EXPECT_EQ(rows.shape, (std::vector<size_t>{12, 2}));
-    std::vector<float> expected(24, 0);
-    std::copy(compact.begin() + 10, compact.end(), expected.begin() + 20);
-    for (size_t t = 0; t < tail.layout.token_indices.size(); ++t) {
-      for (size_t column = 0; column < 2; ++column) {
-        expected[tail.layout.token_indices[t] * 2 + column] = compact[t * 2 + column];
-      }
-    }
-    EXPECT_EQ(restored, expected);
-  }
-}
 #  endif
 
 TEST_F(DeepSeekV41GlobalTailTest, CreatorAdmitsWindowAndShortChunkLogitsAtTheirBoundaries) {
@@ -1583,7 +1631,7 @@ TEST_F(DeepSeekV41GlobalTailTest, CrossDpRejectsMissingAllReqs) {
 
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
 TEST_F(DeepSeekV41LateLayerTailTest, ClampsMmPrefixImageTokensInTailInputIds) {
-  RuntimeConfig runtime{};
+  RuntimeConfig runtime = TailRuntimeConfig();
   runtime.max_step_token_num = 512;
   runtime.max_batch_size = 4;
   runtime.max_seq_len = 2048;
@@ -1599,7 +1647,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, ClampsMmPrefixImageTokensInTailInputIds) {
   DsaConfig dsa;
   dsa.index_topk = 4;
   Dsv4AttnConfig v4_attn;
-  v4_attn.sliding_window = static_cast<int>(MqaV41SharedAttentionMeta::kSwaSize);
+  v4_attn.sliding_window = kDsv41SwaSize;
   v4_attn.compress_ratios = {1, 2};
   Dsv41AttnConfig attention;
   BaseModelConfig model;
@@ -1629,16 +1677,16 @@ TEST_F(DeepSeekV41LateLayerTailTest, ClampsMmPrefixImageTokensInTailInputIds) {
   TailCacheLayout cache_layout(swa_layout);
   Tensor swa_pool(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {32, swa_layout->GetBlockCacheSize()});
 #  else
-  full_shared.mla.tile_scheduler_metadatas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                                                        std::vector<size_t>{1, 32, 1});
-  full_shared.mqa_v41.c1_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
-  full_shared.mqa_v41.c2_tile_scheduler_metadatas = full_shared.mla.tile_scheduler_metadatas;
+  InitMqaSchedulers(full_shared);
   full_shared.mqa_v41.block_token_num = 16;
 #  endif
 
   DeepSeekV41TailAttentionMetadata tail;
 #  ifdef ENABLE_KUNLUN
+  full_shared.mqa_v41.Init(runtime, model, 2, 0, cache_layout);
+  ASSERT_TRUE(full_shared.mqa_v41.ResolveSwaBasePointers(swa_pool.GetPtr<void>(), 32).OK());
   tail.Init(runtime, model, full_shared, 0, 2, 0, 128, &cache_layout);
+  EXPECT_TRUE(tail.shared->mqa_v41.NeedsSwaBasePointers());
 #  else
   tail.Init(runtime, model, full_shared);
 #  endif
@@ -1652,9 +1700,9 @@ TEST_F(DeepSeekV41LateLayerTailTest, ClampsMmPrefixImageTokensInTailInputIds) {
     }
   } stream_guard{h2d};
 
-  static_assert(MqaV41SharedAttentionMeta::kSwaSize == 128, "Tail test offsets assume kSwaSize == 128");
+  static_assert(kDsv41SwaSize == 128, "Tail test offsets assume kDsv41SwaSize == 128");
   constexpr size_t kSeqLen = 300;
-  constexpr size_t kTailStart = kSeqLen - MqaV41SharedAttentionMeta::kSwaSize;  // 172
+  constexpr size_t kTailStart = kSeqLen - kDsv41SwaSize;  // 172
   const int mm_before_tail = kMmPrefixPadShift | 0x1111;
   const int mm_at_tail_start = kMmPrefixPadShift | 0x2222;
   const int mm_in_tail = kMmPrefixPadShift | 0x3333;
@@ -1680,43 +1728,19 @@ TEST_F(DeepSeekV41LateLayerTailTest, ClampsMmPrefixImageTokensInTailInputIds) {
     req.atb_kv_cache_base_blk_ids.push_back(b + 1);
   }
 
-  DeepSeekV41FlashAttentionMeta full;
+  FlashAttentionMeta full;
   full.dp_reqs = {&req};
   full.total_dp_input_ids_len = kSeqLen;
-  full.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {1, 19});
+
 #  ifndef ENABLE_KUNLUN
-  for (int ratio : {1, 2}) {
-    auto& indexer = ratio == 1 ? full.c1_indexer : full.c2_indexer;
-    auto& shared = ratio == 1 ? full_shared.c1_indexer : full_shared.c2_indexer;
-    indexer.total_dp_input_ids_len = kSeqLen;
-    indexer.max_compressed_seq_len = kSeqLen / ratio;
-    indexer.compressed_seq_len_offset_host = {0, indexer.max_compressed_seq_len};
-    indexer.compressed_seq_len_offset_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {2});
-    for (size_t t = 0; t < kSeqLen; ++t) {
-      const int visible = (t + 1) / ratio;
-      indexer.cu_seq_len_end_host.push_back(visible);
-      indexer.cu_seq_len_k_start_host.push_back(0);
-      indexer.cu_seq_len_k_end_host.push_back(visible);
-      indexer.batch_indices_host.push_back(0);
-      indexer.cu_seq_len_blocks_host.push_back((visible + 7) / 8);
-    }
-    shared.chunk_token_starts_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
-    shared.chunk_kv_token_ranges_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2});
-    shared.chunk_max_compressed_kv_lens_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
-    shared.chunk_token_starts_host.GetPtr<int32_t>()[0] = 0;
-    shared.chunk_token_starts_host.GetPtr<int32_t>()[1] = kSeqLen;
-    shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[0] = 0;
-    shared.chunk_kv_token_ranges_host.GetPtr<int32_t>()[1] = indexer.max_compressed_seq_len;
-    shared.chunk_max_compressed_kv_lens_host.GetPtr<int32_t>()[0] = indexer.max_compressed_seq_len;
-    shared.compress_ratio = ratio;
-  }
+  BindFullIndexerTrace(full, full_shared, 0, kSeqLen);
 #  endif
 
   const Status built = tail.Build(full, full_shared, runtime, h2d);
   ASSERT_TRUE(built.OK()) << built.ToString();
-  ASSERT_EQ(tail.input_ids.shape, (std::vector<size_t>{MqaV41SharedAttentionMeta::kSwaSize}));
+  ASSERT_EQ(tail.input_ids.shape, (std::vector<size_t>{kDsv41SwaSize}));
 
-  std::vector<int32_t> device_ids(MqaV41SharedAttentionMeta::kSwaSize, -1);
+  std::vector<int32_t> device_ids(kDsv41SwaSize, -1);
   MemcpyAsync(device_ids.data(), tail.input_ids.GetPtr<void>(), tail.input_ids.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
               h2d);
   StreamSynchronize(h2d);
@@ -1748,10 +1772,10 @@ TEST_F(DeepSeekV41LateLayerTailTest, ClampsMmPrefixImageTokensInTailInputIds) {
 #  endif
   std::vector<ForwardRequest> all_reqs{req};
   all_reqs[0].attn_dp_group_id = 0;
-  DeepSeekV41FlashAttentionMeta empty_flash;
+  FlashAttentionMeta empty_flash;
   const Status adp_built = adp_tail.Build(empty_flash, full_shared, adp_runtime, h2d, nullptr, &all_reqs);
   ASSERT_TRUE(adp_built.OK()) << adp_built.ToString();
-  std::vector<int32_t> adp_device_ids(MqaV41SharedAttentionMeta::kSwaSize, -1);
+  std::vector<int32_t> adp_device_ids(kDsv41SwaSize, -1);
   MemcpyAsync(adp_device_ids.data(), adp_tail.input_ids.GetPtr<void>(), adp_tail.input_ids.GetTotalBytes(),
               MEMCPY_DEVICE_TO_HOST, h2d);
   StreamSynchronize(h2d);
@@ -1774,7 +1798,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, ClampsMmPrefixImageTokensInTailInputIds) {
 #  endif
   const Status text_built = text_tail.Build(full, full_shared, runtime, h2d);
   ASSERT_TRUE(text_built.OK()) << text_built.ToString();
-  std::vector<int32_t> text_device_ids(MqaV41SharedAttentionMeta::kSwaSize, -1);
+  std::vector<int32_t> text_device_ids(kDsv41SwaSize, -1);
   MemcpyAsync(text_device_ids.data(), text_tail.input_ids.GetPtr<void>(), text_tail.input_ids.GetTotalBytes(),
               MEMCPY_DEVICE_TO_HOST, h2d);
   StreamSynchronize(h2d);

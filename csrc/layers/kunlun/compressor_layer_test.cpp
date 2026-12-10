@@ -221,7 +221,7 @@ TEST_P(CompressorC2LayerTest, PreparedMetaCompletesPairAcrossForwardSteps) {
   // Exercise the final request slot, including capacity reserved for other PP batches.
   const int slot = static_cast<int>(runtime.SlotPoolCapacity()) - 1;
   ASSERT_TRUE(slots.AllocWithSlot(kReqId, slot));
-  CompressorBatchMeta batch;
+  auto& batch = meta.batch;
   std::vector<ForwardRequest> requests(1);
   requests[0].req_id = kReqId;
   requests[0].infer_stage = InferStage::kDecode;
@@ -242,9 +242,8 @@ TEST_P(CompressorC2LayerTest, PreparedMetaCompletesPairAcrossForwardSteps) {
     }
     requests[0].forwarding_tokens = std::make_shared<std::vector<int>>(3 + step, 1);
     requests[0].kv_cached_token_num = 2 + step;
-    meta.ResetCursor();
-    meta.Partition(requests, 0, batch);
-    meta.Prepare(batch, &slots, context_->device->GetPrimaryComputeStream());
+    meta.Partition(requests, 0);
+    meta.Prepare(&slots, context_->device->GetPrimaryComputeStream());
     ASSERT_TRUE(batch.prepared);
     ASSERT_EQ(batch.token_num, 1u);
     ASSERT_EQ(batch.ring_size, ComputeC2RingSize());

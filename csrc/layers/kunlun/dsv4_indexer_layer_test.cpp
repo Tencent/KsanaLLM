@@ -92,10 +92,16 @@ class Dsv4IndexerLayerTest : public testing::Test {
     owner_.Init(config, model, 2, 2 * kPages, 0);
   }
 
-  template <typename T>
-  Tensor Upload(const std::vector<T>& values, DataType dtype, std::vector<size_t> shape = {}) {
+  template <typename T, typename Allocator>
+  Tensor Upload(const std::vector<T, Allocator>& values, DataType dtype, std::vector<size_t> shape = {}) {
     Tensor tensor(LOCATION_DEVICE, dtype, shape.empty() ? std::vector<size_t>{values.size()} : shape);
     Memcpy(tensor.GetPtr<void>(), values.data(), values.size() * sizeof(T), MEMCPY_HOST_TO_DEVICE);
+    return tensor;
+  }
+
+  Tensor Upload(const Tensor& host) {
+    Tensor tensor(LOCATION_DEVICE, host.dtype, host.shape);
+    Memcpy(tensor.GetPtr<void>(), host.GetPtr<void>(), host.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
     return tensor;
   }
 
@@ -154,18 +160,19 @@ class Dsv4IndexerLayerTest : public testing::Test {
     if constexpr (!kPrefill) ratio_meta.launch_batch_limit = launch_limit;
     // Zero-length rows are synthetic bypass inputs; real request rows always contain Q.
     if (std::find(final_lens.begin(), final_lens.end(), 0) != final_lens.end()) {
-      ratio_meta.seq_lens_host = lengths;
+      std::copy(lengths.begin(), lengths.end(), ratio_meta.seq_lens_host.GetPtr<int32_t>());
       ratio_meta.seq_lens_tensor = Upload(lengths, TYPE_INT32);
       ratio_meta.max_seq_kv = *std::max_element(lengths.begin(), lengths.end());
     } else {
-      ASSERT_EQ(ratio_meta.seq_lens_host, lengths);
+      ASSERT_EQ(ratio_meta.seq_lens_host.GetElementNumber(), lengths.size());
+      ASSERT_TRUE(std::equal(lengths.begin(), lengths.end(), ratio_meta.seq_lens_host.GetPtr<int32_t>()));
     }
     if (!empty_rows.empty()) {
       for (size_t row : empty_rows) {
         ASSERT_LT(row, rows);
         lengths[row] = 0;
       }
-      ratio_meta.seq_lens_host = lengths;
+      std::copy(lengths.begin(), lengths.end(), ratio_meta.seq_lens_host.GetPtr<int32_t>());
       ratio_meta.seq_lens_tensor = Upload(lengths, TYPE_INT32);
       ratio_meta.max_seq_kv = *std::max_element(lengths.begin(), lengths.end());
     }
@@ -368,19 +375,23 @@ TEST_F(Dsv4PagedIndexerLayerTest, LaunchLimitIsSharedAcrossLayersWithinEachForwa
     meta.token_num = batch;
     meta.attn_head_dim = kAttnHeadDim;
     meta.positions_tensor = Upload(std::vector<int64_t>(batch, 0), TYPE_INT64);
-    meta.block_table_host.resize(batch * pages);
+    meta.block_table_host = Tensor(LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(batch), pages});
+    meta.query_lod_host.resize(batch + 1);
+    meta.batch_indices_host = Tensor(LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(batch)});
     for (int r = 0; r < batch; ++r) {
       // Padded columns reference the last allocated page; visible KV uses only cache_pages.
-      for (int p = 0; p < pages; ++p) meta.block_table_host[r * pages + p] = std::min(p, cache_pages - 1);
-      meta.query_lod_host.push_back(r);
-      meta.batch_indices_host.push_back(r);
+      for (int p = 0; p < pages; ++p)
+        meta.block_table_host.GetPtr<int32_t>()[r * pages + p] = std::min(p, cache_pages - 1);
+      meta.query_lod_host.data()[r] = r;
+      meta.batch_indices_host.GetPtr<int32_t>()[r] = r;
     }
-    meta.query_lod_host.push_back(batch);
-    meta.block_table_tensor = Upload(meta.block_table_host, TYPE_INT32, {static_cast<size_t>(batch), pages});
-    meta.request_seq_lens_host.assign(batch, kv_len);
-    meta.request_seq_lens_tensor = Upload(meta.request_seq_lens_host, TYPE_INT32);
+    meta.query_lod_host.data()[batch] = batch;
+    meta.block_table_tensor = Upload(meta.block_table_host);
+    meta.request_seq_lens_host = Tensor(LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(batch)});
+    std::fill_n(meta.request_seq_lens_host.GetPtr<int32_t>(), batch, kv_len);
+    meta.request_seq_lens_tensor = Upload(meta.request_seq_lens_host);
     meta.query_lod_tensor = Upload(meta.query_lod_host, TYPE_INT32);
-    meta.batch_indices_tensor = Upload(meta.batch_indices_host, TYPE_INT32);
+    meta.batch_indices_tensor = Upload(meta.batch_indices_host);
     auto& ratio = meta.ratio_metas[0];
     ASSERT_EQ(ratio.launch_batch_limit, 0);
     ratio.max_seq_kv = kv_len;

@@ -205,6 +205,7 @@ class DeepSeekV41Model : public CommonModel {
 #ifdef ENABLE_KUNLUN
   Status BeginSequenceParallel(Tensor& full_residual, ForwardingContext& forwarding_context, bool seed_pre);
   Status MaterializeSequenceParallel(Tensor& full_residual, bool folded = false);
+  Status FoldSequenceParallelForHead(Tensor& full_residual, Layernorm* norm = nullptr);
 #endif
 
   std::unordered_map<int, std::shared_ptr<DeepSeekV41DecoderLayer>> layers_;

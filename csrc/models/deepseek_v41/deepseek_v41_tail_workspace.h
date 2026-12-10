@@ -15,22 +15,21 @@
 
 namespace ksana_llm {
 
-inline bool CanShareV41TailWorkspace(const RuntimeConfig& runtime, const PipelineConfig& pipeline) {
 #if defined(ENABLE_CUDA) && !defined(HAS_SM120) && !defined(HAS_SM120A)
+inline bool CanShareV41TailWorkspace(const RuntimeConfig& runtime, const PipelineConfig& pipeline) {
   // Other stream topologies retain private scratch until their consumers have been audited.
   return runtime.enable_decoder_swa_bounded_replay && pipeline.world_size == 1 && runtime.max_pp_batch_num == 1 &&
          runtime.parallel_basic_config.attn_cp_size == 1 &&
          runtime.parallel_basic_config.attn_data_parallel_size == 1 &&
          runtime.parallel_basic_config.expert_world_size == 1 &&
          runtime.moe_all_to_all_mode == MoeAllToAllMode::DISABLED && !runtime.enable_cuda_graph &&
-         !runtime.enable_shared_expert_moe_dispatch_overlap &&
-         !runtime.enable_shared_expert_moe_overlap;
-#else
-  (void)runtime;
-  (void)pipeline;
-  return false;
-#endif
+         !runtime.enable_shared_expert_moe_dispatch_overlap && !runtime.enable_shared_expert_moe_overlap;
 }
+#else
+inline bool CanShareV41TailWorkspace(const RuntimeConfig& /*runtime*/, const PipelineConfig& /*pipeline*/) {
+  return false;
+}
+#endif
 
 inline size_t V41TailWorkspaceBytes(size_t count, size_t stride) {
   KLLM_CHECK_WITH_INFO(stride == 0 || count <= std::numeric_limits<size_t>::max() / stride,
@@ -71,20 +70,6 @@ class V41TailWorkspace {
     return usage;
   }
 
-  void ValidateRestore(const Tensor& rows, const Tensor& full_view, size_t full_tokens, size_t compact_tokens) const {
-    KLLM_CHECK_WITH_INFO(rows.shape.size() == 2 && full_view.shape.size() == 2 &&
-                             rows.shape[0] == compact_tokens && full_view.shape[0] == full_tokens &&
-                             rows.shape[1] == full_view.shape[1] && rows.dtype == full_view.dtype &&
-                             full_view.location == MemoryLocation::LOCATION_DEVICE,
-                         "Tail restore requires matching compact and full row layouts");
-    const auto usage = ValidateUsage(rows, full_tokens, compact_tokens);
-    const void* scratch = GetTensor().GetPtr<void>();
-    CheckDisjoint(scratch, usage.compact_bytes, rows.GetPtr<void>(false), usage.compact_bytes);
-    // Restore clears every full output row before scattering the compact rows back.
-    CheckDisjoint(scratch, usage.compact_bytes, full_view.GetPtr<void>(false),
-                  V41TailWorkspaceBytes(full_tokens, usage.row_bytes));
-  }
-
   static void CheckDisjoint(const void* lhs, size_t lhs_bytes, const void* rhs, size_t rhs_bytes) {
     KLLM_CHECK_WITH_INFO((lhs != nullptr || lhs_bytes == 0) && (rhs != nullptr || rhs_bytes == 0),
                          "Tail row buffer has a null backing");
@@ -95,8 +80,7 @@ class V41TailWorkspace {
                              (rhs_bytes == 0 || rhs_bytes - 1 <= address_max - rhs_base),
                          "Tail row buffer address range overflow");
     if (lhs_bytes == 0 || rhs_bytes == 0) return;
-    const bool disjoint =
-        lhs_base <= rhs_base ? rhs_base - lhs_base >= lhs_bytes : lhs_base - rhs_base >= rhs_bytes;
+    const bool disjoint = lhs_base <= rhs_base ? rhs_base - lhs_base >= lhs_bytes : lhs_base - rhs_base >= rhs_bytes;
     KLLM_CHECK_WITH_INFO(disjoint, "Tail row workspace overlaps a source or full output buffer");
   }
 

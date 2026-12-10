@@ -135,7 +135,7 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   if (index_kpool_compress_gate_) index_kpool_compress_gate_->DisableFastBfp16Fc();
 #endif
 
-    // Initialize flash and paged indexer layers with local layer index
+  // Initialize flash and paged indexer layers with local layer index
 #ifdef ENABLE_KUNLUN
   // The V4.1 layers validate a compress ratio of {1, 2}; models without a V4.1 config (GLM5) use the
   // kpool path of the base layers instead.
@@ -248,7 +248,7 @@ Status SparseMlaIndexer::ForwardProjections(const Tensor& x, const Tensor& qr, c
 
   if (compressor_layer_) {
     auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta());
-    auto& v41_shared = dsv41_shared.compressor_v41;
+    auto& v41_shared = dsv41_shared.shared_compressor_v41.batch;
     STATUS_CHECK_RETURN(compressor_layer_->ForwardIndexerStore(
         &k_indexer_tensors[0], &k_norm_weight_, k_norm_eps_,
 #ifdef ENABLE_KUNLUN
@@ -423,19 +423,8 @@ Status SparseMlaIndexer::ForwardIndexLayers(const PreparedForward& prep, Tensor&
                                             ForwardingContext& forwarding_context, const Tensor* cp_full_rotary_pos,
                                             const LayerExecContext& exec_ctx) {
   const auto& model_input = forwarding_context.GetModelInput();
-#ifdef ENABLE_KUNLUN
   auto* flash_indexer = model_input->GetFlashMeta().GetIndexer();
   auto* shared_indexer = model_input->GetSharedAttentionMeta().GetIndexer();
-#else
-  auto* flash_indexer = model_input->GetFlashMeta().GetIndexer();
-  auto* shared_indexer = model_input->GetSharedAttentionMeta().GetIndexer();
-  if (v41_compress_ratio_ == 2) {
-    auto& c2_flash = static_cast<DeepSeekV41FlashAttentionMeta&>(model_input->GetFlashMeta());
-    auto& c2_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta());
-    flash_indexer = &c2_flash.c2_indexer;
-    shared_indexer = &c2_shared.c2_indexer;
-  }
-#endif
   const size_t total_tokens = prep.total_tokens;
   const size_t dp_decode_tokens = prep.dp_decode_tokens;
   const size_t dp_context_tokens = prep.dp_context_tokens;
@@ -463,12 +452,13 @@ Status SparseMlaIndexer::ForwardIndexLayers(const PreparedForward& prep, Tensor&
     fparams.k_norm_eps = k_norm_eps_;
     fparams.weights = &context_weights;
     fparams.quant_workspace = &quant_workspace;
-#ifdef ENABLE_KUNLUN
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
     // Only V4.1 models carry the layer-owned indexer batch meta; GLM5 and the other models use the per-field
     // views below, so the downcast must not run for them.
     const bool v41_indexer_meta = is_v41_model_;
     if (v41_indexer_meta) {
-      fparams.indexer_meta = &static_cast<const DeepSeekV41FlashAttentionMeta&>(model_input->GetFlashMeta()).indexer;
+      fparams.indexer_meta = &static_cast<const DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta())
+                                  .shared_indexer.prefill;
     }
     if (!v41_indexer_meta) {
 #else
@@ -543,42 +533,23 @@ Status SparseMlaIndexer::ForwardIndexLayers(const PreparedForward& prep, Tensor&
     if (hierarchical_mode_ != 0) {
       auto* dsa_shared = model_input->GetSharedAttentionMeta().GetDSA();
       fparams.hierarchical_candidate_blocks = &dsa_shared->hierarchical_candidate_blocks;
-      fparams.cu_seq_len_blocks = &flash_indexer->cu_seq_len_blocks_tensor;
+      if (!is_v41_model_) fparams.cu_seq_len_blocks = &flash_indexer->cu_seq_len_blocks_tensor;
     }
     STATUS_CHECK_RETURN(flash_sparse_mla_indexer_layer_->Forward(fparams, &context_output_tensors[0], exec_ctx));
   }
 
   if (dp_decode_tokens > 0) {
-    // Paged attention for decode tokens (after dp_context_tokens)
-    size_t skip_tokens = dp_context_tokens;
-    for (size_t i = 0; i < model_input->GetPagedMetas().size(); i++) {
-      auto* page_indexer = model_input->GetPagedMetas()[i]->GetIndexer();
-#ifdef ENABLE_KUNLUN
-      // The layer-owned batch meta is prepared only for V4.1 models. The kpool path (GLM5) has a
-      // different paged meta type, so it must take the count from its own indexer meta.
-      const size_t current_tokens =
-          is_v41_model_
-              ? static_cast<const DeepSeekV41PagedAttentionMeta&>(*model_input->GetPagedMetas()[i]).indexer.token_num
-              : page_indexer->total_dp_input_ids_len;
-#else
-      if (v41_compress_ratio_ == 2) {
-        page_indexer = &static_cast<DeepSeekV41PagedAttentionMeta&>(*model_input->GetPagedMetas()[i]).c2_indexer;
-      }
-      const size_t current_tokens = page_indexer->total_dp_input_ids_len;
-#endif
-
+    // Both decode paths share tensor slicing; metadata selection stays with the caller.
+    auto forward_decode = [&](size_t current_tokens, size_t skip_tokens,
+                              PagedSparseMlaIndexerLayer::PagedSparseMlaIndexerParams& pparams) -> Status {
       Tensor current_q_indexer =
           prep.q_indexer.GetView({current_tokens, n_heads_, head_dim_}, skip_tokens * n_heads_ * head_dim_);
       Tensor current_k_indexer = prep.k_indexer.GetView(
           {(is_kv_source_ && !compressor_layer_) ? current_tokens : 0, head_dim_}, skip_tokens * head_dim_);
       Tensor current_weights = prep.weights.GetView({current_tokens, n_heads_}, skip_tokens * n_heads_);
+      Tensor current_output =
+          topk_indices.GetView({current_tokens, topk_indices.shape[1]}, skip_tokens * topk_indices.shape[1]);
 
-      // Offset output tensor for current page
-      std::vector<Tensor> current_output_tensors = {
-          topk_indices.GetView({current_tokens, topk_indices.shape[1]}, skip_tokens * topk_indices.shape[1])};
-
-      auto& page_dsa = *model_input->GetPagedMetas()[i]->GetDSA();
-      PagedSparseMlaIndexerLayer::PagedSparseMlaIndexerParams pparams{};
       pparams.q = &current_q_indexer;
       pparams.k = &current_k_indexer;
       pparams.k_norm_weight = &k_norm_weight_;
@@ -586,85 +557,9 @@ Status SparseMlaIndexer::ForwardIndexLayers(const PreparedForward& prep, Tensor&
       pparams.k_norm_eps = k_norm_eps_;
       pparams.weights = &current_weights;
       pparams.quant_workspace = &quant_workspace;
-#ifdef ENABLE_KUNLUN
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
       pparams.graph_capturing = forwarding_context.IsGraphCapturing();
-      const bool v41_page_meta = is_v41_model_;
-      if (v41_page_meta) {
-        const auto& page_meta =
-            static_cast<const DeepSeekV41PagedAttentionMeta&>(*model_input->GetPagedMetas()[i]).indexer;
-        pparams.indexer_meta = &page_meta;
-        pparams.block_table = &page_meta.block_table_tensor;
-        pparams.layer_kv_cache_ptr = &page_meta.layer_kv_cache_ptr_tensor;
-      }
-      if (!v41_page_meta) {
-#else
-      {
 #endif
-        pparams.rotary_embedding_pos = &model_input->GetPagedMetas()[i]->rotary_embedding_pos;
-        pparams.store_out_loc = &page_dsa.store_out_loc;
-        pparams.block_table = &model_input->GetPagedMetas()[i]->block_table;
-        pparams.expanded_block_table = &page_dsa.expanded_block_table;
-        pparams.cu_seq_len_start = &page_indexer->cu_seq_len_start_tensor;
-        pparams.cu_seq_len_end = &page_indexer->cu_seq_len_end_tensor;
-        pparams.layer_kv_cache_ptr = &model_input->GetSharedAttentionMeta().GetDSA()->layer_indexer_kv_cache_ptr;
-        pparams.schedule_meta = &page_dsa.paged_schedule_meta;
-        pparams.max_compressed_seq_len = static_cast<int64_t>(page_indexer->max_compressed_seq_len);
-        pparams.sched_meta_initialized =
-            (page_dsa.paged_schedule_meta.shape.size() > 2 && page_dsa.paged_schedule_meta.shape[2] != 0);
-      }
-      // GLM-5.3-Flash index kpool branch
-      Tensor current_gate_score;
-      if (index_kpool_ > 1) {
-        current_gate_score = prep.gate_score.GetView({current_tokens, head_dim_}, skip_tokens * head_dim_);
-        pparams.gate_score = &current_gate_score;
-        pparams.index_kpool_compress_ape = &index_kpool_compress_ape_;
-
-        auto* shared_kpool = model_input->GetSharedAttentionMeta().GetKpool();
-        auto* paged_kpool = model_input->GetPagedMetas()[i]->GetKpool();
-        KLLM_CHECK_WITH_INFO(shared_kpool != nullptr && paged_kpool != nullptr,
-                             "KPOOL paged requires model-specific shared and paged metadata");
-        pparams.layer_kpool_state_ptr = &shared_kpool->layer_kpool_state_ptr_tensor;
-        pparams.kpool_state_buffer = &shared_kpool->dsa_kpool_state_buffer;
-        pparams.kpool_seq_lens = &paged_kpool->kpool_seq_lens_tensor;
-        pparams.kpool_seq_lens_host =
-            paged_kpool->kpool_seq_lens_host.empty() ? nullptr : paged_kpool->kpool_seq_lens_host.data();
-        pparams.kpool_seq_lens_host_count = paged_kpool->kpool_seq_lens_host.size();
-#ifdef ENABLE_KUNLUN
-        const auto& kpool_block_table_host =
-            is_v41_model_ ? static_cast<const DeepSeekV41PagedAttentionMeta&>(*model_input->GetPagedMetas()[i])
-                                .indexer.block_table_host
-                          : model_input->GetPagedMetas()[i]->block_table_host;
-        pparams.block_table_host = kpool_block_table_host.empty() ? nullptr : kpool_block_table_host.data();
-        pparams.block_table_host_count = kpool_block_table_host.size();
-#else
-        pparams.block_table_host = model_input->GetPagedMetas()[i]->block_table_host.empty()
-                                       ? nullptr
-                                       : model_input->GetPagedMetas()[i]->block_table_host.data();
-        pparams.block_table_host_count = model_input->GetPagedMetas()[i]->block_table_host.size();
-#endif
-        if (model_input->GetPagedMetas()[i]->q_seq_len == 1) {
-          pparams.kpool_state_indices_host =
-              paged_kpool->kpool_state_indices_host.empty() ? nullptr : paged_kpool->kpool_state_indices_host.data();
-          pparams.kpool_state_indices_host_count = paged_kpool->kpool_state_indices_host.size();
-          pparams.kpool_state_indices = &paged_kpool->kpool_state_indices_tensor;
-#ifdef ENABLE_KUNLUN
-          if (paged_kpool->kunlun_kpool_decode.max_seq_len > 0) {
-            pparams.kunlun_decode_meta = &paged_kpool->kunlun_kpool_decode;
-          }
-#endif
-        } else {
-#ifdef ENABLE_KUNLUN
-          pparams.kunlun_verify_meta = &paged_kpool->kunlun_kpool_verify;
-#endif
-          pparams.kpool_write_plan = &paged_kpool->write_plan;
-          pparams.kpool_write_req_host = paged_kpool->kpool_write_req_host.data();
-          pparams.kpool_write_req_host_count = paged_kpool->kpool_write_req_host.size();
-          pparams.kpool_write_start_host = paged_kpool->kpool_write_start_host.data();
-          pparams.kpool_write_start_host_count = paged_kpool->kpool_write_start_host.size();
-          pparams.kpool_write_loc_host = paged_kpool->kpool_write_loc_host.data();
-          pparams.kpool_write_loc_host_count = paged_kpool->kpool_write_loc_host.size();
-        }
-      }
 #ifdef ENABLE_KUNLUN
       pparams.fold_int8_slots = Glm5Int8ShouldPreFoldSlots(
           Glm5Int8KvEnabled(), index_kpool_, topk_indices.shape.size() >= 2 ? topk_indices.shape[1] : 0, index_topk_);
@@ -676,17 +571,93 @@ Status SparseMlaIndexer::ForwardIndexLayers(const PreparedForward& prep, Tensor&
         current_candidate_blocks = candidate_blocks.GetView({current_tokens, candidate_blocks.shape[1]},
                                                             skip_tokens * candidate_blocks.shape[1]);
         pparams.hierarchical_candidate_blocks = &current_candidate_blocks;
-        pparams.cu_seq_len_blocks = &page_indexer->cu_seq_len_blocks_tensor;
       }
-      STATUS_CHECK_RETURN(paged_sparse_mla_indexer_layer_->Forward(pparams, &current_output_tensors[0], exec_ctx));
-      // shape[2] is the CUDA DSA "meta initialized" flag. PrepareFlashMla only
-      // fills this tensor on CUDA, so on Kunlun it is a default Tensor with an
-      // empty shape. Writing shape[2] there segfaults the first decode step.
-      if (page_dsa.paged_schedule_meta.shape.size() > 2) {
-        page_dsa.paged_schedule_meta.shape[2] = 1;
-      }
+      return paged_sparse_mla_indexer_layer_->Forward(pparams, &current_output, exec_ctx);
+    };
 
-      skip_tokens += current_tokens;
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+    if (is_v41_model_) {
+      const auto& merged_decode =
+          static_cast<const DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta())
+              .shared_indexer.decode;
+      PagedSparseMlaIndexerLayer::PagedSparseMlaIndexerParams pparams{};
+      pparams.indexer_meta = &merged_decode;
+      pparams.block_table = &merged_decode.block_table_tensor;
+      pparams.layer_kv_cache_ptr = &merged_decode.layer_kv_cache_ptr_tensor;
+      STATUS_CHECK_RETURN(forward_decode(merged_decode.token_num, dp_context_tokens, pparams));
+    } else {
+#else
+    {
+#endif
+      // Other models retain one indexer invocation per decode page bucket.
+      size_t skip_tokens = dp_context_tokens;
+      for (const auto& page : model_input->GetPagedMetas()) {
+        auto* page_indexer = page->GetIndexer();
+        const size_t current_tokens = page_indexer->total_dp_input_ids_len;
+        auto& page_dsa = *page->GetDSA();
+        PagedSparseMlaIndexerLayer::PagedSparseMlaIndexerParams pparams{};
+        pparams.rotary_embedding_pos = &page->rotary_embedding_pos;
+        pparams.store_out_loc = &page_dsa.store_out_loc;
+        pparams.block_table = &page->block_table;
+        pparams.expanded_block_table = &page_dsa.expanded_block_table;
+        pparams.cu_seq_len_start = &page_indexer->cu_seq_len_start_tensor;
+        pparams.cu_seq_len_end = &page_indexer->cu_seq_len_end_tensor;
+        pparams.layer_kv_cache_ptr = &model_input->GetSharedAttentionMeta().GetDSA()->layer_indexer_kv_cache_ptr;
+        pparams.schedule_meta = &page_dsa.paged_schedule_meta;
+        pparams.max_compressed_seq_len = static_cast<int64_t>(page_indexer->max_compressed_seq_len);
+        pparams.sched_meta_initialized =
+            (page_dsa.paged_schedule_meta.shape.size() > 2 && page_dsa.paged_schedule_meta.shape[2] != 0);
+        // GLM-5.3-Flash index kpool branch
+        Tensor current_gate_score;
+        if (index_kpool_ > 1) {
+          current_gate_score = prep.gate_score.GetView({current_tokens, head_dim_}, skip_tokens * head_dim_);
+          pparams.gate_score = &current_gate_score;
+          pparams.index_kpool_compress_ape = &index_kpool_compress_ape_;
+
+          auto* shared_kpool = model_input->GetSharedAttentionMeta().GetKpool();
+          auto* paged_kpool = page->GetKpool();
+          KLLM_CHECK_WITH_INFO(shared_kpool != nullptr && paged_kpool != nullptr,
+                               "KPOOL paged requires model-specific shared and paged metadata");
+          pparams.layer_kpool_state_ptr = &shared_kpool->layer_kpool_state_ptr_tensor;
+          pparams.kpool_state_buffer = &shared_kpool->dsa_kpool_state_buffer;
+          pparams.kpool_seq_lens = &paged_kpool->kpool_seq_lens_tensor;
+          pparams.kpool_seq_lens_host =
+              paged_kpool->kpool_seq_lens_host.empty() ? nullptr : paged_kpool->kpool_seq_lens_host.data();
+          pparams.kpool_seq_lens_host_count = paged_kpool->kpool_seq_lens_host.size();
+          const auto& table = page->block_table_host;
+          pparams.block_table_host = table.empty() ? nullptr : table.data();
+          pparams.block_table_host_count = table.size();
+          if (page->q_seq_len == 1) {
+            pparams.kpool_state_indices_host =
+                paged_kpool->kpool_state_indices_host.empty() ? nullptr : paged_kpool->kpool_state_indices_host.data();
+            pparams.kpool_state_indices_host_count = paged_kpool->kpool_state_indices_host.size();
+            pparams.kpool_state_indices = &paged_kpool->kpool_state_indices_tensor;
+#ifdef ENABLE_KUNLUN
+            if (paged_kpool->kunlun_kpool_decode.max_seq_len > 0) {
+              pparams.kunlun_decode_meta = &paged_kpool->kunlun_kpool_decode;
+            }
+#endif
+          } else {
+#ifdef ENABLE_KUNLUN
+            pparams.kunlun_verify_meta = &paged_kpool->kunlun_kpool_verify;
+#endif
+            pparams.kpool_write_plan = &paged_kpool->write_plan;
+            pparams.kpool_write_req_host = paged_kpool->kpool_write_req_host.data();
+            pparams.kpool_write_req_host_count = paged_kpool->kpool_write_req_host.size();
+            pparams.kpool_write_start_host = paged_kpool->kpool_write_start_host.data();
+            pparams.kpool_write_start_host_count = paged_kpool->kpool_write_start_host.size();
+            pparams.kpool_write_loc_host = paged_kpool->kpool_write_loc_host.data();
+            pparams.kpool_write_loc_host_count = paged_kpool->kpool_write_loc_host.size();
+          }
+        }
+        if (hierarchical_mode_ != 0) pparams.cu_seq_len_blocks = &page_indexer->cu_seq_len_blocks_tensor;
+        STATUS_CHECK_RETURN(forward_decode(current_tokens, skip_tokens, pparams));
+        // Only CUDA fills the DSA scheduler tensor; Kunlun leaves its shape empty.
+        if (page_dsa.paged_schedule_meta.shape.size() > 2) {
+          page_dsa.paged_schedule_meta.shape[2] = 1;
+        }
+        skip_tokens += current_tokens;
+      }
     }
   }
 

@@ -23,6 +23,7 @@
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
 #include "kernels/nvidia/kpool_kernel_wrapper.h"
 #include "layers/attention_layer.h"  // For yarn mscale functions and InitYarnRotaryEmbedding
+#include "layers/nvidia/dsv4_indexer_meta.h"
 #include "layers/topk_layer.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"  // For DivRoundUp
@@ -147,9 +148,8 @@ Status PagedSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   max_decode_tokens_per_req_ = std::any_cast<int>(parameters[param_idx++]);
   block_stride_ = runtime_config.attn_backend_config.block_size;
   // This NVIDIA path is eager-only. CUDA Graph mode disables preparation for all layers.
-  if (GetEnvAsPositiveInt("KLLM_INDEXER_CANDIDATE_SCORING", 0) > 0 && hierarchical_mode_ != 0 &&
-      compress_ratio_ == 1 && n_heads_ == 32 && head_dim_ == 128 &&
-      runtime_config.parallel_basic_config.attn_cp_size == 1 &&
+  if (GetEnvAsPositiveInt("KLLM_INDEXER_CANDIDATE_SCORING", 0) > 0 && hierarchical_mode_ != 0 && compress_ratio_ == 1 &&
+      n_heads_ == 32 && head_dim_ == 128 && runtime_config.parallel_basic_config.attn_cp_size == 1 &&
       runtime_config.parallel_basic_config.attn_data_parallel_size == 1 && !runtime_config.enable_cuda_graph &&
       block_stride_ % 4 == 0 && block_stride_ <= std::numeric_limits<int>::max()) {
     cudaDeviceProp properties;
@@ -294,7 +294,28 @@ static Status SelectTopK(BaseLayer* topk_layer, const PagedMlaInputData<SCALAR_T
 }
 
 template <typename SCALAR_T>
-Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p, Tensor* output) {
+Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& params, Tensor* output) {
+  auto p = params;
+  if (p.indexer_meta != nullptr) {
+    const auto& meta = *p.indexer_meta;
+    KLLM_CHECK_WITH_INFO(
+        meta.prepared && meta.token_num == p.q->shape[0] && compress_ratio_ >= 1 && compress_ratio_ <= 2,
+        "V4.1 indexer layer requires prepared metadata matching its Q rows");
+    const auto& ratio = meta.ratio_metas[compress_ratio_ - 1];
+    p.rotary_embedding_pos = &meta.positions_tensor;
+    p.store_out_loc = &meta.store_out_loc_tensor;
+    // V4.1 flattens all decode queries to B=T, Q=1. Top-k uses the same
+    // per-query page table as logits, so physical slots stay request-local.
+    p.block_table = &meta.block_table_tensor;
+    p.cu_seq_len_end = &ratio.seq_lens_tensor;
+    p.cu_seq_len_blocks = &ratio.cu_seq_len_blocks_tensor;
+    p.layer_kv_cache_ptr = &meta.layer_kv_cache_ptr_tensor;
+    p.expanded_block_table = nullptr;
+    p.schedule_meta = &ratio.schedule_meta_tensor;
+    p.max_compressed_seq_len = ratio.max_seq_kv;
+    p.sched_meta_initialized = ratio.sched_meta_initialized;
+  }
+
   PagedMlaInputData<SCALAR_T> input_data{
       .q_ptr = p.q->GetPtr<SCALAR_T>(),
       .k_ptr = p.k->GetPtr<SCALAR_T>(),
@@ -462,7 +483,10 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const PagedSparseMlaIndexerParams& p
         static_cast<int>(input_data.total_q_tokens / input_data.batch_size), input_data.stream);
   } else {
     STATUS_CHECK_RETURN(ComputeMqaLogits<SCALAR_T>(input_data, workspace, rank_, n_heads_, head_dim_, block_size_,
-                                                 block_stride_, layer_index_, max_seq_len_));
+                                                   block_stride_, layer_index_, max_seq_len_));
+    if (p.indexer_meta != nullptr) {
+      p.indexer_meta->ratio_metas[compress_ratio_ - 1].sched_meta_initialized = true;
+    }
   }
 
   auto select = [&]() {

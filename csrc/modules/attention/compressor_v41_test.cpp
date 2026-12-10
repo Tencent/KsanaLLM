@@ -77,6 +77,40 @@ class CompressorV41TestModel : public CommonModel {
     return Status();
   }
 
+  // Feed deterministic per-request projections so mixed and sequential decoding see identical scores.
+  std::vector<uint16_t> RunProjectedCompressor(const std::vector<ForwardRequest>& requests) {
+    auto input = forwarding_context_->GetModelInput();
+    input->ParseFromRequests(requests);
+    StreamSynchronize(context_->device->GetH2DStream());
+    const size_t head_dim = base_model_config_->size_per_head;
+    size_t tokens = 0;
+    std::vector<bfloat16> values;
+    for (const auto& request : requests) {
+      const size_t end = request.forwarding_tokens->size();
+      const size_t begin = end - request.GetInputIdsLength();
+      tokens += end - begin;
+      for (size_t pos = begin; pos < end; ++pos) {
+        for (size_t col = 0; col < 2 * head_dim; ++col) {
+          values.push_back(
+              static_cast<bfloat16>(std::sin(static_cast<float>(request.req_id * 17 + pos * 13 + col) * 0.031f)));
+        }
+      }
+    }
+    Tensor projected(LOCATION_DEVICE, TYPE_BF16, {tokens, 2 * head_dim});
+    Memcpy(projected.GetPtr<void>(), values.data(), projected.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    Tensor x = workspace_tensor_.GetView({tokens, 1});  // Forward only reads x's row count with projected_input.
+    kv_compressed_output_tensor_.shape = {tokens, head_dim};
+    Memset(kv_compressed_output_tensor_.GetPtr<void>(), 0xCD, kv_compressed_output_tensor_.GetTotalBytes());
+    EXPECT_TRUE(
+        compressor_->Forward(x, workspace_tensor_, kv_compressed_output_tensor_, *forwarding_context_, &projected)
+            .OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    std::vector<uint16_t> output(tokens * head_dim);
+    Memcpy(output.data(), kv_compressed_output_tensor_.GetPtr<void>(), output.size() * sizeof(uint16_t),
+           MEMCPY_DEVICE_TO_HOST);
+    return output;
+  }
+
   // Drive CompressorV41.Forward end-to-end on a batch of forward requests.
   Status RunCompressor(const std::vector<ForwardRequest>& forward_reqs) {
     forwarding_context_->GetModelInput()->ParseFromRequests(forward_reqs);
@@ -201,7 +235,9 @@ class CompressorV41Test : public testing::Test {
  protected:
   // Initialise environment / block manager / cache for a specific compress_ratio (1 or 2).
   // Replaces the usual SetUp() since cache layout depends on compress_ratios.
-  void InitWithRatio(uint32_t compress_ratio, DataType state_dtype = TYPE_BF16) {
+  // GetDecodeTokenNumThreshold caches its first configuration for the process.
+  // All fixtures must reserve the five-token decode geometry used by this suite.
+  void InitWithRatio(uint32_t compress_ratio, DataType state_dtype = TYPE_BF16, size_t draft_tokens = 4) {
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../examples/ksana_llm_deepseekv2.yaml";
@@ -266,6 +302,10 @@ class CompressorV41Test : public testing::Test {
     runtime_config.max_seq_len = 20;
     runtime_config.max_step_token_num = 40;
     runtime_config.enable_prefix_caching = true;
+    if (draft_tokens > 0) {
+      runtime_config.mtp_step_num = draft_tokens;
+      runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
+    }
     env->schedule_config_parser_.runtime_config_ = runtime_config;
 
     env->GetPipelineConfig(pipeline_config);
@@ -330,7 +370,7 @@ class CompressorV41Test : public testing::Test {
     std::shared_ptr<BaseWeight> bs1 = base_weight;
     auto test_model = std::make_shared<CompressorV41TestModel>(runtime_config, 0, context, bs1, block_cache_layout_);
 
-    // Wire InflightResourceManager so PrepareCompressorV41 can look up compressor slots.
+    // Wire InflightResourceManager so the compressor metadata can look up slots.
     auto inflight_mgr = std::make_shared<InflightResourceManager>();
     auto slot_res = std::make_shared<CompressorSlotResource>();
     slot_res->Init(runtime_config);
@@ -355,6 +395,60 @@ class CompressorV41Test : public testing::Test {
     forward.prefix_cache_len = 0;
     forward.kv_cached_token_num = 2;
     test_model->RunCompressor({forward});
+  }
+
+  void TestDynamicDecode() {
+    SetDevice(0);
+    auto weight = std::make_shared<CompressorV41Weight>(*model_config, runtime_config, 0, context);
+    weight->AddCompressorWeights();
+    auto model = std::make_shared<CompressorV41TestModel>(runtime_config, 0, context, weight, block_cache_layout_);
+    auto manager = std::make_shared<InflightResourceManager>();
+    auto slots = std::make_shared<CompressorSlotResource>();
+    slots->Init(runtime_config);
+    manager->RegisterResource("compressor_slot", slots);
+    model->SetInflightResourceManager(manager.get());
+    ASSERT_TRUE(ResolveMqaSwaBasePointers(model->forwarding_context_.get(), executor_block_manager).OK());
+
+    std::vector<int> ids{233, 1681, 321};
+    std::vector<FlexibleCachedCopyTask> tasks;
+    EmbeddingSlice slice;
+    std::vector<ForwardRequest> initial;
+    for (int64_t id : {71, 72, 73}) {
+      auto request = MakeRequest(ids, tasks, slice);
+      request.req_id = id;
+      slots->Alloc(id);
+      initial.push_back(request);
+    }
+    model->RunProjectedCompressor(initial);  // Park position 2 for the cross-step pairs.
+    auto mixed = initial;
+    const std::vector<size_t> widths{5, 3, 1};
+    for (size_t i = 0; i < mixed.size(); ++i) {
+      mixed[i].forwarding_tokens = std::make_shared<std::vector<int>>(3 + widths[i], 233);
+      mixed[i].kv_cached_token_num = 3;
+      mixed[i].kv_from_remote = true;
+    }
+    const auto actual = model->RunProjectedCompressor(mixed);
+    auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(
+        model->forwarding_context_->GetModelInput()->GetSharedAttentionMeta());
+    EXPECT_EQ(shared.shared_compressor_v41.prefill.token_num, 8u);
+    EXPECT_EQ(shared.shared_compressor_v41.decode.token_num, 1u);
+
+    const Tensor& ring = shared.shared_compressor_v41.state_ring_buffer_tensor;
+    Memset(ring.GetPtr<void>(), 0, ring.GetTotalBytes());
+    model->RunProjectedCompressor(initial);
+    std::vector<uint16_t> expected;
+    for (size_t i = 0; i < initial.size(); ++i) {
+      for (size_t pos = 3; pos < 3 + widths[i]; ++pos) {
+        auto request = initial[i];
+        request.forwarding_tokens = std::make_shared<std::vector<int>>(pos + 1, 233);
+        request.kv_cached_token_num = pos;
+        request.kv_from_remote = true;
+        const auto row = model->RunProjectedCompressor({request});
+        expected.insert(expected.end(), row.begin(), row.end());
+      }
+    }
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_EQ(actual, expected) << "mixed widths 5/3/1 must match sequential single-token C2 decoding bit for bit";
   }
 
  protected:
@@ -387,6 +481,18 @@ TEST_F(CompressorV41Test, ForwardC2Fp32State) {
   InitWithRatio(2, TYPE_FP32);
   SetupBf16Config();
   TestCompressorForward();
+}
+
+TEST_F(CompressorV41Test, DynamicDecodeWidthsMatchSequentialBf16) {
+  InitWithRatio(2, TYPE_BF16, 4);
+  SetupBf16Config();
+  TestDynamicDecode();
+}
+
+TEST_F(CompressorV41Test, DynamicDecodeWidthsMatchSequentialFp32) {
+  InitWithRatio(2, TYPE_FP32, 4);
+  SetupBf16Config();
+  TestDynamicDecode();
 }
 
 // encoder replay 的核心不变量（I13）在真实 kernel 上验证：fa_cached 以下的 KV 行必须保持原内容，

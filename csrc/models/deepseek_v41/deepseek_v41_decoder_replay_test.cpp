@@ -59,7 +59,7 @@ class DeepSeekV41DecoderReplayTest : public DeepSeekV41TestBase {
     const auto& tail = *shared->late_layer_tail;
     ASSERT_TRUE(tail.prepared);
     EXPECT_EQ(tail.full_tokens, input_ids.size());
-    ASSERT_EQ(tail.layout.total_tail_tokens, MqaV41SharedAttentionMeta::kSwaSize);
+    ASSERT_EQ(tail.layout.total_tail_tokens, kDsv41SwaSize);
     EXPECT_LT(tail.layout.total_tail_tokens, input_ids.size());
     ASSERT_EQ(tail.layout.token_indices.size(), tail.layout.total_tail_tokens);
     EXPECT_EQ(tail.layout.token_indices.front(), input_ids.size() - tail.layout.total_tail_tokens);
@@ -72,7 +72,7 @@ TEST_F(DeepSeekV41DecoderReplayTest, ForwardFP8Test) {
   for (int i = 0; i < 4; ++i) {
     input_ids.insert(input_ids.end(), kInputIds.begin(), kInputIds.end());
   }
-  ASSERT_GT(input_ids.size(), MqaV41SharedAttentionMeta::kSwaSize);
+  ASSERT_GT(input_ids.size(), kDsv41SwaSize);
   RunForward(input_ids);
 }
 

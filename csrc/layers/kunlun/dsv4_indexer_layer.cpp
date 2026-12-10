@@ -392,7 +392,7 @@ Status FlashDsv4IndexerLayer::Forward(const FlashSparseMlaIndexerParams& p, Tens
     const size_t q_rows = chunk.token_num;
     if (chunk.kv_num == 0 || chunk.max_seq_kv <= index_topk_) continue;
     const int width = chunk.max_seq_kv;
-    auto* host_lod = const_cast<int32_t*>(ratio_meta.chunk_lod_host.data()) + chunk.lod_offset;
+    auto* host_lod = ratio_meta.chunk_lod_host.data() + chunk.lod_offset;
     auto* device_lod = ratio_meta.chunk_lod_tensor.GetPtr<int32_t>() + chunk.lod_offset;
     xdnn::VectorParam<int32_t> q_lod{host_lod, static_cast<int>(chunk.request_num + 1), device_lod};
     xdnn::VectorParam<int32_t> k_lod{host_lod + chunk.request_num + 1, static_cast<int>(chunk.request_num + 1),
@@ -515,7 +515,7 @@ Status PagedDsv4IndexerLayer::Forward(const PagedSparseMlaIndexerParams& p, Tens
     const auto& lod_host = shard.enabled ? ratio_meta.chunk_lod_host : meta.query_lod_host;
     const auto& lod_tensor = shard.enabled ? ratio_meta.chunk_lod_tensor : meta.query_lod_tensor;
     const xdnn::VectorParam<int32_t> q_lod =
-        merge ? xdnn::VectorParam<int32_t>{const_cast<int32_t*>(lod_host.data()),
+        merge ? xdnn::VectorParam<int32_t>{lod_host.data(),
                                            static_cast<int>(shard.enabled ? shard.request_num + 1 : lod_host.size()),
                                            lod_tensor.GetPtr<int32_t>()}
               : xdnn::VectorParam<int32_t>{nullptr, 0, nullptr};
@@ -524,7 +524,7 @@ Status PagedDsv4IndexerLayer::Forward(const PagedSparseMlaIndexerParams& p, Tens
     const xdnn::VectorParam<int32_t> scoring_lens =
         merge && shard.enabled
             ? xdnn::VectorParam<int32_t>{q_lod.cpu + q_lod.len, static_cast<int>(count), q_lod.xpu + q_lod.len}
-            : xdnn::VectorParam<int32_t>{const_cast<int32_t*>(full_lens_host.data()) + first, static_cast<int>(count),
+            : xdnn::VectorParam<int32_t>{full_lens_host.GetPtr<int32_t>() + first, static_cast<int>(count),
                                          full_lens.GetPtr<int32_t>() + first};
     STATUS_CHECK_RETURN(ComputePagedMqaLogits(xctx, &local_q, local_weights.GetPtr<float>(), kv_cache, local_table,
                                               scoring_lens, max_kv_len, ws_, n_heads_, head_dim_, block_size_,

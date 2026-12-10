@@ -212,14 +212,13 @@ class DeepSeekV41DSparkTest : public testing::Test {
     auto shared = std::make_unique<DeepSeekV41SharedAttentionMeta>();
 #  ifdef ENABLE_KUNLUN
     std::vector<Dsv41MqaLayerMeta> layer_metas(5);
-    shared->mqa_v41.layers = &layer_metas;
-    shared->mqa_v41.positions_tensor = Tensor(LOCATION_DEVICE, TYPE_INT64, {kMaxRows});
+    shared->mqa_v41.batch.layers = &layer_metas;
 #  else
     shared->mqa_v41.layer_swa_kv_cache_ptr_tensor = Tensor(LOCATION_HOST, TYPE_INT64, {7});
     std::fill_n(shared->mqa_v41.layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>(), 7, int64_t{0});
-    shared->rotary_embedding_pos = Tensor(LOCATION_DEVICE, TYPE_INT64, {kMaxRows});
 #  endif
-    shared->mqa_v41.raw_out_loc_tensor = Tensor(LOCATION_DEVICE, TYPE_INT32, {kMaxRows});
+    shared->mqa_v41.batch.positions_tensor = Tensor(LOCATION_DEVICE, TYPE_INT64, {kMaxRows});
+    shared->mqa_v41.batch.raw_out_loc_tensor = Tensor(LOCATION_DEVICE, TYPE_INT32, {kMaxRows});
     auto* meta = shared.get();
     forwarding.GetModelInput()->shared_attention_meta = std::move(shared);
     std::vector<std::unique_ptr<DeepSeekV41DSparkLayer>> stages;
@@ -246,12 +245,11 @@ class DeepSeekV41DSparkTest : public testing::Test {
     DSparkLayer reference_inject;
     ASSERT_TRUE(reference_inject.Init({}, runtime, context, 0).OK());
     auto& stream = context->device->GetPrimaryComputeStream();
+    const Tensor& positions_tensor = meta->mqa_v41.batch.positions_tensor;
 #  ifdef ENABLE_KUNLUN
     auto* ctx = static_cast<xdnn::Context*>(context->device->ext->GetXdnnContext(stream.Get()));
-    const Tensor& positions_tensor = meta->mqa_v41.positions_tensor;
     const size_t token_bytes = kHeadDim * sizeof(uint16_t);
 #  else
-    const Tensor& positions_tensor = meta->rotary_embedding_pos;
     const size_t token_bytes = cache_dtype == TYPE_FP8_DS_MLA ? 576 : kHeadDim;
 #  endif
     const size_t scale_bytes = cache_dtype == TYPE_FP8_DS_MLA ? 8 : 0;
@@ -299,7 +297,7 @@ class DeepSeekV41DSparkTest : public testing::Test {
       }
       if (local_rows) {
         Memcpy(positions_tensor.GetPtr<void>(), positions.data(), local_rows * sizeof(int64_t), MEMCPY_HOST_TO_DEVICE);
-        Memcpy(meta->mqa_v41.raw_out_loc_tensor.GetPtr<void>(), locations.data(), local_rows * sizeof(int32_t),
+        Memcpy(meta->mqa_v41.batch.raw_out_loc_tensor.GetPtr<void>(), locations.data(), local_rows * sizeof(int32_t),
                MEMCPY_HOST_TO_DEVICE);
       }
       Tensor projected(LOCATION_DEVICE, TYPE_BF16, {rows, width});
@@ -374,13 +372,13 @@ class DeepSeekV41DSparkTest : public testing::Test {
 #  endif
           Tensor local_kv = expected_kv.GetView({local_rows, kHeadDim}, offset * kHeadDim);
           Tensor kv_norm = weights->GetModelWeights(fmt::format("model.layers.{}.self_attn.kv_norm.weight", stage + 4));
-          ASSERT_TRUE(reference_inject
-                          .ForwardInjectKV(local_kv.GetPtr<void>(), kv_norm.GetPtr<void>(),
-                                           expected_cache.GetPtr<void>(), positions_tensor.GetPtr<int64_t>(),
-                                           cos_sin.GetPtr<void>(), meta->mqa_v41.raw_out_loc_tensor.GetPtr<int32_t>(),
-                                           config->layernorm_eps, local_rows, page_bytes, page_bits, cache_dtype,
-                                           blocks)
-                          .OK());
+          ASSERT_TRUE(
+              reference_inject
+                  .ForwardInjectKV(local_kv.GetPtr<void>(), kv_norm.GetPtr<void>(), expected_cache.GetPtr<void>(),
+                                   positions_tensor.GetPtr<int64_t>(), cos_sin.GetPtr<void>(),
+                                   meta->mqa_v41.batch.raw_out_loc_tensor.GetPtr<int32_t>(), config->layernorm_eps,
+                                   local_rows, page_bytes, page_bits, cache_dtype, blocks)
+                  .OK());
         }
         StreamSynchronize(stream);
 #  ifdef ENABLE_KUNLUN

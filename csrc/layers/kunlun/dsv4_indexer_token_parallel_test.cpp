@@ -376,7 +376,9 @@ TEST(Dsv4IndexerTokenParallel, DecodeAllowsEmptyShards) {
         Dsv4IndexerRatioMeta local;
         local.compress_ratio = ratio;
         local.max_seq_kv = 262144 / ratio;
-        local.seq_lens_host.assign(batch.token_num, local.max_seq_kv);
+        local.seq_lens_host = Tensor(LOCATION_HOST, TYPE_INT32, {batch.token_num});
+        std::fill_n(local.seq_lens_host.GetPtr<int32_t>(), batch.token_num, local.max_seq_kv);
+        local.chunk_lod_host.assign(5, 0);
         sharding.Prepare(batch, local);
         const size_t padded = (batch.token_num + world - 1) / world;
         const size_t begin = std::min(batch.token_num, rank * padded);
@@ -387,7 +389,8 @@ TEST(Dsv4IndexerTokenParallel, DecodeAllowsEmptyShards) {
         if (ratio == 1 && begin == batch.token_num) {
           EXPECT_EQ(local.shard.request_begin, 2);
           EXPECT_EQ(local.shard.request_num, 0);
-          EXPECT_EQ(local.chunk_lod_host, std::vector<int32_t>{0});
+          ASSERT_EQ(local.chunk_lod_host.size(), 1u);
+          EXPECT_EQ(local.chunk_lod_host[0], 0);
         }
       }
     }
@@ -429,8 +432,9 @@ TEST(Dsv4IndexerTokenParallel, PrefillWorkThresholds) {
       Dsv4IndexerRatioMeta local;
       local.compress_ratio = ratio;
       local.max_seq_kv = spec.max_kv;
-      local.seq_lens_host.assign(spec.rows, spec.short_kv);
-      std::fill_n(local.seq_lens_host.begin(), spec.long_rows, spec.max_kv);
+      local.seq_lens_host = Tensor(LOCATION_HOST, TYPE_INT32, {spec.rows});
+      std::fill_n(local.seq_lens_host.GetPtr<int32_t>(), spec.rows, spec.short_kv);
+      std::fill_n(local.seq_lens_host.GetPtr<int32_t>(), spec.long_rows, spec.max_kv);
       sharding.Prepare(batch, local);
       EXPECT_EQ(local.shard.enabled, spec.enabled);
     }
@@ -447,21 +451,26 @@ TEST(Dsv4IndexerTokenParallel, Tp8ShardsPreserveCausalEndpoints) {
   config.max_seq_len = endpoint;
   Dsv4IndexerBatchMeta batch;
   batch.token_num = rows;
-  batch.batch_indices_host.assign(rows, 0);
+  batch.batch_indices_host = Tensor(LOCATION_HOST, TYPE_INT32, {rows});
+  std::fill_n(batch.batch_indices_host.GetPtr<int32_t>(), rows, 0);
   for (uint32_t ratio : {1u, 2u}) {
     Dsv4IndexerRatioMeta source;
     source.compress_ratio = ratio;
     source.max_seq_kv = endpoint / ratio;
     source.chunks.push_back({0, rows, endpoint / ratio, 0, 1, 0, rows, endpoint / static_cast<int>(ratio)});
-    source.chunk_lod_host = {0, rows, 0, endpoint / static_cast<int>(ratio)};
-    if (ratio == 2) source.chunk_lod_host.insert(source.chunk_lod_host.end(), {0, endpoint});
-    for (size_t row = 0; row < rows; ++row) source.seq_lens_host.push_back((endpoint - rows + row + 1) / ratio);
+    std::vector<int32_t> lods{0, rows, 0, endpoint / static_cast<int>(ratio)};
+    if (ratio == 2) lods.insert(lods.end(), {0, endpoint});
+    source.chunk_lod_host = lods;
+    source.seq_lens_host = Tensor(LOCATION_HOST, TYPE_INT32, {rows});
+    for (size_t row = 0; row < rows; ++row)
+      source.seq_lens_host.GetPtr<int32_t>()[row] = (endpoint - rows + row + 1) / ratio;
     size_t covered = 0;
     for (size_t rank = 0; rank < world; ++rank) {
       SCOPED_TRACE(testing::Message() << "rank=" << rank << " C=" << ratio);
       Dsv4IndexerShardMeta sharding;
       sharding.Init(config, rank);
       auto local = source;
+      local.chunk_lod_host = lods;
       sharding.Prepare(batch, local);
       ASSERT_TRUE(local.shard.enabled);
       for (const auto& chunk : local.chunks) {
@@ -471,7 +480,7 @@ TEST(Dsv4IndexerTokenParallel, Tp8ShardsPreserveCausalEndpoints) {
         const int local_endpoint = ratio == 2 ? lods[5] : lods[3];
         for (size_t row = 0; row < chunk.token_num; ++row) {
           EXPECT_EQ((local_endpoint - static_cast<int>(chunk.token_num - row - 1)) / ratio,
-                    source.seq_lens_host[chunk.token_offset + row]);
+                    source.seq_lens_host.GetPtr<int32_t>()[chunk.token_offset + row]);
         }
       }
     }
@@ -497,7 +506,7 @@ TEST(Dsv4IndexerTokenParallel, CausalTopkMatchesReplicatedOutput) {
         EXPECT_TRUE(input.WillShard());
         const auto& ratio_meta = input.meta_.ratio_metas[ratio - 1];
         for (const auto& chunk : ratio_meta.chunks) {
-          const auto lengths_begin = ratio_meta.seq_lens_host.begin() + chunk.token_offset;
+          const auto lengths_begin = ratio_meta.seq_lens_host.GetPtr<int32_t>() + chunk.token_offset;
           EXPECT_EQ(chunk.max_seq_kv, *std::max_element(lengths_begin, lengths_begin + chunk.token_num));
         }
         input.CheckBothPaths(barrier);

@@ -28,7 +28,7 @@ class ModelInstance {
  public:
   ModelInstance(const RuntimeConfig& runtime_config, std::shared_ptr<Context> context,
                 std::shared_ptr<BaseModelConfig> base_cfg)
-      : runtime_config_(runtime_config), context_(context), base_cfg_(base_cfg) {
+      : base_cfg_(base_cfg), runtime_config_(runtime_config), context_(context) {
     loader_models_threadpool_ = std::make_shared<ThreadPool>(context->global->GetTensorParallelSize());
     loader_models_threadpool_->Start();
   }

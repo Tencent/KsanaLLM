@@ -21,6 +21,7 @@
 
 namespace ksana_llm {
 
+#if defined(HAS_SM120) || defined(HAS_SM120A)
 TEST(Dsv4AttentionCapacityTest, CompressionAndDraftWidths) {
   for (const uint32_t ratio : {0u, 1u, 2u, 4u}) {
     const auto capacity = Dsv4AttentionCapacity::Create(12288, 1048576, 128, 0, 512, ratio);
@@ -55,7 +56,6 @@ TEST(Dsv4AttentionCapacityTest, RejectsInvalidInitialization) {
                std::invalid_argument);
 }
 
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
 TEST(Dsv4SparseIndexTest, StableCompactionAcrossChunksAndEmptyRows) {
   std::mt19937 random(5311);
   for (int width : {1, 4, 31, 32, 33, 64, 127, 128, 192, 8192}) {

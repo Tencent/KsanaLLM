@@ -28,7 +28,7 @@ V4.1 配置：40 层 + 3 层 MTP（共 43 层），`head_dim=512`，`qk_rope=64`
 | 1 | 主 KV：indexer K（fp8 128 B）+ scale（fp32 4 B） | `kv-cache` / `DeepSeekV41CacheLayout` | 2、8、14（ratio 2）；20（ratio 1） | 132 B / 压缩 token | 按 block、按层 chunk 发 RDMA | 跳过（`cached_block_count`） |
 | 1 | 主 KV：attention latent（nope 448 B fp8 + 8 B ue8m0 + rope 64×bf16 128 B） | 同上 | 同上 | 584 B / 压缩 token | 同上 | 跳过 |
 | 2 | SWA 窗口块 | `SWA-cache` / `DeepSeekV41SwaCacheLayout` | 全部 43 层（含 MTP） | 584 B × 256 token | 只传最后 W = ceil(128/256)+1 = 2 个 block，按 FA 全局 block 索引配对 | 不跳过（沿用 V4 逻辑） |
-| 3 | C2 ring state（kv + score，bf16） | `C2-state` / `CompressorV41SharedAttentionMeta::state_ring_buffer` | 2、8、14 | 2×512×2 B × ring 宽度 | 按 slot 整块写 | 不跳过 |
+| 3 | C2 ring state（kv + score，bf16） | `C2-state` / `shared_compressor_v41.state_ring_buffer_tensor`（`CompressorMeta`） | 2、8、14 | 2×512×2 B × ring 宽度 | 按 slot 整块写 | 不跳过 |
 
 C2 一律整 slot 传，不做「prompt 长度为偶数且 ring 中无未配对 token 就跳过」的优化：该优化依赖长度，收益仅 ≤ 48 KiB/请求，不值得增加一条分支。
 
@@ -64,9 +64,9 @@ C2 一律整 slot 传，不做「prompt 长度为偶数且 ring 中无未配对 
 
 V4.1 没有 c4 / c128 / c4-indexer，实现上**复用既有 c4 state slot**：[`DeepSeekV41AttentionMetaCreator::WireInflightResources`](../../../csrc/models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.cpp) 把 C2 ring 注册为按 slot 寻址的透明缓冲，`slot_stride_bytes = total_bytes / slot_pool_capacity`（整个 slot = 两个 c2 行 × 所有层）。pd_v2 的 wire / dispatcher / slot 预留路径完全不动，因此不需要新增协议字段，滚动升级时新旧节点互不影响。
 
-失败策略（宁可启动失败，也不让 Decode 从空 ring 继续）：ring 未分配但节点确实有 ratio-2 层（`c2_layer_num_on_node != 0`，说明 `Init` 已跑过）→ CHECK 失败；`RegisterC4StatePool` 返回失败 → CHECK 失败。
+失败策略（宁可启动失败，也不让 Decode 从空 ring 继续）：ring 未分配但节点确实有 ratio-2 层（`shared_compressor_v41.c2_layer_num != 0`，说明 `Init` 已跑过）→ CHECK 失败；`RegisterC4StatePool` 返回失败 → CHECK 失败。
 
-昆仑芯侧不注册：`ENABLE_KUNLUN` 下 `compressor_v41` 是 `CompressorBatchMeta`（ring 私有），且 pd_v2 数据面目前只在 CUDA 下编译。
+昆仑芯侧不注册：`ENABLE_KUNLUN` 下 `shared_compressor_v41` 是 `CompressorMeta`（ring 为私有字段 `state_ring_buffer_tensor_`），且 pd_v2 数据面目前只在 CUDA 下编译。
 
 ### 5.3 SWA
 

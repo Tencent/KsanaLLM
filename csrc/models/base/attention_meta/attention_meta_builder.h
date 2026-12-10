@@ -255,6 +255,11 @@ void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMe
 void EnsureBlockTableCapacity(Tensor& backing, size_t& capacity, std::vector<Tensor>& retired, size_t offset,
                               size_t elements, const AttentionBuilderConfig& config, const char* table_name);
 
+// Initializes shared cache bases without allocating or uploading a per-request block table.
+void PrepareLayerKVCachePointers(const StandardAttentionMeta& meta, StandardSharedAttentionMeta& shared_meta,
+                                 const AttentionBuilderConfig& config, int layer_kv_cache_ptr_layer_factor,
+                                 int layer_kv_cache_ptr_kv_factor);
+
 // Prepares the block table and layer_kv_cache_ptr for flashinfer / blocked-multi-token paths.
 // layer_kv_cache_ptr_layer_factor: number of flat cache pages encoded per block slot (use 1 for DSA,
 // layer_num_on_node for uniform layouts, or kv-cache layer_num_per_block when it differs from execution layers)

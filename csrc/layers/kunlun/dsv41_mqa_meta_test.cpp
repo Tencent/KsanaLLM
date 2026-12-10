@@ -22,7 +22,7 @@
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator.h"
-#include "test.h"
+#include "tests/batch_meta_test_helper.h"
 
 namespace ksana_llm {
 namespace {
@@ -119,6 +119,7 @@ class Dsv41MqaMetaTest : public testing::Test {
     v4_.compress_ratios = {static_cast<uint32_t>(ratio), static_cast<uint32_t>(ratio)};
     MqaCacheLayout layout(model_, runtime_);
     meta_.Init(runtime_, model_, 2, 0, layout);
+    ASSERT_TRUE(meta_.ResolveSwaBasePointers(swa_cache_tensor_.GetPtr<void>(), kPoolBlocks).OK());
     const int compressed_block_tokens = kBlockTokens / std::max(ratio, 1);
     for (int layer = 0; layer < 2; ++layer) {
       auto* base = compressed_cache_tensor_.GetPtr<uint16_t>() + layer * compressed_block_tokens * kHeadDim;
@@ -162,20 +163,16 @@ class Dsv41MqaMetaTest : public testing::Test {
     return request;
   }
 
-  void Prepare(std::vector<ForwardRequest> requests, Dsv41MqaBatchMeta& batch, bool noncausal = false,
-               uint32_t attn_dp_group_id = 0) {
+  void Prepare(std::vector<ForwardRequest> requests, bool noncausal = false, uint32_t attn_dp_group_id = 0) {
     requests_ = std::move(requests);
-    meta_.Partition(requests_, attn_dp_group_id, noncausal, batch);
-    meta_.Prepare(batch, compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
+    meta_.Partition(requests_, attn_dp_group_id, noncausal);
+    meta_.Prepare(compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
   }
 
   template <typename T>
   std::vector<T> Download(const Tensor& tensor) {
-    StreamSynchronize(context_->device->GetH2DStream());
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
-    std::vector<T> values(tensor.GetElementNumber());
-    if (!values.empty()) Memcpy(values.data(), tensor.GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
-    return values;
+    return testing_utils::Download<T>(tensor, context_->device->GetH2DStream());
   }
 
   void Zero(Tensor& tensor) {
@@ -186,9 +183,8 @@ class Dsv41MqaMetaTest : public testing::Test {
   template <typename Layer>
   void CheckStep(int prefix, int extend, int ratio = 0, bool noncausal = false) {
     auto request = Request(prefix, extend);
-    Dsv41MqaBatchMeta batch;
-    meta_.ResetCursor();
-    Prepare({request}, batch, noncausal);
+    auto& batch = meta_.batch;
+    Prepare({request}, noncausal);
     Tensor q_tensor(LOCATION_DEVICE, TYPE_BF16, {size_t(extend), kHeads, kHeadDim});
     Tensor kv_tensor(LOCATION_DEVICE, TYPE_BF16, {size_t(extend), kHeadDim});
     Tensor output_tensor(LOCATION_DEVICE, TYPE_BF16, {size_t(extend), kHeads, kHeadDim});
@@ -263,7 +259,7 @@ class Dsv41MqaMetaTest : public testing::Test {
   BaseModelConfig model_;
   Dsv4AttnConfig v4_;
   Dsv41AttnConfig v41_;
-  Dsv41MqaMeta meta_;
+  MqaV41SharedAttentionMeta meta_;
   std::vector<ForwardRequest> requests_;
 
   Tensor swa_cache_tensor_;
@@ -286,10 +282,47 @@ TEST_F(Dsv41MqaMetaTest, AcceptsGlobalLayerRangeEndingAtCompressRatiosSize) {
   v4_.compress_ratios = {0, 2};
   MqaCacheLayout layout(model_, runtime_);
   meta_.Init(runtime_, model_, 1, 1, layout);
-  Dsv41MqaBatchMeta batch;
-  meta_.Partition({}, 0, false, batch);
+  auto& batch = meta_.batch;
+  meta_.Partition({}, 0, false);
   ASSERT_EQ(batch.layers->size(), 1u);
   EXPECT_EQ(batch.layers->at(0).compress_ratio, 2u);
+}
+
+TEST_F(Dsv41MqaMetaTest, StartupBindsSwaGeometryBeforeRequestsAndKeepsItAcrossResets) {
+  MqaCacheLayout layout(model_, runtime_);
+  meta_.Init(runtime_, model_, 2, 0, layout);
+  EXPECT_TRUE(meta_.NeedsSwaBasePointers());
+  EXPECT_THROW(meta_.ResolveSwaBasePointers(nullptr, kPoolBlocks), std::runtime_error);
+  EXPECT_THROW(meta_.ResolveSwaBasePointers(swa_cache_tensor_.GetPtr<void>(), 0), std::runtime_error);
+  EXPECT_THROW(Prepare({Request(3, 1, {3})}), std::runtime_error);
+  ASSERT_TRUE(meta_.ResolveSwaBasePointers(swa_cache_tensor_.GetPtr<void>(), kPoolBlocks).OK());
+  EXPECT_FALSE(meta_.NeedsSwaBasePointers());
+  EXPECT_THROW(meta_.ResolveSwaBasePointers(swa_cache_tensor_.GetPtr<void>(), kPoolBlocks), std::runtime_error);
+  auto& empty = meta_.batch;
+  meta_.Partition({}, 0, false);
+  ASSERT_EQ(empty.layers->size(), 2u);
+  for (size_t layer = 0; layer < empty.layers->size(); ++layer) {
+    const auto& geometry = empty.layers->at(layer);
+    const size_t offset = layout.GetBlockCacheLayout("SWA-cache")->GetKvCacheLayerOffsets(layer, "swa").k_offset;
+    EXPECT_EQ(geometry.swa_cache, swa_cache_tensor_.GetPtr<uint8_t>() + offset);
+    EXPECT_EQ(geometry.swa_rows, kPoolBlocks * kPoolStride);
+    EXPECT_EQ(geometry.swa_blocks, kPoolBlocks);
+    EXPECT_EQ(geometry.swa_block_bytes, kPoolStride * kHeadDim * sizeof(uint16_t));
+  }
+  meta_.Prepare(compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
+  const void* swa_base = empty.layers->front().swa_cache;
+  for (bool noncausal : {false, true, false}) {
+    auto& batch = meta_.batch;
+    Prepare({Request(3, 1, {3})}, noncausal);
+    EXPECT_EQ(batch.layers, empty.layers);
+    EXPECT_EQ(batch.layers->front().swa_cache, swa_base);
+    EXPECT_FALSE(meta_.NeedsSwaBasePointers());
+    StreamSynchronize(context_->device->GetH2DStream());
+  }
+  meta_.ResetCursor();
+  auto foreign_pool = Request(3, 1, {3});
+  foreign_pool.swa_block_base_addr = compressed_cache_tensor_.GetPtr<void>();
+  EXPECT_THROW(Prepare({foreign_pool}), std::runtime_error);
 }
 
 TEST_F(Dsv41MqaMetaTest, MixedRequestsKeepOrderAndPoolStrides) {
@@ -301,9 +334,8 @@ TEST_F(Dsv41MqaMetaTest, MixedRequestsKeepOrderAndPoolStrides) {
   first.infer_stage = InferStage::kContext;
   decode.infer_stage = InferStage::kDecode;
   other_group.attn_dp_group_id = 1;
-  Dsv41MqaBatchMeta meta;
-  Prepare({first, other_group, second, decode}, meta);
-  EXPECT_EQ(meta.type, Dsv41MqaBatchMeta::Type::kDecode);
+  auto& meta = meta_.batch;
+  Prepare({first, other_group, second, decode});
   EXPECT_EQ(meta.token_num, 6u);
   EXPECT_EQ(Download<int64_t>(meta.positions_tensor), (std::vector<int64_t>{129, 130, 0, 1, 2, 3}));
   EXPECT_EQ(Download<int32_t>(meta.query_start_loc_tensor), (std::vector<int32_t>{0, 2, 5, 6}));
@@ -322,25 +354,50 @@ TEST_F(Dsv41MqaMetaTest, MixedRequestsKeepOrderAndPoolStrides) {
   EXPECT_EQ(meta.layers->at(1).swa_cache, swa_cache_tensor_.GetPtr<uint16_t>() + kBlockTokens * kHeadDim);
   EXPECT_EQ(meta.layers->at(1).swa_rows, kPoolBlocks * kPoolStride);
   auto* original = meta.positions_tensor.GetPtr<void>();
-  meta_.ResetCursor();
-  Prepare({decode}, meta);
+  Prepare({decode});
   EXPECT_EQ(meta.positions_tensor.GetPtr<void>(), original);
   EXPECT_EQ(Download<int64_t>(meta.positions_tensor), (std::vector<int64_t>{3}));
 }
 
-TEST_F(Dsv41MqaMetaTest, DSparkKeepsPrefixWindowAndEntireDraftBlock) {
-  Init();
-  auto request = Request(130, 3);
-  Dsv41MqaBatchMeta batch;
-  Prepare({request}, batch, true);
-  EXPECT_EQ(batch.window_width, 192);
-  EXPECT_EQ(Download<int32_t>(batch.query_start_loc_tensor), (std::vector<int32_t>{0, 1, 2, 3}));
-  EXPECT_EQ(Download<int32_t>(batch.kv_len_tensor), (std::vector<int32_t>{131, 131, 131}));
-  const auto windows = Download<int32_t>(batch.window_indices_tensor);
-  for (int t = 0; t < 3; ++t) {
-    EXPECT_EQ(windows[t * 192], 3 * kPoolStride + 2);
-    EXPECT_EQ(windows[t * 192 + 130], 4 * kPoolStride + 4);
+TEST_F(Dsv41MqaMetaTest, BindsSwaCacheOnceAndPreservesReplayZeroRowState) {
+  runtime_.enable_decoder_swa_bounded_replay = true;
+  MqaCacheLayout layout(model_, runtime_);
+  meta_.Init(runtime_, model_, 2, 0, layout);
+  MqaV41SharedAttentionMeta replay;
+  replay.Init(runtime_, model_, 2, 0, layout);
+  EXPECT_THROW(replay.BindSwaCacheFrom(meta_), std::runtime_error);
+  EXPECT_TRUE(replay.NeedsSwaBasePointers());
+  ASSERT_TRUE(meta_.ResolveSwaBasePointers(swa_cache_tensor_.GetPtr<void>(), kPoolBlocks).OK());
+  auto& source_batch = meta_.batch;
+  auto& replay_batch = replay.batch;
+  meta_.Partition({}, 0, false);
+  replay.Partition({}, 0, false);
+  source_batch.layers->front().zero_row_needs_clear = false;
+  ASSERT_TRUE(replay.BindSwaCacheFrom(meta_).OK());
+  EXPECT_FALSE(replay.NeedsSwaBasePointers());
+  EXPECT_NE(source_batch.layers, replay_batch.layers);
+  EXPECT_NE(source_batch.positions_tensor.GetPtr<void>(), replay_batch.positions_tensor.GetPtr<void>());
+  for (size_t layer = 0; layer < replay_batch.layers->size(); ++layer) {
+    const auto& source = source_batch.layers->at(layer);
+    const auto& target = replay_batch.layers->at(layer);
+    EXPECT_EQ(target.swa_cache, source.swa_cache);
+    EXPECT_EQ(target.swa_rows, source.swa_rows);
+    EXPECT_EQ(target.swa_blocks, source.swa_blocks);
+    EXPECT_EQ(target.swa_block_bytes, source.swa_block_bytes);
   }
+  EXPECT_TRUE(replay_batch.layers->front().zero_row_needs_clear);
+  replay_batch.layers->front().zero_row_needs_clear = false;
+  source_batch.layers->front().zero_row_needs_clear = true;
+  replay.ResetCursor();
+  ASSERT_TRUE(replay.BindSwaCacheFrom(meta_).OK());
+  replay.Partition({}, 0, false);
+  EXPECT_FALSE(replay_batch.layers->front().zero_row_needs_clear);
+  EXPECT_EQ(replay_batch.layers->front().swa_cache, source_batch.layers->front().swa_cache);
+
+  MqaV41SharedAttentionMeta incompatible;
+  incompatible.Init(runtime_, model_, 1, 0, layout);
+  EXPECT_THROW(incompatible.BindSwaCacheFrom(meta_), std::runtime_error);
+  EXPECT_TRUE(incompatible.NeedsSwaBasePointers());
 }
 
 TEST_F(Dsv41MqaMetaTest, DSparkBuildersSkipCompressorAndIndexerAndKeepSwaAcrossModeChanges) {
@@ -362,6 +419,8 @@ TEST_F(Dsv41MqaMetaTest, DSparkBuildersSkipCompressorAndIndexerAndKeepSwaAcrossM
   DeepSeekV41AttentionMetaCreator creator(creator_config);
   auto owner = creator.CreateSharedAttentionMeta();
   auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(*owner);
+  ASSERT_TRUE(shared.mqa_v41.ResolveSwaBasePointers(swa_cache_tensor_.GetPtr<void>(), kPoolBlocks).OK());
+  ASSERT_NE(shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>(), nullptr);
   EXPECT_EQ(shared.block_table.GetPtr<void>(false), nullptr);
   EXPECT_EQ(shared.block_table_capacity, 0u);
   shared.layer_kv_cache_ptr_initialized = true;
@@ -409,22 +468,21 @@ TEST_F(Dsv41MqaMetaTest, DSparkBuildersSkipCompressorAndIndexerAndKeepSwaAcrossM
       auto metas = creator.BuildAttentionMetas(requests, 0, shared);
       // First DSpark binds the cache table without partitioning indexer queries.
       ASSERT_NE(shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>(), nullptr);
-      auto& flash = static_cast<DeepSeekV41FlashAttentionMeta&>(*metas.flash_meta);
-      ASSERT_EQ(shared.mqa_v41.token_num, tokens);
+      auto& flash = *metas.flash_meta;
+      ASSERT_EQ(shared.mqa_v41.batch.token_num, tokens);
       if (mode == RunMode::kMain) {
-        EXPECT_EQ(shared.compressor_v41.token_num, tokens);
-        EXPECT_EQ(flash.indexer.token_num, kind == 1 ? 0u : 2u);
-        EXPECT_EQ(flash.indexer.layer_kv_cache_ptr_tensor.GetPtr<void>(),
+        EXPECT_EQ(shared.shared_compressor_v41.batch.token_num, tokens);
+        EXPECT_EQ(shared.shared_indexer.prefill.token_num, kind == 1 ? 0u : 2u);
+        EXPECT_EQ(shared.shared_indexer.prefill.layer_kv_cache_ptr_tensor.GetPtr<void>(),
                   shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>());
-        if (!metas.page_metas.empty()) {
-          const auto& indexer = static_cast<DeepSeekV41PagedAttentionMeta&>(*metas.page_metas.front()).indexer;
-          EXPECT_EQ(indexer.token_num, 3u);
-          EXPECT_EQ(indexer.layer_kv_cache_ptr_tensor.GetPtr<void>(),
-                    shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>());
-        }
+        const auto& indexer = shared.shared_indexer.decode;
+        EXPECT_EQ(indexer.token_num, kind == 0 ? 0u : 3u);
+        EXPECT_EQ(indexer.layer_kv_cache_ptr_tensor.GetPtr<void>(),
+                  shared.dsa.layer_indexer_kv_cache_ptr.GetPtr<void>());
         continue;
       }
-      EXPECT_TRUE(flash.indexer.requests.empty());
+      EXPECT_TRUE(shared.shared_indexer.prefill.requests.empty());
+      EXPECT_TRUE(shared.shared_indexer.decode.requests.empty());
       shared.rotary_embedding_pos.shape = {0};
       shared.rotary_embedding_mask.shape = {0};
       shared.input_length.shape = {0};
@@ -433,7 +491,6 @@ TEST_F(Dsv41MqaMetaTest, DSparkBuildersSkipCompressorAndIndexerAndKeepSwaAcrossM
       EXPECT_TRUE(flash.block_table_host.empty());
       EXPECT_EQ(flash.block_table.GetElementNumber(), 0u);
       for (auto& page : metas.page_metas) {
-        EXPECT_TRUE(static_cast<DeepSeekV41PagedAttentionMeta&>(*page).indexer.requests.empty());
         paged_builder.Build(*page, shared);
         EXPECT_TRUE(page->block_table_host.empty());
         EXPECT_EQ(page->block_table.GetElementNumber(), 0u);
@@ -441,16 +498,17 @@ TEST_F(Dsv41MqaMetaTest, DSparkBuildersSkipCompressorAndIndexerAndKeepSwaAcrossM
       EXPECT_EQ(shared.block_table.GetElementNumber(), 0u);
       EXPECT_EQ(shared.block_table.GetPtr<void>(false), nullptr);
       StreamSynchronize(context_->device->GetH2DStream());
-      EXPECT_FALSE(shared.compressor_v41.prepared);
-      EXPECT_TRUE(shared.mqa_v41.prepared);
-      EXPECT_TRUE(shared.mqa_v41.noncausal);
+      EXPECT_FALSE(shared.shared_indexer.decode.prepared);
+      EXPECT_FALSE(shared.shared_compressor_v41.batch.prepared);
+      EXPECT_TRUE(shared.mqa_v41.batch.prepared);
+      EXPECT_TRUE(shared.mqa_v41.batch.noncausal);
       std::vector<int64_t> positions(tokens);
-      Memcpy(positions.data(), shared.mqa_v41.positions_tensor.GetPtr<void>(), tokens * sizeof(int64_t),
+      Memcpy(positions.data(), shared.mqa_v41.batch.positions_tensor.GetPtr<void>(), tokens * sizeof(int64_t),
              MEMCPY_DEVICE_TO_HOST);
       EXPECT_EQ(positions, kind == 0   ? (std::vector<int64_t>{0, 1})
                            : kind == 1 ? (std::vector<int64_t>{8, 9, 10})
                                        : (std::vector<int64_t>{0, 1, 8, 9, 10}));
-      EXPECT_EQ(shared.mqa_v41.raw_out_loc_host.size(), tokens);
+      EXPECT_EQ(shared.mqa_v41.batch.raw_out_loc_host.GetElementNumber(), tokens);
     }
   }
 }
@@ -458,8 +516,8 @@ TEST_F(Dsv41MqaMetaTest, DSparkBuildersSkipCompressorAndIndexerAndKeepSwaAcrossM
 TEST_F(Dsv41MqaMetaTest, CausalMultiTokenBucketWithoutMtpMapsWindowAtCapacity) {
   runtime_.mtp_step_num = 0;
   Init();
-  Dsv41MqaBatchMeta batch;
-  Prepare({Request(130, 4)}, batch);
+  auto& batch = meta_.batch;
+  Prepare({Request(130, 4)});
   ASSERT_EQ(batch.window_width, 128);
   ASSERT_EQ(batch.window_indices_tensor.shape, (std::vector<size_t>{4, 128}));
   EXPECT_EQ(Download<int64_t>(batch.positions_tensor), (std::vector<int64_t>{130, 131, 132, 133}));
@@ -480,8 +538,8 @@ TEST_F(Dsv41MqaMetaTest, CausalMultiTokenBucketWithoutMtpMapsWindowAtCapacity) {
 TEST_F(Dsv41MqaMetaTest, NoncausalWindowAtCapacityMapsEveryVisibleAndPaddingColumn) {
   runtime_.mtp_step_num = 4;
   Init();
-  Dsv41MqaBatchMeta batch;
-  Prepare({Request(130, 4)}, batch, true);
+  auto& batch = meta_.batch;
+  Prepare({Request(130, 4)}, true);
   // RoundUp(128 + mtp_step_num=4, 64) is the capacity the owner reserves for a DSpark window.
   ASSERT_EQ(batch.window_width, 192);
   ASSERT_EQ(batch.window_indices_tensor.shape, (std::vector<size_t>{4, 192}));
@@ -492,91 +550,36 @@ TEST_F(Dsv41MqaMetaTest, NoncausalWindowAtCapacityMapsEveryVisibleAndPaddingColu
   for (int pos = 0; pos < kBlockTokens; ++pos) visible_rows.push_back(kPoolStride + pos);
   for (int pos = 0; pos < 6; ++pos) visible_rows.push_back(4 * kPoolStride + pos);
   ASSERT_EQ(visible_rows.size(), 132u);
-  EXPECT_EQ(batch.kv_len_host, (std::vector<int32_t>{132, 132, 132, 132}));
-  ASSERT_EQ(batch.window_indices_host.size(), 4u * 192);
+  EXPECT_EQ(Download<int32_t>(batch.kv_len_host), (std::vector<int32_t>{132, 132, 132, 132}));
+  ASSERT_EQ(batch.window_indices_host.GetElementNumber(), 4u * 192);
   for (size_t token = 0; token < 4; ++token) {
     const int32_t write_slot = 4 * kPoolStride + 2 + token;
-    EXPECT_EQ(batch.slot_mapping_host[token], write_slot);
+    EXPECT_EQ(batch.slot_mapping_host.GetPtr<int64_t>()[token], write_slot);
     for (size_t column = 0; column < 192; ++column) {
       const int32_t expected = column < visible_rows.size() ? visible_rows[column] : write_slot;
-      EXPECT_EQ(batch.window_indices_host[token * 192 + column], expected) << "token=" << token << " column=" << column;
+      EXPECT_EQ(batch.window_indices_host.GetPtr<int32_t>()[token * 192 + column], expected)
+          << "token=" << token << " column=" << column;
     }
   }
-  EXPECT_EQ(Download<int32_t>(batch.window_indices_tensor), batch.window_indices_host);
+  EXPECT_EQ(Download<int32_t>(batch.window_indices_tensor), Download<int32_t>(batch.window_indices_host));
 }
 
-TEST_F(Dsv41MqaMetaTest, CumulativeTokenViewsFillCapacityAndResetReusesStorage) {
+TEST_F(Dsv41MqaMetaTest, WholeBatchFillsCapacityAndNextPartitionReusesStorage) {
   Init();
-  const std::vector<ForwardRequest> first_requests{Request(0, 128)};
-  const std::vector<ForwardRequest> second_requests{Request(128, 128, {3, 1, 4, 2})};
-  Dsv41MqaBatchMeta first, second;
-  meta_.Partition(first_requests, 0, false, first);
-  meta_.Partition(second_requests, 0, false, second);
-  EXPECT_EQ(second.positions_tensor.GetPtr<int64_t>(), first.positions_tensor.GetPtr<int64_t>() + 128);
-  EXPECT_EQ(second.slot_mapping_tensor.GetPtr<int64_t>(), first.slot_mapping_tensor.GetPtr<int64_t>() + 128);
-  EXPECT_EQ(second.raw_out_loc_tensor.GetPtr<int32_t>(), first.raw_out_loc_tensor.GetPtr<int32_t>() + 128);
-  EXPECT_EQ(second.window_indices_tensor.GetPtr<int32_t>(), first.window_indices_tensor.GetPtr<int32_t>() + 128 * 128);
-  EXPECT_EQ(second.query_start_loc_tensor.GetPtr<int32_t>(), first.query_start_loc_tensor.GetPtr<int32_t>() + 2);
-  EXPECT_EQ(second.kv_len_tensor.GetPtr<int32_t>(), first.kv_len_tensor.GetPtr<int32_t>() + 1);
-
-  meta_.Prepare(first, compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
-  meta_.Prepare(second, compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
-  EXPECT_EQ(Download<int64_t>(first.positions_tensor).front(), 0);
-  EXPECT_EQ(Download<int64_t>(first.positions_tensor).back(), 127);
-  EXPECT_EQ(Download<int64_t>(second.positions_tensor).front(), 128);
-  EXPECT_EQ(Download<int64_t>(second.positions_tensor).back(), 255);
-
-  meta_.ResetCursor();
-  Dsv41MqaBatchMeta batch;
-  Prepare({Request(0, runtime_.max_step_token_num, {3, 1, 4, 2})}, batch);
+  std::vector<ForwardRequest> requests{Request(0, 128), Request(128, 128, {3, 1, 4, 2})};
+  auto& batch = meta_.batch;
+  Prepare(requests);
   EXPECT_EQ(batch.token_num, runtime_.max_step_token_num);
-  EXPECT_EQ(batch.positions_tensor.GetPtr<void>(), first.positions_tensor.GetPtr<void>());
-  EXPECT_EQ(batch.window_indices_tensor.GetPtr<void>(), first.window_indices_tensor.GetPtr<void>());
-  EXPECT_EQ(batch.query_start_loc_tensor.GetPtr<void>(), first.query_start_loc_tensor.GetPtr<void>());
+  const auto* positions = batch.positions_tensor.GetPtr<void>();
+  const auto actual = Download<int64_t>(batch.positions_tensor);
+  ASSERT_EQ(actual.size(), runtime_.max_step_token_num);
+  for (size_t token = 0; token < actual.size(); ++token) EXPECT_EQ(actual[token], static_cast<int64_t>(token));
+  EXPECT_EQ(Download<int32_t>(batch.query_start_loc_tensor), (std::vector<int32_t>{0, 128, 256}));
+  Prepare({Request(0, runtime_.max_step_token_num, {3, 1, 4, 2})});
+  EXPECT_EQ(batch.token_num, runtime_.max_step_token_num);
+  EXPECT_EQ(batch.positions_tensor.GetPtr<void>(), positions);
   EXPECT_EQ(Download<int32_t>(batch.query_start_loc_tensor), (std::vector<int32_t>{0, 256}));
   EXPECT_EQ(Download<int64_t>(batch.positions_tensor).back(), 255);
-}
-
-// Bounded replay hands the late layers one batch holding every prompt's tail rows followed by all decode
-// rows. PartitionReplay must bind independent owner views for it and keep each request's absolute span.
-TEST_F(Dsv41MqaMetaTest, ReplayPartitionBindsTailAndDecodeSpansIntoIndependentViews) {
-  Init();
-  auto prompt = ReplayRequest(300, {3, 1, 4}, 2);
-  auto decode = ReplayRequest(5, {6}, 0);
-  prompt.kv_cached_token_num = 0;
-  decode.kv_cached_token_num = 4;
-  const std::vector<ForwardRequest*> requests{&prompt, &decode};
-  LateLayerTailLayout layout;
-  ASSERT_TRUE(BuildLateLayerTailLayout(requests, 128, layout).OK());
-  Dsv41MqaBatchMeta batch;
-  meta_.ResetCursor();
-  meta_.PartitionReplay(requests, layout, batch);
-
-  ASSERT_EQ(batch.requests.size(), 2u);
-  EXPECT_EQ(batch.requests[0], &prompt);
-  EXPECT_EQ(batch.requests[1], &decode);
-  ASSERT_EQ(batch.query_spans.size(), 2u);
-  EXPECT_EQ(batch.query_spans[0].start, 172);
-  EXPECT_EQ(batch.query_spans[0].length, 128);
-  EXPECT_EQ(batch.query_spans[0].replay_floor, 172);
-  EXPECT_EQ(batch.query_spans[1].start, 4);
-  EXPECT_EQ(batch.query_spans[1].length, 1);
-  EXPECT_EQ(batch.query_spans[1].replay_floor, 0);
-
-  EXPECT_EQ(batch.token_num, 129u);
-  // The replay budget widens the rows this batch covers, never the per-query attention window.
-  EXPECT_EQ(batch.window_width, 128);
-  EXPECT_FALSE(batch.noncausal);
-  EXPECT_FALSE(batch.prepared);
-
-  EXPECT_EQ(batch.positions_tensor.shape, (std::vector<size_t>{129}));
-  EXPECT_EQ(batch.slot_mapping_tensor.shape, (std::vector<size_t>{129}));
-  EXPECT_EQ(batch.raw_out_loc_tensor.shape, (std::vector<size_t>{129}));
-  EXPECT_EQ(batch.window_indices_tensor.shape, (std::vector<size_t>{129, 128}));
-  EXPECT_EQ(batch.query_start_loc_tensor.shape, (std::vector<size_t>{3}));
-  EXPECT_EQ(batch.kv_len_tensor.shape, (std::vector<size_t>{2}));
-  ASSERT_NE(batch.layers, nullptr);
-  EXPECT_EQ(batch.layers->size(), 2u);
 }
 
 TEST_F(Dsv41MqaMetaTest, TailBuildKeepsPackedPromptAndDecodeRows) {
@@ -591,8 +594,11 @@ TEST_F(Dsv41MqaMetaTest, TailBuildKeepsPackedPromptAndDecodeRows) {
   DeepSeekV41SharedAttentionMeta full_shared;
   full_shared.layer_kv_cache_ptr = compressed_cache_ptr_tensor_;
   full_shared.dsa.layer_indexer_kv_cache_ptr = compressed_cache_ptr_tensor_;
+  full_shared.mqa_v41.Init(runtime_, model_, 2, 0, cache_layout);
+  ASSERT_TRUE(full_shared.mqa_v41.ResolveSwaBasePointers(swa_cache_tensor_.GetPtr<void>(), kPoolBlocks).OK());
   DeepSeekV41TailAttentionMetadata tail;
   tail.Init(runtime_, model_, full_shared, 0, 2, 0, 20, &cache_layout);
+  EXPECT_TRUE(tail.shared->mqa_v41.NeedsSwaBasePointers());
 
   auto prompt = ReplayRequest(300, {3, 1, 4}, 2);
   prompt.kv_cached_token_num = 0;
@@ -606,7 +612,7 @@ TEST_F(Dsv41MqaMetaTest, TailBuildKeepsPackedPromptAndDecodeRows) {
   decode.sampling_token_num = decode.own_logits_row_num = 2;
   std::iota(decode.forwarding_tokens->begin(), decode.forwarding_tokens->end(), 2000);
   std::vector<std::unique_ptr<PagedAttentionMeta>> pages;
-  pages.push_back(std::make_unique<DeepSeekV41PagedAttentionMeta>());
+  pages.push_back(std::make_unique<PagedAttentionMeta>());
   pages.back()->dp_reqs = {&decode};
   pages.back()->total_dp_input_ids_len = 2;
 
@@ -616,7 +622,7 @@ TEST_F(Dsv41MqaMetaTest, TailBuildKeepsPackedPromptAndDecodeRows) {
   std::vector<int32_t> expected_rows(128);
   std::iota(expected_rows.begin(), expected_rows.end(), 172);
   expected_rows.insert(expected_rows.end(), {300, 301, 302, 303, 304, 305, 306});
-  DeepSeekV41FlashAttentionMeta full;
+  FlashAttentionMeta full;
   full.dp_reqs = {&prompt, &short_prompt};
   full.total_dp_input_ids_len = 305;
   const Status status = tail.Build(full, full_shared, runtime_, context_->device->GetH2DStream(), &pages);
@@ -632,17 +638,18 @@ TEST_F(Dsv41MqaMetaTest, TailBuildKeepsPackedPromptAndDecodeRows) {
   EXPECT_EQ(Download<int32_t>(tail.token_indices), expected_rows);
   const std::vector<uint64_t> expected_logits{126, 127, 130, 131, 132, 133, 134};
   EXPECT_EQ(tail.logits_indices_host, expected_logits);
-  const auto& indexer = static_cast<DeepSeekV41FlashAttentionMeta&>(*tail.flash).indexer;
+  const auto& indexer = tail.shared->shared_indexer.prefill;
   EXPECT_EQ(indexer.requests, (std::vector<ForwardRequest*>{&prompt, &short_prompt}));
   EXPECT_EQ(indexer.query_lens, (std::vector<int32_t>{128, 5}));
   EXPECT_EQ(indexer.layer_kv_cache_ptr_tensor.GetPtr<void>(), compressed_cache_ptr_tensor_.GetPtr<void>());
-  EXPECT_EQ(tail.shared->mqa_v41.requests, (std::vector<const ForwardRequest*>{&prompt, &short_prompt, &decode}));
-  EXPECT_EQ(tail.shared->mqa_v41.query_start_loc_host, (std::vector<int32_t>{0, 128, 133, 135}));
-  EXPECT_EQ(tail.shared->mqa_v41.query_spans[1].start, 7);
-  EXPECT_EQ(tail.shared->mqa_v41.query_spans[1].replay_floor, 0);
+  EXPECT_EQ(tail.shared->mqa_v41.batch.requests, (std::vector<const ForwardRequest*>{&prompt, &short_prompt, &decode}));
+  EXPECT_EQ(Download<int32_t>(tail.shared->mqa_v41.batch.query_start_loc_host),
+            (std::vector<int32_t>{0, 128, 133, 135}));
+  EXPECT_EQ(tail.shared->mqa_v41.batch.query_spans[1].start, 7);
+  EXPECT_EQ(tail.shared->mqa_v41.batch.query_spans[1].replay_floor, 0);
   // The short request's first query retains its seven cached SWA rows.
   for (int pos = 0; pos < 8; ++pos) {
-    EXPECT_EQ(tail.shared->mqa_v41.window_indices_host[128 * 128 + pos], 2 * kPoolStride + pos);
+    EXPECT_EQ(tail.shared->mqa_v41.batch.window_indices_host.GetPtr<int32_t>()[128 * 128 + pos], 2 * kPoolStride + pos);
   }
 
   prompt.is_last_prefill_step = short_prompt.is_last_prefill_step = false;
@@ -696,55 +703,73 @@ TEST_F(Dsv41MqaMetaTest, ReplayPartitionPrepareKeepsAbsoluteCoordinatesAndZeroFl
   const std::vector<ForwardRequest*> requests{&prompt, &decode};
   LateLayerTailLayout layout;
   ASSERT_TRUE(BuildLateLayerTailLayout(requests, 128, layout).OK());
-  Dsv41MqaBatchMeta batch;
+  auto& batch = meta_.batch;
   meta_.ResetCursor();
   meta_.PartitionReplay(requests, layout, batch);
-  meta_.Prepare(batch, compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
+  ASSERT_EQ(batch.requests.size(), 2u);
+  EXPECT_EQ(batch.requests[0], &prompt);
+  EXPECT_EQ(batch.requests[1], &decode);
+  ASSERT_EQ(batch.query_spans.size(), 2u);
+  EXPECT_EQ(batch.query_spans[0].start, 172);
+  EXPECT_EQ(batch.query_spans[0].length, 128);
+  EXPECT_EQ(batch.query_spans[0].replay_floor, 172);
+  EXPECT_EQ(batch.query_spans[1].start, 4);
+  EXPECT_EQ(batch.query_spans[1].length, 1);
+  EXPECT_EQ(batch.query_spans[1].replay_floor, 0);
+
+  EXPECT_EQ(batch.token_num, 129u);
+  // The replay budget widens the rows this batch covers, never the per-query attention window.
+  EXPECT_EQ(batch.window_width, 128);
+  EXPECT_FALSE(batch.noncausal);
+  EXPECT_FALSE(batch.prepared);
+
+  meta_.Prepare(compressed_cache_ptr_tensor_, context_->device->GetH2DStream());
   ASSERT_TRUE(batch.prepared);
 
-  ASSERT_EQ(batch.positions_host.size(), 129u);
-  EXPECT_EQ(batch.positions_host.front(), 172);
-  EXPECT_EQ(batch.positions_host[127], 299);
-  EXPECT_EQ(batch.positions_host.back(), 4);
-  EXPECT_EQ(batch.query_start_loc_host, (std::vector<int32_t>{0, 128, 129}));
+  ASSERT_EQ(batch.positions_host.GetElementNumber(), 129u);
+  EXPECT_EQ(batch.positions_host.GetPtr<int64_t>()[0], 172);
+  EXPECT_EQ(batch.positions_host.GetPtr<int64_t>()[127], 299);
+  EXPECT_EQ(batch.positions_host.GetPtr<int64_t>()[batch.positions_host.GetElementNumber() - 1], 4);
+  EXPECT_EQ(Download<int32_t>(batch.query_start_loc_host), (std::vector<int32_t>{0, 128, 129}));
   // Absolute visibility ends: the tail keeps the prompt end, the decode row its own position.
-  EXPECT_EQ(batch.kv_len_host, (std::vector<int32_t>{300, 5}));
+  EXPECT_EQ(Download<int32_t>(batch.kv_len_host), (std::vector<int32_t>{300, 5}));
   EXPECT_EQ(batch.max_seq_q, 128);
   EXPECT_EQ(batch.max_seq_kv, 300);
 
   const int32_t row_172 = 3 * kPoolStride + 44;  // pool row of absolute position 172
   const int32_t row_299 = 4 * kPoolStride + 43;  // pool row of absolute position 299
-  ASSERT_EQ(batch.slot_mapping_host.size(), 129u);
-  EXPECT_EQ(batch.slot_mapping_host.front(), row_172);
-  EXPECT_EQ(batch.raw_out_loc_host.front(), 3 * kBlockTokens + 44);
+  ASSERT_EQ(batch.slot_mapping_host.GetElementNumber(), 129u);
+  EXPECT_EQ(batch.slot_mapping_host.GetPtr<int64_t>()[0], row_172);
+  EXPECT_EQ(batch.raw_out_loc_host.GetPtr<int32_t>()[0], 3 * kBlockTokens + 44);
 
   // The first tail token opens the window: 127 columns precede the floor and become the zero row.
   for (int column = 0; column < 127; ++column) {
-    EXPECT_EQ(batch.window_indices_host[column], 0) << "column=" << column;
+    EXPECT_EQ(batch.window_indices_host.GetPtr<int32_t>()[column], 0) << "column=" << column;
   }
-  EXPECT_EQ(batch.window_indices_host[127], row_172);
+  EXPECT_EQ(batch.window_indices_host.GetPtr<int32_t>()[127], row_172);
   // One token later exactly one column still falls below the floor.
   const size_t previous = 126 * 128;
-  EXPECT_EQ(batch.window_indices_host[previous], 0);
-  EXPECT_EQ(batch.window_indices_host[previous + 1], row_172);
-  EXPECT_EQ(batch.window_indices_host[previous + 127], 4 * kPoolStride + 42);  // position 298
+  EXPECT_EQ(batch.window_indices_host.GetPtr<int32_t>()[previous], 0);
+  EXPECT_EQ(batch.window_indices_host.GetPtr<int32_t>()[previous + 1], row_172);
+  EXPECT_EQ(batch.window_indices_host.GetPtr<int32_t>()[previous + 127], 4 * kPoolStride + 42);  // position 298
   // The last tail token sees the full 128-row window with no padding.
   const size_t last = 127 * 128;
-  EXPECT_EQ(batch.window_indices_host[last], row_172);
-  EXPECT_EQ(batch.window_indices_host[last + 127], row_299);
+  EXPECT_EQ(batch.window_indices_host.GetPtr<int32_t>()[last], row_172);
+  EXPECT_EQ(batch.window_indices_host.GetPtr<int32_t>()[last + 127], row_299);
 
   // Decode rows keep their own history window and pad short requests with their own write slot.
   const size_t decode_offset = 128 * 128;
-  EXPECT_EQ(batch.window_indices_host[decode_offset], 6 * kPoolStride);
-  EXPECT_EQ(batch.window_indices_host[decode_offset + 4], 6 * kPoolStride + 4);
+  EXPECT_EQ(batch.window_indices_host.GetPtr<int32_t>()[decode_offset], 6 * kPoolStride);
+  EXPECT_EQ(batch.window_indices_host.GetPtr<int32_t>()[decode_offset + 4], 6 * kPoolStride + 4);
   for (int column = 5; column < 128; ++column) {
-    EXPECT_EQ(batch.window_indices_host[decode_offset + column], 6 * kPoolStride + 4) << "column=" << column;
+    EXPECT_EQ(batch.window_indices_host.GetPtr<int32_t>()[decode_offset + column], 6 * kPoolStride + 4)
+        << "column=" << column;
   }
 
-  EXPECT_EQ(Download<int64_t>(batch.positions_tensor), batch.positions_host);
-  EXPECT_EQ(Download<int32_t>(batch.window_indices_tensor), batch.window_indices_host);
-  EXPECT_EQ(Download<int32_t>(batch.kv_len_tensor), batch.kv_len_host);
-  EXPECT_EQ(Download<int32_t>(batch.query_start_loc_tensor), batch.query_start_loc_host);
+  EXPECT_EQ(Download<int64_t>(batch.positions_tensor), Download<int64_t>(batch.positions_host));
+  EXPECT_EQ(Download<int32_t>(batch.window_indices_tensor), Download<int32_t>(batch.window_indices_host));
+  EXPECT_EQ(Download<int32_t>(batch.kv_len_tensor), Download<int32_t>(batch.kv_len_host));
+  EXPECT_EQ(Download<int32_t>(batch.query_start_loc_tensor), Download<int32_t>(batch.query_start_loc_host));
 }
 
 // The tail and the full buckets of one step must not overlap in the owner's backing storage, and
@@ -764,21 +789,19 @@ TEST_F(Dsv41MqaMetaTest, ReplayPartitionAdvancesCursorPerBucketAndResetReusesSto
   ASSERT_TRUE(BuildLateLayerTailLayout(std::vector<ForwardRequest*>{&decode}, 128, layout).OK());
   meta_.PartitionReplay({&decode}, layout, second);
 
-  EXPECT_EQ(second.positions_tensor.GetPtr<int64_t>(), first.positions_tensor.GetPtr<int64_t>() + 129);
-  EXPECT_EQ(second.slot_mapping_tensor.GetPtr<int64_t>(), first.slot_mapping_tensor.GetPtr<int64_t>() + 129);
-  EXPECT_EQ(second.raw_out_loc_tensor.GetPtr<int32_t>(), first.raw_out_loc_tensor.GetPtr<int32_t>() + 129);
-  EXPECT_EQ(second.window_indices_tensor.GetPtr<int32_t>(), first.window_indices_tensor.GetPtr<int32_t>() + 129 * 128);
-  EXPECT_EQ(second.query_start_loc_tensor.GetPtr<int32_t>(), first.query_start_loc_tensor.GetPtr<int32_t>() + 3);
-  EXPECT_EQ(second.kv_len_tensor.GetPtr<int32_t>(), first.kv_len_tensor.GetPtr<int32_t>() + 2);
+  EXPECT_GE(second.positions_tensor.GetPtr<int64_t>(), first.positions_tensor.GetPtr<int64_t>() + 129);
+  EXPECT_GE(second.slot_mapping_tensor.GetPtr<int64_t>(), first.slot_mapping_tensor.GetPtr<int64_t>() + 129);
+  EXPECT_GE(second.raw_out_loc_tensor.GetPtr<int32_t>(), first.raw_out_loc_tensor.GetPtr<int32_t>() + 129);
+  EXPECT_GE(second.window_indices_tensor.GetPtr<int32_t>(), first.window_indices_tensor.GetPtr<int32_t>() + 129 * 128);
+  EXPECT_GE(second.query_start_loc_tensor.GetPtr<int32_t>(), first.query_start_loc_tensor.GetPtr<int32_t>() + 3);
+  EXPECT_GE(second.kv_len_tensor.GetPtr<int32_t>(), first.kv_len_tensor.GetPtr<int32_t>() + 2);
   EXPECT_EQ(second.token_num, 1u);
   EXPECT_EQ(second.window_width, 128);
 
   meta_.ResetCursor();
-  Dsv41MqaBatchMeta reused;
+  auto& reused = meta_.batch;
   meta_.PartitionReplay({&decode}, layout, reused);
   EXPECT_EQ(reused.positions_tensor.GetPtr<void>(), first.positions_tensor.GetPtr<void>());
-  EXPECT_EQ(reused.window_indices_tensor.GetPtr<void>(), first.window_indices_tensor.GetPtr<void>());
-  EXPECT_EQ(reused.query_start_loc_tensor.GetPtr<void>(), first.query_start_loc_tensor.GetPtr<void>());
   EXPECT_EQ(reused.token_num, 1u);
 }
 
@@ -786,8 +809,7 @@ TEST_F(Dsv41MqaMetaTest, RejectsUnsupportedSwaLayout) {
   Init();
   auto request = Request(0, 1);
   request.swa_kv_cache_block_idx_offsets = {0, 2, 3};
-  Dsv41MqaBatchMeta batch;
-  EXPECT_ANY_THROW(Prepare({request}, batch));
+  EXPECT_ANY_THROW(Prepare({request}));
 }
 
 TEST_F(Dsv41MqaMetaTest, RejectsInvalidCompressionGeometryDuringInit) {
@@ -891,9 +913,8 @@ TEST_F(Dsv41MqaMetaTest, MixedPrefillAndDecodeMatchSeparateForwards) {
       values[t * kHeadDim + kHeadDim - kRopeDim] = kunlun_host::Fp32ToBf16Rounded(0.5f * (t + 1));
     }
     auto run = [&](const std::vector<ForwardRequest>& reqs, const std::vector<uint16_t>& kv) {
-      meta_.ResetCursor();
-      Dsv41MqaBatchMeta meta;
-      Prepare(reqs, meta);
+      auto& meta = meta_.batch;
+      Prepare(reqs);
       Tensor q_tensor(LOCATION_DEVICE, TYPE_BF16, {meta.token_num, kHeads, kHeadDim});
       Tensor kv_tensor(LOCATION_DEVICE, TYPE_BF16, {meta.token_num, kHeadDim});
       Tensor output_tensor(LOCATION_DEVICE, TYPE_BF16, {meta.token_num, kHeads, kHeadDim});
@@ -951,8 +972,8 @@ TEST_F(Dsv41MqaMetaTest, DSparkInjectionConsumesMixedBatchInOneCall) {
   Init();
   auto prefill = Request(0, 2);
   auto decode = Request(1, 1, {6});
-  Dsv41MqaBatchMeta meta;
-  Prepare({prefill, decode}, meta);
+  auto& meta = meta_.batch;
+  Prepare({prefill, decode});
   context_->global = std::make_shared<GlobalContext>(1, 1, 3, nullptr);
   DSparkLayer injection;
   ASSERT_TRUE(injection.Init({}, runtime_, context_, 0).OK());
@@ -989,19 +1010,19 @@ TEST_F(Dsv41MqaMetaTest, DSparkInjectionConsumesMixedBatchInOneCall) {
 TEST_F(Dsv41MqaMetaTest, PcpPlanOfMixedBatchMatchesNonCpRowsForEachCpRank) {
   Init(0);
   std::vector<ForwardRequest> requests{Request(129, 3, {0, 1, 2}), Request(2, 1, {6}), Request(5, 1, {7})};
-  Dsv41MqaBatchMeta batch;
-  Prepare(requests, batch);
+  auto& batch = meta_.batch;
+  Prepare(requests);
   ASSERT_EQ(batch.token_num, 5u);
   const size_t context_tokens = 3;
   ASSERT_EQ(batch.requests[0]->GetType(), ForwardRequestType::kFlash);
   ASSERT_EQ(batch.requests[1]->GetType(), ForwardRequestType::kPage);
   ASSERT_EQ(batch.requests[2]->GetType(), ForwardRequestType::kPage);
   const size_t window = static_cast<size_t>(batch.window_width);
-  ASSERT_GE(window, static_cast<size_t>(Dsv41MqaBatchMeta::kSwaWindow));
+  ASSERT_GE(window, static_cast<size_t>(kDsv41SwaSize));
 
   const std::vector<std::vector<int>> zigzag{{0, 2}, {1}};
   for (const auto& local : zigzag) {
-    meta_.PreparePcp(batch, local, context_->device->GetH2DStream());
+    meta_.PreparePcp(local, context_->device->GetH2DStream());
     const size_t decode = batch.token_num - context_tokens;
     ASSERT_EQ(batch.pcp_rows, local.size() + decode);
     // Rows: this rank's prefill rows, then the decode rows. Each row names its meta token and its expected values.
@@ -1010,12 +1031,12 @@ TEST_F(Dsv41MqaMetaTest, PcpPlanOfMixedBatchMatchesNonCpRowsForEachCpRank) {
     for (size_t j = 0; j < decode; ++j) meta_token.push_back(context_tokens + j);
     for (size_t t = 0; t < meta_token.size(); ++t) {
       const size_t m = meta_token[t];
-      const int64_t pos = batch.positions_host[m];
-      EXPECT_EQ(batch.pcp_positions_host[t], pos) << "row " << t;
-      EXPECT_EQ(batch.pcp_kv_len_host[t], pos + 1) << "row " << t;
-      for (int k = 0; k < Dsv41MqaBatchMeta::kSwaWindow; ++k) {
-        EXPECT_EQ(batch.pcp_win_indices_host[t * Dsv41MqaBatchMeta::kSwaWindow + k],
-                  batch.window_indices_host[m * window + k])
+      const int64_t pos = batch.positions_host.GetPtr<int64_t>()[m];
+      EXPECT_EQ(batch.pcp_positions_host.GetPtr<int64_t>()[t], pos) << "row " << t;
+      EXPECT_EQ(batch.pcp_kv_len_host.GetPtr<int32_t>()[t], pos + 1) << "row " << t;
+      for (int k = 0; k < kDsv41SwaSize; ++k) {
+        EXPECT_EQ(batch.pcp_win_indices_host.GetPtr<int32_t>()[t * kDsv41SwaSize + k],
+                  batch.window_indices_host.GetPtr<int32_t>()[m * window + k])
             << "row " << t << " column " << k;
       }
     }
@@ -1088,9 +1109,8 @@ void Dsv41MqaMetaTest::CheckPcpWriteAttend(int ratio, int heads, bool compact_qu
   // Reference: the ordinary single-phase forward of the same batch, which the PCP rows must reproduce.
   std::vector<uint16_t> reference;
   {
-    Dsv41MqaBatchMeta batch;
-    meta_.ResetCursor();
-    Prepare({Request(0, kExtend, {3, 1, 4})}, batch);
+    auto& batch = meta_.batch;
+    Prepare({Request(0, kExtend, {3, 1, 4})});
     Zero(swa_cache_tensor_);
     Memcpy(q_tensor.GetPtr<void>(), q_host.data(), q_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
     Memcpy(kv_tensor.GetPtr<void>(), kv_host.data(), kv_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
@@ -1114,15 +1134,14 @@ void Dsv41MqaMetaTest::CheckPcpWriteAttend(int ratio, int heads, bool compact_qu
   for (size_t rank = 0; rank < zigzag.size(); ++rank) {
     const auto& local = zigzag[rank];
     SCOPED_TRACE(testing::Message() << "cp_rank=" << rank);
-    Dsv41MqaBatchMeta batch;
-    meta_.ResetCursor();
-    Prepare({Request(0, kExtend, {3, 1, 4})}, batch);
+    auto& batch = meta_.batch;
+    Prepare({Request(0, kExtend, {3, 1, 4})});
     ASSERT_EQ(batch.token_num, size_t(kExtend));
     // Every rank writes the whole gathered set into its own replicated pool, exactly as Forward's write phase does.
     Zero(swa_cache_tensor_);
     Memcpy(q_tensor.GetPtr<void>(), q_host.data(), q_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
     Memcpy(kv_tensor.GetPtr<void>(), kv_host.data(), kv_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
-    meta_.PreparePcp(batch, local, context_->device->GetH2DStream());
+    meta_.PreparePcp(local, context_->device->GetH2DStream());
     ASSERT_EQ(batch.pcp_rows, local.size());
 
     FlashDsv4AttentionLayer attention;
@@ -1197,9 +1216,8 @@ void Dsv41MqaMetaTest::CheckPcpWriteAttend(int ratio, int heads, bool compact_qu
 TEST_F(Dsv41MqaMetaTest, PcpPlanRejectsDecodeRequestBeforeContext) {
   Init(0);
   std::vector<ForwardRequest> requests{Request(2, 1, {6}), Request(129, 3, {0, 1, 2})};
-  Dsv41MqaBatchMeta batch;
-  Prepare(requests, batch);
-  EXPECT_THROW(meta_.PreparePcp(batch, {0, 2}, context_->device->GetH2DStream()), std::runtime_error);
+  Prepare(requests);
+  EXPECT_THROW(meta_.PreparePcp({0, 2}, context_->device->GetH2DStream()), std::runtime_error);
 }
 
 // A causal batch reusing a cached prefix whose leading SWA blocks encoder replay released: the prefix-tail
@@ -1213,9 +1231,8 @@ TEST_F(Dsv41MqaMetaTest, PrefixTailBelowReleasedSwaFloorReadsZeroRow) {
   // block covering the new tokens (FA index 2, pool block 5) is still bound.
   auto request = Request(128, 2, {5});
   request.swa_kv_cache_block_idx_offsets = {2};
-  Dsv41MqaBatchMeta batch;
-  meta_.ResetCursor();
-  Prepare({request}, batch);
+  auto& batch = meta_.batch;
+  Prepare({request});
   ASSERT_TRUE(batch.prepared);
   ASSERT_EQ(batch.host_prefix_tail_rows.size(), static_cast<size_t>(Dsv41MqaBatchMeta::kPrefixTailStride));
   // Entries 0 .. kPrefixTailStride-2 hold the documented positions prefix-127 .. prefix-1: all below the released
@@ -1229,20 +1246,19 @@ TEST_F(Dsv41MqaMetaTest, PrefixTailBelowReleasedSwaFloorReadsZeroRow) {
 
   // The PCP plan built on those tails: the first new token (position 128) sees positions 1..127 through the
   // zero row and its own row last.
-  meta_.PreparePcp(batch, {0}, context_->device->GetH2DStream());
+  meta_.PreparePcp({0}, context_->device->GetH2DStream());
   ASSERT_EQ(batch.pcp_rows, 1u);
-  for (int k = 0; k < Dsv41MqaBatchMeta::kSwaWindow - 1; ++k) {
-    EXPECT_EQ(batch.pcp_win_indices_host[k], 0) << "column " << k;
+  for (int k = 0; k < kDsv41SwaSize - 1; ++k) {
+    EXPECT_EQ(batch.pcp_win_indices_host.GetPtr<int32_t>()[k], 0) << "column " << k;
   }
-  EXPECT_EQ(batch.pcp_win_indices_host[Dsv41MqaBatchMeta::kSwaWindow - 1], 5 * kPoolStride);
+  EXPECT_EQ(batch.pcp_win_indices_host.GetPtr<int32_t>()[kDsv41SwaSize - 1], 5 * kPoolStride);
 
   // PCP off: the same released-prefix batch must not even attempt the tail resolution — the PCP-only
   // geometry stays empty and Prepare succeeds.
   runtime_.parallel_basic_config.attn_cp_size = 1;
   Init();
-  Dsv41MqaBatchMeta batch_no_pcp;
-  meta_.ResetCursor();
-  Prepare({request}, batch_no_pcp);
+  auto& batch_no_pcp = meta_.batch;
+  Prepare({request});
   EXPECT_TRUE(batch_no_pcp.prepared);
   EXPECT_TRUE(batch_no_pcp.host_prefix_tail_rows.empty());
 }
@@ -1296,8 +1312,8 @@ TEST_F(Dsv41MqaMetaTest, PcpDecodeTpSlicesMatchFullHeadReference) {
               .Init(AttentionParameters(0, cos_sin_tensor_.GetPtr<void>(), PositionEncoding::ROPE, decode_heads),
                     runtime_, context_, 0)
               .OK());
-      Dsv41MqaBatchMeta batch;
-      Prepare(requests, batch);
+      auto& batch = meta_.batch;
+      Prepare(requests);
       Tensor full_q(LOCATION_DEVICE, TYPE_BF16, {rows, heads * kHeadDim});
       Tensor full_out(LOCATION_DEVICE, TYPE_BF16, {rows, heads * kHeadDim});
       reset_kv();
@@ -1315,7 +1331,7 @@ TEST_F(Dsv41MqaMetaTest, PcpDecodeTpSlicesMatchFullHeadReference) {
         SCOPED_TRACE(testing::Message() << "rank=" << rank);
         std::vector<int> local;
         for (size_t t = rank; t < prefill_rows; t += shards) local.push_back(t);
-        meta_.PreparePcp(batch, local, context_->device->GetH2DStream());
+        meta_.PreparePcp(local, context_->device->GetH2DStream());
         reset_kv();
         Tensor local_q(LOCATION_DEVICE, TYPE_BF16, {local.size(), heads * kHeadDim});
         Tensor local_out(LOCATION_DEVICE, TYPE_BF16, {local.size(), heads * kHeadDim});

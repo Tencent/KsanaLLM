@@ -7,20 +7,23 @@
 #include <fmt/core.h>
 #include <algorithm>
 
-#ifdef ENABLE_CUDA
-#  include "csrc/kernels/nvidia/flash_sparse_mla/flash_sparse_mla.h"
-#  include "device/nvidia/cuda_utils.h"
-#endif
 #include "cache_manager/block_allocator/block_allocator_manager.h"
 #include "cache_manager/cache_layout/deepseek_v4_cache_layout.h"
 #include "configure/environment.h"
 #include "device/device_utils.h"
 #include "models/base/forwarding_context.h"
-#include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
 #include "utils/status.h"
+
+#ifdef ENABLE_CUDA
+#  include "csrc/kernels/nvidia/flash_sparse_mla/flash_sparse_mla.h"
+#  include "device/nvidia/cuda_utils.h"
+#endif
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+#  include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
+#endif
 
 namespace ksana_llm {
 
@@ -172,8 +175,8 @@ void MqaSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline);
   // Reuse automatically within the existing serial model-input lifecycle. TP4/EP1
   // and TP8/EP8 are both safe: extra/top-k and request state remain layer-specific.
-  if (runtime_config.max_pp_batch_num == 1 && pipeline.world_size == 1 &&
-      !runtime_config.separate_prefill_decode && !runtime_config.enable_executor_build_ahead &&
+  if (runtime_config.max_pp_batch_num == 1 && pipeline.world_size == 1 && !runtime_config.separate_prefill_decode &&
+      !runtime_config.enable_executor_build_ahead &&
       runtime_config.parallel_basic_config.attn_data_parallel_size == 1) {
     int device = 0;
     int major = 0;
@@ -236,9 +239,8 @@ void MqaSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer
     // Total across the batch: extend tokens ≤ max_step_token_num, so
     //   total ≤ max_step_token_num / block_token_num + (kSwaSize / block_token_num + 2) * max_batch_size + 1.
     const size_t kSwaWindowBlocks = kSwaSize / static_cast<size_t>(block_token_num) + 2;
-    swa_buffer_num_blocks = static_cast<int>(
-        runtime_config.max_step_token_num / static_cast<size_t>(block_token_num) +
-        kSwaWindowBlocks * static_cast<size_t>(runtime_config.max_batch_size) + 1);
+    swa_buffer_num_blocks = static_cast<int>(runtime_config.max_step_token_num / static_cast<size_t>(block_token_num) +
+                                             kSwaWindowBlocks * static_cast<size_t>(runtime_config.max_batch_size) + 1);
     swa_cache_buffer =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
                {static_cast<size_t>(swa_buffer_num_blocks) * static_cast<size_t>(per_layer_swa_block_size)});
@@ -428,21 +430,21 @@ Status ResolveMqaSwaBasePointers(ForwardingContext* forwarding_context,
         mqa != nullptr && mqa->layer_num_on_node > 0 && !mqa->layer_kv_cache_ptr_initialized) {
       void* pool_base = nullptr;
       int64_t pool_block_num = 0;
-      STATUS_CHECK_RETURN(
-          GetSwaPoolBase(swa_block_allocator_manager, kv_block_group_id, kv_block_rank_id, &pool_base,
-                         &pool_block_num));
+      STATUS_CHECK_RETURN(GetSwaPoolBase(swa_block_allocator_manager, kv_block_group_id, kv_block_rank_id, &pool_base,
+                                         &pool_block_num));
       STATUS_CHECK_RETURN(mqa->ResolveSwaBasePointers(pool_base, pool_block_num));
     }
 
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
     if (MqaV41SharedAttentionMeta* mqa_v41 = shared_meta.GetMqaV41();
-        mqa_v41 != nullptr && mqa_v41->layer_num_on_node > 0 && !mqa_v41->layer_kv_cache_ptr_initialized) {
+        mqa_v41 != nullptr && mqa_v41->NeedsSwaBasePointers()) {
       void* pool_base = nullptr;
       int64_t pool_block_num = 0;
-      STATUS_CHECK_RETURN(
-          GetSwaPoolBase(swa_block_allocator_manager, kv_block_group_id, kv_block_rank_id, &pool_base,
-                         &pool_block_num));
+      STATUS_CHECK_RETURN(GetSwaPoolBase(swa_block_allocator_manager, kv_block_group_id, kv_block_rank_id, &pool_base,
+                                         &pool_block_num));
       STATUS_CHECK_RETURN(mqa_v41->ResolveSwaBasePointers(pool_base, pool_block_num));
     }
+#endif
   }
   return Status();
 }

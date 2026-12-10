@@ -25,38 +25,52 @@ Attention meta 将前向请求转换为 attention 算子所需的输入描述。
 三个算子路径分别使用以下 owner：
 
 - [CompressorMeta](../../../csrc/layers/kunlun/compressor_v41_meta.h)：预分配 token metadata，持有跨步 C2 state ring 和层级 state 指针。
-- [Dsv41MqaMeta](../../../csrc/layers/kunlun/dsv41_mqa_meta.h)：预分配 SWA/MQA metadata，维护每层 cache 几何。
+- [MqaV41SharedAttentionMeta](../../../csrc/layers/kunlun/dsv41_mqa_meta.h)：预分配 SWA/MQA metadata，维护每层 cache 几何。
 - [Dsv4IndexerMeta](../../../csrc/layers/kunlun/dsv4_indexer_meta.h)：预分配 indexer 公共存储及 C1/C2 专用存储，维护分桶和 chunk 所需配置。
 
 它们的公共使用模式为：
 
 ```text
 Init          初始化容量、存储、配置和静态层级信息
-ResetCursor   新批次开始前重置视图分配游标
-Partition     筛选/分桶请求，绑定视图，构建必要的 batch 布局
+Partition     重置 owner，再筛选/分桶请求，绑定自有 batch 视图
 Prepare       根据请求生成 host 数据，解析必要的 cache 地址，提交 H2D
 ```
 
 三个 owner 是独立的具体类，共同遵循上述构建阶段。`Partition` 的输出形态按算子的执行粒度定义。
 
+两个后端的 compressor、MQA 和 indexer 的 `Partition` 都只接收原始请求和 DP 组，MQA 另接收 noncausal 模式；不再接收输出 batch meta。每次调用开始一个新批次，内部重置 owner 并绑定其自有 batch。Creator 不需要在 `Partition` 前调用 `ResetCursor`；DSpark 跳过 compressor/indexer 时仍显式重置它们，清除上一批次的状态。Replay 的 `PartitionReplay` / `BindBatchViews` 是按范围分配视图的底层接口，调用前由 tail owner 重置，连续绑定时不会清除其他视图。CUDA MQA 将 prefill 请求放在统一 batch 的前段，decode 请求放在后段，并内部绑定 prefill/decode 视图。Owner 的 SWA 写入槽和窗口存储保持固定容量，有效范围由 batch 视图表达，tail replay 也通过视图写入。SWA-only 准备只上传请求的 extend offsets、绝对位置、写入槽和 prefix-tail 槽，不构建 C128 使用的 prefix offsets。
+
+CUDA MQA 的 `Prepare(stream)` 一次准备统一 batch，更新已绑定的 prefill/decode 准备状态，并在 SM120 下绑定它们的 SWA 视图。Flash/Paged builder 都调用这个入口，后续调用由 `batch.prepared` 跳过。
+
+owner 同时持有默认执行批次：`CompressorMeta::batch`（NVIDIA 另有 `prefill/decode` 视图）、`Dsv4IndexerMeta::prefill/decode`，以及
+`MqaV41SharedAttentionMeta::batch`（NVIDIA 另有 `prefill/decode` 视图）。外层 shared meta 只保存 owner，
+这些 batch 的重置和准备由各自 owner 管理。Compressor 的 slot 资源绑定在每步重置时保留。
+
 ### 2.2 Batch meta：本次调用的数据
 
 `CompressorBatchMeta`、`Dsv41MqaBatchMeta`、`Dsv4IndexerBatchMeta` 保存请求引用、token 数、tensor view 和 host staging。
 
-tensor view 从 owner 预分配的 backing tensor 中切出。host vector 保存在 batch meta 内，以保证异步 H2D 的源内存在拷贝完成前有效；host vector 的构建和扩容按实际 batch 进行。
+device 和 host tensor view 从 owner 预分配的 backing tensor 中切出，异步 H2D 的 staging 存储随 owner 存活到拷贝完成。
 
 昆仑 [DeepSeekV41SharedAttentionMeta](../../../csrc/models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h) 的核心组合为：
 
 ```cpp
 CompressorMeta shared_compressor_v41;
-Dsv41MqaMeta shared_mqa_v41;
 Dsv4IndexerMeta shared_indexer;
 
-CompressorBatchMeta compressor_v41;
-Dsv41MqaBatchMeta mqa_v41;
+MqaV41SharedAttentionMeta mqa_v41;
 ```
 
-compressor/MQA 的统一 batch meta 放在模型 shared meta 中；indexer 的 batch meta 分别放在 `DeepSeekV41FlashAttentionMeta::indexer` 和每个 `DeepSeekV41PagedAttentionMeta::indexer` 中。
+compressor 的统一 batch 通过 `shared_compressor_v41.batch` 访问；indexer 的 prefill 和合并 decode batch
+分别由 `shared_indexer.prefill`、`shared_indexer.decode` 持有，在公共 batch 准备入口提交一次。
+tail replay 使用自己的 prefill batch，并借用原批次的 decode 视图。
+
+昆仑 MQA 使用 `mqa_v41.batch`；CUDA 的 `mqa_v41.prefill`、`mqa_v41.decode` 是统一 batch 的视图，
+两者共享 token backing，并使用独立的 C0/C1/C2 scheduler。CUDA tail replay 重建 prefill tail 行，
+并从原 batch 复制 decode 后缀；执行 decode 时借用原步的 decode metadata。
+
+各 batch meta 提供 `Reset()` 清理请求和本步状态，owner 的 `ResetCursor()` 调用它并重置视图分配游标。
+运行模式和 compressor slot 资源绑定在每步重置时保留。
 
 ### 2.3 Layer meta 与 ratio meta：按变化维度组织数据
 
@@ -88,13 +102,12 @@ sequenceDiagram
     participant L as Module / Layer
 
     C->>O: CreateSharedAttentionMeta 时 Init
+    C->>O: 发布共享 indexer cache 指针表
     MI->>C: WireInflightResources
     MI->>MI: ParseFromRequests，设置 RunMode
     MI->>C: BuildAttentionMetas
-    C->>O: ResetCursor
     C->>C: 构建标准 flash / paged metas
-    C->>O: Partition，绑定各 batch 视图
-    C->>C: 校验路由并绑定 indexer cache 指针表
+    C->>O: Partition，重置 owner 并绑定自有 batch 视图
     MI->>B: PreparePrefill / PrepareDecode
     B->>B: 先执行 Standard Builder
     B->>O: Prepare compressor / MQA
@@ -108,11 +121,11 @@ sequenceDiagram
 
 有三个时序约束：
 
-1. **RunMode 必须先于 Partition。** `SetRunMode` 将 DSpark 映射为 `mqa_v41.noncausal`，Partition 据此选择 query 布局和窗口宽度。
-2. **标准 cache 指针准备必须先于 MQA Prepare。** V41 builder 先调用标准 builder，再调用后端 Prepare。MQA 解析压缩 cache 地址时依赖标准 `layer_kv_cache_ptr` 已填好。
+1. **RunMode 必须先于 Partition。** `SetRunMode` 将 DSpark 映射为 `mqa_v41.batch.noncausal`，Partition 据此选择 query 布局和窗口宽度。
+2. **cache 指针准备必须先于 MQA Prepare。** 两种后端都在 SWA pool 分配完成后，由 executor 的 `ResolveMqaSwaBasePointers` 一次性绑定各 ModelInput 的 SWA 地址和容量。Tail replay 在构建时通过 `BindSwaCacheFrom` 复用主 owner 的 cache 信息，保留独立查询存储；昆仑还保留自身的零行清理状态。V41 builder 通过 `PrepareLayerKVCachePointers` 初始化压缩 cache 的 `layer_kv_cache_ptr`，再调用后端 Prepare。DSV41 使用自己的 indexer 块表和物理 SWA 索引，两种后端都跳过标准 `block_table` 的分配和上传。
 3. **统一 batch 只提交一次准备。** mixed batch 的 flash builder、多个 paged builder 都会调用 compressor/MQA Prepare。两者使用 `prepared` 跳过重复准备；纯 decode 则由第一个非空 paged builder 完成准备。
 
-`prepared` 表示“本批次准备已入队”，设备完成状态由 stream/event 表达。compressor/MQA 的 Prepare 在一次 Partition 后具有幂等性；indexer 按 flash/paged bucket 分别准备，每个 bucket 在对应 builder 中提交。
+`prepared` 表示“本批次准备已入队”，设备完成状态由 stream/event 表达。compressor/MQA 的 Prepare 在一次 Partition 后具有幂等性；indexer 的 prefill 单独准备，昆仑按 paged bucket 准备 decode，CUDA 在统一准备阶段提交合并 decode batch。
 
 `PrepareATBKVCache` 位于 `ParseFromRequests` 准备流程末尾。准备事件需要覆盖消费者所依赖的 H2D；forward/capture/replay 入口需要建立对应的执行依赖。相关入口包括 `CommonAttention::Forward` 和 `WaitGraphPrepareEvents`，跨流等待在 graph replay 的启动路径中重新建立。
 
@@ -120,21 +133,23 @@ sequenceDiagram
 
 ### 4.1 Compressor 和 MQA：整个 DP 组统一处理
 
-两个 owner 的 Partition 都筛选当前 `attn_dp_group_id`，按输入请求顺序收集所有本步 token，覆盖 prefill、多 token decode 和单 token decode。
+昆仑 compressor/MQA 的 Partition 筛选当前 `attn_dp_group_id`，按输入请求顺序收集所有本步 token，覆盖 prefill、多 token decode 和单 token decode。CUDA 加卡 CP 模式保留全局 prefill 和本地 DP decode；其它配置按 DP 组筛选。
 
 昆仑 C2 op 同时处理多 token、单 token 请求，`CompressorV41` 使用 `ForwardC2Decode` 执行统一 batch；`Dsv41Mqa` 通过 `PagedDsv4AttentionLayer` 对整个 DP 组调用一次 attention。`CompressorBatchMeta::type` 和 `Dsv41MqaBatchMeta::type` 固定为 `kDecode`，表示这条统一执行路径，输入覆盖 prefill 和 decode。
 
-统一 batch 依赖调度输入与 Q/KV buffer 使用相同的请求和 token 顺序。Partition 本身不会重新排序。
+CUDA compressor 和 MQA 都统一准备 `batch`，在 Meta 内绑定 `prefill/decode` 执行视图。Compressor 的 C1 使用完整 batch，C2 使用两个子视图；compressor 的 prefill 视图包含多 token decode，decode 视图只包含单 token decode。MQA 按 attention 请求类型分别执行 prefill 和 decode。decode 将不同输入长度的请求展平为 `B=decode token 数、Q=1`，每行保留自身的 SWA 可见范围和 top-k cache 映射。
 
-### 4.2 Indexer：与标准 attention 逐桶对齐
+统一 batch 依赖调度输入与 Q/KV buffer 使用相同的请求和 token 顺序。CUDA MQA 在 Partition 内按 prefill、decode 两段组织请求，各段内部保持输入顺序。
 
-`Dsv4IndexerMeta::Partition` 使用与标准 creator 一致的规则：
+### 4.2 Indexer：复用标准路由，合并 decode 执行
+
+V41 creator 先生成标准 flash/paged 路由，再调用 `Dsv4IndexerMeta::Partition`；后端 owner 按同一 `GetType()` 和 DP/CP 规则划分原始请求，内部绑定 prefill 和统一 decode batch：
 
 - `ForwardRequestType::kFlash` 进入 prefill bucket。
-- 普通 paged 请求按相邻请求的相同 `GetInputIdsLength()` 分桶；沿用调度器已经排好的顺序。
-- `dcp_size > 1` 且 paged 请求输入长度大于 1 时，按 request-major 顺序拆成单 token bucket，使用 `dcp_mtp_token_index` 选择该 token 的绝对位置。
+- CUDA 标准 paged 请求按相邻请求的相同 `GetInputIdsLength()` 分桶；V41 indexer 按桶顺序合并全部 decode 请求，以 `B=decode token 数、Q=1` 执行一次，每个 query 对应一行块表和可见 KV 长度。
+- 昆仑将当前 DP 组的 paged 请求合并为一个桶，保留每个请求的 query 长度，`q_seq_len` 为桶内最大长度。
 
-creator 校验 prefill 请求数/token 数以及 paged bucket 数；逐 paged bucket 校验请求数、`extend_len == q_seq_len` 和 token 数。请求身份、顺序和 tensor 行切片共同构成路由契约，并由路由一致性测试验证。
+creator 校验 prefill 请求数/token 数；昆仑逐 paged bucket 校验请求数、`extend_len == q_seq_len` 和 token 数。请求身份、顺序和 tensor 行切片共同构成路由契约，并由路由一致性测试验证。
 
 例如同一 DP 组输入为：
 
@@ -145,9 +160,7 @@ C: paged，extend=2
 D: paged，extend=1
 ```
 
-普通路由下，compressor/MQA 的统一 token 顺序为 `[A0,A1,A2,B0,B1,C0,C1,D0]`；indexer 则得到 prefill `[A]`、paged `[B,C]`、paged `[D]`。
-
-DCP+MTP 路由下，paged bucket 顺序为 `[B0]`、`[B1]`、`[C0]`、`[C1]`、`[D0]`。这种 request-major 顺序与 module 按 token offset 切出的 Q/output 一致。
+compressor/MQA 的统一 token 顺序为 `[A0,A1,A2,B0,B1,C0,C1,D0]`。两种后端的 indexer 都得到 prefill `[A]` 和合并 decode `[B,C,D]`；CUDA decode 有五行 query，昆仑保留三个请求的 query 长度，两者都保留 request-major token 顺序。
 
 并行布局的接入需要同时校验路由、通信和 Q/KV buffer 布局；分桶顺序是其中的输入契约。
 

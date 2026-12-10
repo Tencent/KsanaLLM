@@ -334,6 +334,7 @@ ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::share
   EventCreateWithFlags(&rotary_embedding_event, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&input_ids_event, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&h2d_atb_event, EVENT_DISABLE_TIMING);
+  wait_kvcache_offset_event_ = base_cfg_->dsv41_attn == nullptr;
   track_input_consumption_ = base_cfg_->gdn != nullptr && context_->device->RequiresInputConsumptionFence();
   if (track_input_consumption_) {
     EventCreateWithFlags(&input_consumed_event_, EVENT_DISABLE_TIMING);

@@ -38,12 +38,16 @@ void CompressorMeta::Init(const RuntimeConfig& runtime_config, const BaseModelCo
   max_batch_size_ = runtime_config.max_batch_size;
   block_token_num_ = runtime_config.attn_backend_config.block_token_num;
   KLLM_CHECK(block_token_num_ >= 2 && block_token_num_ % 2 == 0);
-  for (Tensor* tensor :
-       {&positions_tensor_, &positions_minus1_tensor_, &state_slot_tensor_, &c1_out_loc_tensor_, &c2_out_loc_tensor_}) {
-    *tensor = Tensor(LOCATION_DEVICE, TYPE_INT64, {max_token_num_});
-  }
-  query_start_loc_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_ + max_batch_size_ + 1});
-  token_to_req_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
+  // INT64 fields lead each nonempty bucket: at most 4 padding bytes per bucket,
+  // and the cumulative token capacity bounds the number of nonempty buckets.
+  upload_.Init({{&positions_tensor_, TYPE_INT64, max_token_num_},
+                {&positions_minus1_tensor_, TYPE_INT64, max_token_num_},
+                {&state_slot_tensor_, TYPE_INT64, max_token_num_},
+                {&c1_out_loc_tensor_, TYPE_INT64, max_token_num_},
+                {&c2_out_loc_tensor_, TYPE_INT64, max_token_num_},
+                {&query_start_loc_tensor_, TYPE_INT32, max_token_num_ + max_batch_size_ + 1},
+                {&token_to_req_tensor_, TYPE_INT32, max_token_num_}},
+               sizeof(int32_t) * max_token_num_);
 
   ring_size_ = ComputeC2RingSize();
   if (runtime_config.parallel_basic_config.attn_cp_size > 1 && c2_layer_num_ > 0) {
@@ -71,17 +75,14 @@ void CompressorMeta::Init(const RuntimeConfig& runtime_config, const BaseModelCo
 }
 
 void CompressorMeta::ResetCursor() {
-  for (Tensor* tensor : {&positions_tensor_, &positions_minus1_tensor_, &state_slot_tensor_, &c1_out_loc_tensor_,
-                         &c2_out_loc_tensor_, &query_start_loc_tensor_, &token_to_req_tensor_}) {
-    tensor->shape = {0};
-  }
+  batch.Reset();
+  upload_.Reset({&positions_tensor_, &positions_minus1_tensor_, &state_slot_tensor_, &c1_out_loc_tensor_,
+                 &c2_out_loc_tensor_, &query_start_loc_tensor_, &token_to_req_tensor_});
 }
 
-void CompressorMeta::Partition(const std::vector<ForwardRequest>& requests, uint32_t attn_dp_group_id,
-                               CompressorBatchMeta& meta) {
-  meta.prepared = false;
-  meta.requests.clear();
-  meta.token_num = 0;
+void CompressorMeta::Partition(const std::vector<ForwardRequest>& requests, uint32_t attn_dp_group_id) {
+  ResetCursor();
+  auto& meta = batch;
   // The Kunlun C2 op handles multi-token and single-token requests together.
   for (const auto& request : requests) {
     if (request.attn_dp_group_id != attn_dp_group_id) continue;
@@ -89,36 +90,40 @@ void CompressorMeta::Partition(const std::vector<ForwardRequest>& requests, uint
     meta.token_num += request.GetInputIdsLength();
   }
   // Reserve disjoint slices using cumulative element cursors, as in MQA and indexer metadata.
-  auto view = [](Tensor& backing, size_t count) {
-    Tensor result = backing.GetView({count}, backing.shape[0]);
+  auto view = [&](Tensor& backing, size_t count, auto& host) {
+    Tensor result = upload_.GetView(backing, {count}, host);
     backing.shape[0] += count;
     return result;
   };
-  meta.positions_tensor = view(positions_tensor_, meta.token_num);
-  meta.positions_minus1_tensor = view(positions_minus1_tensor_, meta.token_num);
-  meta.state_slot_tensor = view(state_slot_tensor_, meta.token_num);
-  meta.c1_out_loc_tensor = view(c1_out_loc_tensor_, meta.token_num);
-  meta.c2_out_loc_tensor = view(c2_out_loc_tensor_, meta.token_num);
-  meta.query_start_loc_tensor = view(query_start_loc_tensor_, meta.requests.size() + 1);
-  meta.token_to_req_tensor = view(token_to_req_tensor_, meta.token_num);
+  meta.positions_tensor = view(positions_tensor_, meta.token_num, meta.positions_host);
+  meta.positions_minus1_tensor = view(positions_minus1_tensor_, meta.token_num, meta.positions_minus1_host);
+  meta.state_slot_tensor = view(state_slot_tensor_, meta.token_num, meta.state_slot_host);
+  meta.c1_out_loc_tensor = view(c1_out_loc_tensor_, meta.token_num, meta.c1_out_loc_host);
+  meta.c2_out_loc_tensor = view(c2_out_loc_tensor_, meta.token_num, meta.c2_out_loc_host);
+  meta.query_start_loc_tensor = view(query_start_loc_tensor_, meta.requests.size() + 1, meta.query_start_loc_host);
+  meta.token_to_req_tensor = view(token_to_req_tensor_, meta.token_num, meta.token_to_req_host);
   meta.layer_state_ptr_tensor = layer_state_ptr_tensor_.GetView(layer_state_ptr_tensor_.shape);
   meta.ring_size = ring_size_;
   meta.state_blocks = state_blocks_;
 }
 
-void CompressorMeta::Prepare(CompressorBatchMeta& meta, CompressorSlotResource* slot_resource, Stream& stream) {
+void CompressorMeta::Prepare(CompressorSlotResource* slot_resource, Stream& stream) {
+  auto& meta = batch;
   if (meta.prepared) {
     return;
   }
-  meta.positions_host.clear();
-  meta.positions_minus1_host.clear();
-  meta.state_slot_host.clear();
-  meta.c1_out_loc_host.clear();
-  meta.c2_out_loc_host.clear();
-  meta.query_start_loc_host.assign(1, 0);
-  meta.token_to_req_host.clear();
   KLLM_CHECK_WITH_INFO(c2_layer_num_ == 0 || meta.requests.empty() || slot_resource,
                        "CompressorMeta: compressor_slot resource is not wired");
+
+  auto* positions = meta.positions_host.GetPtr<int64_t>();
+  auto* positions_minus1 = meta.positions_minus1_host.GetPtr<int64_t>();
+  auto* state_slot = meta.state_slot_host.GetPtr<int64_t>();
+  auto* c1_out_loc = meta.c1_out_loc_host.GetPtr<int64_t>();
+  auto* c2_out_loc = meta.c2_out_loc_host.GetPtr<int64_t>();
+  auto* query_start_loc = meta.query_start_loc_host.GetPtr<int32_t>();
+  auto* token_to_req = meta.token_to_req_host.GetPtr<int32_t>();
+  query_start_loc[0] = 0;
+  int32_t row = 0;
   for (size_t req_index = 0; req_index < meta.requests.size(); ++req_index) {
     const auto& request = *meta.requests[req_index];
     const int seq_len = static_cast<int>(request.forwarding_tokens->size());
@@ -127,27 +132,28 @@ void CompressorMeta::Prepare(CompressorBatchMeta& meta, CompressorSlotResource* 
         c2_layer_num_ == 0 ? 0 : static_cast<int64_t>(slot_resource->Get(request.req_id)) * c2_layer_num_;
     KLLM_CHECK(c2_layer_num_ == 0 || (flat_slot >= 0 && flat_slot < state_blocks_));
     for (int pos = prefix_len; pos < seq_len; ++pos) {
-      meta.positions_host.push_back(pos);
-      meta.positions_minus1_host.push_back(pos - 1);
-      meta.state_slot_host.push_back(flat_slot * ring_size_ + pos % ring_size_);
-      meta.c1_out_loc_host.push_back(StoreLoc(request, pos, 1, block_token_num_));
-      meta.c2_out_loc_host.push_back(StoreLoc(request, pos, 2, block_token_num_));
-      meta.token_to_req_host.push_back(static_cast<int32_t>(req_index));
+      positions[row] = pos;
+      positions_minus1[row] = pos - 1;
+      state_slot[row] = flat_slot * ring_size_ + pos % ring_size_;
+      c1_out_loc[row] = StoreLoc(request, pos, 1, block_token_num_);
+      c2_out_loc[row] = StoreLoc(request, pos, 2, block_token_num_);
+      token_to_req[row++] = static_cast<int32_t>(req_index);
     }
-    meta.query_start_loc_host.push_back(static_cast<int32_t>(meta.positions_host.size()));
+    query_start_loc[req_index + 1] = row;
   }
-  Upload(meta.positions_host, meta.positions_tensor, stream);
-  Upload(meta.positions_minus1_host, meta.positions_minus1_tensor, stream);
-  Upload(meta.state_slot_host, meta.state_slot_tensor, stream);
-  Upload(meta.c1_out_loc_host, meta.c1_out_loc_tensor, stream);
-  Upload(meta.c2_out_loc_host, meta.c2_out_loc_tensor, stream);
-  Upload(meta.query_start_loc_host, meta.query_start_loc_tensor, stream);
-  Upload(meta.token_to_req_host, meta.token_to_req_tensor, stream);
+  upload_.Upload({{meta.positions_tensor, meta.positions_host},
+                  {meta.positions_minus1_tensor, meta.positions_minus1_host},
+                  {meta.state_slot_tensor, meta.state_slot_host},
+                  {meta.c1_out_loc_tensor, meta.c1_out_loc_host},
+                  {meta.c2_out_loc_tensor, meta.c2_out_loc_host},
+                  {meta.query_start_loc_tensor, meta.query_start_loc_host},
+                  {meta.token_to_req_tensor, meta.token_to_req_host}},
+                 stream);
   meta.prepared = true;
 }
 
-void CompressorMeta::PreparePcp(CompressorBatchMeta& meta, size_t full_prefill, size_t cp_size, size_t cp_rank,
-                                Stream& stream) {
+void CompressorMeta::PreparePcp(size_t full_prefill, size_t cp_size, size_t cp_rank, Stream& stream) {
+  auto& meta = batch;
   if (c2_layer_num_ == 0) return;
   KLLM_CHECK(meta.prepared && cp_rank < cp_size && full_prefill > 0 && full_prefill <= meta.token_num);
 
@@ -157,8 +163,12 @@ void CompressorMeta::PreparePcp(CompressorBatchMeta& meta, size_t full_prefill, 
   meta.pcp_owned_begin = std::min(full_prefill, cp_rank * meta.pcp_padded_rows);
   meta.pcp_owned_rows = std::min(meta.pcp_padded_rows, full_prefill - meta.pcp_owned_begin);
   size_t begin = meta.pcp_owned_begin;
-  if (meta.pcp_owned_rows > 0 && begin > 0 && (meta.positions_host[begin] & 1) != 0 &&
-      meta.token_to_req_host[begin] == meta.token_to_req_host[begin - 1]) {
+  const auto* positions = meta.positions_host.GetPtr<int64_t>();
+  const auto* token_to_req = meta.token_to_req_host.GetPtr<int32_t>();
+  const auto* query_start_loc = meta.query_start_loc_host.GetPtr<int32_t>();
+  const auto* state_slot = meta.state_slot_host.GetPtr<int64_t>();
+  if (meta.pcp_owned_rows > 0 && begin > 0 && (positions[begin] & 1) != 0 &&
+      token_to_req[begin] == token_to_req[begin - 1]) {
     --begin;
   }
   const size_t end = meta.pcp_owned_begin + meta.pcp_owned_rows;
@@ -171,8 +181,8 @@ void CompressorMeta::PreparePcp(CompressorBatchMeta& meta, size_t full_prefill, 
     range.query_start_host.assign(1, 0);
     range.token_to_req_host.clear();
     for (size_t row = first; row < last;) {
-      const size_t request = meta.token_to_req_host[row];
-      const size_t request_end = std::min(last, static_cast<size_t>(meta.query_start_loc_host[request + 1]));
+      const size_t request = token_to_req[row];
+      const size_t request_end = std::min(last, static_cast<size_t>(query_start_loc[request + 1]));
       range.token_to_req_host.insert(range.token_to_req_host.end(), request_end - row,
                                      static_cast<int32_t>(range.query_start_host.size() - 1));
       range.query_start_host.push_back(static_cast<int32_t>(request_end - first));
@@ -192,14 +202,14 @@ void CompressorMeta::PreparePcp(CompressorBatchMeta& meta, size_t full_prefill, 
 
   // Keep the latest write of every touched ring cell on all ranks, including ranks with no queries.
   meta.pcp_state_copies_host.clear();
-  for (size_t i = 1; i < meta.query_start_loc_host.size(); ++i) {
-    const size_t first = meta.query_start_loc_host[i - 1];
-    const size_t last = meta.query_start_loc_host[i];
+  for (size_t i = 1; i < meta.query_start_loc_host.GetElementNumber(); ++i) {
+    const size_t first = query_start_loc[i - 1];
+    const size_t last = query_start_loc[i];
     if (first >= full_prefill) break;
     KLLM_CHECK(last <= full_prefill);
     for (size_t row = last - std::min(last - first, static_cast<size_t>(ring_size_)); row < last; ++row) {
       meta.pcp_state_copies_host.push_back(row);
-      meta.pcp_state_copies_host.push_back(meta.state_slot_host[row]);
+      meta.pcp_state_copies_host.push_back(state_slot[row]);
     }
   }
   KLLM_CHECK(meta.pcp_state_copies_host.size() <= pcp_state_copies_tensor_.GetElementNumber());

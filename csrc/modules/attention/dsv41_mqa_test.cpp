@@ -488,6 +488,13 @@ class Dsv41MqaTest : public testing::Test {
     swa_pool_ = Tensor(LOCATION_DEVICE, TYPE_UINT8, {4 * swa_bytes});
   }
 
+  Status ResolveSwaPool(Dsv41MqaTestModel& model) {
+    auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(
+        *model.forwarding_context_->GetModelInput()->shared_attention_meta);
+    STATUS_CHECK_RETURN(shared.mqa_v41.ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4));
+    return Status();
+  }
+
   // Build a forward request with a single block allocated.
   ForwardRequest MakeRequest(std::vector<int>& input_ids_storage, std::vector<FlexibleCachedCopyTask>& flex_tasks,
                              EmbeddingSlice& embedding_slice) {
@@ -635,6 +642,7 @@ void Dsv41MqaTest::CheckPrefillDecode(uint32_t ratio, DataType state_dtype, bool
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
   weight->Init(ratio, /*zero_query=*/false, int8_queries);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  ASSERT_TRUE(ResolveSwaPool(*model).OK());
   if (int8_queries) {
     ASSERT_NE(model->attn_buffers_.q_quant_workspace_mgr, nullptr);
     const auto& workspace = model->attn_buffers_.q_quant_workspace_mgr->GetWorkspace(0);
@@ -648,12 +656,6 @@ void Dsv41MqaTest::CheckPrefillDecode(uint32_t ratio, DataType state_dtype, bool
   slots->Init(runtime_config);
   inflight->RegisterResource("compressor_slot", slots);
   model->SetInflightResourceManager(inflight.get());
-#ifndef ENABLE_KUNLUN
-  ASSERT_TRUE(model->forwarding_context_->GetModelInput()
-                  ->shared_attention_meta->GetMqaV41()
-                  ->ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4)
-                  .OK());
-#endif
 
   {
     CREATE_BUFFER_SCOPE(latent, model->attn_buffers_.kv_compressed_output_buffer);
@@ -717,6 +719,7 @@ TEST_F(Dsv41MqaTest, SharedQueryQuantizationSurvivesOtherWorkspaceWriters) {
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
   weight->Init(1, /*zero_query=*/false, /*int8_queries=*/true);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  ASSERT_TRUE(ResolveSwaPool(*model).OK());
   const std::string prefix = "model.layers.0.self_attn";
   Linear reference_query(prefix + ".wq_b.weight", model->query_creation_, DEFAULT_LINEAR_BACKEND);
   Linear workspace_writer(prefix + ".indexer.wq_b.weight", model->query_creation_, DEFAULT_LINEAR_BACKEND);
@@ -793,6 +796,7 @@ void Dsv41MqaTest::CheckSpQueryQuantization(uint32_t ratio, size_t tp_size) {
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
   weight->Init(ratio, /*zero_query=*/false, /*int8_queries=*/true, tp_size);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  ASSERT_TRUE(ResolveSwaPool(*model).OK());
   auto independent_main_query =
       std::make_unique<Linear>("model.layers.0.self_attn.wq_b.weight", model->query_creation_, DEFAULT_LINEAR_BACKEND);
   auto independent_index_query = std::make_shared<Linear>("model.layers.0.self_attn.indexer.wq_b.weight",
@@ -860,6 +864,7 @@ void Dsv41MqaTest::CheckCpQueryQuantization(uint32_t ratio) {
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
   weight->Init(ratio, /*zero_query=*/false, /*int8_queries=*/true);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  ASSERT_TRUE(ResolveSwaPool(*model).OK());
   auto independent_main_query =
       std::make_unique<Linear>("model.layers.0.self_attn.wq_b.weight", model->query_creation_, DEFAULT_LINEAR_BACKEND);
   auto independent_index_query = std::make_shared<Linear>("model.layers.0.self_attn.indexer.wq_b.weight",
@@ -950,17 +955,12 @@ TEST_F(Dsv41MqaTest, ForwardCpSwaMatchesCpuReference) {
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
   weight->Init(0, /*zero_query=*/true);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  ASSERT_TRUE(ResolveSwaPool(*model).OK());
   auto inflight = std::make_shared<InflightResourceManager>();
   auto slots = std::make_shared<CompressorSlotResource>();
   slots->Init(runtime_config);
   inflight->RegisterResource("compressor_slot", slots);
   model->SetInflightResourceManager(inflight.get());
-#ifndef ENABLE_KUNLUN
-  ASSERT_TRUE(model->forwarding_context_->GetModelInput()
-                  ->shared_attention_meta->GetMqaV41()
-                  ->ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4)
-                  .OK());
-#endif
   // Q=0 and sink=0: each causal value and the sink have equal probability.
   // wo_a only selects non-RoPE channels, so their CPU reference is the normalized
   // KV sum divided by (position + 2), including the sink's zero value.
@@ -1105,17 +1105,12 @@ TEST_F(Dsv41MqaTest, SingleTokenSwaMatchesCpuReference) {
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
   weight->Init(0, /*zero_query=*/true);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  ASSERT_TRUE(ResolveSwaPool(*model).OK());
   auto inflight = std::make_shared<InflightResourceManager>();
   auto slots = std::make_shared<CompressorSlotResource>();
   slots->Init(runtime_config);
   inflight->RegisterResource("compressor_slot", slots);
   model->SetInflightResourceManager(inflight.get());
-#ifndef ENABLE_KUNLUN
-  ASSERT_TRUE(model->forwarding_context_->GetModelInput()
-                  ->shared_attention_meta->GetMqaV41()
-                  ->ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4)
-                  .OK());
-#endif
   std::vector<int> tokens = {233};
   std::vector<FlexibleCachedCopyTask> tasks;
   EmbeddingSlice slice;
@@ -1151,17 +1146,12 @@ TEST_F(Dsv41MqaTest, ForwardZeroPadsAttentionDpRowsOutsideOwnGroup) {
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
   weight->Init(0);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  ASSERT_TRUE(ResolveSwaPool(*model).OK());
   auto inflight = std::make_shared<InflightResourceManager>();
   auto slots = std::make_shared<CompressorSlotResource>();
   slots->Init(runtime_config);
   inflight->RegisterResource("compressor_slot", slots);
   model->SetInflightResourceManager(inflight.get());
-#  ifndef ENABLE_KUNLUN
-  ASSERT_TRUE(model->forwarding_context_->GetModelInput()
-                  ->shared_attention_meta->GetMqaV41()
-                  ->ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4)
-                  .OK());
-#  endif
   // TP=1 in this fixture, so the communicator is only used as the ADP-path predicate. The
   // constructor skips the custom/TRT layers when tp_size == 1.
   Tensor comm_input(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {4, 512});
@@ -1223,17 +1213,12 @@ TEST_F(Dsv41MqaTest, LateLayerTailMetadataBuildsUnderBoundedReplay) {
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
   weight->Init(0);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  ASSERT_TRUE(ResolveSwaPool(*model).OK());
   auto inflight = std::make_shared<InflightResourceManager>();
   auto slots = std::make_shared<CompressorSlotResource>();
   slots->Init(runtime_config);
   inflight->RegisterResource("compressor_slot", slots);
   model->SetInflightResourceManager(inflight.get());
-#  ifndef ENABLE_KUNLUN
-  ASSERT_TRUE(model->forwarding_context_->GetModelInput()
-                  ->shared_attention_meta->GetMqaV41()
-                  ->ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4)
-                  .OK());
-#  endif
   std::vector<int> short_tokens = {233, 1681, 321, 42};
   std::vector<FlexibleCachedCopyTask> tasks;
   EmbeddingSlice slice;
@@ -1253,8 +1238,9 @@ TEST_F(Dsv41MqaTest, LateLayerTailMetadataBuildsUnderBoundedReplay) {
   slots->Alloc(long_request.req_id);
   ASSERT_TRUE(model->Run({long_request}, output).OK());
   EXPECT_TRUE(tail->prepared);
+  EXPECT_FALSE(tail->shared->mqa_v41.NeedsSwaBasePointers());
   EXPECT_EQ(tail->full_tokens, long_tokens.size());
-  EXPECT_EQ(tail->layout.total_tail_tokens, MqaV41SharedAttentionMeta::kSwaSize);
+  EXPECT_EQ(tail->layout.total_tail_tokens, kDsv41SwaSize);
   slots->Free(long_request.req_id);
 }
 

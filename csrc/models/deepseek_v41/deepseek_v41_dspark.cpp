@@ -74,11 +74,10 @@ Status DeepSeekV41DSparkLayer::Forward(std::vector<Tensor>& residual_buffer, For
 
   const auto& input = *forwarding_context.GetModelInput();
   const bool is_multi_token_forward = input.multi_token_request_num > 0;
-  const bool skip_vl_correction_bias =
-      decoder_layer_->VisionEnabled() && !forwarding_context.IsGraphCapturing() &&
-      input.input_ids_cpu.size() == input.input_ids.shape[0] &&
-      std::find(input.input_ids_cpu.begin(), input.input_ids_cpu.end(), decoder_layer_->ImageTokenId()) ==
-          input.input_ids_cpu.end();
+  const bool skip_vl_correction_bias = decoder_layer_->VisionEnabled() && !forwarding_context.IsGraphCapturing() &&
+                                       input.input_ids_cpu.size() == input.input_ids.shape[0] &&
+                                       std::find(input.input_ids_cpu.begin(), input.input_ids_cpu.end(),
+                                                 decoder_layer_->ImageTokenId()) == input.input_ids_cpu.end();
   return decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context, false, false, {},
                                  skip_vl_correction_bias);
 }
@@ -161,30 +160,29 @@ Status DeepSeekV41DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& fo
   KLLM_CHECK_WITH_INFO(kv_buffer.shape[0] >= dp_token_offset + dp_total_tokens,
                        "DSpark injection hidden rows do not match the current attention layout");
   const auto& shared = static_cast<DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta());
-  const auto& meta = shared.mqa_v41;
+  const auto& meta = shared.mqa_v41.batch;
 #ifdef ENABLE_KUNLUN
   const auto& layer = meta.layers->at(local_layer_idx_);
   void* kcache_ptr = layer.swa_cache;
   const int64_t swa_block_size = layer.swa_block_bytes;
   const int64_t num_blocks = layer.swa_blocks;
-  const Tensor& positions_tensor = meta.positions_tensor;
 #else
   // Per-layer SWA cache base ptr lives at slots [2 + local_layer_idx_].
-  KLLM_CHECK_WITH_INFO(local_layer_idx_ >= 0 && meta.layer_swa_kv_cache_ptr_tensor.shape.size() == 1 &&
-                           2 + static_cast<size_t>(local_layer_idx_) < meta.layer_swa_kv_cache_ptr_tensor.shape[0],
+  const auto& swa_cache_ptrs = shared.mqa_v41.layer_swa_kv_cache_ptr_tensor;
+  KLLM_CHECK_WITH_INFO(local_layer_idx_ >= 0 && swa_cache_ptrs.shape.size() == 1 &&
+                           2 + static_cast<size_t>(local_layer_idx_) < swa_cache_ptrs.shape[0],
                        fmt::format("DSpark layer {} is outside the SWA pointer table", local_layer_idx_));
-  void* kcache_ptr = meta.layer_swa_kv_cache_ptr_tensor.GetPtr<void*>()[2 + local_layer_idx_];
-  const int64_t swa_block_size = meta.layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[1];
-  const int64_t num_blocks = meta.layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[0];
-  const Tensor& positions_tensor = shared.rotary_embedding_pos;
+  void* kcache_ptr = swa_cache_ptrs.GetPtr<void*>()[2 + local_layer_idx_];
+  const int64_t swa_block_size = swa_cache_ptrs.GetPtr<int64_t>()[1];
+  const int64_t num_blocks = swa_cache_ptrs.GetPtr<int64_t>()[0];
 #endif
+  const Tensor& positions_tensor = meta.positions_tensor;
   const int32_t* raw_out_loc_ptr = meta.raw_out_loc_tensor.GetPtr<int32_t>();
   const int64_t* positions_ptr = positions_tensor.GetPtr<int64_t>();
 
-  STATUS_CHECK_RETURN(dspark_layer_->ForwardInjectKV(kv_local.GetPtr<void>(), kv_norm_weight_.GetPtr<void>(),
-                                                     kcache_ptr, positions_ptr, cos_sin_cache_ptr_, raw_out_loc_ptr,
-                                                     layernorm_eps_, dp_total_tokens, swa_block_size, page_bits_,
-                                                     kv_cache_dtype_, num_blocks));
+  STATUS_CHECK_RETURN(dspark_layer_->ForwardInjectKV(
+      kv_local.GetPtr<void>(), kv_norm_weight_.GetPtr<void>(), kcache_ptr, positions_ptr, cos_sin_cache_ptr_,
+      raw_out_loc_ptr, layernorm_eps_, dp_total_tokens, swa_block_size, page_bits_, kv_cache_dtype_, num_blocks));
 
   // pd_v2 Prefill: report the layer after ForwardInjectKV wrote its prompt SWA rows. Those
   // rows are all a DSpark stage contributes to what Decode reads (compress_ratio == 0 means no

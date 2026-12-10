@@ -59,22 +59,22 @@ Status FlashDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, co
                        "nvfp4_ds_mla requires the SM120a sparse MLA build");
   if (is_sm120_sparse_mla_) {
     if (kv_cache_dtype_ == TYPE_NVFP4_DS_MLA) {
-      KLLM_CHECK_WITH_INFO((num_heads_ == 8 || num_heads_ == 16) && head_size_ == 512 &&
-                               qk_nope_head_dim_ == 448 && qk_rope_head_dim_ == 64 &&
-                               inter_data_type_ == TYPE_BF16 && llm_kernels::nvidia::IsSm120CakeMlaSupported(),
+      KLLM_CHECK_WITH_INFO((num_heads_ == 8 || num_heads_ == 16) && head_size_ == 512 && qk_nope_head_dim_ == 448 &&
+                               qk_rope_head_dim_ == 64 && inter_data_type_ == TYPE_BF16 &&
+                               llm_kernels::nvidia::IsSm120CakeMlaSupported(),
                            "Cake NVFP4 requires BF16 native H8/H16 448+64");
       sm120_capacity_ = std::any_cast<Dsv4AttentionCapacity>(parameters[parameters.size() - 2]);
       KLLM_CHECK(sm120_capacity_.tokens == max_token_num_);
       int sms = 0;
       CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_id));
-      sm120_q_workspace_bytes_ = Dsv4AttentionCapacity::Align(
-          max_token_num_ * num_heads_ * 512 * sizeof(__nv_bfloat16), 256);
+      sm120_q_workspace_bytes_ =
+          Dsv4AttentionCapacity::Align(max_token_num_ * num_heads_ * 512 * sizeof(__nv_bfloat16), 256);
       sm120_kernel_workspace_bytes_ = llm_kernels::nvidia::Sm120CakeMlaMaxWorkspaceBytes(
           static_cast<int>(sm120_capacity_.tokens), num_heads_, static_cast<int>(sm120_capacity_.swa_topk),
           static_cast<int>(sm120_capacity_.extra_topk), sms);
       KLLM_LOG_INFO << fmt::format("Cake MLA workspace layer={} H={} capacity=({},{},{}) BF16_Q={} kernel={}",
-          layer_index_, num_heads_, sm120_capacity_.tokens, sm120_capacity_.swa_topk,
-          sm120_capacity_.extra_topk, sm120_q_workspace_bytes_, sm120_kernel_workspace_bytes_);
+                                   layer_index_, num_heads_, sm120_capacity_.tokens, sm120_capacity_.swa_topk,
+                                   sm120_capacity_.extra_topk, sm120_q_workspace_bytes_, sm120_kernel_workspace_bytes_);
       return Status();
     }
     if (kv_cache_dtype_ == TYPE_FP8_E4M3) {
@@ -109,23 +109,17 @@ Status FlashDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, co
 }
 
 size_t FlashDsv4AttentionLayer::GetWorkspaceSize() {
-  constexpr int kMinNumHeads = 64;
-  const size_t num_sms = llm_kernels::utils::GetSMCount();
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
+#if defined(HAS_SM120) || defined(HAS_SM120A)
   if (is_sm120_sparse_mla_) {
     return sm120_q_workspace_bytes_ + sm120_kernel_workspace_bytes_ +
            (kv_cache_dtype_ == TYPE_NVFP4_DS_MLA ? 0 : sm120_capacity_.ScratchBytes());
   }
-  size_t workspace_size = (/*lse*/ max_token_num_ * kMinNumHeads + /*lse_accum*/ num_sms * kMinNumHeads +
-                           /*o_accum*/ num_sms * kMinNumHeads * head_size_) *
-                          sizeof(float);
-  if (kv_cache_dtype_ == TYPE_FP8_DS_MLA && num_heads_ < kMinNumHeads && !is_sm120_sparse_mla_) {
-#else
-  const size_t workspace_size = (/*lse*/ max_token_num_ * kMinNumHeads + /*lse_accum*/ num_sms * kMinNumHeads +
-                                 /*o_accum*/ num_sms * kMinNumHeads * head_size_) *
-                                sizeof(float);
-  if (kv_cache_dtype_ == TYPE_FP8_DS_MLA && num_heads_ < kMinNumHeads) {
 #endif
+#if defined(HAS_SM90) || defined(HAS_SM90A)
+  constexpr int kMinNumHeads = 64;
+  const size_t workspace_size =
+      Dsv4Sm90SparseWorkspaceBytes(max_token_num_, kMinNumHeads, head_size_, llm_kernels::utils::GetSMCount());
+  if (kv_cache_dtype_ == TYPE_FP8_DS_MLA && num_heads_ < kMinNumHeads) {
     // [expanded_q (bf16)] [expanded_out (bf16)] [float workspace]
     const size_t expanded_q_size = max_token_num_ * kMinNumHeads * head_size_ * GetTypeSize(inter_data_type_);
     const size_t expanded_out_size = max_token_num_ * kMinNumHeads * head_size_ * GetTypeSize(inter_data_type_);
@@ -137,6 +131,9 @@ size_t FlashDsv4AttentionLayer::GetWorkspaceSize() {
     return q_out_size + workspace_size;
   }
   return workspace_size;
+#else
+  return 0;
+#endif
 }
 
 #if defined(HAS_SM120) || defined(HAS_SM120A)
@@ -395,9 +392,10 @@ Status FlashDsv4AttentionLayer::Forward(const Dsv4AttentionInputs& inputs, Tenso
   if (kv_cache_dtype_ == TYPE_NVFP4_DS_MLA) {
     KLLM_CHECK(is_sm120_sparse_mla_ && rotary_embedding_cuda_.has_value());
     return ForwardDsv4Cake(inputs, output, sm120_capacity_, workspace_buffer_.get(), sm120_q_workspace_bytes_,
-                          sm120_kernel_workspace_bytes_, layer_index_, num_heads_, page_bits_,
-                          compressed_block_token_num_, block_size_, rotary_embedding_cuda_->cos_sin_cache_,
-                          use_qk_norm_, layernorm_eps_, attn_scale_, context_->device->GetPrimaryComputeStream().Get());
+                           sm120_kernel_workspace_bytes_, layer_index_, num_heads_, page_bits_,
+                           compressed_block_token_num_, block_size_, rotary_embedding_cuda_->cos_sin_cache_,
+                           use_qk_norm_, layernorm_eps_, attn_scale_,
+                           context_->device->GetPrimaryComputeStream().Get());
   }
 #endif
 
@@ -522,8 +520,7 @@ Status FlashDsv4AttentionLayer::ForwardT(const Dsv4AttentionInputs& inputs, Tens
       rotary_embedding_pos_ptr, reinterpret_cast<const SCALAR_T*>(this->rotary_embedding_cuda_->cos_sin_cache_),
       raw_out_loc_ptr, this->layernorm_eps_, token_num, this->num_heads_, swa_block_size, this->page_bits_,
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
-      /*q_head_norm=*/this->use_qk_norm_, stream,
-      expand_heads ? kMinNumHeads : this->num_heads_);
+      /*q_head_norm=*/this->use_qk_norm_, stream, expand_heads ? kMinNumHeads : this->num_heads_);
 
   int* swa_topk_length_ptr = nullptr;
   int* extra_topk_length_sm120_ptr = nullptr;

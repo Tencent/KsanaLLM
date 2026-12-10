@@ -8,7 +8,6 @@
 #include "models/base/attention_meta/attention_meta_creator.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_builder.h"
-#include "models/deepseek_v41/attention_meta/deepseek_v41_compressor_builder.h"
 
 namespace ksana_llm {
 

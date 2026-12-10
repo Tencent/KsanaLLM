@@ -19,8 +19,9 @@
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
 #include "kernels/nvidia/kpool_kernel_wrapper.h"
 #include "layers/attention_layer.h"  // For yarn mscale functions and InitYarnRotaryEmbedding
-#include "layers/topk_layer.h"
+#include "layers/nvidia/dsv4_indexer_meta.h"
 #include "layers/nvidia/indexer_gather_prefix.h"
+#include "layers/topk_layer.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 
@@ -141,9 +142,8 @@ Status FlashSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   max_chunked_kv_tokens_ = runtime_config.max_chunked_kv_tokens;  // Save for k_fp8/k_scale sizing
   block_stride_ = runtime_config.attn_backend_config.block_size;
   // This NVIDIA path is eager-only. CUDA Graph mode disables preparation for all layers.
-  if (GetEnvAsPositiveInt("KLLM_INDEXER_CANDIDATE_SCORING", 0) > 0 && hierarchical_mode_ != 0 &&
-      compress_ratio_ == 1 && n_heads_ == 32 && head_dim_ == 128 &&
-      runtime_config.parallel_basic_config.attn_cp_size == 1 &&
+  if (GetEnvAsPositiveInt("KLLM_INDEXER_CANDIDATE_SCORING", 0) > 0 && hierarchical_mode_ != 0 && compress_ratio_ == 1 &&
+      n_heads_ == 32 && head_dim_ == 128 && runtime_config.parallel_basic_config.attn_cp_size == 1 &&
       runtime_config.parallel_basic_config.attn_data_parallel_size == 1 && !runtime_config.enable_cuda_graph &&
       block_stride_ % 4 == 0 && block_stride_ <= std::numeric_limits<int>::max()) {
     cudaDeviceProp properties;
@@ -252,7 +252,30 @@ static Status SelectTopK(BaseLayer* topk_layer, const FlashMlaInputData<SCALAR_T
 }
 
 template <typename SCALAR_T>
-Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p, Tensor* output) {
+Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& params, Tensor* output) {
+  auto p = params;
+  if (p.indexer_meta != nullptr) {
+    const auto& meta = *p.indexer_meta;
+    KLLM_CHECK_WITH_INFO(
+        meta.prepared && meta.token_num == p.q->shape[0] && compress_ratio_ >= 1 && compress_ratio_ <= 2,
+        "V4.1 indexer layer requires prepared metadata matching its Q rows");
+    const auto& ratio = meta.ratio_metas[compress_ratio_ - 1];
+    p.rotary_embedding_pos = &meta.positions_tensor;
+    p.store_out_loc = &meta.store_out_loc_tensor;
+    p.block_table = &meta.block_table_tensor;
+    p.cu_seq_len_end = &ratio.seq_lens_tensor;
+    p.cu_seq_len_blocks = &ratio.cu_seq_len_blocks_tensor;
+    p.layer_kv_cache_ptr = &meta.layer_kv_cache_ptr_tensor;
+    p.seq_len_offset = &ratio.compressed_seq_len_offset_tensor;
+    p.cu_seq_len_k_start = &ratio.cu_seq_len_k_start_tensor;
+    p.cu_seq_len_k_end = &ratio.cu_seq_len_k_end_tensor;
+    p.batch_indices = &meta.batch_indices_tensor;
+    p.chunk_token_starts_host = &ratio.chunk_token_starts_host;
+    p.chunk_kv_token_ranges_host = &ratio.chunk_kv_token_ranges_host;
+    p.chunk_max_compressed_kv_lens_host = &ratio.chunk_max_compressed_kv_lens_host;
+    p.batch_size = meta.requests.size();
+  }
+
   // Step 1: Build input data directly from typed params (no vector indexing)
   FlashMlaInputData<SCALAR_T> input_data{
       .q_ptr = p.q->GetPtr<SCALAR_T>(),
@@ -416,18 +439,18 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
       // 6a. Preserve an immutable gathered prefix and append only its new suffix.
       if (chunk_kv_tokens > 0 && !candidate_scoring) {
         // Candidate scoring reads paged K directly and must not advance the gathered-prefix state.
-        const auto gather = gathered_prefix.Prepare(kv_token_ranges[2 * c], kv_token_ranges[2 * c + 1],
-                                                    reuse_gathered_kv_prefix_);
+        const auto gather =
+            gathered_prefix.Prepare(kv_token_ranges[2 * c], kv_token_ranges[2 * c + 1], reuse_gathered_kv_prefix_);
         // kv_token_ranges stores [start, end) pairs: [offset0, end0, offset1, end1, ...]
         if (gather.rows > 0) {
-          DISPATCH_STORE_BY_PAGE_BITS(
-              page_bits_, llm_kernels::nvidia::fused_gather_indexer_cache,
-              workspace.k_fp8_ptr + gather.destination_rows * head_dim_,
-              workspace.k_scale_ptr + gather.destination_rows,
-              cache, input_data.block_table_tensor->template GetPtr<void>(),
-              input_data.seq_len_offset_tensor.template GetPtr<size_t>(), static_cast<uint32_t>(input_data.batch_size),
-              gather.rows, static_cast<int64_t>(block_stride_), max_num_blocks_per_seq, gather.source_start,
-              input_data.stream);
+          DISPATCH_STORE_BY_PAGE_BITS(page_bits_, llm_kernels::nvidia::fused_gather_indexer_cache,
+                                      workspace.k_fp8_ptr + gather.destination_rows * head_dim_,
+                                      workspace.k_scale_ptr + gather.destination_rows, cache,
+                                      input_data.block_table_tensor->template GetPtr<void>(),
+                                      input_data.seq_len_offset_tensor.template GetPtr<size_t>(),
+                                      static_cast<uint32_t>(input_data.batch_size), gather.rows,
+                                      static_cast<int64_t>(block_stride_), max_num_blocks_per_seq, gather.source_start,
+                                      input_data.stream);
         }
       }
 
@@ -443,8 +466,7 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
         }
         TritonWrapper::ScoreIndexerCandidates(
             *candidate_kernels_, workspace.q_fp8_ptr + chunk_q_start * n_heads_ * head_dim_, cache,
-            workspace.q_scale_ptr + chunk_q_start * n_heads_,
-            input_data.block_table_tensor->template GetPtr<int32_t>(),
+            workspace.q_scale_ptr + chunk_q_start * n_heads_, input_data.block_table_tensor->template GetPtr<int32_t>(),
             input_data.cu_seq_len_end_tensor->template GetPtr<int32_t>() + chunk_q_start,
             p.hierarchical_candidate_blocks->template GetPtr<int32_t>() + chunk_q_start * hierarchical_topk_blocks_,
             input_data.batch_indices_tensor->template GetPtr<int32_t>() + chunk_q_start, workspace.logits_ptr,
@@ -452,15 +474,15 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const FlashSparseMlaIndexerParams& p
             static_cast<int>(block_stride_), 0, input_data.stream);
       } else {
         STATUS_CHECK_RETURN(ComputeMqaLogits<SCALAR_T>(input_data, workspace, rank_, n_heads_, head_dim_, chunk_q_start,
-                                                     chunk_q_tokens, chunk_kv_tokens, dynamic_aligned_seq_len_kv));
+                                                       chunk_q_tokens, chunk_kv_tokens, dynamic_aligned_seq_len_kv));
       }
 
       // TopK plans previously clobbered K's head. This Q slice has no readers after its GEMM.
       workspace.topkv2_metadata_ptr =
           reuse_gathered_kv_prefix_ && chunk_q_tokens > 0
               ? workspace.q_fp8_ptr + IndexerConsumedQMetadataOffset(
-                                         chunk_q_start, chunk_q_tokens, input_data.total_q_tokens,
-                                         static_cast<size_t>(n_heads_) * head_dim_, kTopkV2MetadataIntsPerBatch)
+                                          chunk_q_start, chunk_q_tokens, input_data.total_q_tokens,
+                                          static_cast<size_t>(n_heads_) * head_dim_, kTopkV2MetadataIntsPerBatch)
               : base;
 
       auto select = [&]() {

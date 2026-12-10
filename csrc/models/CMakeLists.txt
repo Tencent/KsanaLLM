@@ -152,7 +152,7 @@ if(WITH_STANDALONE_TEST)
   if(WITH_CUDA OR WITH_KUNLUN OR WITH_DCU)
     cpp_test(qwen3_5_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/qwen3_5_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     # late-layer tail（decoder SWA bounded replay）：布局/mixed layout/indexer 的宿主侧用例与后端无关，
-    # 设备段分别在 ENABLE_CUDA / ENABLE_KUNLUN 内（Kunlun 有自己的 RestoreRows 用例）⇒ 两种构建都编。
+    # 设备段分别在 ENABLE_CUDA / ENABLE_KUNLUN 内 ⇒ 两种构建都编。
     cpp_test(deepseek_v41_late_layer_tail_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_late_layer_tail_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
   # qwen-dense 的载入期 INT8 量化（enable_mlp_int8 / enable_lm_head_int8）只有昆仑后端实现
@@ -182,8 +182,6 @@ if(WITH_STANDALONE_TEST)
     cpp_test(deepseek_v41_model_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/deepseek_v41_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     # Keep the replay forward in its own process: each fixture initializes the model environment.
     cpp_test(deepseek_v41_decoder_replay_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/deepseek_v41_decoder_replay_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
-    cpp_test(deepseek_v41_compressor_builder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_compressor_builder_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
-    cpp_test(deepseek_v41_mqa_builder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_mqa_builder_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(kimi_linear_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/kimi_linear/kimi_linear_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(glm5_next_model_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/glm5_next_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     if(DEFINED SM AND ("${SM}" STREQUAL "90a" OR "${SM}" STREQUAL "120a"))
@@ -202,7 +200,6 @@ if(WITH_STANDALONE_TEST)
       cpp_test(deepseek_v4_attention_meta_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v4/attention_meta/deepseek_v4_attention_meta_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
       cpp_test(kimi_k3_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/kimi_k3/kimi_k3_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
       cpp_test(kimi_k3_attention_meta_builder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/kimi_k3/attention_meta/kimi_k3_attention_meta_builder_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
-      cpp_test(deepseek_v41_attention_meta_creator_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v41/attention_meta/deepseek_v41_attention_meta_creator_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} pd_v2_public LIBS ${MODELS_TEST_LIBS})
       cpp_test(deepseek_v4_attention_meta_creator_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v4/attention_meta/deepseek_v4_attention_meta_creator_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} pd_v2_public LIBS ${MODELS_TEST_LIBS})
       cpp_test(glm5_next_attention_meta_builder_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm5_next/attention_meta/glm5_next_attention_meta_builder_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
       cpp_test(glm4_moe_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/glm4_moe/glm4_moe_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

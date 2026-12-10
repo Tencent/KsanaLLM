@@ -400,7 +400,7 @@ class ModelInput {
   // Reset to false at the top of UploadDecodeRotaryPos each step; set only after the rotary H2D is actually submitted.
   // WaitGraphPrepareEvents waits only when true, avoiding a stale or never-recorded event.
   bool rotary_embedding_wait_h2d_stream_ = false;
-  // 昆仑不走 CUDA kv_list H2D，等 kvcache_offset_event 会等到未 record 的 event。
+  // V4.1 and Kunlun skip the legacy KV list/table upload and its event.
   bool wait_kvcache_offset_event_ = true;
   bool xpu_graph_mode_{false};
 

@@ -11,6 +11,19 @@
 
 namespace ksana_llm {
 
+#if defined(HAS_SM90) || defined(HAS_SM90A)
+// Sparse MLA reserves LSE plus split-KV LSE/output accumulators. For T=B*Q,
+// its SM90 heuristic gives parts=max(SMs/Q/(heads/64), 1), so
+// (B+parts)*Q <= T+max(SMs,T). Include the batch term even for q_seq_len=1.
+inline size_t Dsv4Sm90SparseWorkspaceBytes(size_t tokens, size_t heads, size_t dim, size_t sms) {
+  const size_t rows = tokens + std::max(tokens, sms);
+  const auto align = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+  return align(tokens * heads * sizeof(float)) + align(rows * heads * sizeof(float)) +
+         rows * heads * dim * sizeof(float);
+}
+#endif
+
+#if defined(HAS_SM120) || defined(HAS_SM120A)
 // Shape contract shared by the metadata producer and the SM120 adapter. All
 // scratch lives in LayerWorkspaceManager, whose lifetime covers queued kernels.
 struct Dsv4AttentionCapacity {
@@ -22,9 +35,7 @@ struct Dsv4AttentionCapacity {
   size_t swa_topk = 0;
   size_t extra_topk = 0;
 
-  static size_t Align(size_t value, size_t alignment) {
-    return (value + alignment - 1) / alignment * alignment;
-  }
+  static size_t Align(size_t value, size_t alignment) { return (value + alignment - 1) / alignment * alignment; }
 
   static Dsv4AttentionCapacity Create(size_t max_tokens, size_t max_seq_len, size_t sliding_window,
                                       size_t dspark_block_size, size_t index_topk, uint32_t compress_ratio) {
@@ -57,9 +68,8 @@ struct Dsv4AttentionCapacity {
 
   size_t SwaLengthsOffset() const { return tokens * swa_topk * sizeof(int32_t); }
   size_t ExtraLengthsOffset() const { return SwaLengthsOffset() + tokens * sizeof(int32_t); }
-  size_t ScratchBytes() const {
-    return ExtraLengthsOffset() + (extra_topk > 0 ? tokens * sizeof(int32_t) : 0);
-  }
+  size_t ScratchBytes() const { return ExtraLengthsOffset() + (extra_topk > 0 ? tokens * sizeof(int32_t) : 0); }
 };
+#endif
 
 }  // namespace ksana_llm

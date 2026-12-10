@@ -29,11 +29,8 @@ class PagedDsv4AttentionLayer : public AttentionLayer {
   Status ForwardAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in, Tensor* output);
 #endif
 
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
-  // sm120 path (vendored flashinfer sparse MLA) needs a mid_out/mid_lse
-  // workspace sized by (tokens, heads, splits); sm90 path needs none.
+#if defined(HAS_SM120) || defined(HAS_SM120A)
   size_t GetWorkspaceSize() override;
-
 #endif
 
  private:

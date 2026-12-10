@@ -993,6 +993,20 @@ Status DeepSeekV41Model::MaterializeSequenceParallel(Tensor& full, bool folded) 
   sp.End();
   return Status();
 }
+
+Status DeepSeekV41Model::FoldSequenceParallelForHead(Tensor& full, Layernorm* norm) {
+  auto& sp = *sp_communicator_;
+  if (!sp.IsActive()) return Status();
+  const size_t hidden_units = base_model_config_->hidden_units;
+  std::vector<Tensor> local_residual{sp.InputBuffer().GetView({sp.ValidRows(), full.shape[1]})};
+  std::vector<Tensor> local_hidden{sp.OutputBuffer().GetView({sp.ValidRows(), hidden_units})};
+  if (sp.ValidRows()) {
+    STATUS_CHECK_RETURN(nextn_final_shift_mhc_->FinalShiftForward(local_residual, local_hidden));
+    if (norm) STATUS_CHECK_RETURN(norm->Forward(local_hidden[0], local_hidden[0]));
+  }
+  full.shape = {sp.Rows(), hidden_units};
+  return MaterializeSequenceParallel(full, /*folded=*/true);
+}
 #endif
 
 Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_context,
@@ -1092,15 +1106,7 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
       !forwarding_context.GetForwardingBuffers()->HasExternalNextStepHiddenBuffer() && !input.has_request_target &&
       (input.logits_idx_uint64_tensor.GetElementNumber() != 0 || !input.prompt_score_logits_idx_list.empty())) {
     // Fold and norm local HC streams before gathering; the head receives all normed token rows.
-    const size_t hidden_units = base_model_config_->hidden_units;
-    std::vector<Tensor> local_residual{sp.InputBuffer().GetView({sp.ValidRows(), residual_buffer[0].shape[1]})};
-    std::vector<Tensor> local_hidden{sp.OutputBuffer().GetView({sp.ValidRows(), hidden_units})};
-    if (sp.ValidRows()) {
-      STATUS_CHECK_RETURN(nextn_final_shift_mhc_->FinalShiftForward(local_residual, local_hidden));
-      if (lm_head_prenorm_) STATUS_CHECK_RETURN(lm_head_prenorm_->Forward(local_hidden[0], local_hidden[0]));
-    }
-    residual_buffer[0].shape = {sp.Rows(), hidden_units};
-    STATUS_CHECK_RETURN(MaterializeSequenceParallel(residual_buffer[0], /*folded=*/true));
+    STATUS_CHECK_RETURN(FoldSequenceParallelForHead(residual_buffer[0], lm_head_prenorm_.get()));
   } else {
     STATUS_CHECK_RETURN(MaterializeSequenceParallel(residual_buffer[0]));
   }
@@ -1223,7 +1229,19 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
       }
     }
 #ifdef ENABLE_KUNLUN
-    STATUS_CHECK_RETURN(MaterializeSequenceParallel(residual_buffer[0]));
+    bool fold_for_head = run_mode == RunMode::kDSpark && sp_communicator_->IsActive() &&
+                         context_->global->IsSamplingNode() && !runtime_config_.is_profile_mode;
+    if (fold_for_head) {
+      const auto hidden_save = GetHiddenStateSaveConfig(forwarding_context, run_mode);
+      // Only a save before the head fold needs the original HC streams.
+      fold_for_head = hidden_save.buffer == nullptr || hidden_save.stage != HiddenStateSaveStage::kBeforeHeadFold;
+    }
+    if (fold_for_head) {
+      // Confidence uses the folded hidden before RMSNorm. Gather H-wide rows now and leave the draft norm to LmHead.
+      STATUS_CHECK_RETURN(FoldSequenceParallelForHead(residual_buffer[0]));
+    } else {
+      STATUS_CHECK_RETURN(MaterializeSequenceParallel(residual_buffer[0]));
+    }
 #endif
   }
 
@@ -1254,7 +1272,7 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
 bool DeepSeekV41Model::FoldHiddenBeforeLmHead(std::vector<Tensor>& input_tensors,
                                               std::vector<Tensor>& workspace_tensors, const RunMode run_mode) {
 #ifdef ENABLE_KUNLUN
-  // The SP main path folds and norms before its final gather. Draft stages still need their own norm.
+  // SP main output is folded and normed; DSpark output is only folded, retaining its pre-norm confidence input.
   if (input_tensors[0].shape[1] == base_model_config_->hidden_units) return run_mode == RunMode::kMain;
 #endif
   nextn_final_shift_mhc_->FinalShiftForward(input_tensors, input_tensors, &workspace_tensors[0]);

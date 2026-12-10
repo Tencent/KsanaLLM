@@ -96,6 +96,10 @@ endif()
 
 set(layers_test_common_DEPS layers runtime utils executor)
 
+cpp_test(batch_meta_upload_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/tests/batch_meta_upload_test.cpp
+  DEPS ${layers_test_common_DEPS})
+
 option(KSANA_ENABLE_FOUR_GPU_INTEGRATION_TESTS "Enable four-GPU integration tests on dedicated devices" OFF)
 
 if(WITH_CUDA)
@@ -159,6 +163,18 @@ cpp_test(moe_layers_test
   DEPS ${layers_test_common_DEPS})
 
 if(WITH_CUDA)
+  cpp_test(nvidia_dsv4_indexer_meta_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/dsv4_indexer_meta_test.cpp
+    DEPS ${layers_test_common_DEPS})
+
+  cpp_test(nvidia_dsv41_mqa_meta_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/dsv41_mqa_meta_test.cpp
+    DEPS ${layers_test_common_DEPS})
+
+  cpp_test(nvidia_compressor_v41_meta_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/compressor_v41_meta_test.cpp
+    DEPS ${layers_test_common_DEPS})
+
   cpp_test(kda_attention_layer_test
     SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/kda_attention_layer_test.cpp
     DEPS ${layers_test_common_DEPS})
@@ -171,9 +187,11 @@ if(WITH_CUDA)
     SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/dsv4_tail_copy_test.cpp
     DEPS ${layers_test_common_DEPS})
 
-  cpp_test(dsv4_attention_workspace_test
-    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/tests/dsv4_attention_workspace_test.cpp
-    DEPS ${layers_test_common_DEPS})
+  if(HAS_SM120 OR HAS_SM120A)
+    cpp_test(dsv4_attention_workspace_test
+      SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/tests/dsv4_attention_workspace_test.cpp
+      DEPS ${layers_test_common_DEPS})
+  endif()
 endif()
 
 if(WITH_CUDA)

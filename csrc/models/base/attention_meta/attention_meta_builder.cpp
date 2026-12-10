@@ -212,17 +212,13 @@ void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMe
   EventRecord(config.kvcache_offset_event, config.context->device->GetH2DStream());
 }
 
-void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttentionMeta& shared_meta,
-                              const AttentionBuilderConfig& config, int layer_kv_cache_ptr_layer_factor,
-                              int layer_kv_cache_ptr_kv_factor) {
-  PROFILE_EVENT_SCOPE(PrepareKVCacheBlockTable, "PrepareKVCacheBlockTable", config.rank);
-  meta.block_table_host.clear();
-  if (!config.enable_blocked_multi_token_forwarding_kv && !config.use_flashinfer_for_decode) {
+void PrepareLayerKVCachePointers(const StandardAttentionMeta& meta, StandardSharedAttentionMeta& shared_meta,
+                                 const AttentionBuilderConfig& config, int layer_kv_cache_ptr_layer_factor,
+                                 int layer_kv_cache_ptr_kv_factor) {
+  if ((!config.enable_blocked_multi_token_forwarding_kv && !config.use_flashinfer_for_decode) || meta.dp_reqs.empty()) {
     return;
   }
-
   const auto& reqs = meta.dp_reqs;
-
   if (!shared_meta.layer_kv_cache_ptr_initialized) {
     const auto block_allocator_manager = reqs.front()->block_allocator_manager;
     const auto block_allocator_group = block_allocator_manager->GetBlockAllocatorGroup(config.kv_block_group_id);
@@ -237,7 +233,7 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
       }
       KLLM_CHECK_WITH_INFO(
           current_layer_kv_cache_ptr != nullptr,
-          fmt::format("PrepareKVCacheBlockTable: {} layer KV cache pointer tensor is not bound", kv_cache_type));
+          fmt::format("PrepareLayerKVCachePointers: {} layer KV cache pointer tensor is not bound", kv_cache_type));
       *reinterpret_cast<int64_t*>(current_layer_kv_cache_ptr) =
           block_allocator_group->GetBlockAllocatorGroupConfig().device_block_num * layer_kv_cache_ptr_layer_factor *
           layer_kv_cache_ptr_kv_factor;
@@ -266,13 +262,17 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
     }
     shared_meta.layer_kv_cache_ptr_initialized = true;
   }
+}
 
-#ifdef ENABLE_KUNLUN
-  // V4.1 uses its own indexer block table and physical SWA indices, but still needs the cache bases above.
-  if (config.model_config.dsv41_attn != nullptr) {
+void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttentionMeta& shared_meta,
+                              const AttentionBuilderConfig& config, int layer_kv_cache_ptr_layer_factor,
+                              int layer_kv_cache_ptr_kv_factor) {
+  PROFILE_EVENT_SCOPE(PrepareKVCacheBlockTable, "PrepareKVCacheBlockTable", config.rank);
+  if (!config.enable_blocked_multi_token_forwarding_kv && !config.use_flashinfer_for_decode) {
     return;
   }
-#endif
+  PrepareLayerKVCachePointers(meta, shared_meta, config, layer_kv_cache_ptr_layer_factor, layer_kv_cache_ptr_kv_factor);
+  const auto& reqs = meta.dp_reqs;
 
   size_t max_num_blocks_per_query = 0;
   for (const auto& req : reqs) {

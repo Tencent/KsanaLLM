@@ -3,10 +3,10 @@
 ==============================================================================*/
 #pragma once
 
-#include "layers/dsv4_attention_workspace.h"
 #include <cstdint>
 #include <vector>
 
+#include "layers/dsv4_attention_workspace.h"
 #include "utils/tensor.h"
 
 namespace ksana_llm {
@@ -26,9 +26,11 @@ struct Dsv4AttentionInputs {
   const Tensor* attn_sink = nullptr;
   const Tensor* raw_out_loc = nullptr;
   const Tensor* swa_indices = nullptr;
+#if defined(HAS_SM120) || defined(HAS_SM120A)
   // Immutable SM120 views prepared by this forward's attention-meta builder.
   const Tensor* prepared_swa_indices = nullptr;
   const Tensor* prepared_swa_lengths = nullptr;
+#endif
   // Optional: non-null when compress_ratio > 0
   const Tensor* layer_extra_kv_cache = nullptr;
   const Tensor* extra_indices = nullptr;
@@ -40,9 +42,10 @@ struct Dsv4AttentionInputs {
 #endif
 };
 
-// Called before any device pointer is accessed or any kernel is enqueued.
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+// Called before any device pointer is accessed or any SM120 kernel is enqueued.
 inline Status ValidateDsv4Sm120AttentionCapacity(const Dsv4AttentionInputs& inputs,
-                                                const Dsv4AttentionCapacity& capacity) {
+                                                 const Dsv4AttentionCapacity& capacity) {
   if (inputs.q == nullptr || inputs.q->shape.empty() || inputs.swa_indices == nullptr ||
       inputs.swa_indices->shape.size() != 2 ||
       (inputs.layer_extra_kv_cache != nullptr &&
@@ -57,14 +60,13 @@ inline Status ValidateDsv4Sm120AttentionCapacity(const Dsv4AttentionInputs& inpu
   }
   if (!capacity.Contains(tokens, topk, extra_topk)) {
     return Status(RET_EXCEED_CAPACITY,
-                  fmt::format("SM120 sparse MLA shape ({}, {}, {}) exceeds initialized capacity ({}, {}, {})",
-                              tokens, topk, extra_topk, capacity.tokens, capacity.swa_topk, capacity.extra_topk));
+                  fmt::format("SM120 sparse MLA shape ({}, {}, {}) exceeds initialized capacity ({}, {}, {})", tokens,
+                              topk, extra_topk, capacity.tokens, capacity.swa_topk, capacity.extra_topk));
   }
   if (tokens == 0 || topk == 0 || inputs.swa_indices->shape[0] != tokens ||
       (inputs.layer_extra_kv_cache != nullptr && inputs.extra_indices->shape[0] != tokens) ||
       (inputs.prepared_swa_indices != nullptr &&
-       (inputs.prepared_swa_lengths == nullptr ||
-        inputs.prepared_swa_indices->shape != inputs.swa_indices->shape ||
+       (inputs.prepared_swa_lengths == nullptr || inputs.prepared_swa_indices->shape != inputs.swa_indices->shape ||
         inputs.prepared_swa_lengths->GetElementNumber() != tokens))) {
     return Status(
         RET_INVALID_ARGUMENT,
@@ -81,5 +83,6 @@ inline Status ValidateDsv4Sm120AttentionCapacity(const Dsv4AttentionInputs& inpu
   }
   return Status();
 }
+#endif
 
 }  // namespace ksana_llm
