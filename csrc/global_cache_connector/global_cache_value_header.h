@@ -80,6 +80,7 @@ struct GcValueTrailer {
 
 static_assert(kGcValueDigestBytes == 32, "value 头部存 32 字节原始 SHA-256 摘要");
 static_assert(sizeof(GcValueHeader) == kGcValueHeaderBytes, "GcValueHeader 必须是 64 字节");
+static_assert(offsetof(GcValueHeader, digest) == 8, "digest 偏移必须为 8（入库校验回读按此偏移取 32B）");
 static_assert(offsetof(GcValueHeader, ts_ms) == 40, "ts_ms 偏移必须为 40");
 static_assert(offsetof(GcValueHeader, ip) == 48, "ip 偏移必须为 48");
 static_assert(offsetof(GcValueHeader, executor_id) == 52, "executor_id 偏移必须为 52");
@@ -108,6 +109,24 @@ enum class GcValueCheckResult {
 };
 
 // value 校验明细：校验失败时提供 expect_crc/got_crc/digest_ok 及写入方信息供日志打印。
+/**
+ * @brief 把 32 字节摘要编码成 64 位十六进制字符串（就地写进 buf，buf 至少 65 字节）。
+ *
+ * 放在本头文件是为了让校验明细自带摘要原文；不引 key_utils 的 DigestToHex，
+ * 因为 key_utils 反过来依赖本文件（避免循环包含）。
+ *
+ * @param digest 32 字节摘要
+ * @param[out] buf 输出缓冲，至少 kGcValueDigestBytes*2+1 字节
+ */
+inline void GcDigestToHexString(const uint8_t digest[kGcValueDigestBytes], char* buf) {
+  static const char kHex[] = "0123456789abcdef";
+  for (size_t i = 0; i < kGcValueDigestBytes; ++i) {
+    buf[i * 2] = kHex[digest[i] >> 4];
+    buf[i * 2 + 1] = kHex[digest[i] & 0x0F];
+  }
+  buf[kGcValueDigestBytes * 2] = '\0';
+}
+
 struct GcValueCheckDetail {
   GcValueCheckResult result = GcValueCheckResult::kOk;
   bool header_valid = false;
@@ -119,6 +138,12 @@ struct GcValueCheckDetail {
   uint32_t ip = 0;
   int32_t executor_id = -1;
   uint32_t req_len = 0;
+  // 从 value 头部读出的完整 32 字节 SHA-256 原文（64 位十六进制 + '\0'）。
+  // 线上排查 digest_mismatch 时最需要的就是它：可以和服务报错 key 里的 hash、
+  // 以及读方算出的期望摘要直接逐字符对照，一眼看出是「谁的数据串进来了」。
+  char stored_digest_hex[kGcValueDigestBytes * 2 + 1] = {0};
+  // 读方本次算出的期望摘要（同一格式），与 stored_digest_hex 并排打印便于对比。
+  char expected_digest_hex[kGcValueDigestBytes * 2 + 1] = {0};
 };
 
 /**
@@ -317,6 +342,9 @@ inline GcValueCheckResult CheckGcValue(const void* value_buf, size_t buf_bytes, 
     local_detail.ip = header.ip;
     local_detail.executor_id = header.executor_id;
     local_detail.req_len = header.req_len;
+    // 把 value 里的摘要原文与读方期望摘要都留在明细里，失败日志会一起打出来。
+    GcDigestToHexString(header.digest, local_detail.stored_digest_hex);
+    GcDigestToHexString(expected_digest, local_detail.expected_digest_hex);
     local_detail.digest_ok = (std::memcmp(header.digest, expected_digest, kGcValueDigestBytes) == 0);
   }
   if (buf_bytes != expected_total) {
@@ -379,7 +407,31 @@ inline std::string FormatGcValueBadLog(const char* tag, const std::string& key, 
     out += std::to_string(detail.executor_id);
     out += " req_len=";
     out += std::to_string(detail.req_len);
+    // value 里实际存的摘要原文，以及读方期望的摘要；两者不同即语义不一致。
+    out += " value_digest=";
+    out += (detail.stored_digest_hex[0] != '\0' ? detail.stored_digest_hex : "-");
+    out += " expect_digest=";
+    out += (detail.expected_digest_hex[0] != '\0' ? detail.expected_digest_hex : "-");
   }
+  return out;
+}
+
+/**
+ * @brief 将读侧 [GC-VALUE-BAD] 与读方请求输入长度（in_len）拼成单行日志。
+ *
+ * `key` 本身已携带 `_b{idx}`，`FormatGcValueBadLog` 已打印写方 `req_len`，
+ * 再补充读方 `in_len` 即可直接对比两侧长度。
+ *
+ * @param tag 数据类型标签（如 "kv" 或 "swa"）
+ * @param key 对应的全局 cache key
+ * @param detail CheckGcValue 输出的校验明细
+ * @param in_len 读方请求 token_ids 长度
+ * @return 格式化后的完整诊断日志行
+ */
+inline std::string FormatGcValueBadReadLog(const char* tag, const std::string& key, const GcValueCheckDetail& detail,
+                                           size_t in_len) {
+  std::string out = FormatGcValueBadLog(tag, key, detail);
+  out += " in_len=" + std::to_string(in_len);
   return out;
 }
 

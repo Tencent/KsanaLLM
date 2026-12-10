@@ -60,6 +60,13 @@ class MooncakeMockConnector : public GlobalCacheConnectorInterface {
   // 与真机 BatchIsExist 对齐的统一 Exist 入口；默认对 MockStore 逐 key 展开。
   virtual std::vector<bool> StoreBatchIsExist(const std::vector<std::string>& keys);
 
+  // 可在测试子类中重写，以构造 key/digest 不同源的异常样本验证写前语义自检。
+  virtual void TransformPutBlockMetaForTest(int block_idx, std::string& key, GcDigest& digest) {
+    (void)block_idx;
+    (void)key;
+    (void)digest;
+  }
+
   // 单 key 便捷封装，内部仍走 StoreBatchIsExist。
   bool StoreIsExist(const std::string& key);
 

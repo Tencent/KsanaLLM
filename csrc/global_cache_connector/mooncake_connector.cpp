@@ -27,6 +27,7 @@
 
 #include "device/device_utils.h"
 #include "global_cache_connector/global_cache_value_header.h"
+#include "global_cache_connector/global_cache_key_utils.h"
 #include "profiler/timer.h"
 #include "utils/logger.h"
 
@@ -700,6 +701,10 @@ Status MooncakeConnector::Initialize(const GlobalCacheConnectorConfig& config) {
   pp_rank_ = config.pp_rank;
   pp_size_ = config.pp_size > 0 ? config.pp_size : 1;
   debug_key_log_ = config.debug_key_log;
+  // 上传信息日志默认开（每次 BatchPut 一行）；KLLM_GC_PUT_LOG=0 可整体静音。
+  gc_put_log_ = GcEnvInt("KLLM_GC_PUT_LOG", 1) != 0;
+  // 入库前语义校验：不做开关，恒开（校验已下沉到原生 Client::BatchPut 的
+  // ValueVerifySpec 参数分支，connector 侧不再回读、不再持有 scratch）。
 
   // 5. 本进程一律作为 pure requester：不向 store 贡献 segment。
   //    KV pool 由 bootstrap 在 master 所在节点拉起的独立 mooncake_client 持有
@@ -939,8 +944,7 @@ int MooncakeConnector::AlignHitBoundaryBySwa(const std::vector<int>& token_ids, 
             hits[i].staging->ptr, GcValueBytes(swa_ctx.swa_block_byte_size), swa_ctx.swa_block_byte_size,
             block_digests[digest_idx].data(), &check_detail);
         if (value_check != GcValueCheckResult::kOk) {
-          KLLM_LOG_WARNING << FormatGcValueBadLog("swa", hits[i].key, check_detail)
-                           << " block=" << hits[i].block_idx;
+          KLLM_LOG_WARNING << FormatGcValueBadReadLog("swa", hits[i].key, check_detail, token_ids.size());
           all_ok = false;
           break;
         }
@@ -1352,8 +1356,8 @@ Status MooncakeConnector::QueryAndFetch(const std::vector<int>& token_ids, size_
           if (!retry_until_full_hit) {
             block_failed[static_cast<size_t>(hits[i].block_idx)] = true;
           }
-          KLLM_LOG_WARNING << FormatGcValueBadLog("kv", hits[i].key, check_detail)
-                           << " block=" << hits[i].block_idx;
+          // 打齐写方长度（req_len，在 FormatGcValueBadLog 内）与读方输入长度（in_len），key 自带块号。
+          KLLM_LOG_WARNING << FormatGcValueBadReadLog("kv", hits[i].key, check_detail, token_ids.size());
           continue;
         }
 #ifndef NDEBUG
@@ -1714,10 +1718,14 @@ Status MooncakeConnector::PutGlobalCacheBlocks(const std::vector<int>& token_ids
       timed_out = true;
       break;
     }
+    // 当前批次写前语义自检拦下的块数（每批独立计数，避免跨批次累加混淆日志）。
+    int digest_guard_skip_count = 0;
     std::vector<mooncake::ObjectKey> batch_keys;
     std::vector<std::vector<mooncake::Slice> > batch_slices;
     std::vector<StagingBuffer*> acquired_blks;
     std::vector<size_t> pending_info_idx;  // need_put 下标，与 acquired_blks 对齐
+    // 本批次的「block 号 : 4 位短 hash」标签，仅用于上传日志（一条打印完，不省略）。
+    std::vector<std::string> batch_hash_tags;
 
     // 一次取 N 个（全有或全无），而不是逐个 TryGet —— 避免两个线程各拿一半互相等。
     if (staging_pool_ == nullptr) {
@@ -1793,10 +1801,29 @@ Status MooncakeConnector::PutGlobalCacheBlocks(const std::vector<int>& token_ids
           KLLM_LOG_DEBUG << "PutGlobalCacheBlocks block=" << info.block_idx << " key=" << info.key
                          << " checksum=" << checksum;
 #endif
+          // 写前语义自检（本地不变式防线）：
+          //   key 里的 hash 必须等于 hex(digest)[:hex_len]。
+          // 这条不变量只依赖本块自身的 32 字节摘要与 key 字符串，防止本地构 key / 摘要配对错位；
+          // 远端写坏及跨请求混淆由下方原生 Client::BatchPut（PutEnd 前回读校验）兜底拦截。
+          if (!GcDigestMatchesKeyAtOffset(info.key, kGcKeyHashOffsetKv2, GetGlobalCacheHashHexLen(),
+                                          info.digest.data())) {
+            ++digest_guard_skip_count;
+            KLLM_LOG_WARNING << "[GC-PUT-GUARD] key/digest 不同源，拒写: key=" << info.key
+                             << " key_hash=" << info.key.substr(kGcKeyHashOffsetKv2, GetGlobalCacheHashHexLen())
+                             << " digest_hex=" << GcDigestShortHex(info.digest.data(), 16)
+                             << " block=" << info.block_idx << " req_len=" << token_ids.size()
+                             << " layer=" << layer_index << " tp=" << tp_rank << " pp=" << pp_rank_;
+            continue;
+          }
           // 填充 64B 头部（完整摘要 + 写入元信息）与 64B 尾部（覆盖头+payload 的 CRC32C）。
           FillGcValue(acquired_blks[j]->ptr, block_byte_size, info.digest.data(), value_meta);
           batch_keys.push_back(info.key);
           batch_slices.push_back({{acquired_blks[j]->ptr, value_bytes}});
+          // 上传日志用：仅在开启上传日志时构造 block 号 + 4 位短 hash 标签。
+          if (gc_put_log_) {
+            batch_hash_tags.push_back("b" + std::to_string(info.block_idx) + ":" +
+                                      GcDigestShortHex(info.digest.data(), 4));
+          }
           ready_blks.push_back(acquired_blks[j]);
           acquired_blks[j] = nullptr;
         }
@@ -1828,14 +1855,30 @@ Status MooncakeConnector::PutGlobalCacheBlocks(const std::vector<int>& token_ids
     if (!batch_keys.empty()) {
       mooncake::ReplicateConfig rep_config;
       rep_config.soft_pin_action = mooncake::SoftPinAction::ENABLE;
+      // 上传信息一条打印完（不省略、不截断）：输入长度 + 本批每个块的「block 号:4 位短 hash」。
+      // 用途是把「这次 put 到底按什么 token 长度、哪些块的摘要上传」留下可对账的记录——
+      // 线上出现 digest_mismatch 时，可以直接拿这条日志和坏值头部的 req_len/block 对照，
+      // 判断头部是否串了别的请求（KSAN-1285 就是这样定位到 block 142 与 req_len=17895 矛盾的）。
+      if (gc_put_log_) {
+        KLLM_LOG_INFO << FormatGcPutInfoLog("kv", device_id_, executor_id_, tp_rank, pp_rank_, layer_index,
+                                            token_ids.size(), block_size, block_byte_size, batch_keys.size(),
+                                            digest_guard_skip_count, batch_hash_tags);
+      }
       // 传输完成等待受本次 put 操作剩余预算约束（至少 1ms，避免已耗尽时阻塞）。
       ScopedTransferTimeout transfer_timeout(std::max<int64_t>(GcRemainingMs(put_deadline), 1));
       decltype(client_->BatchPut(batch_keys, batch_slices, rep_config)) put_results;
       {
         // BatchPut 内部先做 PutStart/PutEnd 两个 metadata RPC，再走数据面；
-        // 两个面都要受同一份剩余预算约束。
+        // 两个面都要受同一份剩余预算约束。入库前摘要核对通过 ValueVerifySpec 下沉到
+        // 原生 Client::BatchPut（PutEnd 前 RDMA 回读 32B 摘要，不通过则 Revoke）。
+        mooncake::Client::ValueVerifySpec verify_spec;
+        verify_spec.value_offset = offsetof(GcValueHeader, digest);
+        verify_spec.value_len = static_cast<uint32_t>(kGcValueDigestBytes);
+        verify_spec.key_offset = kGcKeyHashOffsetKv2;
+        verify_spec.key_len = static_cast<uint32_t>(GetGlobalCacheHashHexLen());
         ScopedRpcTimeout rpc_timeout(GcRemainingMs(put_deadline), rpc_timeout_ms_);
-        put_results = client_->BatchPut(batch_keys, batch_slices, rep_config);
+        put_results = client_->BatchPut(batch_keys, batch_slices, rep_config,
+                                        {}, &verify_spec);
       }
       if (put_results.size() != batch_keys.size()) {
         KLLM_LOG_ERROR << "BatchPut size mismatch, expected=" << batch_keys.size() << ", got=" << put_results.size();
@@ -1850,10 +1893,14 @@ Status MooncakeConnector::PutGlobalCacheBlocks(const std::vector<int>& token_ids
       for (size_t i = 0; i < put_results.size(); ++i) {
         if (!put_results[i].has_value()) {
           ++profile_errors;
-          if (put_results[i].error() != mooncake::ErrorCode::NO_AVAILABLE_HANDLE) {
+          const auto err = put_results[i].error();
+          if (err == mooncake::ErrorCode::RPC_TIMEOUT) {
+            timed_out = true;
+          }
+          if (err != mooncake::ErrorCode::NO_AVAILABLE_HANDLE) {
             ++hard_fail_count;
           }
-          KLLM_LOG_WARNING << "BatchPut failed for key=" << batch_keys[i] << ", error=" << put_results[i].error();
+          KLLM_LOG_WARNING << "BatchPut failed for key=" << batch_keys[i] << ", error=" << err;
         } else {
           ++put_count;
         }
@@ -2022,10 +2069,12 @@ Status MooncakeConnector::PutSwaBlocks(const std::vector<int>& token_ids, int tp
       timed_out = true;
       break;
     }
+    int digest_guard_skip_count = 0;
     std::vector<mooncake::ObjectKey> batch_keys;
     std::vector<std::vector<mooncake::Slice> > batch_slices;
     std::vector<StagingBuffer*> acquired_blks;
     std::vector<size_t> pending_info_idx;
+    std::vector<std::string> batch_hash_tags;
 
     {
       const size_t want = std::min(need_put.size() - offset, swa_staging_pool_->BlockCount());
@@ -2075,10 +2124,25 @@ Status MooncakeConnector::PutSwaBlocks(const std::vector<int>& token_ids, int tp
             ++fail_count;
             continue;
           }
+          // SWA 写前语义自检（与主 KV 同口径）：key 里 hash 必须与 32B digest 前缀一致。
+          if (!GcDigestMatchesKeyAtOffset(info.key, kGcKeyHashOffsetSwa, GetGlobalCacheHashHexLen(),
+                                          info.digest.data())) {
+            ++digest_guard_skip_count;
+            KLLM_LOG_WARNING << "[GC-PUT-GUARD] SWA key/digest 不同源，拒写: key=" << info.key
+                             << " key_hash=" << info.key.substr(kGcKeyHashOffsetSwa, GetGlobalCacheHashHexLen())
+                             << " digest_hex=" << GcDigestShortHex(info.digest.data(), 16)
+                             << " block=" << info.block_idx << " req_len=" << token_ids.size()
+                             << " layer=" << layer_index << " tp=" << tp_rank << " pp=" << pp_rank_;
+            continue;
+          }
           // 填充 64B 头部（完整摘要 + 写入元信息）与 64B 尾部（覆盖头+payload 的 CRC32C）。
           FillGcValue(acquired_blks[j]->ptr, swa_block_byte_size, info.digest.data(), value_meta);
           batch_keys.push_back(info.key);
           batch_slices.push_back({{acquired_blks[j]->ptr, swa_value_bytes}});
+          if (gc_put_log_) {
+            batch_hash_tags.push_back("b" + std::to_string(info.block_idx) + ":" +
+                                      GcDigestShortHex(info.digest.data(), 4));
+          }
           ready_blks.push_back(acquired_blks[j]);
           acquired_blks[j] = nullptr;
         }
@@ -2102,13 +2166,25 @@ Status MooncakeConnector::PutSwaBlocks(const std::vector<int>& token_ids, int tp
     acquired_blks = std::move(ready_blks);
 
     if (!batch_keys.empty()) {
+      if (gc_put_log_) {
+        KLLM_LOG_INFO << FormatGcPutInfoLog("swa", device_id_, executor_id_, tp_rank, pp_rank_, layer_index,
+                                            token_ids.size(), block_size, swa_block_byte_size, batch_keys.size(),
+                                            digest_guard_skip_count, batch_hash_tags);
+      }
       mooncake::ReplicateConfig rep_config;
       rep_config.soft_pin_action = mooncake::SoftPinAction::ENABLE;
       ScopedTransferTimeout transfer_timeout(std::max<int64_t>(GcRemainingMs(put_deadline), 1));
       decltype(client_->BatchPut(batch_keys, batch_slices, rep_config)) put_results;
       {
+        // SWA 块走同一个原生校验分支，只是 key 前缀是 skv2_，hash 偏移为 5。
+        mooncake::Client::ValueVerifySpec verify_spec;
+        verify_spec.value_offset = offsetof(GcValueHeader, digest);
+        verify_spec.value_len = static_cast<uint32_t>(kGcValueDigestBytes);
+        verify_spec.key_offset = kGcKeyHashOffsetSwa;
+        verify_spec.key_len = static_cast<uint32_t>(GetGlobalCacheHashHexLen());
         ScopedRpcTimeout rpc_timeout(GcRemainingMs(put_deadline), rpc_timeout_ms_);
-        put_results = client_->BatchPut(batch_keys, batch_slices, rep_config);
+        put_results = client_->BatchPut(batch_keys, batch_slices, rep_config,
+                                        {}, &verify_spec);
       }
       if (put_results.size() != batch_keys.size()) {
         KLLM_LOG_ERROR << "PutSwaBlocks: BatchPut size mismatch, expected=" << batch_keys.size()
@@ -2126,6 +2202,9 @@ Status MooncakeConnector::PutSwaBlocks(const std::vector<int>& token_ids, int tp
           ++put_count;
         } else {
           const auto err = put_results[i].error();
+          if (err == mooncake::ErrorCode::RPC_TIMEOUT) {
+            timed_out = true;
+          }
           // 段满时逐 key WARNING 会刷屏；汇总见下方 put_ok/put_fail。
           if (err != mooncake::ErrorCode::NO_AVAILABLE_HANDLE) {
             KLLM_LOG_WARNING << "PutSwaBlocks: BatchPut failed for key=" << batch_keys[i] << ", error=" << err;
@@ -2527,10 +2606,8 @@ Status MooncakeConnector::Shutdown() {
       swa_staging_pool_.reset();
     }
 
-
     client_.reset();
   }
-
 
   initialized_ = false;
   KLLM_LOG_INFO << "Shutdown done";

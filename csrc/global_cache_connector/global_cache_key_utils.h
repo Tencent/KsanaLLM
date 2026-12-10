@@ -131,6 +131,17 @@ inline std::string DigestToHex16(const uint8_t digest[32]) {
 }
 
 /**
+ * @brief 取摘要的前若干位十六进制，用于上传日志里的「短 hash」标识。
+ *
+ * @param digest 完整 32 字节摘要
+ * @param hex_len 需要的十六进制位数（偶数；调用方一般传 4）
+ * @return 十六进制字符串
+ */
+inline std::string GcDigestShortHex(const uint8_t digest[32], int hex_len) {
+  return DigestToHex(digest, hex_len);
+}
+
+/**
  * @brief 对 token 前缀做 SHA-256，按配置长度截取后返回十六进制 prefix_hash。
  *
  * Uses SHA256 for collision safety (aligned with vLLM v0.11 default).
@@ -319,5 +330,77 @@ inline std::string MakeSwaBlockKey(const std::string& prefix_hash, int tp_rank, 
  * @return 形如 ft_{prefix_hash} 的 key
  */
 inline std::string MakeFirstTokenKey(const std::string& prefix_hash) { return "ft_" + prefix_hash; }
+
+// key 里 hash 段的起始字节偏移：由 key 前缀决定（"kv2_"=4 / "skv2_"=5），零字符串解析。
+inline constexpr size_t kGcKeyHashOffsetKv2 = 4;
+inline constexpr size_t kGcKeyHashOffsetSwa = 5;
+
+/**
+ * @brief 定长切片比对 key 中的前缀哈希段与 32 字节 SHA-256 摘要，不做字符串搜索或堆分配。
+ *
+ * @param key 全局 cache key（如 kv2_{hash}_... 或 skv2_{hash}_...）
+ * @param key_hash_offset hash 段在 key 中的固定起始字节偏移
+ * @param hex_len 期望比对的十六进制长度（需为偶数且不超过 64）
+ * @param digest 完整 32 字节 SHA-256 摘要
+ * @return 匹配返回 true
+ */
+inline bool GcDigestMatchesKeyAtOffset(const std::string& key, size_t key_hash_offset, uint32_t hex_len,
+                                       const uint8_t digest[sha256_detail::kSha256DigestBytes]) {
+  if (digest == nullptr || hex_len == 0 || (hex_len % 2) != 0 ||
+      hex_len > sha256_detail::kSha256DigestBytes * 2 || key.size() < key_hash_offset + hex_len) {
+    return false;
+  }
+  static const char kHexDigits[] = "0123456789abcdef";
+  const size_t nbytes = static_cast<size_t>(hex_len / 2);
+  for (size_t i = 0; i < nbytes; ++i) {
+    if (key[key_hash_offset + i * 2] != kHexDigits[digest[i] >> 4] ||
+        key[key_hash_offset + i * 2 + 1] != kHexDigits[digest[i] & 0x0F]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * @brief 格式化单行 [GC-PUT-INFO] 上传信息日志（完整输出本批全部 b<idx>:<4-hex>，不做省略截断）。
+ *
+ * @param tag 上传类别（如 "kv" 或 "swa"）
+ * @param device_id 卡号
+ * @param executor_id 执行器编号
+ * @param tp_rank TP rank
+ * @param pp_rank PP rank
+ * @param layer_index 层号
+ * @param req_len 本次请求 token_ids 长度
+ * @param block_size 每 block token 数
+ * @param block_bytes 单 block 净数据字节数
+ * @param nb 本批上传块数
+ * @param guard_skip 写前语义自检跳过块数
+ * @param batch_hash_tags 每块 "b<idx>:<4-hex>" 标签列表
+ * @return 单行 [GC-PUT-INFO] 日志字符串
+ */
+inline std::string FormatGcPutInfoLog(const char* tag, int device_id, int32_t executor_id, int tp_rank, int pp_rank,
+                                      int layer_index, size_t req_len, int block_size, size_t block_bytes, size_t nb,
+                                      int guard_skip, const std::vector<std::string>& batch_hash_tags) {
+  std::string out = "[GC-PUT-INFO] tag=";
+  out += (tag != nullptr ? tag : "kv");
+  out += " dev=" + std::to_string(device_id);
+  out += " exec=" + std::to_string(executor_id);
+  out += " tp=" + std::to_string(tp_rank);
+  out += " pp=" + std::to_string(pp_rank);
+  out += " layer=" + std::to_string(layer_index);
+  out += " req_len=" + std::to_string(req_len);
+  out += " block_size=" + std::to_string(block_size);
+  out += " block_bytes=" + std::to_string(block_bytes);
+  out += " nb=" + std::to_string(nb);
+  out += " guard_skip=" + std::to_string(guard_skip);
+  out += " hashes=";
+  for (size_t i = 0; i < batch_hash_tags.size(); ++i) {
+    if (i != 0) {
+      out += ',';
+    }
+    out += batch_hash_tags[i];
+  }
+  return out;
+}
 
 }  // namespace ksana_llm

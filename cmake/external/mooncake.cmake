@@ -130,6 +130,10 @@ set(_mc_local_patches
     "${CMAKE_CURRENT_LIST_DIR}/../patches/0004-mooncake-transfer-timeout-fail.patch"
     # get/put 操作级超时：允许调用方按线程设置传输完成预算（替换硬编码 60s）。
     "${CMAKE_CURRENT_LIST_DIR}/../patches/0005-mooncake-transfer-op-timeout.patch"
+    # KSAN-1285：仅修改 Mooncake Client，给原生 BatchPut 增加可选 ValueVerifySpec 参数分支，
+    # 在 PutEnd 之前从远端 RDMA 回读 32B 摘要校验（失败即 Revoke），并在 PutEnd 之后用独立小超时
+    # 调用既有 BatchGetReplicaList 核对副本元数据与本地一致（仅打 ERROR 告警、不改判成功结果）。
+    "${CMAKE_CURRENT_LIST_DIR}/../patches/0007-mooncake-batch-put-value-verify.patch"
     # 独立 client 的 segment 改为匿名 mmap 分配并 MADV_NOHUGEPAGE：
     # 避免 256GB 级堆分配的碎片/慢路径，也避免 THP 折叠后缺页退化为 direct
     # compaction（会拖住整个进程，含心跳线程）。顺序必须排在 0005 之后。

@@ -140,6 +140,11 @@ class MooncakeConnector : public GlobalCacheConnectorInterface {
   // [GCKEY-PUT]/[GCKEY-GET] 取证日志开关（yaml: debug_key_log）。
   bool debug_key_log_ = false;
 
+  // [GC-PUT-INFO] 上传信息日志开关：每次 BatchPut 打一行「输入长度 + 本批每个块的
+  // block 号与 4 位短 hash」，一条打完不截断，用于线上与坏值头部（req_len/block）对账。
+  // 默认开启（每次 put 一行，量级与 miss 次数同级，可接受）；如需完全静音可置 0。
+  bool gc_put_log_ = true;
+
   // Local hostname:port used during Client::Create
   std::string local_hostname_;
 

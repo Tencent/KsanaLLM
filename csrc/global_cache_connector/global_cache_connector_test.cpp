@@ -1128,6 +1128,43 @@ TEST_F(MockConnectorValueHeaderTest, SwaDigestMismatchDropsExtension) {
   EXPECT_TRUE(matched_ranges.empty());
 }
 
+// BadValue 日志必须打齐 value_digest / expect_digest（64 位原文）、写方 req_len 与读侧 in_len。
+TEST_F(MockConnectorValueHeaderTest, BadValueReadLogIncludesFullDigestAndLengths) {
+  std::vector<int> mine = {10, 20, 30, 40, 50, 60, 70, 80};
+  std::vector<int> other = {99, 98, 97, 96};
+  const std::string key = KvKeyFor(mine, 0);
+  const GcDigest expected = DigestFor(mine, 0);
+  const GcDigest stored = DigestFor(other, 0);
+
+  std::vector<char> raw(GcValueBytes(kBlockByteSize), static_cast<char>(0xEE));
+  FillGcValue(raw.data(), kBlockByteSize, stored.data(),
+              {1765064467312ULL, ParseIpv4NetworkOrder("30.221.161.249"), 5, 128});
+
+  GcValueCheckDetail detail{};
+  EXPECT_EQ(CheckGcValue(raw.data(), raw.size(), kBlockByteSize, expected.data(), &detail),
+            GcValueCheckResult::kDigestMismatch);
+  ASSERT_TRUE(detail.header_valid);
+  EXPECT_FALSE(detail.digest_ok);
+
+  char stored_hex[kGcValueDigestBytes * 2 + 1] = {0};
+  char expect_hex[kGcValueDigestBytes * 2 + 1] = {0};
+  GcDigestToHexString(stored.data(), stored_hex);
+  GcDigestToHexString(expected.data(), expect_hex);
+
+  const std::string kv_log = FormatGcValueBadReadLog("kv", key, detail, mine.size());
+  EXPECT_NE(kv_log.find("[GC-VALUE-BAD] tag=kv reason=digest_mismatch"), std::string::npos);
+  EXPECT_NE(kv_log.find(std::string("value_digest=") + stored_hex), std::string::npos);
+  EXPECT_NE(kv_log.find(std::string("expect_digest=") + expect_hex), std::string::npos);
+  EXPECT_NE(kv_log.find("req_len=128"), std::string::npos);
+  EXPECT_NE(kv_log.find("in_len=8"), std::string::npos);
+  EXPECT_EQ(kv_log.find("block_overflow="), std::string::npos);
+  EXPECT_EQ(kv_log.find(" block="), std::string::npos);
+
+  const std::string swa_log = FormatGcValueBadReadLog("swa", SwaKeyFor(mine, 1), detail, mine.size());
+  EXPECT_NE(swa_log.find("tag=swa"), std::string::npos);
+  EXPECT_NE(swa_log.find("in_len=8"), std::string::npos);
+}
+
 // 统计 StoreBatchIsExist：用于断言 Query 路径主 KV 不重复 Exist。
 class CountingExistMockConnector : public MooncakeMockConnector {
  public:
@@ -1196,6 +1233,64 @@ class CountingSwaConnectorTest : public ::testing::Test {
   static constexpr int kTpRank = 0;
   static constexpr int kLayerIndex = 0;
 };
+
+// 测试子类：对奇数 block 注入「跨请求错位 digest」，用于端到端验证写前自检拒写与计数。
+class MismatchedPutGuardMockConnector : public MooncakeMockConnector {
+ public:
+  int transformed_blocks = 0;
+
+  std::vector<bool> CheckStoredKeys(const std::vector<std::string>& keys) { return StoreBatchIsExist(keys); }
+
+ protected:
+  void TransformPutBlockMetaForTest(int block_idx, std::string& key, GcDigest& digest) override {
+    (void)key;
+    ++transformed_blocks;
+    if ((block_idx % 2) == 1) {
+      digest[0] ^= 0xFF;  // 模拟 key 与 value digest 不同源的篡改/错位样本
+    }
+  }
+};
+
+// 写前语义自检端到端验证：key/digest 不同源的 block 必须被拒写、绝不落库，其余合法块正常写入。
+TEST_F(CountingSwaConnectorTest, PutGuardRejectsMismatchedDigestWithoutWrite) {
+  TempDir guard_tmp;
+  MismatchedPutGuardMockConnector guard_conn;
+  GlobalCacheConnectorConfig cfg;
+  cfg.backend_type = "mooncake-mock";
+  cfg.service_endpoint = guard_tmp.path();
+  ASSERT_TRUE(guard_conn.Initialize(cfg).OK());
+
+  constexpr int kBlockNum = 4;
+  auto token_ids = MakeTokens(kBlockNum);
+  std::vector<std::unique_ptr<GpuBuffer>> kv_bufs;
+  std::vector<void*> kv_ptrs;
+  AllocBuffers(kBlockNum, kBlockByteSize, 0x30, kv_bufs, kv_ptrs);
+
+  std::vector<int> ranges = {0, static_cast<int>(token_ids.size()) - 1};
+  int put_ok = -1;
+  ASSERT_TRUE(guard_conn
+                  .PutGlobalCacheBlocks(token_ids, kTpSize, kTpRank, kLayerIndex, kBlockSize, kBlockByteSize, ranges,
+                                        kv_ptrs, &put_ok)
+                  .OK());
+  EXPECT_EQ(guard_conn.transformed_blocks, 4);
+  EXPECT_EQ(put_ok, 2);  // 仅偶块（0, 2）入库，奇块（1, 3）被写前自检拦下
+
+  std::vector<std::string> hashes;
+  HashTokenPrefixesIncremental(token_ids.data(), static_cast<int>(token_ids.size()), kBlockSize, 0, kBlockNum, hashes);
+  ASSERT_EQ(hashes.size(), 4u);
+  std::vector<std::string> expected_keys;
+  for (int i = 0; i < kBlockNum; ++i) {
+    expected_keys.push_back(MakeBlockKey(hashes[i], kTpRank, 0, kLayerIndex, i));
+  }
+  const std::vector<bool> stored = guard_conn.CheckStoredKeys(expected_keys);
+  ASSERT_EQ(stored.size(), 4u);
+  EXPECT_TRUE(stored[0]);
+  EXPECT_FALSE(stored[1]);
+  EXPECT_TRUE(stored[2]);
+  EXPECT_FALSE(stored[3]);
+
+  EXPECT_TRUE(guard_conn.Shutdown().OK());
+}
 
 // 契约：SWA Query 时主 KV Exist 只扫候选块一次（不应在 Align 后再扫一遍）。
 TEST_F(CountingSwaConnectorTest, SwaQueryMainKvExistOnce) {
@@ -1841,6 +1936,59 @@ TEST(KeyUtilsTest, HashTokenPrefixesIncrementalUsesConfiguredLen) {
     EXPECT_EQ(incr[bi], HashTokenPrefixWithLen(tokens.data(), prefix_len, hex_len)) << "bi=" << bi;
     EXPECT_EQ(incr[bi].size(), static_cast<size_t>(hex_len)) << "bi=" << bi;
   }
+}
+
+// 写前定长语义比较（kv2_ offset=4 / skv2_ offset=5）与单行无截断 [GC-PUT-INFO] 日志格式化。
+TEST(KeyUtilsTest, DigestMatchesKeyAtOffsetAndPutInfoLogSingleLine) {
+  EXPECT_EQ(kGcKeyHashOffsetKv2, 4u);
+  EXPECT_EQ(kGcKeyHashOffsetSwa, 5u);
+
+  std::vector<int> tokens = {10, 20, 30, 40, 50, 60, 70, 80};
+  std::vector<int> other_tokens = {90, 91, 92, 93, 94, 95, 96, 97};
+  for (int hex_len : {16, 32, 64}) {
+    std::vector<std::string> hashes, other_hashes;
+    std::vector<GcDigest> digests, other_digests;
+    HashTokenPrefixesIncrementalWithLen(tokens.data(), static_cast<int>(tokens.size()), 4, 0, 2, hashes, hex_len,
+                                        &digests);
+    HashTokenPrefixesIncrementalWithLen(other_tokens.data(), static_cast<int>(other_tokens.size()), 4, 0, 2,
+                                        other_hashes, hex_len, &other_digests);
+    ASSERT_EQ(hashes.size(), 2u);
+    ASSERT_EQ(digests.size(), 2u);
+
+    const std::string kv_key = MakeBlockKey(hashes[1], 0, 0, 0, 1);
+    const std::string swa_key = MakeSwaBlockKey(hashes[1], 0, 0, 0, 1);
+    EXPECT_TRUE(
+        GcDigestMatchesKeyAtOffset(kv_key, kGcKeyHashOffsetKv2, static_cast<uint32_t>(hex_len), digests[1].data()));
+    EXPECT_TRUE(
+        GcDigestMatchesKeyAtOffset(swa_key, kGcKeyHashOffsetSwa, static_cast<uint32_t>(hex_len), digests[1].data()));
+    // 跨请求 digest / 错误偏移 / 截断 key / 非法长度一律拒写（false）。
+    EXPECT_FALSE(GcDigestMatchesKeyAtOffset(kv_key, kGcKeyHashOffsetKv2, static_cast<uint32_t>(hex_len),
+                                            other_digests[1].data()));
+    EXPECT_FALSE(
+        GcDigestMatchesKeyAtOffset(kv_key, kGcKeyHashOffsetSwa, static_cast<uint32_t>(hex_len), digests[1].data()));
+    EXPECT_FALSE(GcDigestMatchesKeyAtOffset("kv2_abc", kGcKeyHashOffsetKv2, 16u, digests[1].data()));
+    EXPECT_FALSE(GcDigestMatchesKeyAtOffset(kv_key, kGcKeyHashOffsetKv2, 0u, digests[1].data()));
+    EXPECT_FALSE(GcDigestMatchesKeyAtOffset(kv_key, kGcKeyHashOffsetKv2, 15u, digests[1].data()));
+    EXPECT_FALSE(GcDigestMatchesKeyAtOffset(kv_key, kGcKeyHashOffsetKv2, 66u, digests[1].data()));
+    EXPECT_FALSE(GcDigestMatchesKeyAtOffset(kv_key, kGcKeyHashOffsetKv2, 16u, nullptr));
+  }
+
+  // [GC-PUT-INFO] 大批次下必须单行打完、逗号分隔、无 "..." 省略。
+  std::vector<std::string> tags;
+  for (int i = 0; i < 64; ++i) {
+    uint8_t d[32];
+    std::memset(d, static_cast<uint8_t>(i), sizeof(d));
+    tags.push_back("b" + std::to_string(i) + ":" + GcDigestShortHex(d, 4));
+  }
+  const std::string log_line =
+      FormatGcPutInfoLog("kv", 0, 2, 0, 0, 0, 17895, 64, 412160, tags.size(), 0, tags);
+  EXPECT_EQ(log_line.find('\n'), std::string::npos);
+  EXPECT_EQ(log_line.find("..."), std::string::npos);
+  EXPECT_NE(log_line.find("[GC-PUT-INFO] tag=kv"), std::string::npos);
+  EXPECT_NE(log_line.find("req_len=17895"), std::string::npos);
+  EXPECT_NE(log_line.find("nb=64"), std::string::npos);
+  EXPECT_NE(log_line.find("b0:0000,"), std::string::npos);
+  EXPECT_NE(log_line.find(",b63:3f3f"), std::string::npos);
 }
 
 // ==================== StagingBufferPool 测试 ====================

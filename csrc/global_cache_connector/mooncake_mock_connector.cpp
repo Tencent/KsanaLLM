@@ -153,7 +153,7 @@ int MooncakeMockConnector::AlignHitBoundaryBySwa(const std::vector<int>& token_i
         cpu_buffer.data(), static_cast<size_t>(fetched), swa_ctx.swa_block_byte_size,
         block_digests[digest_idx].data(), &check_detail);
     if (value_check != GcValueCheckResult::kOk) {
-      KLLM_LOG_WARNING << FormatGcValueBadLog("swa", key, check_detail) << " block=" << idx;
+      KLLM_LOG_WARNING << FormatGcValueBadReadLog("swa", key, check_detail, token_ids.size());
       swa_result->filled_block_idxs.clear();
       return start_block;
     }
@@ -341,7 +341,7 @@ Status MooncakeMockConnector::QueryAndFetch(const std::vector<int>& token_ids, s
           cpu_buffer.data(), static_cast<size_t>(fetched), block_byte_size, block_digests[digest_idx].data(),
           &check_detail);
       if (value_check != GcValueCheckResult::kOk) {
-        KLLM_LOG_WARNING << FormatGcValueBadLog("kv", key, check_detail) << " block=" << bi;
+        KLLM_LOG_WARNING << FormatGcValueBadReadLog("kv", key, check_detail, token_ids.size());
         ++miss_count;
         continue;
       }
@@ -607,8 +607,17 @@ Status MooncakeMockConnector::PutGlobalCacheBlocks(const std::vector<int>& token
       continue;
     }
     // 填充 64B 头部（完整摘要 + 写入元信息）与 64B 尾部（覆盖头+payload 的 CRC32C）。
-    FillGcValue(cpu_buffer.data(), block_byte_size, all_blocks[i].digest.data(), value_meta);
-    store_->put(all_blocks[i].key.c_str(), cpu_buffer.data(), value_bytes);
+    // 测试支持通过 TransformPutBlockMetaForTest 注入 key/digest 错配，验证写前语义自检拦截。
+    std::string put_key = all_blocks[i].key;
+    GcDigest put_digest = all_blocks[i].digest;
+    TransformPutBlockMetaForTest(all_blocks[i].block_idx, put_key, put_digest);
+    if (!GcDigestMatchesKeyAtOffset(put_key, kGcKeyHashOffsetKv2, GetGlobalCacheHashHexLen(), put_digest.data())) {
+      KLLM_LOG_WARNING << "[GC-PUT-GUARD] mock key/digest 不同源，拒写: key=" << put_key
+                       << " block=" << all_blocks[i].block_idx;
+      continue;
+    }
+    FillGcValue(cpu_buffer.data(), block_byte_size, put_digest.data(), value_meta);
+    store_->put(put_key.c_str(), cpu_buffer.data(), value_bytes);
     ++put_count;
   }
 
