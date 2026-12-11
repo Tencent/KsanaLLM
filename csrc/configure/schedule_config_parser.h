@@ -549,6 +549,9 @@ struct ParallelismBasicConfig {
   // executor_infer_request / attention_meta_creator / model_input / compressor_builder only hold
   // under this topology. Other configs must fall back to full-batch + zero-pad + group filtering.
   bool IsAddCardDpGrouping() const { return attn_cp_size > 1 && decode_grouping == 1; }
+
+  // Kunlun PCP+SP and replicated-decode optimizations share this topology.
+  bool IsPcpTp4Topology() const { return tensor_parallel_size == 4 && attn_cp_size == 4 && !IsAddCardDpGrouping(); }
 };
 
 enum W4AFP8_MOE_BACKEND { Default = 0, GroupTriton = 1, TensorTriton = 2 };

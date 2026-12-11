@@ -38,11 +38,22 @@ class CompressorV41 {
   Status Project(const Tensor& x, Tensor& output) { return proj_->Forward(x, output); }
 
 #ifdef ENABLE_KUNLUN
+  Status NormalizeProjectedC1(const Tensor& projected, Tensor& latent) {
+    if (projected.shape[0] == 0) return Status();
+    return compressor_layer_->NormalizeC1(projected, norm_weight_, latent);
+  }
+  // Fields were projected/normalized on SP token owners and gathered once.
+  Status ForwardPcpPrepared(const Tensor& full_projection, const Tensor& workspace, Tensor& compressed,
+                            CpCommunicator& communicator, ForwardingContext& context);
   Status ForwardPcp(const Tensor& projected, const Tensor& projection_scratch, const Tensor& workspace,
                     Tensor& compressed, CpCommunicator& communicator, ForwardingContext& forwarding_context);
 #endif
 
  private:
+#ifdef ENABLE_KUNLUN
+  Status ForwardPcpImpl(const Tensor& projected, const Tensor& projection_scratch, const Tensor& workspace,
+                        Tensor& compressed, CpCommunicator& communicator, ForwardingContext& context, bool prepared);
+#endif
   const int local_layer_idx_;
   const uint32_t compress_ratio_;    // 1 or 2
   const uint32_t head_dim_;          // always 512 (V4.1 compressed head)

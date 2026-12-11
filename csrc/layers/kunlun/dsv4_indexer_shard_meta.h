@@ -42,10 +42,14 @@ class Dsv4IndexerShardMeta {
   static constexpr int64_t kMinPrefillWork = 262144;
   static constexpr int kMinDecodeKv = 4096;
   static constexpr int64_t kMinDecodeWork = 1048576;
+  // CP4 head-TP makes replicated indexer scoring a larger decode bottleneck.
+  // Keep the CP1 policy unchanged; allow smaller CP4 work to use token shards.
+  static constexpr int64_t kMinPcpDecodeWork = 262144;
 
   size_t world_size_ = 1;
   int rank_ = 0;
   bool enabled_ = false;
+  bool decode_only_ = false;  // PCP prefill is already query-sharded by its own metadata.
 };
 
 }  // namespace ksana_llm

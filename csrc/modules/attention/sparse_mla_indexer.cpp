@@ -32,6 +32,10 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   const auto* dsv41_cfg = base_cfg->dsv41_attn;
   is_kv_source_ = dsv41_cfg == nullptr || dsv41_cfg->IsKvSourceLayer(static_cast<uint32_t>(layer_idx));
   is_v41_model_ = dsv41_cfg != nullptr;
+#ifdef ENABLE_KUNLUN
+  const auto& parallel = runtime_config.parallel_basic_config;
+  pcp_query_sharding_ = is_v41_model_ && parallel.IsPcpTp4Topology();
+#endif
 
   if (dsv41_cfg != nullptr) {
     KLLM_CHECK_WITH_INFO(base_cfg->dsv4_attn != nullptr, "SparseMlaIndexer: V4.1 requires a dsv4_attn config");
@@ -311,6 +315,20 @@ Status SparseMlaIndexer::ForwardProjections(const Tensor& x, const Tensor& qr, c
   std::vector<Tensor> q_indexer_tensors{q_scratch_src->GetView({total_tokens, n_heads_, head_dim_})};
   {
     PROFILE_EVENT_SCOPE(wq_b_forward, "indexer_wq_b", rank);
+#ifdef ENABLE_KUNLUN
+    if (pcp_query_sharding_ && !forwarding_context.IsGraphCapturing()) {
+      STATUS_CHECK_RETURN(ProjectScoringQueries(qr, q_indexer_tensors[0], dp_context_tokens, dp_decode_tokens,
+                                                context_use_dsa, forwarding_context));
+    } else if (total_tokens > 0 && (context_use_dsa || dp_context_tokens == 0)) {
+      STATUS_CHECK_RETURN(wq_b_->Forward(qr, q_indexer_tensors));
+    } else if (dp_decode_tokens > 0) {
+      Tensor decode_qr = qr.GetView({dp_decode_tokens, qr.shape[1]}, dp_context_tokens * qr.shape[1]);
+      std::vector<Tensor> decode_q_indexer_tensors = {q_indexer_tensors[0].GetView(
+          {dp_decode_tokens, n_heads_ * head_dim_}, dp_context_tokens * n_heads_ * head_dim_)};
+      STATUS_CHECK_RETURN(wq_b_->Forward(decode_qr, decode_q_indexer_tensors));
+      q_indexer_tensors[0].shape = decode_q_indexer_tensors[0].shape;
+    }
+#else
     if (total_tokens > 0 && (context_use_dsa || dp_context_tokens == 0)) {
       STATUS_CHECK_RETURN(wq_b_->Forward(qr, q_indexer_tensors));
     } else if (dp_decode_tokens > 0) {
@@ -320,6 +338,7 @@ Status SparseMlaIndexer::ForwardProjections(const Tensor& x, const Tensor& qr, c
       STATUS_CHECK_RETURN(wq_b_->Forward(decode_qr, decode_q_indexer_tensors));
       q_indexer_tensors[0].shape = decode_q_indexer_tensors[0].shape;
     }
+#endif
   }
 
   // Step 4: Prepare workspace for FP8 quantization of Q and bind outputs for ForwardIndexLayers.
@@ -337,6 +356,36 @@ Status SparseMlaIndexer::ForwardProjections(const Tensor& x, const Tensor& qr, c
 }
 
 #ifdef ENABLE_KUNLUN
+Status SparseMlaIndexer::ProjectScoringQueries(const Tensor& qr, Tensor& output, size_t prefill, size_t decode,
+                                               bool context_use_dsa, ForwardingContext& context) {
+  const size_t width = n_heads_ * head_dim_;
+  auto project = [&](size_t begin, size_t rows) -> Status {
+    if (rows == 0) return Status();
+    // INT8 views retain their row address in the shared quantization workspace;
+    // the matmul layer rebases activation scales by the same input offset.
+    Tensor input = qr.GetView({rows, qr.shape[1]}, begin * qr.shape[1]);
+    Tensor result = output.GetView({rows, width}, begin * width);
+    return wq_b_->Forward(input, result);
+  };
+  KLLM_CHECK(qr.shape[0] == prefill + decode && output.shape[0] == qr.shape[0]);
+  // V4.1 now scores one merged varlen decode batch. Use the same owner as
+  // ForwardIndexLayers, not the generic paged buckets retained for other models.
+  const auto& meta =
+      static_cast<const DeepSeekV41SharedAttentionMeta&>(context.GetModelInput()->GetSharedAttentionMeta())
+          .shared_indexer.decode;
+  KLLM_CHECK_WITH_INFO(meta.token_num == decode, "Indexer projection and merged scoring token domains must agree");
+  const auto& shard = meta.ratio_metas[v41_compress_ratio_ - 1].shard;
+  if (!shard.enabled) {
+    return project(context_use_dsa ? 0 : prefill, context_use_dsa ? prefill + decode : decode);
+  }
+  KLLM_CHECK(shard.token_begin <= decode && shard.token_num <= decode - shard.token_begin);
+  // Rank0's prefix and owned decode rows are adjacent: retain a single GEMM.
+  // Other ranks must not project the gap belonging to another scoring owner.
+  if (context_use_dsa && shard.token_begin == 0) return project(0, prefill + shard.token_num);
+  if (context_use_dsa) STATUS_CHECK_RETURN(project(0, prefill));
+  return project(prefill + shard.token_begin, shard.token_num);
+}
+
 bool SparseMlaIndexer::SupportsSpInputGather(bool context_use_dsa, size_t dp_context_tokens) const {
   return !compressor_layer_ && is_kv_source_ && (context_use_dsa || dp_context_tokens == 0);
 }

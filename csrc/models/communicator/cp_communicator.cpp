@@ -4,6 +4,8 @@
 
 #include "models/communicator/cp_communicator.h"
 
+#include <algorithm>
+
 #include "device/device_utils.h"
 #include "utils/logger.h"
 
@@ -220,6 +222,38 @@ Status CpCommunicator::AllGatherKvWithLocalTail(const Tensor& local, Tensor& ful
     Tensor decode_dst = full.GetView({decode, width}, full_prefill * width);
     STATUS_CHECK_RETURN(copy_layer_->Forward(&decode_src, &decode_dst));
   }
+  return Status();
+}
+Status CpCommunicator::AllGatherKvToTokenShard(const Tensor& local, Tensor& shard, const Tensor& token_reverse_index,
+                                               size_t max_rank_tokens, size_t local_prefill, size_t shard_offset,
+                                               size_t valid_rows) {
+  const auto& cp = context_->device->ext->GetBKCLParam().cp_comm;
+  if (!cp.comm || cp.world_size <= 1)
+    return Status(RET_INVALID_ARGUMENT, "Token-shard gather requires an active CP group");
+  const size_t width = local.shape[1];
+  const size_t prefill = token_reverse_index.shape[0];
+  KLLM_CHECK(local_prefill <= local.shape[0] && shard.dtype == local.dtype && shard.shape[1] == width);
+  const size_t decode = local.shape[0] - local_prefill;
+  KLLM_CHECK(valid_rows <= shard.shape[0]);
+  KLLM_CHECK(valid_rows == 0 || (shard_offset <= prefill + decode && valid_rows <= prefill + decode - shard_offset));
+  const size_t pref_begin = std::min(shard_offset, prefill);
+  const size_t pref_rows = std::min(valid_rows, prefill - pref_begin);
+  // With global prefill, all CP ranks join the gather even when pref_rows is zero.
+  // GatherFirstDimLayer accepts empty indices and returns without launching a reorder kernel.
+  if (prefill) {
+    Tensor source = local.GetView({local_prefill, width});
+    Tensor target = shard.GetView({pref_rows, width});
+    Tensor indices = token_reverse_index.GetView({pref_rows}, pref_begin);
+    STATUS_CHECK_RETURN(AllGatherKv(source, target, indices, max_rank_tokens));
+  }
+  const size_t dec_rows = valid_rows - pref_rows;
+  if (dec_rows) {
+    const size_t dec_begin = std::max(shard_offset, prefill) - prefill;
+    Tensor source = local.GetView({dec_rows, width}, (local_prefill + dec_begin) * width);
+    Tensor target = shard.GetView({dec_rows, width}, pref_rows * width);
+    STATUS_CHECK_RETURN(copy_layer_->Forward(&source, &target));
+  }
+  // Padding is not consumed by SP's valid-row compute or full-row unpack.
   return Status();
 }
 #endif

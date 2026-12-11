@@ -40,6 +40,12 @@ class WarmupCostProfiler {
 
   Status ProfileOnePoint(size_t batch_size, size_t total_decode_tokens);
 
+  // Only recover a majority-slow median after five independent steady-band
+  // observations. Never substitute a single fast sample for a measured cost.
+  static bool NeedsTimingRecovery(const std::vector<int64_t>& samples);
+  static bool SteadyTimingMedian(const std::vector<int64_t>& samples, size_t rounds, int64_t& median);
+  bool timing_recovery_enabled_ = false;
+
   std::shared_ptr<ScheduleProcessorInterface> schedule_processor_;
   std::shared_ptr<Environment> env_;
   size_t prefix_token_len_ = 0;

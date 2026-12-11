@@ -53,6 +53,11 @@ class CpCommunicator {
 #ifdef ENABLE_KUNLUN
   Status AllGatherKvWithLocalTail(const Tensor& local, Tensor& full, const Tensor& token_reverse_index,
                                   size_t max_rank_tokens, size_t local_prefill);
+  // Already-reduced CP attention output -> contiguous token shard. Reorder
+  // only this shard's prefill rows; copy only its owned replicated decode tail.
+  // No full-order hidden materialization and no additional head reduction.
+  Status AllGatherKvToTokenShard(const Tensor& local, Tensor& shard, const Tensor& token_reverse_index,
+                                 size_t max_rank_tokens, size_t local_prefill, size_t shard_offset, size_t valid_rows);
 #endif
 
   // Gather the rank-local hidden states of every CP rank into the full-sequence hidden, along dim 0.

@@ -119,9 +119,10 @@ class Dsv41MqaTestWeight : public BaseWeight {
     return weights_map_.count(name) ? weights_map_.at(name) : Tensor();
   }
 
-  void Init(uint32_t ratio, bool zero_query = false, bool int8_queries = false, size_t tp_size = 1) {
+  void Init(uint32_t ratio, bool zero_query = false, bool int8_queries = false, size_t tp_size = 1,
+            size_t heads_override = 0, size_t groups_override = 0) {
     const std::string p = "model.layers.0.self_attn";
-    const size_t heads = std::max(size_t{8}, 4 * tp_size);
+    const size_t heads = heads_override ? heads_override : std::max(size_t{8}, 4 * tp_size);
     // Sparse projections give the single-token SWA case an independent CPU reference.
     AddLinear(p + ".wqkv_a.weight", 512, 640,
               [](size_t k, size_t n) { return k == (n < 128 ? n : n - 128) ? 1.0f : 0.0f; });
@@ -131,13 +132,19 @@ class Dsv41MqaTestWeight : public BaseWeight {
               [zero_query](size_t k, size_t n) { return !zero_query && k == n % 128 ? 0.03125f : 0.0f; });
     // wo_a picks the first 64 non-RoPE channels from each output group.
 #ifdef ENABLE_KUNLUN
-    const size_t groups = std::max(size_t{2}, tp_size);
+    const size_t groups = groups_override ? groups_override : std::max(size_t{2}, tp_size);
     const size_t group_width = heads * 512 / groups;
     Add(p + ".wo_a.weight", {groups / tp_size, 64, group_width},
         [group_width](size_t i) { return i % group_width == (i / group_width) % 64 ? 1.0f : 0.0f; });
     const size_t out_rank = groups / tp_size * 64;
-    AddLinear(p + ".wo_b.weight", out_rank, 512,
-              [out_rank](size_t k, size_t n) { return k == n % out_rank ? 1.0f : 0.0f; });
+    AddLinear(p + ".wo_b.weight", out_rank, 512, [out_rank, heads_override](size_t k, size_t n) {
+      if (heads_override) {
+        // All CP head groups contribute to every output channel. Disjoint
+        // identity outputs would miss BF16 summation-order/reduction errors.
+        return k % 64 == n % 64 ? 1.0f + 0.125f * (k / 64) : 0.0f;
+      }
+      return k == n % out_rank ? 1.0f : 0.0f;
+    });
 #else
     Add(p + ".wo_a.weight", {2, 2048, 64}, [](size_t i) { return (i / 64) % 2048 == i % 64 ? 1.0f : 0.0f; });
     AddLinear(p + ".wo_b.weight", 128, 512, [](size_t k, size_t n) { return k == n % 128 ? 1.0f : 0.0f; });
@@ -237,7 +244,8 @@ class Dsv41MqaTestModel : public CommonModel {
 
   Status Run(const std::vector<ForwardRequest>& requests, std::vector<float>& output,
              std::shared_ptr<CpCommunicator> cp = nullptr, bool cp_collective_active = false,
-             const std::function<void(ModelInput&)>& tweak = nullptr, SpCommunicator* sp = nullptr) {
+             const std::function<void(ModelInput&)>& tweak = nullptr, SpCommunicator* sp = nullptr,
+             bool cp_scratch = false, bool sp_reduce = false, bool pcp_sp = false) {
     auto& input = *forwarding_context_->GetModelInput();
     // Parsing filters by the member group id; restore this rank-0 fixture's default so a
     // previous attention-DP test tweak cannot leak into the next parse.
@@ -277,7 +285,7 @@ class Dsv41MqaTestModel : public CommonModel {
       for (size_t t = 0; t < request->GetInputIdsLength(); ++t)
         for (size_t d = 0; d < 512; ++d) host.push_back(HiddenValue(prefix + t, d));
     }
-    if (cp && !input.GetFlashMeta().dp_reqs.empty()) {
+    if (cp && !input.GetFlashMeta().dp_reqs.empty() && !pcp_sp) {
       // Mirror DecoderLayer's scatter before entering MQA; decode rows remain local.
       std::vector<c10::BFloat16> local;
       for (int position : input.GetFlashMeta().local_abs_positions)
@@ -292,11 +300,12 @@ class Dsv41MqaTestModel : public CommonModel {
       size_t full_context_tokens;
       ~ContextTokensGuard() { input.dp_context_tokens = full_context_tokens; }
     } guard{input, input.dp_context_tokens};
-    if (cp_collective_active) {
+    if (cp_collective_active && !pcp_sp) {
       input.dp_context_tokens = input.GetFlashMeta().local_abs_positions.size();
       hidden[0].shape[0] = input.dp_context_tokens + input.dp_decode_tokens;
     }
-    const size_t output_rows = hidden[0].shape[0];
+    const size_t output_rows =
+        pcp_sp ? input.GetFlashMeta().local_abs_positions.size() + input.dp_decode_tokens : hidden[0].shape[0];
     {
       // The decoder's pre-attention path normally gives hidden1 its logical shape.
       CREATE_BUFFER_SCOPE(scratch, forwarding_context_->GetForwardingBuffers()->hidden_buffer_1);
@@ -308,12 +317,59 @@ class Dsv41MqaTestModel : public CommonModel {
 #ifdef ENABLE_KUNLUN
     SpCommunicator::StepScope sp_scope(sp);
     if (sp) {
-      KLLM_CHECK(sp->Active(output_rows));
+      KLLM_CHECK(sp->Active(hidden[0].shape[0]));
       Tensor local = sp->OutputBuffer(512);
       STATUS_CHECK_RETURN(sp->ScatterToLocal(hidden[0], local));
     }
 #endif
+    Tensor local_owner;
+#ifdef ENABLE_KUNLUN
+    if (pcp_sp) {
+      STATUS_CHECK_RETURN(mqa_->ForwardWithPcpSp(hidden, reduce, *forwarding_context_, cp, *sp));
+      // Compare direct CP->SP redistribution to the original full restore,
+      // including empty SP/CP ranks and replicated mixed decode tails.
+      const size_t full_rows = sp->Rows();
+      const size_t local_pref = input.GetFlashMeta().local_abs_positions.size();
+      Tensor full_result(LOCATION_DEVICE, TYPE_BF16, {RoundUp(full_rows, size_t{4}), size_t { 512 }});
+      full_result.shape[0] = full_rows;
+      STATUS_CHECK_RETURN(cp->AllGatherKvWithLocalTail(reduce[0], full_result, input.GetFlashMeta().token_reverse_index,
+                                                       input.GetFlashMeta().cp_max_rank_tokens, local_pref));
+      Tensor expected_sp(LOCATION_DEVICE, TYPE_BF16, {sp->ShardRows(), size_t { 512 }});
+      STATUS_CHECK_RETURN(sp->ScatterToLocal(full_result, expected_sp));
+      Tensor actual_sp = sp->OutputBuffer(512);
+      STATUS_CHECK_RETURN(cp->AllGatherKvToTokenShard(reduce[0], actual_sp, input.GetFlashMeta().token_reverse_index,
+                                                      input.GetFlashMeta().cp_max_rank_tokens, local_pref,
+                                                      sp->RowOffset(), sp->ValidRows()));
+      StreamSynchronize(context_->device->GetPrimaryComputeStream());
+      std::vector<c10::BFloat16> reference(sp->ValidRows() * 512), candidate(reference.size());
+      if (!reference.empty()) {
+        Memcpy(reference.data(), expected_sp.GetPtr<void>(), reference.size() * sizeof(c10::BFloat16),
+               MEMCPY_DEVICE_TO_HOST);
+        Memcpy(candidate.data(), actual_sp.GetPtr<void>(), candidate.size() * sizeof(c10::BFloat16),
+               MEMCPY_DEVICE_TO_HOST);
+      }
+      EXPECT_EQ(candidate, reference);
+    } else if (cp_scratch && cp_collective_active) {
+      // Keep only hidden-width capacity for input; attention output is wider.
+      local_owner = Tensor(LOCATION_DEVICE, TYPE_BF16, {std::max(size_t{1}, output_rows), size_t { 512 }});
+      std::vector<Tensor> local{local_owner.GetView({output_rows, 512})};
+      if (!host.empty()) Memcpy(local[0].GetPtr<void>(), host.data(), local[0].GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+      STATUS_CHECK_RETURN(mqa_->ForwardWithPcpScratch(local, reduce, *forwarding_context_, cp, hidden[0]));
+    } else {
+      STATUS_CHECK_RETURN(mqa_->Forward(hidden, reduce, *forwarding_context_, cp, cp_collective_active, sp));
+    }
+#else
     STATUS_CHECK_RETURN(mqa_->Forward(hidden, reduce, *forwarding_context_, cp, cp_collective_active, sp));
+#endif
+#ifdef ENABLE_KUNLUN
+    if (sp_reduce) {
+      KLLM_CHECK(sp && sp->IsActive());
+      Tensor local = sp->OutputBuffer(512);
+      Tensor& full = forwarding_context_->GetModelCommunicator() ? reduce[0] : hidden[0];
+      STATUS_CHECK_RETURN(sp->ReduceScatter(full, local));
+      STATUS_CHECK_RETURN(sp->AllGather(local, full));
+    }
+#endif
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
     const Tensor& result = forwarding_context_->GetModelCommunicator() ? reduce[0] : hidden[0];
     EXPECT_EQ(result.shape, (std::vector<size_t>{output_rows, 512}));
@@ -539,6 +595,8 @@ class Dsv41MqaTest : public testing::Test {
 #ifdef ENABLE_KUNLUN
   void CheckCpQueryQuantization(uint32_t ratio);
   void CheckSpQueryQuantization(uint32_t ratio, size_t tp_size);
+  void CheckCpSpDecode(uint32_t ratio);
+  void CheckCpSpMixed(uint32_t ratio);
 #endif
 };
 
@@ -766,6 +824,373 @@ TEST_F(Dsv41MqaTest, ForwardSpTp2C2WithSharedQueryQuantization) { CheckSpQueryQu
 TEST_F(Dsv41MqaTest, ForwardSpTp4C1WithSharedQueryQuantization) { CheckSpQueryQuantization(1, 4); }
 TEST_F(Dsv41MqaTest, ForwardSpTp4C2WithSharedQueryQuantization) { CheckSpQueryQuantization(2, 4); }
 
+TEST_F(Dsv41MqaTest, Cp4IndexerQueryProjectionUsesScoringOwnership) {
+  for (uint32_t ratio : {1u, 2u}) {
+    for (bool quantized : {false, true}) {
+      InitWithRatio(ratio);
+      auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
+      weight->Init(ratio, false, quantized);
+      auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+      auto& indexer = *model->mqa_->sparse_mla_indexer_;
+      auto& ctx = *model->forwarding_context_;
+      constexpr size_t q_width = 128;
+      constexpr size_t out_width = 32 * 128;
+      auto& stream = context->device->GetPrimaryComputeStream();
+      for (size_t prefill : {0u, 3u}) {
+        for (size_t decode : {1u, 2u, 5u, 6u, 9u}) {
+          const size_t rows = prefill + decode;
+          Tensor raw(LOCATION_DEVICE, TYPE_BF16, {rows, q_width});
+          std::vector<c10::BFloat16> values(rows * q_width);
+          for (size_t t = 0; t < rows; ++t)
+            for (size_t d = 0; d < q_width; ++d)
+              values[t * q_width + d] =
+                  c10::BFloat16(static_cast<float>(1u << t) * (static_cast<int>((t * 7 + d) % 19) - 9) / 64.f);
+          Memcpy(raw.GetPtr<void>(), values.data(), raw.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+          Tensor qr = raw, scales;
+          if (quantized) {
+            ASSERT_TRUE(model->mqa_->wq_b_proj_->QuantizeInput(raw, qr, scales).OK());
+          }
+          Tensor expected(LOCATION_DEVICE, TYPE_BF16, {rows, out_width});
+          ASSERT_TRUE(indexer.wq_b_->Forward(qr, expected).OK());
+          StreamSynchronize(stream);
+          std::vector<c10::BFloat16> reference(rows * out_width);
+          Memcpy(reference.data(), expected.GetPtr<void>(), expected.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+          for (int rank = 0; rank < 4; ++rank) {
+            for (bool shard_enabled : {false, true}) {
+              for (bool context_dsa : {false, true}) {
+                SCOPED_TRACE(testing::Message()
+                             << ratio << ":quant=" << quantized << ":pref=" << prefill << ":decode=" << decode
+                             << ":rank=" << rank << ":shard=" << shard_enabled << ":dsa=" << context_dsa);
+                auto& meta = static_cast<DeepSeekV41SharedAttentionMeta&>(ctx.GetModelInput()->GetSharedAttentionMeta())
+                                 .shared_indexer.decode;
+                meta = Dsv4IndexerBatchMeta{};
+                meta.type = Dsv4IndexerBatchMeta::Type::kDecode;
+                meta.token_num = decode;
+                auto& shard = meta.ratio_metas[ratio - 1].shard;
+                shard.enabled = shard_enabled;
+                shard.padded_rows = DivRoundUp(decode, size_t{4});
+                shard.token_begin = std::min(decode, rank * shard.padded_rows);
+                shard.token_num = std::min(shard.padded_rows, decode - shard.token_begin);
+                const size_t begin = shard_enabled ? shard.token_begin : 0;
+                const size_t count = shard_enabled ? shard.token_num : decode;
+                Tensor actual(LOCATION_DEVICE, TYPE_BF16, {rows, out_width});
+                std::vector<c10::BFloat16> sentinel(rows * out_width, c10::BFloat16(-123.f));
+                Memcpy(actual.GetPtr<void>(), sentinel.data(), actual.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+                ASSERT_TRUE(indexer.ProjectScoringQueries(qr, actual, prefill, decode, context_dsa, ctx).OK());
+                StreamSynchronize(stream);
+                std::vector<c10::BFloat16> result(rows * out_width);
+                Memcpy(result.data(), actual.GetPtr<void>(), actual.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+                for (size_t t = 0; t < rows; ++t) {
+                  const bool written =
+                      (context_dsa && t < prefill) || (t >= prefill + begin && t < prefill + begin + count);
+                  for (size_t d = 0; d < out_width; ++d) {
+                    const size_t i = t * out_width + d;
+                    ASSERT_EQ(result[i], written ? reference[i] : sentinel[i]) << "token=" << t;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Dsv41MqaTest, PcpSpMixedRowDomainRoundTrip) {
+  const char* rank_env = std::getenv("KLLM_DSV41_TEST_CP_RANK");
+  if (!rank_env) {
+    int device_count = 0;
+    GetDeviceCount(&device_count);
+    if (device_count < 4) GTEST_SKIP() << "PCP/SP bridge requires four devices";
+    RunCpTestRanks(4);
+    return;
+  }
+  const int rank = std::stoi(rank_env);
+  SetDevice(rank);
+  std::array<BKCLUniqueId, 4> ids;
+  std::ifstream file(std::getenv("KLLM_DSV41_TEST_CP_UIDS"), std::ios::binary);
+  ASSERT_TRUE(file.read(reinterpret_cast<char*>(ids.data()), sizeof(ids)));
+  InitWithRatio(1, kCompressorStateType, 4);
+  // Each ATTN_TP group has one rank and its own bootstrap ID.
+  const auto singleton_uid = GenerateBKCLUniqueID();
+  context->device->ext->InitBkclParam(ids[0], {ids[1]}, std::vector<BKCLUniqueId>(4, singleton_uid), 1, 4);
+  model_config->mhc_config.hc_use_shift = true;
+  runtime_config.enable_full_shared_expert = false;
+  SpCommunicator sp(runtime_config, model_config->mhc_config, context, 1, true, true);
+  ASSERT_TRUE(sp.Reserve(32, 32, 32).OK());
+  CpCommunicator cp(runtime_config, context);
+  cp.Reserve(4, 32, 32);
+  auto& stream = context->device->GetPrimaryComputeStream();
+  CopyLayer copy;
+  ASSERT_TRUE(copy.Init({}, runtime_config, context, rank).OK());
+  for (size_t rows : {1u, 3u, 5u, 17u, 32u, 3u}) {
+    SCOPED_TRACE(testing::Message() << "rows=" << rows << " rank=" << rank);
+    SpCommunicator::StepScope step(&sp);
+    ASSERT_TRUE(sp.Active(rows));
+    constexpr size_t width = 16;
+    Tensor full(LOCATION_DEVICE, TYPE_BF16, {32, width});
+    Tensor restored(LOCATION_DEVICE, TYPE_BF16, {32, width});
+    std::vector<c10::BFloat16> values(32 * width);
+    for (size_t i = 0; i < values.size(); ++i) values[i] = c10::BFloat16((i % 128) * 0.125f);
+    MemcpyAsync(full.GetPtr<void>(), values.data(), full.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
+    // XRE DMA and kernels do not share a FIFO. Complete host staging before
+    // launching kernels; the production model receives kernel-produced hidden.
+    StreamSynchronize(stream);
+    full.shape[0] = restored.shape[0] = rows;
+    Tensor local = sp.OutputBuffer(width);
+    ASSERT_TRUE(sp.ScatterToLocal(full, local).OK());
+    ASSERT_TRUE(sp.AllGather(local, restored).OK());
+    const size_t prefill = rows > 2 ? rows - 2 : rows;
+    const size_t decode = rows - prefill;
+    const size_t chunk = DivRoundUp(prefill, size_t{8});
+    std::array<std::vector<int32_t>, 4> positions;
+    size_t max_local = 0;
+    for (size_t r = 0; r < 4; ++r) {
+      for (size_t c : {r, 7 - r}) {
+        for (size_t t = c * chunk; t < std::min((c + 1) * chunk, prefill); ++t) positions[r].push_back(t);
+      }
+      max_local = std::max(max_local, positions[r].size());
+    }
+    std::vector<int32_t> reverse(prefill);
+    for (size_t r = 0; r < 4; ++r) {
+      for (size_t i = 0; i < positions[r].size(); ++i) reverse[positions[r][i]] = r * max_local + i;
+    }
+    Tensor indices(LOCATION_DEVICE, TYPE_INT32, {positions[rank].size()});
+    Tensor reverse_dev(LOCATION_DEVICE, TYPE_INT32, {prefill});
+    if (!positions[rank].empty()) {
+      MemcpyAsync(indices.GetPtr<void>(), positions[rank].data(), indices.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                  stream);
+    }
+    MemcpyAsync(reverse_dev.GetPtr<void>(), reverse.data(), reverse_dev.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, stream);
+    StreamSynchronize(stream);
+    Tensor cp_local(LOCATION_DEVICE, TYPE_BF16, {positions[rank].size(), width});
+    ASSERT_TRUE(cp.ScatterToLocal(restored, cp_local, indices).OK());
+    Tensor cp_full(LOCATION_DEVICE, TYPE_BF16, {32, width});
+    ASSERT_TRUE(cp.AllGatherKv(cp_local, cp_full, reverse_dev, max_local).OK());
+    if (decode) {
+      // Match the decoder's kernel copy, not XRE DMA: ScatterToLocal must not
+      // overtake the decode-tail write on a separate DMA queue.
+      Tensor src = restored.GetView({decode, width}, prefill * width);
+      Tensor dst = cp_full.GetView({decode, width}, prefill * width);
+      ASSERT_TRUE(copy.Forward(&src, &dst).OK());
+    }
+    cp_full.shape[0] = rows;
+    // Attention output was already reduced. Do not use ReduceScatter here.
+    ASSERT_TRUE(sp.ScatterToLocal(cp_full, local).OK());
+    ASSERT_TRUE(sp.AllGather(local, restored).OK());
+    std::vector<c10::BFloat16> actual(rows * width);
+    MemcpyAsync(actual.data(), restored.GetPtr<void>(), actual.size() * sizeof(c10::BFloat16), MEMCPY_DEVICE_TO_HOST,
+                stream);
+    StreamSynchronize(stream);
+    EXPECT_TRUE(std::equal(actual.begin(), actual.end(), values.begin()));
+
+    // Only the FFN partial sums enter SP's reduction, exactly once.
+    for (size_t i = 0; i < values.size(); ++i) values[i] = c10::BFloat16((rank + 1) * 0.125f);
+    MemcpyAsync(full.GetPtr<void>(), values.data(), values.size() * sizeof(c10::BFloat16), MEMCPY_HOST_TO_DEVICE,
+                stream);
+    StreamSynchronize(stream);
+    ASSERT_TRUE(sp.ReduceScatter(full, local).OK());
+    ASSERT_TRUE(sp.AllGather(local, restored).OK());
+    MemcpyAsync(actual.data(), restored.GetPtr<void>(), actual.size() * sizeof(c10::BFloat16), MEMCPY_DEVICE_TO_HOST,
+                stream);
+    StreamSynchronize(stream);
+    for (auto value : actual) EXPECT_EQ(static_cast<float>(value), 1.25f);
+  }
+}
+
+TEST_F(Dsv41MqaTest, Cp4SpMixedC1MatchesOriginalPcp) { CheckCpSpMixed(1); }
+TEST_F(Dsv41MqaTest, Cp4SpMixedC2MatchesOriginalPcp) { CheckCpSpMixed(2); }
+
+void Dsv41MqaTest::CheckCpSpMixed(uint32_t ratio) {
+  const char* rank_env = std::getenv("KLLM_DSV41_TEST_CP_RANK");
+  if (!rank_env) {
+    int devices = 0;
+    GetDeviceCount(&devices);
+    if (devices < 4) GTEST_SKIP() << "Mixed PCP/SP requires four devices";
+    RunCpTestRanks(4);
+    return;
+  }
+  const int rank = std::stoi(rank_env);
+  SetDevice(rank);
+  std::array<BKCLUniqueId, 4> ids;
+  std::ifstream file(std::getenv("KLLM_DSV41_TEST_CP_UIDS"), std::ios::binary);
+  ASSERT_TRUE(file.read(reinterpret_cast<char*>(ids.data()), sizeof(ids)));
+  InitWithRatio(ratio, kCompressorStateType, 4, false, 512);
+  const auto singleton_uid = GenerateBKCLUniqueID();
+  context->device->ext->InitBkclParam(ids[0], {ids[1]}, std::vector<BKCLUniqueId>(4, singleton_uid), 1, 4);
+  model_config->head_num = 16;
+  model_config->dsv4_attn_config.o_groups = 4;
+  model_config->mhc_config.hc_use_shift = true;
+  runtime_config.enable_full_shared_expert = false;
+  auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
+  weight->Init(ratio, false, true, 1, 16, 4);
+  auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  // The old PCP reference also needs its fixture's projection width to fit.
+  model->attn_buffers_.cp_full_workspace_buffer = model->GetBufferManager()->CreateBufferTensor(
+      "cp_sp_mixed_test.projection", {runtime_config.max_step_token_num * 2048}, TYPE_BF16);
+  SpCommunicator sp(runtime_config, model_config->mhc_config, context, 1, true, true);
+  ASSERT_TRUE(sp.Reserve(512, 4096, 4096).OK());
+  auto cp = std::make_shared<CpCommunicator>(runtime_config, context);
+  cp->Reserve(4, 512, 16 * 512);
+  auto inflight = std::make_shared<InflightResourceManager>();
+  auto slots = std::make_shared<CompressorSlotResource>();
+  slots->Init(runtime_config);
+  inflight->RegisterResource("compressor_slot", slots);
+  model->SetInflightResourceManager(inflight.get());
+  std::vector<FlexibleCachedCopyTask> tasks;
+  EmbeddingSlice slice;
+  std::array<std::vector<int>, 3> prefixes{std::vector<int>(64, 42), std::vector<int>(128, 43),
+                                           std::vector<int>(192, 44)};
+  std::vector<ForwardRequest> requests;
+  for (auto& prefix : prefixes) {
+    requests.push_back(MakeRequest(prefix, tasks, slice));
+    slots->Alloc(requests.back().req_id);
+  }
+  auto compare = [&](const std::vector<ForwardRequest>& batch) {
+    std::vector<float> expected, actual;
+    std::vector<uint8_t> state;
+    void* state_ptr = nullptr;
+    if (ratio == 2) {
+      // Multi-token C2 updates its ring. Replaying the same cached request
+      // without restoring it is not an equivalent input for the candidate.
+      auto& input = *model->forwarding_context_->GetModelInput();
+      input.ParseFromRequests(batch);
+      StreamSynchronize(context->device->GetH2DStream());
+      const auto& shared = static_cast<const DeepSeekV41SharedAttentionMeta&>(input.GetSharedAttentionMeta());
+      const auto& meta = shared.shared_compressor_v41.batch;
+      state_ptr = meta.layer_state_ptr_tensor.GetPtr<void*>()[0];
+      state.resize(meta.state_blocks * meta.ring_size * 2 * 512 * GetTypeSize(kCompressorStateType));
+      Memcpy(state.data(), state_ptr, state.size(), MEMCPY_DEVICE_TO_HOST);
+    }
+    ASSERT_TRUE(model->Run(batch, expected, cp, true).OK());
+    if (ratio == 2) {
+      std::vector<float> replay;
+      ASSERT_TRUE(model->Run(batch, replay, cp, true).OK());
+      float replay_error = 0;
+      for (size_t i = 0; i < replay.size(); ++i)
+        replay_error = std::max(replay_error, std::abs(replay[i] - expected[i]));
+      std::cout << "PCP_REFERENCE_REPLAY rank=" << rank << " max_abs_error=" << replay_error << std::endl;
+      Memcpy(state_ptr, state.data(), state.size(), MEMCPY_HOST_TO_DEVICE);
+    }
+    ASSERT_TRUE(model->Run(batch, actual, cp, true, nullptr, &sp, false, false, true).OK());
+    ASSERT_EQ(actual.size(), expected.size());
+    float error = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+      error = std::max(error, std::abs(actual[i] - expected[i]));
+      EXPECT_NEAR(actual[i], expected[i], std::max(0.015625f, std::abs(expected[i]) * 0.015625f)) << i;
+    }
+    std::cout << "CP4_SP_MIXED ratio=" << ratio << " rank=" << rank << " max_abs_error=" << error << std::endl;
+  };
+  // Fresh prefill spans followed by cached mixed q1/q2/q5/q6 and shrinking
+  // batches. Retain global host input for SP; only the reference scatters it.
+  compare(requests);
+  for (const auto& widths : std::vector<std::vector<size_t>>{{1, 1, 2}, {2, 5, 6}, {5, 2, 1}, {6, 1, 5}, {1, 0, 0}}) {
+    SCOPED_TRACE(testing::Message() << "ratio=" << ratio << " rank=" << rank << "pref_q=" << widths[0]);
+    std::vector<ForwardRequest> batch;
+    for (size_t i = 0; i < widths.size(); ++i) {
+      if (!widths[i]) continue;
+      requests[i].kv_cached_token_num = requests[i].forwarding_tokens->size();
+      requests[i].forwarding_tokens->insert(requests[i].forwarding_tokens->end(), widths[i], 99 + i);
+      requests[i].force_flash_attention = i == 0;
+      requests[i].force_paged_attention = i != 0;
+      batch.push_back(requests[i]);
+    }
+    compare(batch);
+  }
+  for (const auto& request : requests) slots->Free(request.req_id);
+}
+
+TEST_F(Dsv41MqaTest, Cp4SpDecodeC1MatchesHeadAllReduce) { CheckCpSpDecode(1); }
+TEST_F(Dsv41MqaTest, Cp4SpDecodeC2MatchesHeadAllReduce) { CheckCpSpDecode(2); }
+
+void Dsv41MqaTest::CheckCpSpDecode(uint32_t ratio) {
+  const char* rank_env = std::getenv("KLLM_DSV41_TEST_CP_RANK");
+  if (!rank_env) {
+    int devices = 0;
+    GetDeviceCount(&devices);
+    if (devices < 4) GTEST_SKIP() << "CP4/SP decode requires four devices";
+    RunCpTestRanks(4);
+    return;
+  }
+  const int rank = std::stoi(rank_env);
+  SetDevice(rank);
+  std::array<BKCLUniqueId, 4> ids;
+  std::ifstream file(std::getenv("KLLM_DSV41_TEST_CP_UIDS"), std::ios::binary);
+  ASSERT_TRUE(file.read(reinterpret_cast<char*>(ids.data()), sizeof(ids)));
+  InitWithRatio(ratio, kCompressorStateType, 4, false, 512);
+  ASSERT_FALSE(HasFatalFailure());
+  const auto singleton_uid = GenerateBKCLUniqueID();
+  context->device->ext->InitBkclParam(ids[0], {ids[1]}, std::vector<BKCLUniqueId>(4, singleton_uid), 1, 4);
+  // Sixteen CP-prefill heads become four decode heads per rank; the fused
+  // kernel requires four rather than the tiny fixture's usual two.
+  model_config->head_num = 16;
+  model_config->dsv4_attn_config.o_groups = 4;
+  model_config->mhc_config.hc_use_shift = true;
+  runtime_config.enable_full_shared_expert = false;
+  auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
+  weight->Init(ratio, false, true, 1, 16, 4);
+  auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  // The synthetic hidden width512 is smaller than the packed qkv/compressor
+  // fields; real DS41 hidden5120 accommodates them in the original allocation.
+  model->attn_buffers_.cp_full_workspace_buffer = model->GetBufferManager()->CreateBufferTensor(
+      "cp_sp_decode_test.projection", {runtime_config.max_step_token_num * 2048}, TYPE_BF16);
+  SpCommunicator sp(runtime_config, model_config->mhc_config, context, 1, true, true);
+  ASSERT_TRUE(sp.Reserve(512, 2048, 2048).OK());
+  auto cp = std::make_shared<CpCommunicator>(runtime_config, context);
+  cp->Reserve(4, 512, 16 * 512);
+  auto inflight = std::make_shared<InflightResourceManager>();
+  auto slots = std::make_shared<CompressorSlotResource>();
+  slots->Init(runtime_config);
+  inflight->RegisterResource("compressor_slot", slots);
+  model->SetInflightResourceManager(inflight.get());
+  std::vector<FlexibleCachedCopyTask> tasks;
+  EmbeddingSlice slice;
+  std::array<std::vector<int>, 3> prefixes{std::vector<int>(64, 42), std::vector<int>(128, 43),
+                                           std::vector<int>(192, 44)};
+  std::vector<ForwardRequest> requests;
+  for (auto& prefix : prefixes) {
+    requests.push_back(MakeRequest(prefix, tasks, slice));
+    slots->Alloc(requests.back().req_id);
+  }
+  std::vector<float> warm;
+  ASSERT_TRUE(model->Run(requests, warm, cp, true).OK());
+  // Cached prefixes use real compressor/SWA state. Include q1, q2, q5, q6,
+  // uneven token fragments, empty SP ranks and shrinking batches.
+  for (const auto& widths : std::vector<std::vector<size_t>>{{1}, {1, 2, 6}, {6, 5, 2}, {1}}) {
+    SCOPED_TRACE(testing::Message() << "ratio=" << ratio << " rank=" << rank << "requests=" << widths.size());
+    std::vector<ForwardRequest> decode;
+    size_t rows = 0;
+    for (size_t i = 0; i < widths.size(); ++i) {
+      requests[i].kv_cached_token_num = requests[i].forwarding_tokens->size();
+      requests[i].forwarding_tokens->insert(requests[i].forwarding_tokens->end(), widths[i], 99 + i);
+      requests[i].force_paged_attention = true;
+      decode.push_back(requests[i]);
+      rows += widths[i];
+    }
+    auto verify_paged = [&](ModelInput& input) {
+      EXPECT_EQ(input.dp_context_tokens, 0u);
+      EXPECT_EQ(input.dp_decode_tokens, rows);
+      EXPECT_TRUE(input.GetFlashMeta().dp_reqs.empty());
+    };
+    std::vector<float> expected, actual;
+    ASSERT_TRUE(model->Run(decode, expected, cp, false, verify_paged).OK());
+    // The reference is already CP-head reduced; the SP candidate must reduce
+    // head partials once, not compare the raw per-head projection directly.
+    ASSERT_TRUE(model->Run(decode, actual, cp, false, verify_paged, &sp, false, true).OK());
+    ASSERT_EQ(actual.size(), expected.size());
+    float max_error = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+      max_error = std::max(max_error, std::abs(actual[i] - expected[i]));
+      EXPECT_NEAR(actual[i], expected[i], std::max(0.015625f, std::abs(expected[i]) * 0.015625f))
+          << "element " << i << " (at most two BF16 ULPs; reject double reduction)";
+    }
+    std::cout << "CP4_SP_DECODE ratio=" << ratio << " rank=" << rank << " rows=" << rows
+              << " max_abs_error=" << max_error << std::endl;
+  }
+  for (const auto& request : requests) slots->Free(request.req_id);
+}
+
 void Dsv41MqaTest::CheckSpQueryQuantization(uint32_t ratio, size_t tp_size) {
   const char* rank_env = std::getenv("KLLM_DSV41_TEST_CP_RANK");
   if (rank_env == nullptr) {
@@ -901,6 +1326,11 @@ void Dsv41MqaTest::CheckCpQueryQuantization(uint32_t ratio) {
     ASSERT_TRUE(reference_status.OK());
     ASSERT_TRUE(model->Run(requests, actual, cp, cp_active).OK());
     EXPECT_EQ(actual, expected) << "rank " << rank;
+    if (cp_active) {
+      std::vector<float> scratch_output;
+      ASSERT_TRUE(model->Run(requests, scratch_output, cp, true, nullptr, nullptr, true).OK());
+      EXPECT_EQ(scratch_output, actual) << "independent CP input/wide output scratch on rank " << rank;
+    }
   };
   // Uneven CP prefill, then decode with CP configured but inactive.
   compare({request}, true);

@@ -234,6 +234,61 @@ class ModelInputTest : public testing::Test {
   std::unique_ptr<ModelInput> model_input;
 };
 
+#ifdef ENABLE_KUNLUN
+TEST_F(ModelInputTest, PcpV41MultiRowLogitsPreserveGlobalAndDsparkOrder) {
+  // Logits registration consumes the replicated trunk, not the CP-local rows.
+  // Exercise all logical ranks without creating a multi-device communicator.
+  model_config_->model_arch = ModelArchitecture::ARCH_DEEPSEEK_V41;
+  for (size_t cp_size : {1u, 4u}) {
+    model_input->cp_size_ = cp_size;
+    for (size_t cp_rank = 0; cp_rank < cp_size; ++cp_rank) {
+      model_input->cp_rank_ = cp_rank;
+      for (size_t cached : {0u, 9u}) {
+        for (size_t rows : {1u, 2u, 5u, 6u}) {
+          std::vector<ForwardRequest> reqs(2);
+          for (size_t i = 0; i < reqs.size(); ++i) {
+            auto& req = reqs[i];
+            req.req_id = i + 1;
+            req.attn_dp_group_id = model_input->attn_dp_group_id_;
+            req.forwarding_tokens = std::make_shared<std::vector<int>>(cached + 8, i + 1);
+            req.kv_cached_token_num = req.prefix_cache_len = cached;
+            req.sampling_token_num = req.own_logits_row_num = rows;
+            ASSERT_EQ(req.GetType(), ForwardRequestType::kFlash);
+          }
+          model_input->batch_size = reqs.size();
+          model_input->multi_token_request_num = reqs.size();
+          model_input->single_token_request_num = 0;
+          model_input->total_sampling_token_num_ = rows * reqs.size();
+          for (auto mode : {RunMode::kMain, RunMode::kDSpark}) {
+            SCOPED_TRACE(testing::Message()
+                         << "cp=" << cp_size << " rank=" << cp_rank << " cached=" << cached << " rows=" << rows);
+            ASSERT_NO_THROW(model_input->PrepareInputIds(reqs, mode));
+            StreamSynchronize(context_->device->GetH2DStream());
+            EXPECT_EQ(model_input->input_ids_cpu.size(), 16u);
+            std::vector<size_t> actual(rows * reqs.size());
+            MemcpyAsync(actual.data(), model_input->logits_idx_uint64_tensor.GetPtr<void>(),
+                        actual.size() * sizeof(size_t), MEMCPY_DEVICE_TO_HOST, context_->device->GetD2HStream());
+            StreamSynchronize(context_->device->GetD2HStream());
+            std::vector<size_t> expected;
+            if (mode == RunMode::kDSpark && rows > 1) {
+              for (size_t row = 0; row < rows; ++row) {
+                expected.push_back(8 - rows + row);
+                expected.push_back(16 - rows + row);
+              }
+            } else {
+              for (size_t i = 0; i < reqs.size(); ++i) {
+                for (size_t row = 0; row < rows; ++row) expected.push_back(8 * (i + 1) - rows + row);
+              }
+            }
+            EXPECT_EQ(actual, expected);
+          }
+        }
+      }
+    }
+  }
+}
+#endif
+
 TEST_F(ModelInputTest, CreatesCustomAttentionMetadataDuringConstruction) {
   size_t factory_calls = 0;
   std::vector<std::unique_ptr<ModelInput>> inputs;

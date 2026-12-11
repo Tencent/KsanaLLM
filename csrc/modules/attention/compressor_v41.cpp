@@ -166,6 +166,18 @@ Status CompressorV41::Forward(const Tensor& x, const Tensor& workspace, Tensor& 
 Status CompressorV41::ForwardPcp(const Tensor& projected, const Tensor& projection_scratch, const Tensor& workspace,
                                  Tensor& compressed, CpCommunicator& communicator,
                                  ForwardingContext& forwarding_context) {
+  return ForwardPcpImpl(projected, projection_scratch, workspace, compressed, communicator, forwarding_context, false);
+}
+
+Status CompressorV41::ForwardPcpPrepared(const Tensor& full_projection, const Tensor& workspace, Tensor& compressed,
+                                         CpCommunicator& communicator, ForwardingContext& context) {
+  return ForwardPcpImpl(full_projection, /* unused projection_scratch */ full_projection, workspace, compressed,
+                        communicator, context, true);
+}
+
+Status CompressorV41::ForwardPcpImpl(const Tensor& projected, const Tensor& projection_scratch, const Tensor& workspace,
+                                     Tensor& compressed, CpCommunicator& communicator,
+                                     ForwardingContext& forwarding_context, bool prepared) {
   PROFILE_EVENT_SCOPE(compressor_v41_forward, "compressor_v41_pcp_forward", forwarding_context.GetCurrentRank());
   const auto& input = forwarding_context.GetModelInput();
   const auto& flash = input->GetFlashMeta();
@@ -186,7 +198,13 @@ Status CompressorV41::ForwardPcp(const Tensor& projected, const Tensor& projecti
     return communicator.AllGatherKvWithLocalTail(local, full, flash.token_reverse_index, flash.cp_max_rank_tokens,
                                                  input->dp_context_tokens);
   };
+  if (prepared) KLLM_CHECK(projected.shape[0] == full_rows);
   if (compress_ratio_ == 1) {
+    if (prepared) {
+      // C1 normalization and SP gather have already written the latent into the compressed buffer.
+      KLLM_CHECK(projected.GetPtr<void>() == compressed.GetPtr<void>());
+      return compressor_layer_->StoreCompressed(compressed, meta.positions_tensor, cache, meta.c1_out_loc_tensor);
+    }
     Tensor local_latent = workspace.GetView({projected.shape[0], width});
     STATUS_CHECK_RETURN(compressor_layer_->NormalizeC1(projected, norm_weight_, local_latent));
     STATUS_CHECK_RETURN(gather_prefill(local_latent, compressed));
@@ -196,8 +214,8 @@ Status CompressorV41::ForwardPcp(const Tensor& projected, const Tensor& projecti
   // Pool complete pairs on contiguous shards of the narrow projection. The metadata includes
   // the previous in-step row when needed, while the ring supplies a previous-step row.
   KLLM_CHECK(meta.pcp_padded_rows > 0 && meta.token_num == full_rows);
-  Tensor full_projection = projection_scratch.GetView({full_rows, 2 * width});
-  STATUS_CHECK_RETURN(gather_prefill(projected, full_projection));
+  Tensor full_projection = prepared ? projected : projection_scratch.GetView({full_rows, 2 * width});
+  if (!prepared) STATUS_CHECK_RETURN(gather_prefill(projected, full_projection));
 
   const auto& prefill = meta.pcp_prefill;
   const auto& decode = meta.pcp_decode;

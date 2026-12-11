@@ -36,6 +36,11 @@ class SpCommunicator {
   SpCommunicator(const RuntimeConfig& runtime_config, const MhcConfig& mhc_config, std::shared_ptr<Context> context,
                  size_t min_tokens, bool require_shift_mhc = true);
 
+  // Explicit opt-in for models that bridge contiguous SP shards to PCP's
+  // zigzag attention rows. Other models retain the CP/SP exclusion.
+  SpCommunicator(const RuntimeConfig& runtime_config, const MhcConfig& mhc_config, std::shared_ptr<Context> context,
+                 size_t min_tokens, bool require_shift_mhc, bool allow_pcp);
+
   ~SpCommunicator();
 
   // max_tokens must be divisible by TP. Widths bound local residual/hidden storage

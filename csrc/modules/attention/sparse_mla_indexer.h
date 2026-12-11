@@ -83,8 +83,8 @@ class SparseMlaIndexer {
   bool SupportsSpInputGather(bool context_use_dsa, size_t dp_context_tokens) const;
   size_t SpInputGatherRowBytes(DataType act_dtype) const;
   Status ForwardSpInputProjections(const Tensor& local_x, size_t local_tokens, size_t total_tokens,
-                                   const Tensor& workspace, bool context_use_dsa,
-                                   ForwardingContext& forwarding_context, PreparedForward* out);
+                                   const Tensor& workspace, bool context_use_dsa, ForwardingContext& forwarding_context,
+                                   PreparedForward* out);
   Status ForwardSpQueryAndQuant(const Tensor& qr, Tensor* q_indexer_out, PreparedForward* out);
 
   uint32_t IndexKpool() const { return index_kpool_; }
@@ -93,6 +93,13 @@ class SparseMlaIndexer {
   Status ProjectWeights(const Tensor& x, Tensor& weights) { return weights_proj_->Forward(x, weights); }
 
  private:
+#ifdef ENABLE_KUNLUN
+  // Only the scoring owner reads these projected decode rows. Keep full-stride
+  // output views so the existing paged layer can slice without a query gather.
+  Status ProjectScoringQueries(const Tensor& qr, Tensor& output, size_t prefill, size_t decode, bool context_use_dsa,
+                               ForwardingContext& context);
+  bool pcp_query_sharding_ = false;
+#endif
   const int layer_idx_;
   bool is_kv_source_ = true;
   // Kunlun passes its routed indexer views through indexer_meta only for V4.1 models; the

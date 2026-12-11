@@ -15,8 +15,12 @@ namespace ksana_llm {
 
 bool Dsv4IndexerShardMeta::SupportsSharding(const RuntimeConfig& runtime_config) {
   const auto& parallel = runtime_config.parallel_basic_config;
+  // Four-rank PCP decode has the same requests on every peer, and its CP
+  // group is the node-wide BKCL group used by the indexer gather. Prefill
+  // already owns zigzag-local queries and must never be partitioned again.
+  const bool replicated_decode_group = parallel.attn_cp_size == 1 || parallel.IsPcpTp4Topology();
   return !runtime_config.enable_cuda_graph && parallel.tensor_parallel_size >= 4 &&
-         parallel.attn_data_parallel_size == 1 && parallel.attn_cp_size == 1 &&
+         parallel.attn_data_parallel_size == 1 && replicated_decode_group &&
          static_cast<size_t>(runtime_config.max_batch_size) >= parallel.tensor_parallel_size &&
          runtime_config.max_step_token_num >= kMinRows;
 }
@@ -26,6 +30,7 @@ void Dsv4IndexerShardMeta::Init(const RuntimeConfig& runtime_config, int rank) {
   world_size_ = runtime_config.parallel_basic_config.tensor_parallel_size;
   rank_ = rank;
   enabled_ = SupportsSharding(runtime_config);
+  decode_only_ = runtime_config.parallel_basic_config.attn_cp_size > 1;
   if (enabled_) {
     KLLM_CHECK(rank >= 0 && static_cast<size_t>(rank) < world_size_);
   }
@@ -34,12 +39,13 @@ void Dsv4IndexerShardMeta::Init(const RuntimeConfig& runtime_config, int rank) {
 void Dsv4IndexerShardMeta::Prepare(const Dsv4IndexerBatchMeta& batch, Dsv4IndexerRatioMeta& ratio) const {
   auto& shard = ratio.shard;
   shard = {.token_num = batch.token_num};
-  if (!enabled_) return;
+  if (!enabled_ || (decode_only_ && batch.type != Dsv4IndexerBatchMeta::Type::kDecode)) return;
   if (batch.type == Dsv4IndexerBatchMeta::Type::kDecode) {
     const int64_t work =
         std::accumulate(ratio.seq_lens_host.GetPtr<int32_t>(),
                         ratio.seq_lens_host.GetPtr<int32_t>() + ratio.seq_lens_host.GetElementNumber(), int64_t{0});
-    if (ratio.max_seq_kv < kMinDecodeKv || work < kMinDecodeWork) return;
+    const int64_t min_work = decode_only_ ? kMinPcpDecodeWork : kMinDecodeWork;
+    if (ratio.max_seq_kv < kMinDecodeKv || work < min_work) return;
   } else {
     KLLM_CHECK(batch.type == Dsv4IndexerBatchMeta::Type::kPrefill);
     if (batch.token_num < kMinRows) return;

@@ -66,6 +66,8 @@ void WarmupCostProfiler::Init(std::shared_ptr<ScheduleProcessorInterface> schedu
   RuntimeConfig runtime_config;
   KLLM_CHECK(env_->GetRuntimeConfig(runtime_config).OK());
   block_token_num_ = runtime_config.attn_backend_config.block_token_num;
+  const auto& parallel = runtime_config.parallel_basic_config;
+  timing_recovery_enabled_ = parallel.IsPcpTp4Topology() && parallel.attn_data_parallel_size == 1;
 
   CacheManagerConfig cache_config;
   KLLM_CHECK(env_->GetCacheManagerConfig(cache_config).OK());
@@ -172,6 +174,22 @@ Status WarmupCostProfiler::RunBatch(size_t batch_size, size_t total_decode_token
   return Status();
 }
 
+bool WarmupCostProfiler::NeedsTimingRecovery(const std::vector<int64_t>& samples) {
+  if (samples.empty()) return false;
+  auto sorted = samples;
+  std::sort(sorted.begin(), sorted.end());
+  return sorted.front() > 0 && static_cast<long double>(sorted[sorted.size() / 2]) > 2.0L * sorted.front();
+}
+
+bool WarmupCostProfiler::SteadyTimingMedian(const std::vector<int64_t>& samples, size_t rounds, int64_t& median) {
+  if (rounds == 0 || samples.size() < rounds) return false;
+  auto sorted = samples;
+  std::sort(sorted.begin(), sorted.end());
+  if (sorted.front() <= 0 || static_cast<long double>(sorted[rounds - 1]) > 2.0L * sorted.front()) return false;
+  median = sorted[rounds / 2];
+  return true;
+}
+
 Status WarmupCostProfiler::ProfileOnePoint(size_t batch_size, size_t total_decode_tokens) {
   // Charge only queries forwarded with a prefix hit, including the rebuilt replay window.
   const size_t replay_tokens_per_req = prefix_token_len_ - expected_prefix_hit_tokens_;
@@ -208,6 +226,29 @@ Status WarmupCostProfiler::ProfileOnePoint(size_t batch_size, size_t total_decod
     return Status();
   }
 
+  int64_t recovered_median = 0;
+  const bool recover_timing = timing_recovery_enabled_ && NeedsTimingRecovery(elapsed_ns_vec);
+  if (recover_timing) {
+    // Large isolated scheduling/IPC stalls can dominate three of the first
+    // five runs. The monotone envelope would then poison every wider query
+    // point in this batch row. Collect real same-shape measurements instead.
+    constexpr size_t kMaxTimingRetries = 8;
+    for (size_t retry = 0; retry < kMaxTimingRetries && !SteadyTimingMedian(elapsed_ns_vec, kRounds, recovered_median);
+         ++retry) {
+      BatchRunResult result;
+      STATUS_CHECK_RETURN(RunBatch(batch_size, total_decode_tokens, false, result));
+      if (result.prefix_cached) elapsed_ns_vec.push_back(result.elapsed_ns);
+    }
+    if (!SteadyTimingMedian(elapsed_ns_vec, kRounds, recovered_median)) {
+      KLLM_LOG_WARNING << "WarmupCostProfiler: skipping unstable timing point, batch_size=" << batch_size
+                       << ", X=" << total_decode_tokens << ", valid_rounds=" << elapsed_ns_vec.size();
+      return Status();
+    }
+    KLLM_LOG_WARNING << "WarmupCostProfiler: recovered CP4 timing jitter, batch_size=" << batch_size
+                     << ", X=" << total_decode_tokens << ", valid_rounds=" << elapsed_ns_vec.size()
+                     << ", steady_median_ns=" << recovered_median;
+  }
+
   std::string all_ns_str;
   for (size_t i = 0; i < elapsed_ns_vec.size(); ++i) {
     if (i) all_ns_str += ",";
@@ -215,13 +256,13 @@ Status WarmupCostProfiler::ProfileOnePoint(size_t batch_size, size_t total_decod
   }
 
   std::sort(elapsed_ns_vec.begin(), elapsed_ns_vec.end());
-  const int64_t median_ns = elapsed_ns_vec[kRounds / 2];
+  const int64_t median_ns = recover_timing ? recovered_median : elapsed_ns_vec[kRounds / 2];
   STATUS_CHECK_RETURN(cost_table_.Put(batch_size, total_decode_tokens, median_ns));
 
   KLLM_LOG_INFO << "WarmupCostProfiler: X=" << total_decode_tokens << " batch_size=" << batch_size
                 << " tokens_per_req_base=" << total_decode_tokens / batch_size << " (+"
-                << total_decode_tokens % batch_size << " reqs get +1) runs=" << kRounds << " all_ns=[" << all_ns_str
-                << "]"
+                << total_decode_tokens % batch_size << " reqs get +1) runs=" << elapsed_ns_vec.size() << " all_ns=["
+                << all_ns_str << "]"
                 << " median_ns=" << median_ns;
 
   return Status();

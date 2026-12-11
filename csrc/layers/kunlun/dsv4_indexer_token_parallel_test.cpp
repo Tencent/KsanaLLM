@@ -68,6 +68,11 @@ Tensor Upload(const std::vector<T>& host, DataType type, std::vector<size_t> sha
   return result;
 }
 
+void AssignSeqLengths(Dsv4IndexerRatioMeta& meta, const std::vector<int32_t>& lengths) {
+  meta.seq_lens_host = Tensor(LOCATION_HOST, TYPE_INT32, {lengths.size()});
+  std::copy(lengths.begin(), lengths.end(), meta.seq_lens_host.GetPtr<int32_t>());
+}
+
 enum class ShardingMode { kAutomatic, kForced };
 
 struct Case {
@@ -81,8 +86,8 @@ struct Case {
 class IndexerInput {
  public:
   IndexerInput(std::shared_ptr<Context> context, int rank, const Case& spec,
-               ShardingMode mode = ShardingMode::kAutomatic)
-      : context_(context), spec_(spec) {
+               ShardingMode mode = ShardingMode::kAutomatic, bool decode = false)
+      : context_(context), spec_(spec), decode_(decode) {
     rows_ = std::accumulate(spec.query_lens.begin(), spec.query_lens.end(), size_t{0});
     const size_t max_seq = *std::max_element(spec.seq_lens.begin(), spec.seq_lens.end());
     pages_ = (max_seq / spec.ratio + kBlock - 1) / kBlock;
@@ -90,7 +95,8 @@ class IndexerInput {
     config.inter_data_type = TYPE_BF16;
     config.max_batch_size =
         std::max(spec.query_lens.size(), static_cast<size_t>(context->global->GetTensorParallelSize()));
-    config.max_step_token_num = std::max(rows_, static_cast<size_t>(spec.max_rows));
+    config.max_step_token_num =
+        std::max({rows_, static_cast<size_t>(spec.max_rows), decode_ ? size_t{512} : size_t{0}});
     config.max_seq_len = std::max(max_seq + 2, rows_ * spec.ratio);
     config.max_chunked_kv_tokens = spec.query_lens.size() * config.max_seq_len;
     config.attn_backend_config.block_token_num = spec.ratio * kBlock;
@@ -121,18 +127,25 @@ class IndexerInput {
                                     0,
                                     uint32_t{0},
                                     uint32_t{0}};
-    CheckStatus(baseline_.Init(params, config, context, rank));
-    CheckStatus(sharded_.Init(params, config, context, rank));
-    for (auto* layer : {&baseline_, &sharded_}) {
-      auto ws = std::make_shared<Tensor>(LOCATION_DEVICE, TYPE_BYTES, std::vector<size_t>{layer->GetWorkspaceSize()});
-      CheckStatus(layer->SetWorkspaceBuffer(ws));
+    auto init = [&](auto& layer) {
+      CheckStatus(layer.Init(params, config, context, rank));
+      auto ws = std::make_shared<Tensor>(LOCATION_DEVICE, TYPE_BYTES, std::vector<size_t>{layer.GetWorkspaceSize()});
+      CheckStatus(layer.SetWorkspaceBuffer(ws));
+    };
+    if (decode_) {
+      params.push_back(6);
+      init(decode_baseline_);
+      init(decode_sharded_);
+    } else {
+      init(baseline_);
+      init(sharded_);
     }
     BaseModelConfig model;
     model.size_per_head = kAttnDim;
     owner_.Init(config, model, 2, pages_, rank);
     baseline_owner_.Init(config, model, 2, pages_, rank);
     baseline_owner_.shard_meta_.enabled_ = false;
-    if (mode == ShardingMode::kForced) {
+    if (mode == ShardingMode::kForced && !decode_) {
       owner_.shard_meta_.enabled_ = false;
     }
     if (spec.chunk_rows) {
@@ -166,7 +179,11 @@ class IndexerInput {
       request.atb_kv_cache_base_blk_ids.assign(table_.begin() + r * pages_, table_.begin() + (r + 1) * pages_);
       ptrs.push_back(&request);
     }
-    owner_.BindBatchViews(ptrs, Dsv4IndexerBatchMeta::Type::kPrefill, meta_);
+    owner_.BindBatchViews(ptrs, decode_ ? Dsv4IndexerBatchMeta::Type::kDecode : Dsv4IndexerBatchMeta::Type::kPrefill,
+                          meta_);
+    // Decode C1 must reserve its fragment LOD view while sharding is enabled.
+    // Disable only admission after binding when testing below workload gates.
+    if (mode == ShardingMode::kForced && decode_) owner_.shard_meta_.enabled_ = false;
     owner_.Prepare(meta_, context_->device->GetH2DStream());
     if (mode == ShardingMode::kForced) {
       // Exercise layout/collective correctness below the production workload gates.
@@ -180,7 +197,8 @@ class IndexerInput {
         }
       }
     }
-    baseline_owner_.BindBatchViews(ptrs, Dsv4IndexerBatchMeta::Type::kPrefill, baseline_meta_);
+    baseline_owner_.BindBatchViews(
+        ptrs, decode_ ? Dsv4IndexerBatchMeta::Type::kDecode : Dsv4IndexerBatchMeta::Type::kPrefill, baseline_meta_);
     baseline_owner_.Prepare(baseline_meta_, context_->device->GetH2DStream());
     StreamSynchronize(context_->device->GetH2DStream());
     // The layer consumes prepared metadata only; request objects need not survive.
@@ -216,7 +234,15 @@ class IndexerInput {
 
   void Run(bool shard) {
     params_.indexer_meta = shard ? &meta_ : &baseline_meta_;
-    CheckStatus((shard ? sharded_ : baseline_).Forward(params_, &output_));
+    if (decode_) {
+      PagedSparseMlaIndexerLayer::PagedSparseMlaIndexerParams params{};
+      params.q = &q_;
+      params.weights = &weights_;
+      params.indexer_meta = params_.indexer_meta;
+      CheckStatus((shard ? decode_sharded_ : decode_baseline_).Forward(params, &output_));
+    } else {
+      CheckStatus((shard ? sharded_ : baseline_).Forward(params_, &output_));
+    }
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
   }
 
@@ -260,11 +286,17 @@ class IndexerInput {
   }
 
   bool WillShard() const { return meta_.ratio_metas[spec_.ratio - 1].shard.enabled; }
+  int64_t DecodeWork() const {
+    const auto& lengths = meta_.ratio_metas[spec_.ratio - 1].seq_lens_host;
+    const auto* begin = lengths.GetPtr<int32_t>();
+    return std::accumulate(begin, begin + lengths.GetElementNumber(), int64_t{0});
+  }
 
   Tensor LocalShardOutput() const {
     const size_t world = context_->global->GetTensorParallelSize();
     const size_t padded = (rows_ + world - 1) / world;
-    return output_.GetView({padded, kTopk}, sharded_.rank_ * padded * kTopk);
+    const int rank = decode_ ? decode_sharded_.rank_ : sharded_.rank_;
+    return output_.GetView({padded, kTopk}, rank * padded * kTopk);
   }
 
   void CheckPadding() const {
@@ -280,8 +312,10 @@ class IndexerInput {
  private:
   std::shared_ptr<Context> context_;
   Case spec_;
+  bool decode_ = false;
   size_t rows_, pages_;
   FlashDsv4IndexerLayer baseline_, sharded_;
+  PagedDsv4IndexerLayer decode_baseline_, decode_sharded_;
   Dsv4IndexerMeta owner_, baseline_owner_;
   Dsv4IndexerBatchMeta meta_, baseline_meta_;
   Tensor cos_sin_, cache_, q_, weights_, guarded_, output_;
@@ -292,7 +326,7 @@ class IndexerInput {
 };
 
 template <typename Fn>
-void WithRanks(int world, Fn fn) {
+void WithRanks(int world, Fn fn, size_t cp_size = 1) {
   int devices = 0;
   GetDeviceCount(&devices);
   if (devices < world) GTEST_SKIP() << "Need " << world << " XPU devices, found " << devices;
@@ -312,7 +346,7 @@ void WithRanks(int world, Fn fn) {
         SetDevice(r);
         contexts[r] = std::make_shared<Context>();
         contexts[r]->device = std::make_shared<DeviceContext>(1);
-        contexts[r]->global = std::make_shared<GlobalContext>(world, 1, 1, nullptr);
+        contexts[r]->global = std::make_shared<GlobalContext>(world, 1, 1, nullptr, cp_size);
         contexts[r]->device->ext->SetBKCLUniqueId(uid);
         ++next_rank;
         init_ready.notify_all();
@@ -343,6 +377,9 @@ TEST(Dsv4IndexerTokenParallel, SupportedParallelConfigurations) {
                                                   {"TP8", 8, 1, 1, false, true},
                                                   {"attention DP", 4, 2, 1, false, false},
                                                   {"prefill CP", 4, 1, 2, false, false},
+                                                  {"CP4 decode", 4, 1, 4, false, true},
+                                                  {"CP4 with attention DP", 4, 2, 4, false, false},
+                                                  {"CP4 with graph", 4, 1, 4, true, false},
                                                   {"CUDA graph", 4, 1, 1, true, false}}) {
     SCOPED_TRACE(spec.name);
     RuntimeConfig config;
@@ -355,6 +392,21 @@ TEST(Dsv4IndexerTokenParallel, SupportedParallelConfigurations) {
     config.max_seq_len = 4096;
     EXPECT_EQ(Dsv4IndexerShardMeta::SupportsSharding(config), spec.supported);
   }
+}
+
+TEST(Dsv4IndexerTokenParallel, RoutedDecodeDisablesReplicatedTokenSharding) {
+  RuntimeConfig config;
+  config.parallel_basic_config.tensor_parallel_size = 4;
+  config.parallel_basic_config.attn_data_parallel_size = 1;
+  config.parallel_basic_config.attn_cp_size = 4;
+  config.max_batch_size = 4;
+  config.max_step_token_num = 512;
+  ASSERT_TRUE(Dsv4IndexerShardMeta::SupportsSharding(config));
+  config.parallel_basic_config.decode_grouping = 1;
+  EXPECT_FALSE(Dsv4IndexerShardMeta::SupportsSharding(config));
+  Dsv4IndexerShardMeta shard;
+  shard.Init(config, 0);
+  EXPECT_FALSE(shard.Enabled());
 }
 
 TEST(Dsv4IndexerTokenParallel, DecodeAllowsEmptyShards) {
@@ -629,3 +681,142 @@ int main(int argc, char** argv) {
   Py_Finalize();
   return result;
 }
+
+namespace ksana_llm {
+namespace {
+TEST(Dsv4IndexerTokenParallelCp4, PrefillIsNeverShardedTwice) {
+  RuntimeConfig config;
+  config.parallel_basic_config.tensor_parallel_size = 4;
+  config.parallel_basic_config.attn_cp_size = 4;
+  config.max_batch_size = 64;
+  config.max_step_token_num = 12288;
+  Dsv4IndexerShardMeta shard;
+  shard.Init(config, 0);
+  ASSERT_TRUE(shard.Enabled());
+  for (bool pcp_local : {false, true}) {
+    Dsv4IndexerBatchMeta meta;
+    meta.pcp_local = pcp_local;
+    meta.token_num = 2048;
+    for (uint32_t ratio : {1u, 2u}) {
+      Dsv4IndexerRatioMeta local;
+      local.compress_ratio = ratio;
+      local.max_seq_kv = 32768;
+      AssignSeqLengths(local, std::vector<int32_t>(meta.token_num, 32768));
+      shard.Prepare(meta, local);
+      EXPECT_FALSE(local.shard.enabled);
+      EXPECT_EQ(local.shard.token_num, meta.token_num);
+    }
+  }
+}
+
+TEST(Dsv4IndexerTokenParallelCp4, DecodeWorkGatesAndEmptyFragments) {
+  RuntimeConfig config;
+  config.parallel_basic_config.tensor_parallel_size = 4;
+  config.parallel_basic_config.attn_cp_size = 4;
+  config.max_batch_size = 64;
+  config.max_step_token_num = 512;
+  for (uint32_t ratio : {1u, 2u}) {
+    for (bool long_kv : {false, true}) {
+      for (int rank = 0; rank < 4; ++rank) {
+        Dsv4IndexerShardMeta owner;
+        owner.Init(config, rank);
+        Dsv4IndexerBatchMeta batch;
+        batch.type = Dsv4IndexerBatchMeta::Type::kDecode;
+        batch.token_num = 9;
+        batch.query_lod_host = {0, 3, 9};
+        Dsv4IndexerRatioMeta meta;
+        meta.compress_ratio = ratio;
+        meta.max_seq_kv = long_kv ? 262144 / ratio : 4095;
+        AssignSeqLengths(meta, std::vector<int32_t>(9, meta.max_seq_kv));
+        owner.Prepare(batch, meta);
+        EXPECT_EQ(meta.shard.enabled, long_kv);
+        if (long_kv && rank == 3) {
+          EXPECT_EQ(meta.shard.token_num, 0u);
+          if (ratio == 1) EXPECT_EQ(meta.chunk_lod_host, (std::vector<int32_t>{0}));
+        }
+      }
+    }
+  }
+}
+
+TEST(Dsv4IndexerTokenParallelCp4, LowerDecodeWorkBoundaryPreservesCp1Policy) {
+  RuntimeConfig config;
+  config.parallel_basic_config.tensor_parallel_size = 4;
+  config.max_batch_size = 64;
+  config.max_step_token_num = 512;
+  for (size_t cp : {1u, 4u}) {
+    config.parallel_basic_config.attn_cp_size = cp;
+    Dsv4IndexerShardMeta owner;
+    owner.Init(config, 0);
+    ASSERT_TRUE(owner.Enabled());
+    for (uint32_t ratio : {1u, 2u}) {
+      for (bool at_boundary : {false, true}) {
+        Dsv4IndexerBatchMeta batch;
+        batch.type = Dsv4IndexerBatchMeta::Type::kDecode;
+        batch.token_num = 4;
+        batch.query_lod_host = {0, 1, 2, 3, 4};
+        Dsv4IndexerRatioMeta meta;
+        meta.compress_ratio = ratio;
+        meta.max_seq_kv = 65536;
+        AssignSeqLengths(meta, {65536, 65536, 65536, at_boundary ? 65536 : 65535});
+        owner.Prepare(batch, meta);
+        EXPECT_EQ(meta.shard.enabled, cp == 4 && at_boundary);
+      }
+    }
+    Dsv4IndexerBatchMeta batch;
+    batch.type = Dsv4IndexerBatchMeta::Type::kDecode;
+    batch.token_num = 8;
+    batch.query_lod_host = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+    Dsv4IndexerRatioMeta meta;
+    meta.compress_ratio = 1;
+    meta.max_seq_kv = 131072;
+    AssignSeqLengths(meta, std::vector<int32_t>(8, 131072));
+    owner.Prepare(batch, meta);
+    EXPECT_TRUE(meta.shard.enabled);  // Original CP1 1M boundary still works.
+  }
+}
+
+TEST(Dsv4IndexerTokenParallelCp4, AutomaticallyShardsBelowOldWorkGateWithExactPhysicalTopk) {
+  WithRanks(
+      4,
+      [&](std::shared_ptr<Context> context, int rank, Barrier& barrier) {
+        for (uint32_t ratio : {1u, 2u}) {
+          Case spec{ratio,
+                    {2, 5, 6},
+                    {static_cast<int>(ratio * 8192 + 1), static_cast<int>(ratio * 24576 + 1),
+                     static_cast<int>(ratio * 32768 + 1)}};
+          SCOPED_TRACE(testing::Message() << "rank=" << rank << " ratio=" << ratio);
+          IndexerInput input(context, rank, spec, ShardingMode::kAutomatic, true);
+          EXPECT_GE(input.DecodeWork(), 262144);
+          EXPECT_LT(input.DecodeWork(), 1048576);
+          ASSERT_TRUE(input.WillShard());
+          input.CheckBothPaths(barrier);
+          input.CheckPadding();
+        }
+      },
+      4);
+}
+
+TEST(Dsv4IndexerTokenParallelCp4, DecodeTopkMatchesReplicatedAcrossMixedWidthsAndEmptyRanks) {
+  WithRanks(
+      4,
+      [&](std::shared_ptr<Context> context, int rank, Barrier& barrier) {
+        for (uint32_t ratio : {1u, 2u}) {
+          for (const Case& spec :
+               std::vector<Case>{{ratio, {1}, {static_cast<int>(ratio * 640)}},
+                                 {ratio,
+                                  {2, 5, 6},
+                                  {static_cast<int>(ratio * 2048 + 1), static_cast<int>(ratio * 4096 + 1),
+                                   static_cast<int>(ratio * 8192 + 1)}}}) {
+            SCOPED_TRACE(testing::Message() << "CP4 rank=" << rank << " ratio=" << ratio);
+            IndexerInput input(context, rank, spec, ShardingMode::kForced, true);
+            ASSERT_TRUE(input.WillShard());
+            input.CheckBothPaths(barrier);
+            input.CheckPadding();
+          }
+        }
+      },
+      4);
+}
+}  // namespace
+}  // namespace ksana_llm

@@ -2125,9 +2125,19 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     // still only supports these cases.
     const bool cp_local_prefill = cp_size_ > 1 && req.GetType() == ForwardRequestType::kFlash && in_dp_group;
     if (cp_local_prefill) {
-      KLLM_CHECK_WITH_INFO(req.own_logits_row_num <= 1,
+      // Kunlun V4.1 restores the full packed trunk after each PCP attention block.
+      // Verification/warmup can therefore select every trailing logits row on all
+      // ranks, including rows owned by different zigzag shards. Other model
+      // backends retain the single-row restriction until their paths are validated.
+      bool supports_multi_row_logits = false;
+#ifdef ENABLE_KUNLUN
+      supports_multi_row_logits = base_cfg_->model_arch == ModelArchitecture::ARCH_DEEPSEEK_V41;
+#endif
+      KLLM_CHECK_WITH_INFO(supports_multi_row_logits || req.own_logits_row_num <= 1,
                            "PCP (prefill context parallelism) only supports sampling the last token, not "
-                           "speculative/multi-row logits");
+                           "speculative/multi-row logits on this model backend");
+      KLLM_CHECK_WITH_INFO(req.own_logits_row_num <= req.GetInputIdsLength(),
+                           "PCP logits rows must belong to the uncached forward input");
       KLLM_CHECK_WITH_INFO(req.logits_custom_length == 0,
                            "PCP (prefill context parallelism) does not yet support custom logits ranges "
                            "(echo/prompt_logprobs)");

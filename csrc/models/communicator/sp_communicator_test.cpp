@@ -108,6 +108,62 @@ TEST_F(SpCommunicatorTest, StepScopeClearsLayoutAndAllowsNextForward) {
   EXPECT_EQ(communicator_->ValidRows(), 3u);
 }
 
+TEST_F(SpCommunicatorTest, PcpRequiresExplicitModelBridgeAndFullCpGroup) {
+  runtime_config_.parallel_basic_config.attn_cp_size = 4;
+  SpCommunicator legacy(runtime_config_, mhc_config_, context_, 4);
+  ASSERT_TRUE(legacy.Reserve(12, 8, 4).OK());
+  EXPECT_FALSE(legacy.Active(12));
+
+  SpCommunicator pcp(runtime_config_, mhc_config_, context_, 4, true, true);
+  ASSERT_TRUE(pcp.Reserve(12, 8, 4).OK());
+  ASSERT_TRUE(pcp.Active(10));
+  EXPECT_EQ(pcp.ValidRows(), 1u);
+  pcp.End();
+  ASSERT_TRUE(pcp.Active(9));
+  EXPECT_EQ(pcp.ValidRows(), 0u);
+
+  runtime_config_.parallel_basic_config.attn_cp_size = 2;
+  SpCommunicator partial_cp(runtime_config_, mhc_config_, context_, 4, true, true);
+  ASSERT_TRUE(partial_cp.Reserve(12, 8, 4).OK());
+  EXPECT_FALSE(partial_cp.Active(12));
+}
+
+TEST_F(SpCommunicatorTest, PcpOptInRetainsTopologyDtypeAndMhcGuards) {
+  runtime_config_.parallel_basic_config.attn_cp_size = 4;
+  auto disabled = [&] {
+    SpCommunicator pcp(runtime_config_, mhc_config_, context_, 4, true, true);
+    ASSERT_TRUE(pcp.Reserve(12, 8, 4).OK());
+    EXPECT_FALSE(pcp.Active(12));
+  };
+  runtime_config_.parallel_basic_config.attn_data_parallel_size = 2;
+  disabled();
+  runtime_config_.parallel_basic_config.attn_data_parallel_size = 1;
+  runtime_config_.enable_full_shared_expert = true;
+  disabled();
+  runtime_config_.enable_full_shared_expert = false;
+  runtime_config_.inter_data_type = TYPE_FP16;
+  disabled();
+  runtime_config_.inter_data_type = TYPE_BF16;
+  mhc_config_.hc_use_shift = false;
+  disabled();
+  mhc_config_.hc_use_shift = true;
+  context_->device->ext->GetBKCLParam().world_size = 2;
+  disabled();
+}
+
+TEST_F(SpCommunicatorTest, PcpRoutedDecodeCannotUseReplicatedTokenDomain) {
+  runtime_config_.parallel_basic_config.attn_cp_size = 4;
+  runtime_config_.parallel_basic_config.decode_grouping = 1;
+  SpCommunicator routed(runtime_config_, mhc_config_, context_, 4, true, true);
+  ASSERT_TRUE(routed.Reserve(12, 8, 4).OK());
+  EXPECT_FALSE(routed.Active(12));
+
+  runtime_config_.parallel_basic_config.decode_grouping = 0;
+  SpCommunicator replicated(runtime_config_, mhc_config_, context_, 4, true, true);
+  ASSERT_TRUE(replicated.Reserve(12, 8, 4).OK());
+  EXPECT_TRUE(replicated.Active(12));
+}
+
 TEST_F(SpCommunicatorTest, StandardMhcEnabledWhenShiftNotRequired) {
   MhcConfig std_mhc = mhc_config_;
   std_mhc.hc_use_shift = false;

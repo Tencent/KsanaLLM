@@ -75,6 +75,11 @@ class DeepSeekV41DecoderLayer {
                                  bool apply_prev_post, bool defer_post, bool skip_vl_correction_bias);
 #endif
 
+  // Full-order attention boundary shared by TP and the PCP/SP bridge. The
+  // attention helper owns zigzag scatter/gather; mHC stays in the caller's domain.
+  Status ForwardAttention(std::vector<Tensor>& hidden, std::vector<Tensor>& reduce, bool is_multi_token_forward,
+                          ForwardingContext& forwarding_context);
+
   Status CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                    const bool is_multi_token_forward, ForwardingContext& forwarding_context,
                    bool skip_vl_correction_bias = false);

@@ -107,6 +107,42 @@ class WarmupCostProfilerTest : public ::testing::Test {
   }
 };
 
+TEST_F(WarmupCostProfilerTest, MajorityTimingStallsRequireFiveVerifiedSteadyRuns) {
+  // Real observed CP4 B4/X8 timings: a 114ms median vs two ~19ms runs.
+  std::vector<int64_t> samples{19058560, 19312977, 175566740, 505229717, 114329411};
+  EXPECT_TRUE(profiler_.NeedsTimingRecovery(samples));
+  int64_t median = 0;
+  EXPECT_FALSE(profiler_.SteadyTimingMedian(samples, 5, median));
+  samples.insert(samples.end(), {19200000, 19100000, 19400000});
+  EXPECT_TRUE(profiler_.SteadyTimingMedian(samples, 5, median));
+  EXPECT_EQ(median, 19200000);
+}
+
+TEST_F(WarmupCostProfilerTest, StableOrSingleOutlierTimingsKeepTheOriginalMedianPolicy) {
+  EXPECT_FALSE(profiler_.NeedsTimingRecovery({19, 20, 21, 22, 23}));
+  EXPECT_FALSE(profiler_.NeedsTimingRecovery({19, 20, 21, 22, 505}));
+  // An actually slow shape must not be replaced by a made-up fast cost.
+  EXPECT_FALSE(profiler_.NeedsTimingRecovery({110, 114, 115, 116, 117}));
+  int64_t median = 0;
+  EXPECT_FALSE(profiler_.SteadyTimingMedian({19, 20, 100, 110, 120, 130, 140, 150}, 5, median));
+  EXPECT_FALSE(profiler_.SteadyTimingMedian({0, 19, 20, 21, 22}, 5, median));
+}
+
+TEST_F(WarmupCostProfilerTest, TimingRecoveryIsCp4Only) {
+  EXPECT_FALSE(profiler_.timing_recovery_enabled_);
+  RuntimeConfig cfg;
+  ASSERT_TRUE(profiler_.env_->GetRuntimeConfig(cfg).OK());
+  cfg.parallel_basic_config.attn_cp_size = 4;
+  cfg.parallel_basic_config.tensor_parallel_size = 4;
+  profiler_.env_->SetRuntimeConfig(cfg);
+  profiler_.Init(processor_, profiler_.env_);
+  EXPECT_TRUE(profiler_.timing_recovery_enabled_);
+  cfg.parallel_basic_config.attn_cp_size = 1;
+  profiler_.env_->SetRuntimeConfig(cfg);
+  profiler_.Init(processor_, profiler_.env_);
+  EXPECT_FALSE(profiler_.timing_recovery_enabled_);
+}
+
 TEST_F(WarmupCostProfilerTest, TargetPassSamplesEveryQueryPosition) {
   // Include a single query, multiple drafts, and unequal per-request widths.
   for (const auto& [batch, tokens] : {std::pair<size_t, size_t>{1, 1}, {1, 4}, {2, 5}}) {

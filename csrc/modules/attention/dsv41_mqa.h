@@ -25,6 +25,13 @@ namespace ksana_llm {
 
 class SpCommunicator;
 
+struct Dsv41PcpSpInputs {
+  Tensor q_a;            // Normalized CP-local BF16/INT8 queries.
+  Tensor kv_a;           // Full-order normalized KV-A, already gathered.
+  Tensor compressor;     // Full-order C1 normalized latent or C2 raw projection.
+  Tensor index_weights;  // CP-local FP32 index weights.
+};
+
 struct Dsv41InputBuffer {
   Tensor qkv;            // BF16 Q/KV A projection.
   Tensor compressor;     // BF16, before the compressor's optional FP32 cast.
@@ -97,6 +104,20 @@ class Dsv41Mqa {
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
                               const RuntimeConfig& runtime_config, Dsv41AttnBuffer& dsv41_attn_buffer);
 
+#ifdef ENABLE_KUNLUN
+  bool SupportsPcpSp() const;
+  // Consume SP-normalized local hidden without materializing wide hidden. Returns
+  // already-reduced CP-local output in reduce; caller restores full order then scatters to SP.
+  Status ForwardWithPcpSp(std::vector<Tensor>& hidden, std::vector<Tensor>& reduce, ForwardingContext& context,
+                          std::shared_ptr<CpCommunicator> cp, SpCommunicator& sp);
+
+  // Kunlun PCP may keep local hidden in a narrow buffer and reuse the main
+  // wide hidden allocation for attention output after all input reads finish.
+  Status ForwardWithPcpScratch(std::vector<Tensor>& hidden, std::vector<Tensor>& reduce, ForwardingContext& context,
+                               std::shared_ptr<CpCommunicator> cp, const Tensor& attention_scratch);
+
+#endif
+
  private:
   Dsv41InputBuffer BindInputBuffer(const Tensor& x, const Tensor& storage, size_t token_num,
                                    ForwardingContext& context) const;
@@ -110,6 +131,7 @@ class Dsv41Mqa {
                           Tensor* layer_kv_cache_ptr = nullptr, Tensor* layer_swa_kv_cache_ptr_tensor = nullptr);
 
 #ifdef ENABLE_KUNLUN
+  bool pcp_sp_topology_supported_ = false;
   size_t decode_tp_size_ = 1;
   std::unique_ptr<Linear> decode_wq_b_proj_;
   std::unique_ptr<Bmm> decode_wo_a_bmm_;
@@ -123,11 +145,17 @@ class Dsv41Mqa {
   Status ProjectQueries(const Tensor& q_a, const Tensor& q, size_t prefill, size_t decode);
   Status ProjectDecodeTpOutput(Tensor& attention, Tensor& workspace, Tensor& reduce, size_t total_rows,
                                size_t token_offset, size_t prefill, size_t decode, ForwardingContext& context);
+  Status ProjectDecodeTpOutput(Tensor& attention, Tensor& workspace, Tensor& reduce, size_t total_rows,
+                               size_t token_offset, size_t prefill, size_t decode, ForwardingContext& context,
+                               bool reduce_decode_heads);
 
   // True iff layer_idx + 1 == LateLayerStart(): publish the packed C1 topk here (set in ctor).
   bool pcp_tail_boundary_ = false;
   Status ForwardKunlunPcp(CpCommunicator& communicator, const Tensor& x, const Tensor& norm_scratch,
-                          Tensor& attn_output, ForwardingContext& forwarding_context);
+                          Tensor& attn_output, ForwardingContext& forwarding_context,
+                          const Dsv41PcpSpInputs* prepared = nullptr);
+  Status PreparePcpSpInputs(SpCommunicator& sp, CpCommunicator& cp, const Tensor& storage, const Tensor& norm_storage,
+                            ForwardingContext& context, Dsv41PcpSpInputs& prepared);
 #else
   // PCP two-phase (mirrors Dsv4Mqa::RunDsv4AttentionCP): write over the CP group's full gathered
   // new-token set, ScatterToLocal this rank's zigzag rows, attend. It takes the per-axis metas
@@ -141,6 +169,10 @@ class Dsv41Mqa {
 #endif
 
  private:
+  Status ForwardImpl(std::vector<Tensor>& hidden, std::vector<Tensor>& reduce, ForwardingContext& context,
+                     std::shared_ptr<CpCommunicator> cp, bool cp_active, SpCommunicator* sp,
+                     const Tensor* attention_scratch, bool pcp_sp_prepared = false);
+
   // ── Q path ──────────────────────────────────────────────────────────────────
   // wqkv_a: [hidden_size → q_lora_rank + head_dim], replicated
   std::unique_ptr<Linear> wqkv_a_proj_;
