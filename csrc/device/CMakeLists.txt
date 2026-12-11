@@ -50,6 +50,11 @@ if(WITH_KUNLUN)
   file(GLOB_RECURSE device_kunlun_SRCS ${PROJECT_SOURCE_DIR}/csrc/device/kunlun/*.cpp)
   list(FILTER device_kunlun_SRCS EXCLUDE REGEX ".*test.cpp")
   list(APPEND device_kunlun_LIBS ${XPU_SHARED_LIBS})
+  # BKCL needs xpucuda from xre/so, but its own RUNPATH only covers the SDK
+  # root. Keep xpucuda as a direct dependency of device consumers so their
+  # RUNPATH can resolve it when executables start without LD_LIBRARY_PATH.
+  list(APPEND device_kunlun_LIBS
+    "-Wl,--push-state,--no-as-needed" xpucuda "-Wl,--pop-state")
 endif()
 
 # Hygon DCU
@@ -129,5 +134,8 @@ file(GLOB device_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/device/*test.cpp)
 if(WITH_CUDA)
   file(GLOB_RECURSE device_nvidia_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/device/nvidia/*test.cpp)
   list(APPEND device_test_SRCS ${device_nvidia_test_SRCS})
+endif()
+if(WITH_KUNLUN)
+  list(APPEND device_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/device/kunlun/hybrid_attention_workspace_test.cpp)
 endif()
 cpp_test(device_test SRCS ${device_test_SRCS} DEPS device utils)

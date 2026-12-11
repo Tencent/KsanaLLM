@@ -1,0 +1,71 @@
+--- a/flash_mla_hybrid_attention_multistream_sdnn.xpu
++++ b/flash_mla_hybrid_attention_multistream_sdnn.xpu
+@@ -107,6 +107,8 @@
+     ATTN_EW_O_MUL_V_MAX = 57,
+     ATTN_EW_SCALE_L = 58,
+     ATTN_WRITE_L = 59,
++    ATTN_MAC_PV_CURRENT = 62,
++    ATTN_EW_PV_ACC = 63,
+     // for lse
+     ATTN_DMAO_WRITE_L = 60,
+     ATTN_LITTLE_CORE_WRITE_L = 61,
+@@ -716,7 +718,7 @@
+         using TGEMM1_REPLACE = typename tgemm_replace<TGEMM1>::TGEMM_REPLACE;
+         if constexpr(cid == 6) {
+             constexpr int nbanks = unisram_2d_cfg<TEW>::nbanks;
+-            int cur_o_idx = uni_o_idx;
++            int cur_o_idx = uni_o_idx + kv_idx % 2;
+             int o_offset = (q_head_id / nbanks) * nbanks * sizeof(TEW) * mac_pv_head_dim;
+             int uni_o_addr = unisram_args.uni_o_addr(cur_o_idx) + o_offset;
+             int l1_p_addr = l1dw_args.l1_p_addr(l1_p_idx);
+@@ -731,12 +733,17 @@
+             printf("xpu l1_v, mac_pv_head_dim: %d\n", mac_pv_head_dim);
+             fa_print_2d<L1D, TGEMM1_REPLACE, false>(l1_v_addr, load_kv_len, mac_pv_head_dim);
+ #endif
++            // Explicit EW accumulation avoids the installed XTDK's XB MAC_ACC
++            // path discarding earlier KV tiles (observed LSE == last tile's LSE).
++            mac_driver<TGEMM1, TGEMM1, TEW, false>::run(l1_v_addr, l1_p_addr, uni_o_addr,
++                    mac_pv_head_dim, load_head_num, load_kv_len, &dequant_value);
++            xdnn_signal(ATTN_MAC_PV_CURRENT);
++            xdnn_wait(ATTN_MAC_PV_CURRENT);
+             if (kv_idx > 0) {
+-                mac_driver<TGEMM1, TGEMM1, TEW, true>::run(l1_v_addr, l1_p_addr, uni_o_addr,
+-                        mac_pv_head_dim, load_head_num, load_kv_len, &dequant_value);
+-            } else {
+-                mac_driver<TGEMM1, TGEMM1, TEW, false>::run(l1_v_addr, l1_p_addr, uni_o_addr,
+-                        mac_pv_head_dim, load_head_num, load_kv_len, &dequant_value);
++                int previous = unisram_args.uni_o_addr(uni_o_idx + (kv_idx - 1) % 2) + o_offset;
++                ew_driver<TEW>::vv_add(previous, uni_o_addr, uni_o_addr, mac_pv_head_dim, load_head_num);
++                xdnn_signal(ATTN_EW_PV_ACC);
++                xdnn_wait(ATTN_EW_PV_ACC);
+             }
+ // #define KERNEL_DEBUG_MAC_O
+ #ifdef KERNEL_DEBUG_MAC_O
+@@ -1333,7 +1340,8 @@
+     int l1_p_idx = 0;
+     int l1_p_signal_num = l1dw_args.l1_p_signal_num();
+     int uni_o_idx = 0;
+-    int uni_o_signal_num = unisram_args.uni_o_signal_num();
++    // Both O slots belong to the current query's online softmax accumulator.
++    int uni_o_signal_num = 1;
+     int uni_mask_signal_num = 1;
+     // for sync cluster
+     int gm_buf_idx = 0;
+@@ -1588,7 +1596,7 @@
+                     if (kv_idx > 0) {
+                         xdnn_wait<cid, 1>(ATTN_WRITE_O);
+                         dmao_engine.template rescale_o<cid>(kv_idx,
+-                                uni_o_idx,
++                                uni_o_idx + (kv_idx - 1) % 2,
+                                 uni_diff_exp_idx,
+                                 q_head_id,
+                                 load_head_num,
+@@ -1613,7 +1621,7 @@
+                                 q_head_id,
+                                 h_start,
+                                 uni_tmp_o_addr,
+-                                uni_o_idx,
++                                uni_o_idx + kv_idx % 2,
+                                 uni_m_idx,
+                                 load_head_num,
+                                 head_dim,

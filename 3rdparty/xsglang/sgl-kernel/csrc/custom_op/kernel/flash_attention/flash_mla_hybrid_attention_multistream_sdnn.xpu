@@ -1,0 +1,1845 @@
+/*
+ * 版权声明:
+ *本文件是XFA项目的一部分，受版权保护。
+ *未经昆仑芯公司明确许可，任何单位或个人不得以任何形式复制、修改、分发或出版本文件的任何内容。
+ *版权所有者保留对本文件的所有权利。
+ *
+ *本软件可能包含第三方库或框架，其使用可能受各自的许可协议约束
+ *请在使用前仔细阅读相关许可协议，确保您的使用符合规定。
+ *
+ *备注:
+ *如有任何疑问或需要进一步的许可信息，请联系P-klx@kunlunxin.com。
+ */
+
+// Vendored from XFA master (klx/xhpc1/flash-attention hybrid_attention_multistream_sdnn.xpu) by
+// csrc/custom_op/kernel/flash_attention/README.md; only the include paths and the
+// namespace were rewritten (xfa/... -> xpu/..., fa_xpu3 -> custom_op).
+#include "klx/kernel/kunlun3cpp/flash_attention.h"
+#include "klx/kernel/kunlun3cpp/attention_decoder_common.h"
+#include "klx/kernel/kunlun3cpp/fa_infer_debug.h"
+
+#define PRINT_ADDR_AND_SIZE(buf_name)                                                                                  \
+    printf("\t" #buf_name "_addr: %d\n", _##buf_name##_addr);                                                          \
+    printf("\t" #buf_name "_buf_size: %d\n", _##buf_name##_buf_size);
+
+#define L1E_BUF_ADDR_AND_NUM(buf_name)                                                  \
+    __device__ inline int buf_name##_addr(int buf_idx) {                                \
+        return _##buf_name##_addr + (buf_idx % _l1e_buf_num) * _##buf_name##_buf_size;  \
+    }                                                                                   \
+    __device__ inline int buf_name##_signal_num() { return _l1e_signal_num; }
+
+#define L1QP_BUF_ADDR_AND_NUM(buf_name)                                                 \
+    __device__ inline int buf_name##_addr(int buf_idx) {                                \
+        return _##buf_name##_addr + (buf_idx % _l1_qp_buf_num) * _##buf_name##_buf_size;\
+    }                                                                                   \
+    __device__ inline int buf_name##_signal_num() { return _l1_qp_signal_num; }
+
+#define L1KV_BUF_ADDR_AND_NUM(buf_name)                                                 \
+    __device__ inline int buf_name##_addr(int buf_idx) {                                \
+        return _##buf_name##_addr + (buf_idx % _l1_kv_buf_num) * _##buf_name##_buf_size;\
+    }                                                                                   \
+    __device__ inline int buf_name##_signal_num() { return _l1_kv_signal_num; }
+
+typedef enum {
+    ATTN_SYNC = 0,
+    LOAD_TABLE_SYNC = 1,
+    CLEAR_UNI_SYNC = 2,
+    EW_TABLE_READY = 3,
+    ATTN_SINK_READY = 4,
+
+    // all read events
+    ATTN_DS_READ_QKV = 11,
+    // ATTN_DS_READ_KV = 12,
+    ATTN_MAC_READ_L1_K = 13,
+    ATTN_MAC_READ_L1_V = 15,
+    // read singal between different module
+    ATTN_READ_Q = 17,
+    ATTN_READ_S = 18,
+    ATTN_READ_P = 19,
+    ATTN_READ_O = 20,
+    ATTN_READ_L_RESCALE = 21,
+    ATTN_READ_L_DMAO = 22,
+    // for reduce_sum_opt
+    ATTN_DMAO_WRITE_ONE = 23,
+    ATTN_DS_WRITE_ONE = 24,
+    // for tree_mask
+    ATTN_READ_MASK = 25,
+    ATTN_WRITE_MASK = 26,
+    ATTN_DMA_WRITE_MASK = 27,
+    ATTN_RS_WRITE_MASK = 28,
+
+    // all write events
+    ATTN_DMAI_WRITE_Q = 30,
+    ATTN_EW_WRITE_Q = 31,
+    ATTN_DMAI_WRITE_K = 32,
+    ATTN_DMAI_WRITE_V = 33,
+    ATTN_DS_WRITE_L1_K = 34,
+    ATTN_DS_WRITE_L1_V = 35,
+    ATTN_MAC_WRITE_S = 36,
+    ATTN_MAC_WRITE_O = 37,
+    ATTN_EW_WRITE_S_MASKED = 38,
+    ATTN_EW_WRITE_P = 39,
+    ATTN_RS_WRITE_O = 40,
+    ATTN_EW_WRITE_O = 41,
+    ATTN_KV_LOOP_END = 42,
+    // write singal between different module
+    ATTN_WRITE_Q = 43,
+    ATTN_WRITE_S = 44,
+    ATTN_WRITE_P = 45,
+    ATTN_WRITE_O = 46,
+    ATTN_WRITE_LAST_O = 47,
+    ATTN_RESCALE_O = 48,
+    // for RN
+    ATTN_DMAO_WRITE_ROUND_O = 49,
+    ATTN_EW_WRITE_RN_O = 50,
+
+    // for cast type P
+    ATTN_DMAO_WRITE_P = 51,
+    ATTN_RS_WRITE_P = 52,
+    // for dmao o
+    ATTN_DMAO_READ_O = 53,
+    // for clear q low addr
+    ATTN_DMO_WRITE_Q_LOW_BIT = 54,
+    // for casual mask
+    EW_CASUAL_MASK_READY = 55,
+    // for load v_max
+    LOAD_V_CACHE_MAX = 56,
+    ATTN_EW_O_MUL_V_MAX = 57,
+    ATTN_EW_SCALE_L = 58,
+    ATTN_WRITE_L = 59,
+    // for lse
+    ATTN_DMAO_WRITE_L = 60,
+    ATTN_LITTLE_CORE_WRITE_L = 61,
+} EVENT_DECODER_MLA;
+
+class HybridMLAv2BlockArgs {
+private:
+    int _h_block_size;
+    int _h_sub_block_size;
+    int _kv_block_size;
+    // to avoid last block is too small
+    int _kv_tile_min_size;
+public:
+    __device__ inline int h_block_size() {
+        return _h_block_size;
+    }
+    __device__ inline int h_sub_block_size() {
+        return _h_sub_block_size;
+    }
+    __device__ inline int kv_block_size() {
+        return _kv_block_size;
+    }
+    __device__ inline int kv_tile_min_size() {
+        return _kv_tile_min_size;
+    }
+    __device__ inline void printf_self() {
+        printf("xpu HybridMLAv2BlockArgs:\n");
+        printf("\th_block_size: %d\n", _h_block_size);
+        printf("\th_sub_block_size: %d\n", _h_sub_block_size);
+        printf("\tkv_block_size: %d\n", _kv_block_size);
+        printf("\tkv_tile_min_size: %d\n", _kv_tile_min_size);
+    }
+};
+
+class HybridMLAv2UnisramArgs {
+private:
+    int _uni_qkv_addr;
+    int _uni_qkv_buf_size;
+    int _uni_qkv_buf_num;
+
+    int _uni_s_addr;
+    int _uni_s_buf_size;
+    int _uni_s_buf_num;
+
+    int _uni_m_addr;
+    int _uni_m_buf_size;
+
+    int _uni_g_m_addr;
+    int _uni_g_m_buf_size;
+
+    int _uni_diff_exp_addr;
+    int _uni_diff_exp_buf_size;
+
+    int _uni_cur_diff_exp_addr;
+    int _uni_cur_diff_exp_buf_size;
+
+    int _uni_l_addr;
+    int _uni_l_buf_size;
+
+    int _uni_o_addr;
+    int _uni_o_buf_size;
+    int _uni_o_buf_num;
+
+    int _uni_o_final_addr;
+    int _uni_o_final_buf_size;
+    int _uni_o_final_buf_num;
+
+    int _l1e_buf_num;
+    int _l1e_signal_num;
+    // for fp32 to bf16
+    int _uni_tmp_o_addr;
+    int _uni_tmp_o_buf_size;
+    // for casual mask
+    int _uni_mask_addr;
+    int _uni_mask_buf_size;
+    // block_table
+    int _table_on_unisram;
+    int _uni_block_table_addr;
+    int _uni_block_table_buf_size;
+    // perChannel
+    int _uni_v_max_addr;
+    int _uni_v_max_buf_size;
+    // for reduce_sum opt
+    int _uni_reduce_sum_tmp_addr;
+    int _uni_reduce_sum_tmp_buf_size;
+    // for attn_sink
+    int _uni_attn_sink_addr;
+    int _uni_attn_sink_buf_size;
+    // sink exp
+    int _uni_attn_sink_exp_addr;
+    int _uni_attn_sink_exp_buf_size;
+    // for gather lse
+    int _uni_gathered_l_addr;
+    int _uni_gathered_l_buf_size;
+public:
+    L1E_BUF_ADDR_AND_NUM(uni_m);
+    L1E_BUF_ADDR_AND_NUM(uni_g_m);
+    L1E_BUF_ADDR_AND_NUM(uni_diff_exp);
+    L1E_BUF_ADDR_AND_NUM(uni_cur_diff_exp);
+    L1E_BUF_ADDR_AND_NUM(uni_l);
+     __device__ inline int uni_qkv_addr(int buf_idx) {
+        return _uni_qkv_addr + (buf_idx % _uni_qkv_buf_num) * _uni_qkv_buf_size;
+    }
+    __device__ inline int uni_qkv_buf_num() { return _uni_qkv_buf_num; }
+	__device__ inline int uni_qkv_buf_size() {
+        return _uni_qkv_buf_size;
+    }
+     __device__ inline int uni_qkv_signal_num() { return _uni_qkv_buf_num; }
+    __device__ inline int uni_s_addr(int buf_idx) {
+        return _uni_s_addr + (buf_idx % _uni_s_buf_num) * _uni_s_buf_size;
+    }
+    __device__ inline int uni_s_signal_num() { return _l1e_signal_num; }
+
+    __device__ inline int uni_o_addr(int buf_idx) {
+        return _uni_o_addr + (buf_idx % _uni_o_buf_num) * _uni_o_buf_size;
+    }
+    __device__ inline int uni_o_final_signal_num() { return _uni_o_final_buf_num; }
+    __device__ inline int uni_o_final_addr(int buf_idx) {
+        return _uni_o_final_addr + (buf_idx % _uni_o_final_buf_num) * _uni_o_final_buf_size;
+    }
+    __device__ inline int uni_o_signal_num() { return _uni_o_buf_num; }
+    __device__ inline int uni_mask_addr() { return _uni_mask_addr; }
+    __device__ inline int uni_tmp_o_addr() { return _uni_tmp_o_addr; }
+    __device__ inline int uni_v_max_addr() { return _uni_v_max_addr; }
+    __device__ inline int uni_tmp_o_buf_size() { return _uni_tmp_o_buf_size; }
+    __device__ inline int table_on_unisram() { return _table_on_unisram; }
+    __device__ inline int uni_block_table_addr() { return _uni_block_table_addr; }
+    __device__ inline int uni_reduce_sum_tmp_addr() { return _uni_reduce_sum_tmp_addr; }
+    __device__ inline int uni_attn_sink_addr() {
+        return _uni_attn_sink_addr;
+    }
+    __device__ inline int uni_attn_sink_exp_addr() {
+        return _uni_attn_sink_exp_addr;
+    }
+    __device__ inline int uni_gathered_l_addr() {
+        return _uni_gathered_l_addr;
+    }
+	__device__ inline void printf_self() {
+        printf("xpu HybridMLAv2UnisramArgs:\n");
+        PRINT_ADDR_AND_SIZE(uni_qkv);
+        printf("\tuni_qkv_buf_num: %d\n", _uni_qkv_buf_num);
+        PRINT_ADDR_AND_SIZE(uni_s);
+        printf("\tuni_s_buf_num: %d\n", _uni_s_buf_num);
+        PRINT_ADDR_AND_SIZE(uni_m);
+        PRINT_ADDR_AND_SIZE(uni_diff_exp);
+        PRINT_ADDR_AND_SIZE(uni_l);
+        PRINT_ADDR_AND_SIZE(uni_o);
+        printf("\tuni_o_buf_num: %d\n", _uni_o_buf_num);
+        PRINT_ADDR_AND_SIZE(uni_o_final);
+        printf("\tuni_o_final_buf_num: %d\n", _uni_o_final_buf_num);
+        printf("\tl1e_buf_num: %d\n", _l1e_buf_num);
+        printf("\tl1e_signal_num: %d\n", _l1e_signal_num);
+        printf("\tuni_tmp_o_addr: %d\n", _uni_tmp_o_addr);
+        printf("\tuni_tmp_o_buf_size: %d\n", _uni_tmp_o_buf_size);
+        printf("\tuni_mask_buf_size: %d\n", _uni_mask_addr);
+        printf("\tuni_tmp_o_buf_size: %d\n", _uni_mask_buf_size);
+        printf("\ttable_on_unisram: %d\n", _table_on_unisram);
+        printf("\tuni_block_table_addr: %d\n", _uni_block_table_addr);
+        printf("\tuni_block_table_buf_size: %d\n", _uni_block_table_buf_size);
+        printf("\tuni_v_max_addr: %d\n", _uni_v_max_addr);
+        printf("\tuni_v_max_buf_size: %d\n", _uni_v_max_buf_size);
+        printf("\tuni_reduce_sum_tmp_addr: %d\n", _uni_reduce_sum_tmp_addr);
+        printf("\tuni_reduce_sum_tmp_buf_size: %d\n", _uni_reduce_sum_tmp_buf_size);
+        printf("\tuni_gathered_l_addr: %d\n", _uni_gathered_l_addr);
+        printf("\tuni_gathered_l_buf_size: %d\n", _uni_gathered_l_buf_size);
+    }
+};
+
+class HybridMLAv2L1DWArgs {
+public:
+    int _l1_q_addr;
+    int _l1_q_buf_size;
+
+    int _l1_p_addr;
+    int _l1_p_buf_size;
+
+    int _l1_k_addr;
+    int _l1_k_buf_size;
+
+    int _l1_v_addr;
+    int _l1_v_buf_size;
+
+    int _l1_kv_buf_num;
+    int _l1_kv_signal_num;
+    int _l1_qp_buf_num;
+    int _l1_qp_signal_num;
+public:
+	L1QP_BUF_ADDR_AND_NUM(l1_q);
+    L1QP_BUF_ADDR_AND_NUM(l1_p);
+    L1KV_BUF_ADDR_AND_NUM(l1_k);
+    L1KV_BUF_ADDR_AND_NUM(l1_v);
+	__device__ inline void printf_self() {
+        printf("xpu HybridMLAv2L1DWArgs:\n");
+        PRINT_ADDR_AND_SIZE(l1_q);
+        PRINT_ADDR_AND_SIZE(l1_p);
+        PRINT_ADDR_AND_SIZE(l1_k);
+        PRINT_ADDR_AND_SIZE(l1_v);
+        printf("\tl1_kv_buf_num: %d\n", _l1_kv_buf_num);
+        printf("\tl1_kv_signal_num: %d\n", _l1_kv_signal_num);
+        printf("\tl1_qp_buf_num: %d\n", _l1_qp_buf_num);
+        printf("\tl1_qp_signal_num: %d\n", _l1_qp_signal_num);
+    }
+};
+
+template <typename TID>
+class SeqlenManagerMla {
+private:
+    TID* qlod_;
+    TID* kv_len_;
+    TID* win_kv_len_;
+    _global_ptr_ const TID* gm_qlod_ptr_;
+    _global_ptr_ const TID* gm_kv_len_ptr_;
+    _global_ptr_ const TID* gm_win_kv_len_ptr_;
+    const int buf_size_;
+    int kv_start_batch_;
+    int q_start_batch_;
+    int q_cur_batch_id_;
+public:
+    __device__ SeqlenManagerMla(_global_ptr_ const TID* gm_qlod_ptr,
+            _global_ptr_ const TID* gm_kv_len_ptr,
+            _global_ptr_ const TID* gm_win_kv_len_ptr,
+            TID* lm_qlod_ptr,
+            TID* lm_kv_len_ptr,
+            TID* lm_win_kv_len_ptr,
+            int buf_size) :
+        qlod_(lm_qlod_ptr), kv_len_(lm_kv_len_ptr), win_kv_len_(lm_win_kv_len_ptr), buf_size_(buf_size),
+        gm_qlod_ptr_(gm_qlod_ptr), gm_kv_len_ptr_(gm_kv_len_ptr), gm_win_kv_len_ptr_(gm_win_kv_len_ptr),
+        kv_start_batch_(0), q_start_batch_(0), q_cur_batch_id_(0){}
+    __device__ inline void load_qlod(int load_start, int load_num) {
+        if (gm_qlod_ptr_ != nullptr) {
+            GM2LM(gm_qlod_ptr_ + load_start, qlod_, (load_num + 1) * sizeof(TID));
+        }
+        q_start_batch_ = load_start;
+    }
+    __device__ inline void load_kv_len(int load_start, int load_num) {
+        if (gm_kv_len_ptr_ != nullptr) {
+            GM2LM(gm_kv_len_ptr_ + load_start, kv_len_, load_num * sizeof(TID));
+        }
+        if (gm_win_kv_len_ptr_ != nullptr) {
+            GM2LM(gm_win_kv_len_ptr_ + load_start, win_kv_len_, load_num * sizeof(TID));
+        }
+        kv_start_batch_ = load_start;
+    }
+    __device__ inline TID get_q_len(int batch_id, int batch_num, int max_qlen) {
+        if (gm_qlod_ptr_ == nullptr) {
+            return max_qlen;
+        }
+        if (batch_id >= q_start_batch_ + buf_size_ || batch_id < q_start_batch_) {
+            load_qlod(batch_id, min(buf_size_, batch_num - batch_id));
+        }
+        return abs_s(qlod_[batch_id - q_start_batch_ + 1]) - abs_s(qlod_[batch_id - q_start_batch_]);
+    }
+    __device__ inline TID get_q_batch_id(int q_token_id, int batch_num, int max_qlen) {
+        if (gm_qlod_ptr_ == nullptr) {
+            return q_token_id / max_qlen;
+        }
+        int cur_load_last = min(batch_num, q_start_batch_ + buf_size_);
+        if (q_token_id >= qlod_[cur_load_last - q_start_batch_]) {
+            load_qlod(cur_load_last, min(buf_size_, batch_num - cur_load_last));
+            q_cur_batch_id_ = cur_load_last;
+        }
+        while (qlod_[q_cur_batch_id_ - q_start_batch_] <= q_token_id) {
+            q_cur_batch_id_++;
+        }
+        q_cur_batch_id_ -= 1;
+        return q_cur_batch_id_;
+    }
+    __device__ inline TID get_lod_batch_offset(int batch_id, int batch_num, int max_seq_q) {
+        if (gm_qlod_ptr_ == nullptr) {
+            return batch_id * max_seq_q;
+        }
+        if (batch_id >= q_start_batch_ + buf_size_ || batch_id < q_start_batch_) {
+            load_qlod(batch_id, min(buf_size_, batch_num - batch_id));
+        }
+        return abs_s(qlod_[batch_id - q_start_batch_]);
+    }
+    __device__ inline TID get_kv_len(int batch_id, int batch_num) {
+        if (batch_id >= kv_start_batch_ + buf_size_) {
+            load_kv_len(batch_id, min(buf_size_, batch_num - batch_id));
+        }
+        return kv_len_[batch_id - kv_start_batch_];
+    }
+    __device__ inline TID get_win_kv_len(int batch_id, int batch_num, TID default_len) {
+        if (gm_win_kv_len_ptr_ == nullptr) {
+            return default_len;
+        }
+        if (batch_id >= kv_start_batch_ + buf_size_) {
+            load_kv_len(batch_id, min(buf_size_, batch_num - batch_id));
+        }
+        return win_kv_len_[batch_id - kv_start_batch_];
+    }
+};
+
+template <typename TGEMM> struct tgemm_replace {
+    typedef TGEMM TGEMM_REPLACE;
+};
+
+template <> struct tgemm_replace<tfloat32> {
+    typedef float TGEMM_REPLACE;
+};
+
+template <typename TQ, typename TGEMM0, int cid>
+__device__ inline float load_q_max(_global_ptr_ const float* q_maxptr) {
+#ifdef __XPU3__
+    constexpr bool need_load_max = xpu_std::is_same<TGEMM0, int8_wo_t>::value ||
+            xpu_std::is_same<TGEMM0, int8_t>::value ||
+            xpu_std::is_same<TGEMM0, int16_t>::value;
+#else
+    constexpr bool need_load_max = xpu_std::is_same<TGEMM0, int8_t>::value ||
+            xpu_std::is_same<TGEMM0, int16_t>::value;
+#endif
+    // mac core load max_q
+    if constexpr(cid == 0 || cid == 3) {
+        if constexpr(need_load_max) {
+            return load_max(q_maxptr);
+        } else {
+            return 1.0f;
+        }
+    }
+    return 1.0f;
+}
+
+template <typename TKVCACHE, typename TGEMM0, typename TGEMM1, int cid>
+__device__ inline void load_kv_cache_max(_global_ptr_ const float* kv_cache_maxptr,
+        float* local_max_kv_cache) {
+    // dma
+    if constexpr(cid == 0) {
+        constexpr bool need_max_kv = ((xpu_std::is_same<TKVCACHE, int16_t>::value ||
+                xpu_std::is_same<TKVCACHE, int8_t>::value) && (xpu_std::is_same<TGEMM0, float>::value ||
+                (xpu_std::is_same<TGEMM0, float16>::value || xpu_std::is_same<TGEMM0, xbfloat16>::value) ||
+                xpu_std::is_same<TGEMM0, tfloat32>::value)) ||
+                ((xpu_std::is_same<TKVCACHE, float>::value || (xpu_std::is_same<TKVCACHE, float16>::value ||
+                xpu_std::is_same<TKVCACHE, xbfloat16>::value)) && (xpu_std::is_same<TGEMM0, int16_t>::value ||
+                xpu_std::is_same<TGEMM0, int8_t>::value));
+        if constexpr(need_max_kv) {
+            GM2LM_ASYNC(kv_cache_maxptr, local_max_kv_cache, sizeof(float));
+        }
+    }
+    if constexpr(cid == 3 || cid == 6 || cid == 7) {
+        constexpr bool need_max_kv = (xpu_std::is_same<TGEMM0, int8_t>::value ||
+                xpu_std::is_same<TGEMM0, int16_t>::value || xpu_std::is_same<TGEMM1, int8_t>::value ||
+                xpu_std::is_same<TGEMM1, int8_t>::value);
+        if constexpr(need_max_kv) {
+            GM2LM_ASYNC(kv_cache_maxptr, local_max_kv_cache, sizeof(float));
+        }
+    }
+    return;
+}
+
+template<typename TEW>
+__device__ inline void load_ew_table(_global_ptr_ const float* table_exp,
+        int packed_id, HybridMLAv2UnisramArgs& unisram_args) {
+    // load_1_ewtable_event_base<TEW>(table_exp, packed_id);
+    constexpr int nbanks = unisram_2d_cfg<TEW>::nbanks;
+    constexpr int uni_align = nbanks * sizeof(TEW);
+    constexpr LOCK_SEMANTIC lock = PURE_LOCK;
+    int buf_addr = unisram_args.uni_s_addr(0);
+    TEW* dma_table_buf = (TEW*)(buf_addr);
+    typedef typename ndarray_trait<UNISRAM_2D, TEW>::TV us_2d_t;
+    us_2d_t* ds_table_buf = (us_2d_t*)(buf_addr + roundup(sizeof(TEW) * (k_lens + b_lens), uni_align));
+    dmai_load_1_ewtable<float, TEW, lock>(table_exp, dma_table_buf);
+    // wait for dmai done
+    xdnn_signal(LOAD_TABLE_SYNC);
+    xdnn_wait(LOAD_TABLE_SYNC);
+    ds_load_1_ewtable<TEW, lock>(dma_table_buf, ds_table_buf);
+    // wait for ds done
+    xdnn_signal(LOAD_TABLE_SYNC);
+    xdnn_wait(LOAD_TABLE_SYNC);
+    ew_load_1_ewtable<float, TEW, lock>(ds_table_buf, table_exp, packed_id);
+}
+
+template <typename T>
+__device__ void inline ew_scale_q(float alpha, int src_addr, int dst_addr, int data_len) {
+    // nothing
+}
+template <> __device__ void inline ew_scale_q<float>(float alpha, int src_addr, int dst_addr, int data_len) {
+    ew_driver<float>::v_mul(alpha, src_addr, dst_addr, 1, data_len);
+}
+
+template <> __device__ void inline ew_scale_q<float16>(float alpha, int src_addr, int dst_addr, int data_len) {
+    ew_driver<float16>::v_mul(alpha, src_addr, dst_addr, 1, data_len);
+}
+template <> __device__ void inline ew_scale_q<xbfloat16>(float alpha, int src_addr, int dst_addr, int data_len) {
+    ew_driver<xbfloat16>::v_mul(alpha, src_addr, dst_addr, 1, data_len);
+}
+
+constexpr int MAX_UNI_QKV_BUF_SIZE = 32 * 1024;
+constexpr int MAX_UNI_O_TMP_BUF_SIZE = 32 * 1024;
+constexpr int MAX_UNI_O_FINAL_BUF_SIZE = 128 * 1024;
+template <typename TQ,
+        typename TGEMM0>
+class load_and_ds_q {
+public:
+    __device__ inline void init() {
+    }
+    template<int cid>
+    __device__ __attribute((always_inline)) void load(_global_ptr_ const TQ* base_q,
+            int& uni_qkv_idx, int& uni_qkv_signal_num,
+            int l1_q_idx, int q_head_id, int load_head_num, int uni_qkv_rows,
+            int head_dim, float max_q, float scale,
+            HybridMLAv2UnisramArgs& unisram_args, HybridMLAv2L1DWArgs& l1dw_args) {
+        using TGEMM0_REPLACE = typename tgemm_replace<TGEMM0>::TGEMM_REPLACE;
+        constexpr int _load_head_num_q_per_loop = MAX_UNI_QKV_BUF_SIZE / (512 * sizeof(TGEMM0_REPLACE));
+        if constexpr(cid == 0) {
+            // dmai q
+            for (int i = 0; i < load_head_num; i += _load_head_num_q_per_loop) {
+                int cur_load_num = min(load_head_num - i, _load_head_num_q_per_loop);
+                int uni_qkv_addr = unisram_args.uni_qkv_addr(uni_qkv_idx);
+                xdnn_wait(ATTN_DS_READ_QKV, uni_qkv_signal_num);
+                if constexpr(xpu_std::is_same<TQ, bfloat16>::value) {
+                    dma_in_driver<TQ, TGEMM0_REPLACE>::run(base_q + (q_head_id + i) * head_dim,
+                            head_dim, uni_qkv_addr, head_dim, cur_load_num, head_dim, max_q);
+                } else {
+                    dma_in_driver<TQ, TGEMM0_REPLACE>::run(base_q + (q_head_id + i) * head_dim,
+                            head_dim, uni_qkv_addr, head_dim, cur_load_num, head_dim, max_q);
+                }
+// #define KERNEL_DEBUG_L2_Q
+#ifdef KERNEL_DEBUG_L2_Q
+                printf("xpu q, q_head_id: %d, cur_load_num: %d, head_dim: %d\n", q_head_id, cur_load_num, head_dim);
+                fa_print_2d<UNISRAM_1D, TGEMM0_REPLACE, false>(uni_qkv_addr, cur_load_num, head_dim);
+#endif
+                xdnn_signal(ATTN_DMAI_WRITE_Q);
+                uni_qkv_idx++;
+            }
+        }
+
+        if constexpr(cid == 2) {
+            int l1_offset = l1dw<TGEMM0_REPLACE>::aligned_k(head_dim) * q_head_id * sizeof(TGEMM0_REPLACE);
+            int l1_q_addr = l1dw_args.l1_q_addr(l1_q_idx) + l1_offset;
+            // ds q
+            int q_len = _load_head_num_q_per_loop * head_dim;
+            for (int i = 0; i < load_head_num; i += _load_head_num_q_per_loop) {
+                int cur_load_num = min(load_head_num - i, _load_head_num_q_per_loop);
+                int uni_q_addr = unisram_args.uni_qkv_addr(uni_qkv_idx);
+                xdnn_wait(ATTN_DMAI_WRITE_Q);
+                ew_scale_q<TGEMM0_REPLACE>(scale, uni_q_addr, uni_q_addr, q_len);
+                xdnn_signal(ATTN_EW_WRITE_Q);
+                xdnn_wait(ATTN_EW_WRITE_Q);
+                if constexpr(xpu_std::is_same<TQ, bfloat16>::value) {
+                    ds_driver<TGEMM0_REPLACE, false, UNISRAM_2D, L1W>::run(cur_load_num, head_dim,
+                            uni_q_addr, head_dim, load_head_num, head_dim, i, 0, l1_q_addr);
+                    xdnn_signal(ATTN_DMO_WRITE_Q_LOW_BIT);
+                    xdnn_wait(ATTN_DMO_WRITE_Q_LOW_BIT);
+                    dma_out_driver<float16, float16>::constant(uni_q_addr, uni_qkv_rows, 32, 64, 0.0f); // clear
+                } else {
+                    ds_driver<TGEMM0_REPLACE, false, UNISRAM_1D, L1W>::run(cur_load_num, head_dim,
+                            uni_q_addr, head_dim, load_head_num, head_dim, i, 0, l1_q_addr);
+                }
+                xdnn_signal(ATTN_DS_READ_QKV);
+                uni_qkv_idx++;
+            }
+        }
+    }
+};
+
+template <typename TQ, typename TKVCACHE, typename TGEMM0, typename TGEMM1, typename TEW,
+        typename TID>
+class load_and_ds_kv {
+    // dmai need_max ?
+    constexpr static bool _need_max_kv = ((xpu_std::is_same<TGEMM0, int16_t>::value ||
+            xpu_std::is_same<TGEMM0, int8_t>::value) && (xpu_std::is_same<TKVCACHE, float>::value ||
+            (xpu_std::is_same<TKVCACHE, float16>::value || xpu_std::is_same<TKVCACHE, xbfloat16>::value))) ||
+            ((xpu_std::is_same<TKVCACHE, int16_t>::value || xpu_std::is_same<TKVCACHE, int16_t>::value) &&
+            (xpu_std::is_same<TGEMM0, float>::value || (xpu_std::is_same<TGEMM0, float16>::value ||
+            xpu_std::is_same<TGEMM0, xbfloat16>::value) || xpu_std::is_same<TGEMM0, tfloat32>::value));
+public:
+    __device__ inline void init() {
+    }
+    template <int cid>
+    __device__ __attribute((always_inline)) void load_k(_global_ptr_ const TKVCACHE* kv_cache_base,
+			const float* max_kv_cache, int& uni_qkv_idx,
+            int& uni_qkv_signal_num, int l1_k_idx, TID batch_id, int kv_load_start, int load_kv_len,
+            int head_dim, int max_seq_kv,
+			HybridMLAv2UnisramArgs& unisram_args, HybridMLAv2L1DWArgs& l1dw_args) {
+        using TGEMM0_REPLACE = typename tgemm_replace<TGEMM0>::TGEMM_REPLACE;
+        constexpr int _load_head_num_kv_per_loop = MAX_UNI_QKV_BUF_SIZE / (512 * sizeof(TGEMM0_REPLACE));
+        if constexpr(cid == 0) {
+            // dmai
+            int uni_qkv_addr = unisram_args.uni_qkv_addr(uni_qkv_idx);
+            float max_kv = _need_max_kv ? max_kv_cache[0] : 1.0f;
+            // dmai kv
+            for (int i = 0; i < load_kv_len; i += _load_head_num_kv_per_loop) {
+                int cur_load_len = min(load_kv_len - i, _load_head_num_kv_per_loop);
+                int64_t kv_cache_offset = (kv_load_start + i) * static_cast<int64_t>(head_dim);
+                uni_qkv_addr = unisram_args.uni_qkv_addr(uni_qkv_idx);
+                xdnn_wait(ATTN_DS_READ_QKV, uni_qkv_signal_num);
+                dma_in_driver<TKVCACHE, TGEMM0>::run(kv_cache_base + kv_cache_offset, head_dim,
+                        uni_qkv_addr, head_dim, cur_load_len, head_dim, max_kv);
+                xdnn_signal(ATTN_DMAI_WRITE_K);
+                uni_qkv_idx++;
+            }
+        }
+        if constexpr(cid == 2) {
+            // ds kv
+            int l1_k_addr = l1dw_args.l1_k_addr(l1_k_idx);
+            int uni_qkv_idx_tmp = uni_qkv_idx;
+            for (int i = 0; i < load_kv_len; i += _load_head_num_kv_per_loop) {
+                int cur_load_len = min(load_kv_len - i, _load_head_num_kv_per_loop);
+                int uni_qkv_addr = unisram_args.uni_qkv_addr(uni_qkv_idx_tmp);
+                xdnn_wait(ATTN_DMAI_WRITE_K);
+                if constexpr(xpu_std::is_same<TKVCACHE, bfloat16>::value) {
+                    ds_driver<TGEMM0_REPLACE, false, UNISRAM_2D, L1D>::run(cur_load_len, head_dim,
+                            uni_qkv_addr, head_dim, load_kv_len, head_dim, i, 0, l1_k_addr);
+                } else {
+                    ds_driver<TGEMM0_REPLACE, false, UNISRAM_1D, L1D>::run(cur_load_len, head_dim,
+                            uni_qkv_addr, head_dim, load_kv_len, head_dim, i, 0, l1_k_addr);
+                }
+                uni_qkv_idx_tmp++;
+            }
+        }
+    }
+    template <int cid>
+    __device__ __attribute((always_inline)) void load_v(_global_ptr_ const TKVCACHE* kv_cache_base,
+            const float* max_kv_cache, int& uni_qkv_idx,
+            int& uni_qkv_signal_num, int l1_v_idx, TID batch_id, int kv_load_start, int load_kv_len,
+            int max_seq_kv, int head_dim, int uni_reduce_sum_tmp_addr, int kv_block_size, int mac_pv_head_dim,
+            bool reduce_sum_opt, HybridMLAv2UnisramArgs& unisram_args, HybridMLAv2L1DWArgs& l1dw_args) {
+        using TGEMM1_REPLACE = typename tgemm_replace<TGEMM1>::TGEMM_REPLACE;
+        constexpr int _load_head_num_kv_per_loop = MAX_UNI_QKV_BUF_SIZE / (512 * sizeof(TGEMM1_REPLACE));
+        if constexpr(cid == 2) {
+            int uni_qkv_addr = unisram_args.uni_qkv_addr(uni_qkv_idx);
+            int l1_v_addr = l1dw_args.l1_v_addr(l1_v_idx);
+            // ds v
+            if (reduce_sum_opt && (load_kv_len < kv_block_size)) {
+                ds_driver<TGEMM1_REPLACE, false, UNISRAM_1D, L1D>::run(1, load_kv_len, uni_reduce_sum_tmp_addr,
+                        load_kv_len, 1, load_kv_len, head_dim, 0, l1_v_addr);
+            }
+            for (int i = 0; i < load_kv_len; i += _load_head_num_kv_per_loop) {
+                int cur_load_len = min(load_kv_len - i, _load_head_num_kv_per_loop);
+                uni_qkv_addr = unisram_args.uni_qkv_addr(uni_qkv_idx);
+                if constexpr(xpu_std::is_same<TKVCACHE, bfloat16>::value) {
+                    ds_driver<TGEMM1_REPLACE, true, UNISRAM_2D, L1D>::run(cur_load_len, head_dim, uni_qkv_addr,
+                            head_dim, load_kv_len, mac_pv_head_dim, i, 0, l1_v_addr);
+                } else {
+                    ds_driver<TGEMM1_REPLACE, true, UNISRAM_1D, L1D>::run(cur_load_len, head_dim, uni_qkv_addr,
+                            head_dim, load_kv_len, mac_pv_head_dim, i, 0, l1_v_addr);
+                }
+                xdnn_signal(ATTN_DS_READ_QKV);
+                uni_qkv_idx++;
+            }
+        }
+	}
+};
+
+template <typename TQ, typename TKVCACHE, typename TGEMM0, typename TGEMM1, typename TEW,
+        typename TID>
+class decoder_mtp_mac {
+#ifdef __XPU3__
+    constexpr static bool _need_dequant_qk = xpu_std::is_same<TGEMM0, int16_t>::value ||
+            xpu_std::is_same<TGEMM0, int8_t>::value || xpu_std::is_same<TGEMM0, int8_wo_t>::value;
+    constexpr static bool _need_dequant_pv = xpu_std::is_same<TGEMM1, int16_t>::value ||
+            xpu_std::is_same<TGEMM1, int8_t>::value || xpu_std::is_same<TGEMM1, int8_wo_t>::value;
+#else
+
+        constexpr static bool _need_dequant_qk =
+                xpu_std::is_same<TGEMM0, int16_t>::value || xpu_std::is_same<TGEMM0, int8_t>::value;
+        constexpr static bool _need_dequant_pv =
+                xpu_std::is_same<TGEMM1, int16_t>::value || xpu_std::is_same<TGEMM1, int8_t>::value;
+#endif
+public:
+    __device__ inline void init() {};
+
+    template <int cid>
+    __device__ __attribute((always_inline)) void mac_qk(const float* max_kv_cache,
+            int l1_q_idx,
+            int l1_k_idx,
+            int uni_s_idx,
+            int q_head_id,
+            int load_head_num,
+            int head_dim,
+            int load_kv_len,
+            float max_q,
+            HybridMLAv2UnisramArgs& unisram_args,
+            HybridMLAv2L1DWArgs& l1dw_args) {
+        using TGEMM0_REPLACE = typename tgemm_replace<TGEMM0>::TGEMM_REPLACE;
+        if constexpr(cid == 3) {
+            int l1_k_addr = l1dw_args.l1_k_addr(l1_k_idx);
+            int uni_s_addr = unisram_args.uni_s_addr(uni_s_idx);
+            int l1_offset = l1dw<TGEMM0_REPLACE>::aligned_k(head_dim) * q_head_id * sizeof(TGEMM0_REPLACE);
+            int l1_q_addr = l1dw_args.l1_q_addr(l1_q_idx) + l1_offset;
+// #define KERNEL_DEBUG_L1_Q
+#ifdef KERNEL_DEBUG_L1_Q
+            printf("xpu l1 q, q_head_id: %d, load_head_num: %d, head_dim: %d\n", q_head_id, load_head_num, head_dim);
+            fa_print_2d<L1W, TGEMM0_REPLACE, true>(l1_q_addr, head_dim, load_head_num);
+#endif
+// #define KERNEL_DEBUG_L1_K
+#ifdef KERNEL_DEBUG_L1_K
+            printf("xpu l1 k, load_kv_len: %d, head_dim: %d\n", load_kv_len, head_dim);
+            fa_print_2d<L1D, TGEMM0_REPLACE, true>(l1_k_addr, head_dim, 16);
+#endif
+            float dequant_value = _need_dequant_qk
+                    ? dequant<TGEMM0>::scale(max_q, max_kv_cache[0]) : 1.0f;
+            mac_driver<TGEMM0, TGEMM0, TEW, false>::run(l1_k_addr, l1_q_addr, uni_s_addr,
+                    load_kv_len, load_head_num, head_dim, &dequant_value);
+// #define KERNEL_DEBUG_MAC_S
+#ifdef KERNEL_DEBUG_MAC_S
+            printf("xpu mac_s, load_head_num: %d, load_kv_len: %d, max_q: %f, max_k: %f\n", load_head_num, load_kv_len, max_q, max_kv_cache[0]);
+            fa_print_2d<UNISRAM_2D, TEW, true>(uni_s_addr, load_kv_len, load_head_num);
+#endif
+        }
+    }
+    template <int cid>
+    __device__ __attribute((always_inline)) void mac_pv(const float* max_kv_cache, int l1_p_idx, int l1_v_idx,
+            int uni_o_idx, int kv_idx, int q_head_id, int load_head_num, int total_head_num, int mac_pv_head_dim,
+            int load_kv_len, float max_p, HybridMLAv2UnisramArgs& unisram_args,
+            HybridMLAv2L1DWArgs& l1dw_args) {
+        using TGEMM1_REPLACE = typename tgemm_replace<TGEMM1>::TGEMM_REPLACE;
+        if constexpr(cid == 6) {
+            constexpr int nbanks = unisram_2d_cfg<TEW>::nbanks;
+            int cur_o_idx = uni_o_idx;
+            int o_offset = (q_head_id / nbanks) * nbanks * sizeof(TEW) * mac_pv_head_dim;
+            int uni_o_addr = unisram_args.uni_o_addr(cur_o_idx) + o_offset;
+            int l1_p_addr = l1dw_args.l1_p_addr(l1_p_idx);
+            int l1_v_addr = l1dw_args.l1_v_addr(l1_v_idx);
+            float dequant_value = _need_dequant_pv
+                    ? dequant<TGEMM1>::scale(max_p, max_kv_cache[0]) : 1.0f;
+// #define KERNEL_DEBUG_L1_PV
+#ifdef KERNEL_DEBUG_L1_PV
+            printf("xpu l1 p, q_head_id: %d, load_head_num: %d, load_kv_len: %d\n",
+                    q_head_id, load_head_num, load_kv_len);
+            fa_print_2d<L1W, TGEMM1_REPLACE, true>(l1_p_addr, load_kv_len, load_head_num);
+            printf("xpu l1_v, mac_pv_head_dim: %d\n", mac_pv_head_dim);
+            fa_print_2d<L1D, TGEMM1_REPLACE, false>(l1_v_addr, load_kv_len, mac_pv_head_dim);
+#endif
+            if (kv_idx > 0) {
+                mac_driver<TGEMM1, TGEMM1, TEW, true>::run(l1_v_addr, l1_p_addr, uni_o_addr,
+                        mac_pv_head_dim, load_head_num, load_kv_len, &dequant_value);
+            } else {
+                mac_driver<TGEMM1, TGEMM1, TEW, false>::run(l1_v_addr, l1_p_addr, uni_o_addr,
+                        mac_pv_head_dim, load_head_num, load_kv_len, &dequant_value);
+            }
+// #define KERNEL_DEBUG_MAC_O
+#ifdef KERNEL_DEBUG_MAC_O
+            printf("xpu mac o, q_head_id: %d, load_head_num: %d, mac_pv_head_dim: %d, kv_idx: %d, load_kv_len: %d\n",
+                    q_head_id, load_head_num, mac_pv_head_dim, kv_idx, load_kv_len);
+            fa_print_2d<UNISRAM_2D, TEW, true>(uni_o_addr, mac_pv_head_dim, load_head_num);
+#endif
+        }
+    }
+};
+
+template<typename TEW, typename TGEMM1>
+class softmax_cast_p {
+public:
+    template<int cid>
+    __device__ inline void init(HybridMLAv2UnisramArgs& unisram_args) {
+    }
+
+    template <int cid>
+    __device__ __attribute((always_inline)) void softmax(int uni_s_idx,
+            int uni_m_idx,
+            int uni_diff_exp_idx,
+            int l1_p_idx,
+            int head_num,
+            int q_block_size,
+            int cur_seq_len,
+            int cur_qlen,
+            int q_load_len,
+            int q_head_id,
+            int base_h_start,
+            int load_head_num,
+            int load_kv_len,
+            int kv_idx,
+            int kv_block_num,
+            float max_p_value,
+            bool reduce_sum_opt,
+            bool has_attn_sink,
+            HybridMLAv2BlockArgs& block_args,
+            HybridMLAv2UnisramArgs& unisram_args,
+            HybridMLAv2L1DWArgs& l1dw_args,
+            EW_ACTIVATION_TYPE act_type) {
+        using TGEMM1_REPLACE = typename tgemm_replace<TGEMM1>::TGEMM_REPLACE;
+        if constexpr(cid == 4) {
+            constexpr int nbanks = unisram_2d_cfg<TEW>::nbanks;
+            int cur_s_idx = uni_s_idx;
+            int uni_m_l_offset = q_head_id * sizeof(TEW);
+            int uni_rs_s_addr = unisram_args.uni_s_addr(cur_s_idx);
+            int uni_p_addr = unisram_args.uni_s_addr(cur_s_idx);
+            int uni_m_addr = unisram_args.uni_m_addr(uni_m_idx) + uni_m_l_offset;
+            int uni_pre_m_addr = unisram_args.uni_m_addr(uni_m_idx - 1) + uni_m_l_offset;
+            int uni_l_addr = unisram_args.uni_l_addr(uni_m_idx) + uni_m_l_offset;
+            int uni_pre_l_addr = unisram_args.uni_l_addr(uni_m_idx - 1) + uni_m_l_offset;
+            int uni_diff_exp_addr = unisram_args.uni_diff_exp_addr(uni_diff_exp_idx) + uni_m_l_offset;
+            int real_head_pos = base_h_start + q_head_id;
+// #define KERNEL_DEBUG_S
+#ifdef KERNEL_DEBUG_S
+            printf("xpu s, q_head_id: %d, load_head_num: %d, load_kv_len: %d\n", q_head_id, load_head_num, load_kv_len);
+            fa_print_2d<UNISRAM_2D, TEW, true>(uni_rs_s_addr, load_kv_len, load_head_num);
+#endif
+            ew_driver<TEW>::reduce_max(uni_rs_s_addr, uni_m_addr, load_kv_len, load_head_num);
+            if (kv_idx == 0) {
+                if (has_attn_sink) {
+                    int cur_sink_addr = unisram_args.uni_attn_sink_addr() + real_head_pos * sizeof(TEW);
+                    ew_driver<TEW>::vv_max(uni_m_addr, cur_sink_addr, uni_m_addr, 1, load_head_num);
+                }
+                ew_driver<TEW>::vs_sub_exp(uni_rs_s_addr, uni_m_addr, uni_p_addr, load_kv_len,
+                                        load_head_num, act_type);
+            } else {
+                ew_driver<TEW>::vv_max(uni_m_addr, uni_pre_m_addr, uni_m_addr, 1, load_head_num);
+                ew_driver<TEW>::vs_sub_exp(uni_rs_s_addr, uni_m_addr, uni_p_addr, load_kv_len,
+                                        load_head_num, act_type);
+                ew_driver<TEW>::vv_sub_exp(uni_pre_m_addr, uni_m_addr, uni_diff_exp_addr, 1, load_head_num, act_type);
+            }
+            if (!reduce_sum_opt) {
+                ew_driver<TEW>::reduce_sum(uni_p_addr, uni_l_addr, load_kv_len, load_head_num);
+                if (kv_idx > 0) {
+                    ew_driver<TEW>::vv_mac(uni_l_addr, uni_pre_l_addr, uni_diff_exp_addr, uni_l_addr, 1, load_head_num);
+                }
+            }
+// #define KERNEL_DEBUG_P
+#ifdef KERNEL_DEBUG_P
+            printf("xpu p, q_head_id: %d, load_head_num: %d, load_kv_len: %d\n", q_head_id, load_head_num, load_kv_len);
+            fa_print_2d<UNISRAM_2D, TEW, true>(uni_p_addr, load_kv_len, load_head_num);
+#endif
+            xdnn_signal(ATTN_EW_WRITE_P);
+        }
+        if constexpr(cid == 5) {
+            // cast p
+            constexpr int src_nbanks = unisram_2d_cfg<TEW>::nbanks;
+            constexpr int dst_nbanks = src_nbanks * sizeof(TEW) / sizeof(TGEMM1_REPLACE);
+            int cur_s_idx = uni_s_idx;
+            int stride_2d = roundup(load_kv_len, unisram_2d_cfg<TEW>::nbanks);
+            int uni_p_addr = unisram_args.uni_s_addr(cur_s_idx);
+            int l1_p_addr = l1dw_args.l1_p_addr(l1_p_idx);
+            xdnn_wait(ATTN_EW_WRITE_P);
+            if constexpr(xpu_std::is_same<TEW, TGEMM1_REPLACE>::value) {
+                ds_driver<TGEMM1_REPLACE, true, UNISRAM_1D, L1W>::run_loop(uni_p_addr, load_kv_len,
+                        load_head_num, l1_p_addr);
+            } else {
+                int uni_p_addr_tmp = unisram_args.uni_s_addr(cur_s_idx - 1);
+                type_convert_driver<TEW, TGEMM1_REPLACE, true>::run(uni_p_addr, uni_p_addr_tmp,
+                        load_kv_len, load_head_num, src_nbanks, dst_nbanks, max_p_value);
+                xdnn_signal(ATTN_DMAO_WRITE_P);
+                xdnn_wait(ATTN_DMAO_WRITE_P);
+                ds_driver<TGEMM1_REPLACE, true, UNISRAM_1D, L1W>::run_loop(uni_p_addr_tmp, load_kv_len,
+                        load_head_num, l1_p_addr);
+            }
+        }
+    }
+};
+
+template <typename TEW, typename TO, typename TID, int quant_mode>
+class rescale_dmao {
+private:
+    int _uni_final_idx;
+    int _uni_final_signal_num;
+    bool _need_div_findmax;
+    bool _need_lse;
+public:
+    __device__ inline void init(HybridMLAv2UnisramArgs& unisram_args, bool need_lse) {
+        _uni_final_idx = 0;
+        _uni_final_signal_num = unisram_args.uni_o_final_signal_num();
+        _need_div_findmax = (quant_mode != 3);
+        _need_lse = need_lse;
+    }
+    template<int cid>
+    __device__ __attribute((always_inline)) void rescale_o(int kv_idx, int uni_o_idx, int uni_diff_exp_idx,
+            int q_head_id, int load_head_num, int mac_pv_head_dim, HybridMLAv2UnisramArgs& unisram_args) {
+        if constexpr(cid == 1) {
+            if (kv_idx > 0) {
+                constexpr int nbanks = unisram_2d_cfg<TEW>::nbanks;
+                int uni_m_l_offset = q_head_id * sizeof(TEW);
+                int o_offset = (q_head_id / nbanks) * nbanks * sizeof(TEW) * mac_pv_head_dim;
+                int uni_o_addr = unisram_args.uni_o_addr(uni_o_idx) + o_offset;
+                int uni_diff_exp_addr = unisram_args.uni_diff_exp_addr(uni_diff_exp_idx) + uni_m_l_offset;
+// #define KERNEL_DEBUG_O_BEFORE
+#ifdef KERNEL_DEBUG_O_BEFORE
+                printf("xpu diff_exp:\n");
+                fa_print_2d<UNISRAM_1D, TEW, false>(uni_diff_exp_addr, 1, load_head_num);
+                printf("xpu o before scale, q_head_id: %d, load_head_num: %d, mac_pv_head_dim: %d\n", q_head_id, load_head_num, mac_pv_head_dim);
+                fa_print_2d<UNISRAM_2D, TEW, true>(uni_o_addr, mac_pv_head_dim, load_head_num);
+#endif
+                ew_driver<TEW>::sv_mul(uni_diff_exp_addr, uni_o_addr, uni_o_addr, mac_pv_head_dim, load_head_num);
+// #define KERNEL_DEBUG_O_SCALED
+#ifdef KERNEL_DEBUG_O_SCALED
+                printf("xpu o scaled, q_head_id: %d, load_head_num: %d, mac_pv_head_dim: %d\n", q_head_id, load_head_num, mac_pv_head_dim);
+                fa_print_2d<UNISRAM_2D, TEW, true>(uni_o_addr, mac_pv_head_dim, load_head_num);
+#endif
+            }
+        }
+    }
+    template<int cid>
+    __device__ __attribute((always_inline)) void rs_dmao(_global_ptr_ TO* base_o, _global_ptr_ TEW* base_tmp_o,
+            _global_ptr_ float* base_max_logits, _global_ptr_ float* base_exp_sums, const float* max_kv_cache,
+            int batch_id, int cur_partition_seq_start, int head_num, int q_head_id, int base_h_start,
+            int uni_tmp_o_addr, int uni_o_idx, int uni_m_idx, int load_head_num, int head_dim, int uni_final_o_ld,
+            int mac_pv_head_dim, const bool reduce_sum_opt, const bool has_attn_sink, const bool need_do_rn,
+			HybridMLAv2UnisramArgs& unisram_args, EW_ACTIVATION_TYPE act_type) {
+        constexpr int _store_head_num_per_loop = MAX_UNI_O_FINAL_BUF_SIZE / (512 * sizeof(TEW));
+        constexpr int _cal_head_num_per_loop = MAX_UNI_O_TMP_BUF_SIZE / (512 * sizeof(TEW));
+        if constexpr(cid == 7) {
+            constexpr int nbanks = unisram_2d_cfg<TEW>::nbanks;
+            int o_base_offset = (q_head_id / nbanks) * nbanks * sizeof(TEW) * mac_pv_head_dim;
+            int uni_m_l_offset = q_head_id * sizeof(TEW);
+            int uni_o_addr = unisram_args.uni_o_addr(uni_o_idx) + o_base_offset;
+            int uni_m_addr = unisram_args.uni_m_addr(uni_m_idx) + uni_m_l_offset;
+// #define KERNEL_DEBUG_O
+#ifdef KERNEL_DEBUG_O
+            printf("xpu l:\n");
+            sdnn_xfence();
+            if (reduce_sum_opt) {
+                int uni_l_addr = uni_o_addr + head_dim * nbanks * sizeof(TEW);
+                int per_block_size = mac_pv_head_dim * nbanks * sizeof(TEW);
+                for (int i = 0; i < load_head_num; i += nbanks) {
+                    _shared_ptr_ TEW* tmp_ptr = reinterpret_cast<_shared_ptr_ TEW*>(uni_l_addr);
+                    for (int j = 0; j < nbanks; j++) {
+                        float data_fp32;
+                        assign_sm_lm_print(tmp_ptr[j], data_fp32);
+                        printf("%10.6f ", data_fp32 / max_kv_cache[0]);
+                    }
+                    uni_l_addr += per_block_size;
+                }
+                printf("\n");
+            } else {
+                int uni_l_addr = unisram_args.uni_l_addr(uni_m_idx) + uni_m_l_offset;
+                fa_print_2d<UNISRAM_1D, TEW, false>(uni_l_addr, 1, load_head_num);
+            }
+            printf("xpu o, q_head_id: %d, load_head_num: %d, mac_pv_head_dim: %d\n", q_head_id, load_head_num, mac_pv_head_dim);
+            fa_print_2d<UNISRAM_2D, TEW, true>(uni_o_addr, mac_pv_head_dim, load_head_num);
+#endif
+            if (has_attn_sink) {
+                int cur_sink_addr = unisram_args.uni_attn_sink_addr() + (base_h_start + q_head_id) * sizeof(TEW);
+                int cur_sink_exp_addr = unisram_args.uni_attn_sink_exp_addr() + (base_h_start + q_head_id) * sizeof(TEW);
+                ew_driver<TEW>::vs_sub_exp(cur_sink_addr, uni_m_addr, cur_sink_exp_addr, 1, load_head_num, act_type);
+                if (reduce_sum_opt) {
+                    int uni_l_addr = uni_o_addr + head_dim * nbanks * sizeof(TEW);
+                    for (int i = 0; i < load_head_num; i += nbanks) {
+                        ew_driver<TEW>::vv_add(cur_sink_exp_addr, uni_l_addr, uni_l_addr, 1, nbanks);
+                        uni_l_addr += mac_pv_head_dim * nbanks * sizeof(TEW);
+                        cur_sink_exp_addr += nbanks * sizeof(TEW);
+                    }
+                } else {
+                    int uni_l_addr = unisram_args.uni_l_addr(uni_m_idx) + uni_m_l_offset;
+                    ew_driver<TEW>::vv_add(cur_sink_exp_addr, uni_l_addr, uni_l_addr, 1, load_head_num);
+                }
+            }
+            if (reduce_sum_opt) {
+                int uni_l_addr = uni_o_addr + head_dim * nbanks * sizeof(TEW);
+                int per_block_size = mac_pv_head_dim * nbanks * sizeof(TEW);
+                int uni_o_tmp_addr = uni_o_addr;
+                for (int i = 0; i < load_head_num; i += nbanks) {
+                    int cur_head_num = min(nbanks, load_head_num - i);
+                    ew_driver<TEW>::sv_div_findmax(uni_l_addr, uni_o_tmp_addr, uni_o_tmp_addr, head_dim,
+                            cur_head_num, _need_div_findmax);
+                    uni_l_addr += per_block_size;
+                    uni_o_tmp_addr += per_block_size;
+                }
+            } else {
+                int uni_l_addr = unisram_args.uni_l_addr(uni_m_idx) + uni_m_l_offset;
+                ew_driver<TEW>::sv_div_findmax(uni_l_addr, uni_o_addr, uni_o_addr, head_dim,
+                        load_head_num, _need_div_findmax);
+            }
+// #define KERNEL_DEBUG_O_DIV
+#ifdef KERNEL_DEBUG_O_DIV
+            printf("xpu o div l, q_head_id: %d, load_head_num: %d, mac_pv_head_dim: %d\n", q_head_id, load_head_num, mac_pv_head_dim);
+            fa_print_2d<UNISRAM_2D, TEW, true>(uni_o_addr, mac_pv_head_dim, load_head_num);
+#endif
+            xdnn_signal(ATTN_KV_LOOP_END);
+            xdnn_wait(ATTN_KV_LOOP_END);
+            for (int i = 0; i < load_head_num; i += _store_head_num_per_loop) {
+                int store_head_num = min(_store_head_num_per_loop, load_head_num - i);
+                int o_offset = (i / nbanks) * nbanks * sizeof(TEW) * mac_pv_head_dim;
+                int uni_o_final_addr = unisram_args.uni_o_final_addr(_uni_final_idx);
+                xdnn_wait(ATTN_DMAO_READ_O, _uni_final_signal_num);
+                if constexpr (quant_mode == 3) {
+                    int uni_v_max_addr = unisram_args.uni_v_max_addr();
+                    rs_driver<TEW, RS_MODE_1>::run_src_with_offset(uni_o_addr + o_offset,
+                            uni_o_final_addr,
+                            head_dim,
+                            store_head_num,
+                            mac_pv_head_dim,
+                            store_head_num,
+                            0,
+                            0);
+                    xdnn_signal(ATTN_RS_WRITE_O);
+                    xdnn_wait(ATTN_RS_WRITE_O);
+                    ew_driver<TEW>::sv_mul(uni_v_max_addr,
+                            uni_o_final_addr,
+                            uni_o_final_addr,
+                            store_head_num,
+                            head_dim,
+                            !_need_div_findmax);
+                    xdnn_signal(ATTN_EW_WRITE_O);
+                    xdnn_wait(ATTN_EW_WRITE_O);
+                } else {
+                    rs_driver<TEW, RS_MODE_0>::run_src_with_offset(uni_o_addr + o_offset,
+                            uni_o_final_addr,
+                            head_dim,
+                            store_head_num,
+                            mac_pv_head_dim,
+                            store_head_num,
+                            0,
+                            0);
+                    xdnn_signal(ATTN_RS_WRITE_O);
+                    xdnn_wait(ATTN_RS_WRITE_O);
+                }
+
+// #define KERNEL_DEBUG_O_FINAL
+#ifdef KERNEL_DEBUG_O_FINAL
+                printf("xpu o final, q_head_id: %d, store_head_num: %d, head_dim: %d\n", q_head_id + i, store_head_num, head_dim);
+                fa_print_2d<UNISRAM_1D, TEW, false>(uni_o_final_addr, store_head_num, head_dim);
+#endif
+                if (need_do_rn) {
+                    for (int j = 0; j < store_head_num; j += _cal_head_num_per_loop) {
+                        int cur_head_num = min(store_head_num - j, _cal_head_num_per_loop);
+                        int offset = j * uni_final_o_ld * sizeof(TEW);
+                        dma_out_driver<float, float>::round(uni_o_final_addr + offset, uni_tmp_o_addr, cur_head_num,
+                                uni_final_o_ld);
+                        xdnn_signal(ATTN_DMAO_WRITE_ROUND_O);
+                        xdnn_wait(ATTN_DMAO_WRITE_ROUND_O);
+                        ew_driver<TEW>::axsy(uni_o_final_addr + offset, uni_tmp_o_addr, uni_o_final_addr + offset,
+                                1, cur_head_num * uni_final_o_ld, EW_NOACT, 2.0f);
+                        xdnn_signal(ATTN_EW_WRITE_RN_O);
+                        xdnn_wait(ATTN_EW_WRITE_RN_O);
+                    }
+                }
+                // dmao o
+                int o_store_offset = (q_head_id + i) * head_dim;
+                if constexpr (quant_mode == 3) {
+                    dma_out_driver<TEW, TO>::store_from_unisram_2d(uni_o_final_addr,
+                            base_o + o_store_offset,
+                            head_dim,
+                            store_head_num,
+                            head_dim,
+                            1.0f);
+                } else {
+                    dma_out_driver<TEW, TO>::run(uni_o_final_addr,
+                            uni_final_o_ld,
+                            base_o + o_store_offset,
+                            head_dim,
+                            store_head_num,
+                            head_dim,
+                            1.0f);
+                }
+                xdnn_signal(ATTN_DMAO_READ_O);
+                if (base_max_logits != nullptr) {
+                    dma_out_driver<TEW, float>::run(uni_m_addr + i * sizeof(TEW),
+                            store_head_num,
+                            base_max_logits + q_head_id + i,
+                            store_head_num,
+                            1,
+                            store_head_num,
+                            1.0f);
+                }
+                if (base_exp_sums != nullptr) {
+                    if (_need_lse) {
+                        int uni_l_addr = reduce_sum_opt
+                                ? uni_o_addr + o_offset + head_dim * nbanks * sizeof(TEW)
+                                : unisram_args.uni_l_addr(uni_m_idx) + uni_m_l_offset + i * sizeof(TEW);
+                        int uni_gathered_l_addr = unisram_args.uni_gathered_l_addr();
+                        int uni_l_ld = reduce_sum_opt ? (mac_pv_head_dim * nbanks) : nbanks;
+                        int uni_l_rows = roundup_div(store_head_num, nbanks);
+                        type_convert_driver<TEW, TEW, false>::run(
+                                uni_l_addr, uni_gathered_l_addr, uni_l_rows, nbanks, uni_l_ld, nbanks, 1.0f);
+                        // L_i = log(l_i[q_block_seq_start]) + m_i[q_block_seq_start]
+                        xdnn_signal(ATTN_DMAO_WRITE_L);
+                        xdnn_wait(ATTN_DMAO_WRITE_L);
+                        little_core_driver<TEW>::logal_addbm(
+                                reinterpret_cast<_shared_ptr_ const TEW*>(uni_gathered_l_addr),
+                                reinterpret_cast<_shared_ptr_ const TEW*>(uni_m_addr + i * sizeof(TEW)),
+                                reinterpret_cast<_shared_ptr_ TEW*>(uni_gathered_l_addr),
+                                store_head_num);
+                        xdnn_signal(ATTN_LITTLE_CORE_WRITE_L);
+                        xdnn_wait(ATTN_LITTLE_CORE_WRITE_L);
+                        dma_out_driver<TEW, float>::run(uni_gathered_l_addr,
+                                store_head_num,
+                                base_exp_sums + q_head_id + i,
+                                store_head_num,
+                                1,
+                                store_head_num,
+                                0.0f);
+                    } else {
+                        int uni_l_addr = reduce_sum_opt
+                                ? uni_o_addr + o_offset + head_dim * nbanks * sizeof(TEW)
+                                : unisram_args.uni_l_addr(uni_m_idx) + uni_m_l_offset + i * sizeof(TEW);
+                        int uni_l_ld = reduce_sum_opt ? (mac_pv_head_dim * nbanks) : nbanks;
+                        for (int j = 0; j < store_head_num; j += nbanks) {
+                            int l_store_head_num = min(nbanks, store_head_num - j);
+                            dma_out_driver<TEW, float>::run(uni_l_addr,
+                                    nbanks,
+                                    base_exp_sums + q_head_id + i + j,
+                                    nbanks,
+                                    1,
+                                    l_store_head_num,
+                                    1.0f);
+                            uni_l_addr = uni_l_addr + uni_l_ld * sizeof(TEW);
+                        }
+                    }
+                }
+                _uni_final_idx++;
+            }
+        }
+    }
+};
+
+__device__ inline void clust_wait(_global_ptr_ int* buffer_flag) {
+    int flag;  // GM2LM fills the whole word and fences before the scalar read.
+    while(1) {
+        GM2LM(buffer_flag, &flag, sizeof(int));
+        if (flag == 1) {
+            break;
+        }
+    }
+}
+
+__device__ inline void clust_signal(_global_ptr_ int* buffer_flag) {
+    int flag = 0;
+    mfence_lm();
+    LM2GM(&flag, buffer_flag, sizeof(int));
+}
+
+constexpr int MAX_TOKEN_NUM_A_BUFFER = 1280;
+template <typename TQ,
+        typename TKVCACHE,
+        typename TO,
+        typename TGEMM0,
+        typename TGEMM1,
+        typename TEW,
+        typename TID,
+        int quant_mode,
+        int cid>
+__device__ __attribute((noinline)) void hybrid_attention_multistream_sdnn_impl(_global_ptr_ const TQ* q,
+        _global_ptr_ const TKVCACHE* kv_cache,
+        _global_ptr_ TO* out,
+        _global_ptr_ float* max_logits,
+        _global_ptr_ float* lse_or_exp_sums,
+        _global_ptr_ int* signal_count,
+        float scale,
+        _global_ptr_ const float* attn_sink,
+        _global_ptr_ const float* q_maxptr,
+        _global_ptr_ const float* kv_cache_maxptr,
+        _global_ptr_ float* o_maxptr,
+        int64_t batch_num,
+        int64_t max_qlen,
+        int64_t max_seq_kv,
+        int64_t max_seq_com_kv,
+        int64_t head_num,
+        int64_t head_dim,
+        _global_ptr_ const TID* qlod,
+        _global_ptr_ const TID* seq_lengths,
+        _global_ptr_ const TID* win_seq_lengths,
+        bool is_causal,
+        int64_t max_window_size,
+        int64_t compress_ratio,
+        int64_t com_topk,
+        bool reduce_sum_opt,
+        bool swa_only,
+        bool com_only,
+        _global_ptr_ const float* table_exp,
+        int packed_id,
+        int round_mode,
+        HybridMLAv2BlockArgs& block_args,
+        HybridMLAv2UnisramArgs& unisram_args,
+        HybridMLAv2L1DWArgs& l1dw_args) {
+    constexpr int BASE_BUF_NUM = xpu_std::is_same<TKVCACHE, float>::value ? 2 : 3;
+    constexpr int MAX_BATCH_NUM = 128;
+    constexpr int MAX_HEAD_NUM = 128;
+    constexpr int LOCAL_TABLE_SIZE = 256;
+    constexpr int uni_align = unisram_2d_cfg<float>::nbanks * sizeof(float);
+    constexpr int nbanks = unisram_2d_cfg<TEW>::nbanks;
+    using TGEMM0_REPLACE = typename tgemm_replace<TGEMM0>::TGEMM_REPLACE;
+    using TGEMM1_REPLACE = typename tgemm_replace<TGEMM1>::TGEMM_REPLACE;
+    const int clust_id = cluster_id();
+    const int clust_num = cluster_num();
+    const bool is_varlen = (qlod != nullptr);
+    const bool has_attn_sink = (attn_sink != nullptr);
+    // if (cid == 0 && clust_id == 0) {
+    // 	printf("xpu kernel args:\n");
+    // 	block_args.printf_self();
+    // 	unisram_args.printf_self();
+    // 	l1dw_args.printf_self();
+    // }
+    // use lm for store some info
+    TID local_qlod[MAX_BATCH_NUM + 1];
+    TID local_seqlen[MAX_BATCH_NUM + 1];
+    TID local_win_seqlen[MAX_BATCH_NUM + 1];
+    float local_max_kv_cache[MAX_HEAD_NUM];
+    TID local_table[LOCAL_TABLE_SIZE];
+    sdnn_xsignal_mode_cfg(1);
+    // for reduce_sum_opt
+    if (cid == 0 && reduce_sum_opt) {
+        // generate 127 to prefill L1D
+        int tmp_addr = unisram_args.uni_reduce_sum_tmp_addr();
+        int len = block_args.kv_block_size();
+        TGEMM1_REPLACE pad_value = xpu_std::is_same<TGEMM1, int8_t>::value ? 127 : 1.0f;
+        dma_out_driver<TGEMM1_REPLACE, TGEMM1_REPLACE>::constant(tmp_addr, 1, len, len, pad_value, 1.0f);
+        xdnn_signal(ATTN_DMAO_WRITE_ONE);
+        xdnn_wait(ATTN_DMAO_WRITE_ONE);
+        for (int idx = 0; idx < l1dw_args.l1_v_signal_num(); idx++) {
+            int l1_v_addr = l1dw_args.l1_v_addr(idx);
+            ds_driver<TGEMM1_REPLACE, false, UNISRAM_1D, L1D>::run(
+                    1, len, tmp_addr, len, 1, len, head_dim, 0, l1_v_addr);
+        }
+        xdnn_signal(ATTN_DS_WRITE_ONE);
+    }
+    SeqlenManagerMla<TID> seqlen_mgr(qlod, seq_lengths, win_seq_lengths, local_qlod, local_seqlen,
+            local_win_seqlen, MAX_BATCH_NUM);
+    int load_batch_num = min(batch_num, MAX_BATCH_NUM);
+    // A large ragged batch has a tail outside the local qlod tile. This word
+    // is written only by DMA: scalar-initializing it for the dense case races
+    // the asynchronous overwrite (byte-level XSE store.w -> l_gm2lm).
+    TID ragged_tail;
+    GM2LM_ASYNC(seq_lengths, local_seqlen, load_batch_num * sizeof(TID));
+    if (win_seq_lengths != nullptr) {
+        GM2LM_ASYNC(win_seq_lengths, local_win_seqlen, load_batch_num * sizeof(TID));
+    }
+    if (is_varlen) {
+        int load_qlod_num = min(batch_num, MAX_BATCH_NUM);
+        GM2LM_ASYNC(qlod, local_qlod, (load_qlod_num + 1) * sizeof(TID));
+        if (batch_num > MAX_BATCH_NUM) {
+            GM2LM_ASYNC(qlod + batch_num, &ragged_tail, sizeof(TID));
+        }
+    }
+    if constexpr (cid == 7) {
+        if (o_maxptr != nullptr) {
+            ew_driver<TEW>::config_init_max(0.0f);
+        }
+        if constexpr (quant_mode == 3) {
+            int uni_v_max_addr = unisram_args.uni_v_max_addr();
+            dma_in_driver<float, TEW>::run(kv_cache_maxptr,
+                    head_dim,
+                    uni_v_max_addr,
+                    head_dim,
+                    1,
+                    head_dim,
+                    1.0f);
+            xdnn_signal(LOAD_V_CACHE_MAX);
+            xdnn_wait(LOAD_V_CACHE_MAX);
+        }
+        if (has_attn_sink) {
+            // load attn_sink
+            const int h_block_size = block_args.h_block_size();
+            const int q_block_size = roundup_div(h_block_size, head_num);
+            const int uni_attn_sink_addr = unisram_args.uni_attn_sink_addr();
+            dma_in_driver<float, TEW>::run(attn_sink, 0, uni_attn_sink_addr, head_num, q_block_size, head_num, 1.0f);
+        }
+        xdnn_signal(ATTN_SINK_READY);
+    }
+    if (cid == 6 && table_exp != nullptr) {
+        load_ew_table<TEW>(table_exp, packed_id, unisram_args);
+        sdnn_xsignal_event(EW_TABLE_READY);
+    }
+    EW_ACTIVATION_TYPE act_type = unpack_ew_act_type(packed_id);
+    if constexpr (cid == 2) {
+        // clear bf16 to zeros
+        if constexpr (xpu_std::is_same<TKVCACHE, bfloat16>::value) {
+            int uni_qkv_addr = unisram_args.uni_qkv_addr(0);
+            int uni_qkv_size = unisram_args.uni_qkv_buf_num() * unisram_args.uni_qkv_buf_size() / sizeof(float);
+            dma_out_driver<float, float>::constant(uni_qkv_addr, 1, uni_qkv_size, uni_qkv_size, 0.0f);
+        }
+        int tmp_o_size = unisram_args.uni_tmp_o_buf_size() / sizeof(float);
+        if (xpu_std::is_same<TO, bfloat16>::value && tmp_o_size > 0) {
+            bfloat16_unisram_set_low_bit::run_1d(unisram_args.uni_tmp_o_addr(), 1, tmp_o_size, tmp_o_size, round_mode);
+        }
+        sdnn_xsignal_event(CLEAR_UNI_SYNC);
+    }
+    float max_q = load_q_max<TQ, TGEMM0, cid>(q_maxptr);
+    float max_q_for_mac = max_q * scale;
+    load_kv_cache_max<TKVCACHE, TGEMM0, TGEMM1, cid>(kv_cache_maxptr, local_max_kv_cache);
+    mfence_lm();
+    // partition
+    const int h_block_size = block_args.h_block_size();
+    const int h_sub_block_size = block_args.h_sub_block_size();
+    const int kv_block_size = block_args.kv_block_size() - block_args.kv_tile_min_size();
+    const int q_block_size = roundup_div(h_block_size, head_num);
+    const int per_batch_q_loop = roundup_div(max_qlen * head_num, h_block_size);
+    const int partition_block_num_per_seq = 1;
+    const int per_batch_loop = per_batch_q_loop * partition_block_num_per_seq;
+    const int64_t q_batch_stride = max_qlen * head_num * head_dim;
+    const int64_t max_logits_stride = partition_block_num_per_seq * max_qlen * head_num;
+    const int64_t o_batch_stride = max_logits_stride * head_dim;
+    const int64_t kv_cache_batch_stride = max_seq_kv * head_dim;
+    int64_t max_kv_len = max_window_size + com_topk;
+    if (swa_only) {
+        max_kv_len = max_window_size;
+    } else if (com_only) {
+        max_kv_len = com_topk > 0 ? com_topk : max_seq_com_kv;
+    } else {
+        max_kv_len = com_topk > 0 ? max_window_size + com_topk : max_window_size + max_seq_com_kv;
+    }
+    max_kv_len = min(roundup(max_kv_len, 2), MAX_TOKEN_NUM_A_BUFFER);
+    const int buf_init_num = min(64, BASE_BUF_NUM * (MAX_TOKEN_NUM_A_BUFFER / max_kv_len));
+    if constexpr(cid == 4) {
+        // enable_raw_hazard_auto_check
+        ew_enable_raw_hazard_auto_check<PURE_LOCK>();
+    }
+
+    // task num
+    const int total_q_token_num = is_varlen
+            ? abs_s(batch_num <= MAX_BATCH_NUM ? local_qlod[batch_num] : ragged_tail)
+            : batch_num * max_qlen;
+    // load and ds q
+    load_and_ds_q<TQ, TGEMM0> load_q_engine;
+    // qk or pv mac
+    load_and_ds_kv<TQ, TKVCACHE, TGEMM0, TGEMM1, TEW, TID> load_kv_engine;
+    decoder_mtp_mac<TQ, TKVCACHE, TGEMM0, TGEMM1, TEW, TID> mac_engine;
+    // softmax and p quant
+    softmax_cast_p<TEW, TGEMM1> softmax_engine;
+    // rescale and dmao
+    rescale_dmao<TEW, TO, TID, quant_mode> dmao_engine;
+    // init
+    load_q_engine.init();
+    load_kv_engine.init();
+    mac_engine.init();
+    softmax_engine.template init<cid>(unisram_args);
+    dmao_engine.init(unisram_args, true);
+
+    // signal_num and idx
+    int uni_qkv_idx = 0;
+    int uni_qkv_rows = unisram_args.uni_qkv_buf_size() / (nbanks * sizeof(TEW));
+    int uni_qkv_signal_num = unisram_args.uni_qkv_signal_num();
+    int l1_q_idx = 0;
+    int l1_q_signal_num = l1dw_args.l1_q_signal_num();
+    int l1_k_idx = 0;
+    int l1_k_signal_num = l1dw_args.l1_k_signal_num();
+    int l1_v_idx = 0;
+    int l1_v_signal_num = l1dw_args.l1_v_signal_num();
+    int uni_s_idx = 1;
+    int uni_s_signal_num = unisram_args.uni_s_signal_num();
+    int uni_diff_exp_idx = 0;
+    int uni_m_idx = 0;
+    int uni_l_signal_num_rescale = unisram_args.uni_l_signal_num();
+    int uni_l_signal_num_dmao = unisram_args.uni_l_signal_num();
+    int l1_p_idx = 0;
+    int l1_p_signal_num = l1dw_args.l1_p_signal_num();
+    int uni_o_idx = 0;
+    int uni_o_signal_num = unisram_args.uni_o_signal_num();
+    int uni_mask_signal_num = 1;
+    // for sync cluster
+    int gm_buf_idx = 0;
+    _global_ptr_ int* buffer_flag_base = signal_count + clust_id * 64;
+
+    float max_p_value = 1.0f;
+    int uni_reduce_sum_tmp_addr = unisram_args.uni_reduce_sum_tmp_addr();
+    int uni_final_o_ld = roundup(head_dim, nbanks);
+    int uni_tmp_o_addr = unisram_args.uni_tmp_o_addr();
+    int mac_pv_head_dim = reduce_sum_opt ? head_dim + 1 : head_dim;
+    const bool need_do_rn = unisram_args.uni_tmp_o_buf_size() > 0;
+    xdnn_wait<cid, 0>(CLEAR_UNI_SYNC);
+    xdnn_wait<cid, 3>(EW_TABLE_READY); // for buf release
+    xdnn_wait<cid, 4>(EW_TABLE_READY);
+    xdnn_wait<cid, 4>(ATTN_SINK_READY);
+    if (reduce_sum_opt) {
+        xdnn_wait<cid, 2>(ATTN_DS_WRITE_ONE);
+    }
+    for (int g_q_token_id = clust_id; g_q_token_id < total_q_token_num; g_q_token_id += cluster_num()) {
+        TID batch_id = seqlen_mgr.get_q_batch_id(g_q_token_id, batch_num, max_qlen);
+        int q_token_offset = seqlen_mgr.get_lod_batch_offset(batch_id, batch_num, max_qlen);
+        int q_token_id = g_q_token_id - q_token_offset;
+        int h_start = 0;
+        int cur_partition_seq_start = 0;
+        int cur_qlen = seqlen_mgr.get_q_len(batch_id, batch_num, max_qlen);
+        int cur_kvlen = seqlen_mgr.get_kv_len(batch_id, batch_num);
+        int valid_kv_len = is_causal ? cur_kvlen - cur_qlen + q_token_id + 1 : cur_kvlen;
+        int cur_extra_win_kvlen = seqlen_mgr.get_win_kv_len(batch_id, batch_num, cur_kvlen);
+        int valid_win_kv_len = is_causal ?
+                cur_extra_win_kvlen - cur_qlen + q_token_id + 1 : cur_extra_win_kvlen;
+        valid_win_kv_len = valid_win_kv_len > 0 ? valid_win_kv_len : 0;
+        int valid_com_kv_len = compress_ratio > 0 ? valid_kv_len / compress_ratio : valid_kv_len;
+        int win_kv_len = com_only ? 0 :
+                (max_window_size > 0 ? min(max_window_size, valid_win_kv_len) : valid_win_kv_len);
+        // com_topk == 0 is the "derive from kvseqlen / compress_ratio" mode; max_seq_com_kv is the
+        // row width (allocation bound) of com_indices, so the derived length must be clamped by it.
+        // Without the clamp a 512-token history over a 16-slot row walks 256 ids past the row and
+        // the gather faults (measured: cudaErrorIllegalAddress, kl3 status 700).
+        int com_kv_len = swa_only ? 0
+                : (com_topk > 0 ? min(valid_com_kv_len, com_topk)
+                                : min(valid_com_kv_len, static_cast<int>(max_seq_com_kv)));
+        int q_load_len = min(q_block_size, cur_qlen - q_token_id);
+        TID cur_seq_len = win_kv_len + com_kv_len;
+        int cur_buf_idx = gm_buf_idx % buf_init_num;
+        _global_ptr_ int* cur_buffer_flag = buffer_flag_base + cur_buf_idx;
+        if (cur_partition_seq_start >= cur_seq_len || q_load_len <= 0) {
+            continue;
+        }
+
+        _global_ptr_ const TKVCACHE* kv_cache_base = nullptr;
+        _global_ptr_ const TQ* base_q = nullptr;
+        _global_ptr_ const float* base_mask = nullptr;
+        _global_ptr_ TO* base_o = nullptr;
+        _global_ptr_ TEW* base_tmp_o = nullptr;
+        _global_ptr_ float* base_max_logits = nullptr;
+        _global_ptr_ float* base_exp_sums = nullptr;
+        if constexpr (cid == 0) {
+            if (is_varlen) {
+                int64_t token_offset = seqlen_mgr.get_lod_batch_offset(batch_id, batch_num, max_qlen);
+                base_q = q + token_offset * head_num * head_dim +
+                        (q_token_id * head_num + h_start) * head_dim;
+            } else {
+                base_q = q + batch_id * q_batch_stride + (q_token_id * head_num + h_start) * head_dim;
+            }
+        }
+        if constexpr (cid == 7) {
+            if (is_varlen) {
+                int64_t token_offset = seqlen_mgr.get_lod_batch_offset(batch_id, batch_num, max_qlen);
+                base_o =
+                        out + token_offset * head_num * head_dim + (q_token_id * head_num + h_start) * head_dim;
+                base_max_logits =
+                        max_logits == nullptr ? nullptr : max_logits + token_offset * head_num + q_token_id * head_num;
+                ;
+                base_exp_sums = lse_or_exp_sums == nullptr
+                        ? nullptr
+                        : lse_or_exp_sums + token_offset * head_num + q_token_id * head_num;
+                ;
+            } else {
+                base_o = out + batch_id * o_batch_stride + (q_token_id * head_num + h_start) * head_dim;
+                base_max_logits = max_logits == nullptr
+                        ? nullptr
+                        : max_logits + batch_id * max_logits_stride + q_token_id * head_num;
+                base_exp_sums = lse_or_exp_sums == nullptr
+                        ? nullptr
+                        : lse_or_exp_sums + batch_id * max_logits_stride + q_token_id * head_num;
+            }
+        }
+        int total_head_num = head_num;
+        int kv_block_num = roundup_div(cur_seq_len, kv_block_size);
+        int last_block = cur_seq_len % kv_block_size;
+        int load_kv_base = cur_partition_seq_start;
+        if (last_block > 0 && last_block < block_args.kv_tile_min_size()) {
+            kv_block_num = max(1, kv_block_num - 1);
+        }
+        xdnn_wait<cid, 2>(ATTN_READ_Q, l1_q_signal_num);
+        xdnn_wait<cid, 6>(ATTN_READ_O, uni_o_signal_num);
+        // load q
+        if constexpr (cid == 0 || cid == 2) {
+            for (int q_head_id = 0; q_head_id < total_head_num; q_head_id += h_sub_block_size) {
+                int load_head_num = min(h_sub_block_size, total_head_num - q_head_id);
+                load_q_engine.template load<cid>(base_q,
+                        uni_qkv_idx,
+                        uni_qkv_signal_num,
+                        l1_q_idx,
+                        q_head_id,
+                        load_head_num,
+                        uni_qkv_rows,
+                        head_dim,
+                        max_q,
+                        scale,
+                        unisram_args,
+                        l1dw_args);
+                xdnn_signal<cid, 2>(ATTN_WRITE_Q);
+            }
+        }
+        for (int kv_idx = 0; kv_idx < kv_block_num; kv_idx++) {
+            int kv_load_offset = kv_idx * kv_block_size;
+            int kv_load_start = load_kv_base + kv_load_offset;
+            int remain = cur_seq_len - kv_load_offset;
+            int load_kv_len = min(kv_block_size, remain);
+            if (remain - load_kv_len < block_args.kv_tile_min_size()) {
+                load_kv_len = remain;
+            }
+            if constexpr (cid == 0) {
+                if (kv_load_start % MAX_TOKEN_NUM_A_BUFFER == 0) {
+                    cur_buf_idx = gm_buf_idx % buf_init_num;
+                    cur_buffer_flag = buffer_flag_base + cur_buf_idx;
+                    clust_wait(cur_buffer_flag);
+                    kv_cache_base = kv_cache + (cur_buf_idx * clust_num + clust_id) * max_kv_len * head_dim;
+                }
+            }
+            // load k
+            xdnn_wait<cid, 2>(ATTN_MAC_READ_L1_K, l1_k_signal_num);
+            load_kv_engine.template load_k<cid>(kv_cache_base,
+                    local_max_kv_cache,
+                    uni_qkv_idx,
+                    uni_qkv_signal_num,
+                    l1_k_idx,
+                    batch_id,
+                    kv_load_start % MAX_TOKEN_NUM_A_BUFFER,
+                    load_kv_len,
+                    head_dim,
+                    max_seq_kv,
+                    unisram_args,
+                    l1dw_args);
+            xdnn_signal<cid, 2>(ATTN_DS_WRITE_L1_K);
+            xdnn_wait<cid, 3>(ATTN_DS_WRITE_L1_K);
+            // load v
+            xdnn_wait<cid, 2>(ATTN_MAC_READ_L1_V, l1_v_signal_num);
+            load_kv_engine.template load_v<cid>(kv_cache_base,
+                    local_max_kv_cache,
+                    uni_qkv_idx,
+                    uni_qkv_signal_num,
+                    l1_v_idx,
+                    batch_id,
+                    kv_load_start % MAX_TOKEN_NUM_A_BUFFER,
+                    load_kv_len,
+                    max_seq_kv,
+                    head_dim,
+                    uni_reduce_sum_tmp_addr,
+                    kv_block_size,
+                    mac_pv_head_dim,
+                    reduce_sum_opt,
+                    unisram_args,
+                    l1dw_args);
+            xdnn_signal<cid, 2>(ATTN_DS_WRITE_L1_V);
+            xdnn_wait<cid, 6>(ATTN_DS_WRITE_L1_V);
+            // for 4 write l and core 7 read
+            xdnn_wait<cid, 4>(ATTN_READ_L_DMAO, uni_l_signal_num_dmao);
+            xdnn_wait<cid, 4>(ATTN_READ_L_RESCALE, uni_l_signal_num_rescale);
+            for (int q_head_id = 0; q_head_id < total_head_num; q_head_id += h_sub_block_size) {
+                int load_head_num = min(h_sub_block_size, total_head_num - q_head_id);
+                if (kv_idx == 0) {
+                    xdnn_wait<cid, 3>(ATTN_WRITE_Q);
+                }
+                // mac qk
+                xdnn_wait<cid, 3>(ATTN_READ_S, uni_s_signal_num);
+                if constexpr (cid == 3) {
+                    mac_engine.template mac_qk<cid>(local_max_kv_cache,
+                            l1_q_idx,
+                            l1_k_idx,
+                            uni_s_idx,
+                            q_head_id,
+                            load_head_num,
+                            head_dim,
+                            load_kv_len,
+                            max_q_for_mac,
+                            unisram_args,
+                            l1dw_args);
+                }
+                xdnn_signal<cid, 3>(ATTN_WRITE_S);
+                xdnn_wait<cid, 4>(ATTN_WRITE_S);
+                xdnn_wait<cid, 5>(ATTN_READ_P, l1_p_signal_num);
+                // softmax
+                if constexpr (cid == 4 || cid == 5) {
+                    softmax_engine.template softmax<cid>(uni_s_idx,
+                            uni_m_idx,
+                            uni_diff_exp_idx,
+                            l1_p_idx,
+                            head_num,
+                            q_block_size,
+                            cur_seq_len,
+                            cur_qlen,
+                            q_load_len,
+                            q_head_id,
+                            h_start,
+                            load_head_num,
+                            load_kv_len,
+                            kv_idx,
+                            kv_block_num,
+                            max_p_value,
+                            reduce_sum_opt,
+                            has_attn_sink,
+                            block_args,
+                            unisram_args,
+                            l1dw_args,
+                            act_type);
+                }
+                xdnn_signal<cid, 4>(ATTN_WRITE_L);
+                xdnn_signal<cid, 5>(ATTN_WRITE_P);
+                xdnn_signal<cid, 5>(ATTN_READ_S);
+                xdnn_wait<cid, 6>(ATTN_WRITE_P);
+                // mac pv
+                if constexpr (cid == 6) {
+                    if (kv_idx > 0) {
+                        xdnn_wait<cid, 6>(ATTN_RESCALE_O);
+                    }
+                    mac_engine.template mac_pv<cid>(local_max_kv_cache,
+                            l1_p_idx,
+                            l1_v_idx,
+                            uni_o_idx,
+                            kv_idx,
+                            q_head_id,
+                            load_head_num,
+                            total_head_num,
+                            mac_pv_head_dim,
+                            load_kv_len,
+                            max_p_value,
+                            unisram_args,
+                            l1dw_args);
+                    if (kv_idx == kv_block_num - 1) {
+                        xdnn_signal<cid, 6>(ATTN_WRITE_LAST_O);
+                    } else {
+                        xdnn_signal<cid, 6>(ATTN_WRITE_O);
+                    }
+                }
+                xdnn_signal<cid, 6>(ATTN_READ_P);
+                xdnn_wait<cid, 1>(ATTN_WRITE_L);
+                xdnn_wait<cid, 7>(ATTN_WRITE_L);
+                // rescale o
+                if constexpr (cid == 1) {
+                    if (kv_idx > 0) {
+                        xdnn_wait<cid, 1>(ATTN_WRITE_O);
+                        dmao_engine.template rescale_o<cid>(kv_idx,
+                                uni_o_idx,
+                                uni_diff_exp_idx,
+                                q_head_id,
+                                load_head_num,
+                                mac_pv_head_dim,
+                                unisram_args);
+                        xdnn_signal<cid, 1>(ATTN_RESCALE_O);
+                    }
+                }
+                // dmao o
+                if constexpr (cid == 7) {
+                    // last part kv
+                    if (kv_idx == kv_block_num - 1) {
+                        xdnn_wait<cid, 7>(ATTN_WRITE_LAST_O);
+                        dmao_engine.template rs_dmao<cid>(base_o,
+                                base_tmp_o,
+                                base_max_logits,
+                                base_exp_sums,
+                                local_max_kv_cache,
+                                batch_id,
+                                cur_partition_seq_start,
+                                head_num,
+                                q_head_id,
+                                h_start,
+                                uni_tmp_o_addr,
+                                uni_o_idx,
+                                uni_m_idx,
+                                load_head_num,
+                                head_dim,
+                                uni_final_o_ld,
+                                mac_pv_head_dim,
+                                reduce_sum_opt,
+                                has_attn_sink,
+                                need_do_rn,
+                                unisram_args,
+                                act_type);
+                    }
+                }
+                uni_s_idx++;
+                l1_p_idx++;
+            }
+            xdnn_signal<cid, 3>(ATTN_MAC_READ_L1_K);
+            xdnn_signal<cid, 6>(ATTN_MAC_READ_L1_V);
+            // for 4 write l and core 7 read
+            xdnn_signal<cid, 1>(ATTN_READ_L_RESCALE);
+            xdnn_signal<cid, 7>(ATTN_READ_L_DMAO);
+            uni_m_idx++;
+            l1_k_idx++;
+            l1_v_idx++;
+            if (kv_idx > 0) {
+                uni_diff_exp_idx++;
+            }
+            if constexpr (cid == 0) {
+                if ((kv_load_start % MAX_TOKEN_NUM_A_BUFFER >= MAX_TOKEN_NUM_A_BUFFER - kv_block_size) ||
+                        kv_idx == kv_block_num - 1) {
+                    sdnn_xfence();
+                    clust_signal(cur_buffer_flag);
+                    gm_buf_idx++;
+                }
+            }
+        }
+        xdnn_signal<cid, 3>(ATTN_READ_Q);
+        xdnn_signal<cid, 7>(ATTN_READ_O);
+        uni_o_idx++;
+        l1_q_idx++;
+    }
+    if constexpr (cid == 7) {
+        float result_max = ew_driver<TEW>::get_findmax_result();
+        if (o_maxptr != nullptr) {
+            writemax_when_necessary<TO>(o_maxptr, result_max);
+        }
+    }
+
+    sdnn_xsignal_event(ATTN_SYNC);
+    if constexpr (cid == 0) {
+        for (int i = 0; i < core_num(); i++) {
+            sdnn_xwait_event(ATTN_SYNC);
+        }
+        // disable_raw_hazard_auto_check
+        ew_disable_raw_hazard_auto_check<PURE_LOCK>();
+        sdnn_xsignal_mode_cfg(0); // reset to core-based
+    }
+}
+
+namespace custom_op {
+
+template <typename TQ,
+        typename TKVCACHE,
+        typename TO,
+        typename TGEMM0,
+        typename TGEMM1,
+        typename TEW,
+        typename TID,
+        int quant_mode>
+__global__ void hybrid_attention_multistream_sdnn(const TQ* q,
+        const TKVCACHE* kv_cache,
+        TO* out,
+        float* max_logits,
+        float* lse_or_exp_sums,
+        int* signal_count,
+        float scale,
+        const float* attn_sink,
+        const float* q_maxptr,
+        const float* kv_cache_maxptr,
+        float* o_maxptr,
+        int64_t batch_num,
+        int64_t max_qlen,
+        int64_t max_seq_kv,
+        int64_t max_seq_com_kv,
+        int64_t head_num,
+        int64_t head_dim,
+        const TID* qlod,
+        const TID* seq_lengths,
+        const TID* win_seq_lengths,
+        bool is_causal,
+        int64_t max_window_size,
+        int64_t compress_ratio,
+        int64_t com_topk,
+        bool reduce_sum_opt,
+        bool swa_only,
+        bool com_only,
+        const float* table_exp,
+        int packed_id,
+        int round_mode,
+        HybridMLAv2BlockArgs block_args,
+        HybridMLAv2UnisramArgs unisram_args,
+        HybridMLAv2L1DWArgs l1dw_args) {
+    int cid = core_id();
+    // clang-format off
+    switch (cid) {
+        case 0:
+            hybrid_attention_multistream_sdnn_impl<TQ, TKVCACHE, TO, TGEMM0, TGEMM1, TEW, TID, quant_mode, 0>(
+                    q, kv_cache, out, max_logits, lse_or_exp_sums, signal_count, scale, attn_sink, q_maxptr,
+                    kv_cache_maxptr, o_maxptr, batch_num, max_qlen, max_seq_kv, max_seq_com_kv, head_num,
+                    head_dim, qlod, seq_lengths, win_seq_lengths, is_causal, max_window_size, compress_ratio,
+                    com_topk, reduce_sum_opt,
+                    swa_only, com_only, table_exp, packed_id, round_mode, block_args, unisram_args, l1dw_args);
+            break;
+        case 1:
+            hybrid_attention_multistream_sdnn_impl<TQ, TKVCACHE, TO, TGEMM0, TGEMM1, TEW, TID, quant_mode, 1>(
+                    q, kv_cache, out, max_logits, lse_or_exp_sums, signal_count, scale, attn_sink, q_maxptr,
+                    kv_cache_maxptr, o_maxptr, batch_num, max_qlen, max_seq_kv, max_seq_com_kv, head_num,
+                    head_dim, qlod, seq_lengths, win_seq_lengths, is_causal, max_window_size, compress_ratio,
+                    com_topk, reduce_sum_opt,
+                    swa_only, com_only, table_exp, packed_id, round_mode, block_args, unisram_args, l1dw_args);
+            break;
+        case 2:
+            hybrid_attention_multistream_sdnn_impl<TQ, TKVCACHE, TO, TGEMM0, TGEMM1, TEW, TID, quant_mode, 2>(
+                    q, kv_cache, out, max_logits, lse_or_exp_sums, signal_count, scale, attn_sink, q_maxptr,
+                    kv_cache_maxptr, o_maxptr, batch_num, max_qlen, max_seq_kv, max_seq_com_kv, head_num,
+                    head_dim, qlod, seq_lengths, win_seq_lengths, is_causal, max_window_size, compress_ratio,
+                    com_topk, reduce_sum_opt,
+                    swa_only, com_only, table_exp, packed_id, round_mode, block_args, unisram_args, l1dw_args);
+            break;
+        case 3:
+            hybrid_attention_multistream_sdnn_impl<TQ, TKVCACHE, TO, TGEMM0, TGEMM1, TEW, TID, quant_mode, 3>(
+                    q, kv_cache, out, max_logits, lse_or_exp_sums, signal_count, scale, attn_sink, q_maxptr,
+                    kv_cache_maxptr, o_maxptr, batch_num, max_qlen, max_seq_kv, max_seq_com_kv, head_num,
+                    head_dim, qlod, seq_lengths, win_seq_lengths, is_causal, max_window_size, compress_ratio,
+                    com_topk, reduce_sum_opt,
+                    swa_only, com_only, table_exp, packed_id, round_mode, block_args, unisram_args, l1dw_args);
+            break;
+        case 4:
+            hybrid_attention_multistream_sdnn_impl<TQ, TKVCACHE, TO, TGEMM0, TGEMM1, TEW, TID, quant_mode, 4>(
+                    q, kv_cache, out, max_logits, lse_or_exp_sums, signal_count, scale, attn_sink, q_maxptr,
+                    kv_cache_maxptr, o_maxptr, batch_num, max_qlen, max_seq_kv, max_seq_com_kv, head_num,
+                    head_dim, qlod, seq_lengths, win_seq_lengths, is_causal, max_window_size, compress_ratio,
+                    com_topk, reduce_sum_opt,
+                    swa_only, com_only, table_exp, packed_id, round_mode, block_args, unisram_args, l1dw_args);
+            break;
+        case 5:
+            hybrid_attention_multistream_sdnn_impl<TQ, TKVCACHE, TO, TGEMM0, TGEMM1, TEW, TID, quant_mode, 5>(
+                    q, kv_cache, out, max_logits, lse_or_exp_sums, signal_count, scale, attn_sink, q_maxptr,
+                    kv_cache_maxptr, o_maxptr, batch_num, max_qlen, max_seq_kv, max_seq_com_kv, head_num,
+                    head_dim, qlod, seq_lengths, win_seq_lengths, is_causal, max_window_size, compress_ratio,
+                    com_topk, reduce_sum_opt,
+                    swa_only, com_only, table_exp, packed_id, round_mode, block_args, unisram_args, l1dw_args);
+            break;
+        case 6:
+            hybrid_attention_multistream_sdnn_impl<TQ, TKVCACHE, TO, TGEMM0, TGEMM1, TEW, TID, quant_mode, 6>(
+                    q, kv_cache, out, max_logits, lse_or_exp_sums, signal_count, scale, attn_sink, q_maxptr,
+                    kv_cache_maxptr, o_maxptr, batch_num, max_qlen, max_seq_kv, max_seq_com_kv, head_num,
+                    head_dim, qlod, seq_lengths, win_seq_lengths, is_causal, max_window_size, compress_ratio,
+                    com_topk, reduce_sum_opt,
+                    swa_only, com_only, table_exp, packed_id, round_mode, block_args, unisram_args, l1dw_args);
+            break;
+        case 7:
+            hybrid_attention_multistream_sdnn_impl<TQ, TKVCACHE, TO, TGEMM0, TGEMM1, TEW, TID, quant_mode, 7>(
+                    q, kv_cache, out, max_logits, lse_or_exp_sums, signal_count, scale, attn_sink, q_maxptr,
+                    kv_cache_maxptr, o_maxptr, batch_num, max_qlen, max_seq_kv, max_seq_com_kv, head_num,
+                    head_dim, qlod, seq_lengths, win_seq_lengths, is_causal, max_window_size, compress_ratio,
+                    com_topk, reduce_sum_opt,
+                    swa_only, com_only, table_exp, packed_id, round_mode, block_args, unisram_args, l1dw_args);
+            break;
+    }
+    // clang-format on
+}
+
+#define XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(                                                                          \
+        TYPE_Q, TYPE_KVCACHE, TYPE_O, TYPE_GEMM0, TYPE_GEMM1, TYPE_EW, TYPE_ID, quant_mode)                            \
+    template __global__ void                                                                                           \
+    hybrid_attention_multistream_sdnn<TYPE_Q, TYPE_KVCACHE, TYPE_O, TYPE_GEMM0, TYPE_GEMM1, TYPE_EW, TYPE_ID,          \
+            quant_mode>(const TYPE_Q* q,                                                                               \
+                        const TYPE_KVCACHE* kv_cache,                                                                  \
+                        TYPE_O* out,                                                                                   \
+                        float* max_logits,                                                                             \
+                        float* lse_or_exp_sums,                                                                        \
+                        int* signal_count,                                                                             \
+                        float scale,                                                                                   \
+                        const float* attn_sink,                                                                        \
+                        const float* q_maxptr,                                                                         \
+                        const float* kv_cache_maxptr,                                                                  \
+                        float* o_maxptr,                                                                               \
+                        int64_t batch_num,                                                                             \
+                        int64_t max_qlen,                                                                              \
+                        int64_t max_seq_kv,                                                                            \
+                        int64_t max_seq_com_kv,                                                                        \
+                        int64_t head_num,                                                                              \
+                        int64_t head_dim,                                                                              \
+                        const TYPE_ID* qlod,                                                                           \
+                        const TYPE_ID* seq_lengths,                                                                    \
+                        const TYPE_ID* win_seq_lengths,                                                                \
+                        bool is_causal,                                                                                \
+                        int64_t max_window_size,                                                                       \
+                        int64_t compress_ratio,                                                                        \
+                        int64_t com_topk,                                                                              \
+                        bool reduce_sum_opt,                                                                           \
+                        bool swa_only,                                                                                 \
+                        bool com_only,                                                                                 \
+                        const float* table_exp,                                                                        \
+                        int packed_id,                                                                                 \
+                        int round_mode,                                                                                \
+                        HybridMLAv2BlockArgs block_args,                                                               \
+                        HybridMLAv2UnisramArgs unisram_args,                                                           \
+                        HybridMLAv2L1DWArgs l1dw_args);
+
+// clang-format off
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(float,     float,     float,     float,     float,     float,     int,     0);
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(float,     float,     float,     tfloat32,  tfloat32,  float,     int,     0);
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(float16,   float16,   float16,   float16,   float16,   float,     int,     0);
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(xbfloat16, xbfloat16, xbfloat16, xbfloat16, xbfloat16, float,     int,     0);
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(xbfloat16, xbfloat16, xbfloat16, xbfloat16, xbfloat16, xbfloat16, int,     0);
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(float16,   float16,   float16,   float16,   float16,   float16,   int,     0);
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(bfloat16,  bfloat16,  bfloat16,  float,     float,     float,     int,     0);
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(bfloat16,  bfloat16,  float,     float,     float,     float,     int,     0);
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(bfloat16,  bfloat16,  bfloat16,  tfloat32,  tfloat32,  float,     int,     0);
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(bfloat16,  bfloat16,  float,     tfloat32,  tfloat32,  float,     int,     0);
+// for perChannel
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(float16,   int8_t,    float16,   float16,   float16,   float16,   int,     3);
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(float16,   int8_t,    float16,   float16,   float16,   float,     int,     3);
+// for fusion cast
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(float16,   float16,   bfloat16,  float16,   float16,   float,     int,     0);
+XPU_DEF_HYBRID_ATTN_MULTISTREAM_SDNN(xbfloat16, xbfloat16, bfloat16,  xbfloat16, xbfloat16, float,     int,     0);
+// clang-format on
+}  // namespace custom_op

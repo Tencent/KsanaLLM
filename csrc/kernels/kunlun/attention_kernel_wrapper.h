@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "device/kunlun/hybrid_attention_workspace.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
 
 namespace ksana_llm {
@@ -166,10 +167,9 @@ int XpuMlaReshapeCachedKV(xdnn::Context* ctx, const T* kv_data, TCACHE* kv_cache
 // the physical block stride. Both eager and graph capture use this same kernel.
 // num_blocks bounds the physical block ids and cache has num_blocks * block_stride_elems
 // uint16 elements; the layer-local cache pointer already includes the layer offset.
-int XpuMlaStorePackedKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* cache,
-                        const int32_t* block_table, const int32_t* seq_lens, int64_t batch,
-                        int64_t num_blocks, int64_t table_cols, int64_t block_token_num,
-                        int64_t kv_lora_rank, int64_t block_stride_elems);
+int XpuMlaStorePackedKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* cache, const int32_t* block_table,
+                        const int32_t* seq_lens, int64_t batch, int64_t num_blocks, int64_t table_cols,
+                        int64_t block_token_num, int64_t kv_lora_rank, int64_t block_stride_elems);
 
 // Store a request-major verify chain at seq_lens[request] - tokens_per_seq + token_index.
 int XpuMlaStoreChainKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* cache, const int32_t* block_table,
@@ -206,8 +206,8 @@ int XpuMlaGlobalIndices(void* stream, const int32_t* local, int32_t* global, con
 int XpuGlm5Int8PrefillLoc(void* stream, int32_t* loc, const int32_t* block_table, const int32_t* qlod,
                           const uint64_t* prefix_lod, int64_t tokens, int64_t batch, int64_t num_blocks,
                           int64_t table_cols, int64_t block_tokens);
-int XpuGlm5Int8DecodeLoc(void* stream, int32_t* loc, const int32_t* block_table, const int32_t* seq_lens,
-                         int64_t batch, int64_t num_blocks, int64_t table_cols, int64_t block_tokens);
+int XpuGlm5Int8DecodeLoc(void* stream, int32_t* loc, const int32_t* block_table, const int32_t* seq_lens, int64_t batch,
+                         int64_t num_blocks, int64_t table_cols, int64_t block_tokens);
 int XpuGlm5Int8PagedIndices(void* stream, const int32_t* local, int32_t* physical, const int32_t* block_table,
                             const int32_t* qlod, const int32_t* kvlod, int64_t queries, int64_t width, int64_t batch,
                             int64_t table_cols, int64_t block_tokens, int64_t num_blocks, int64_t out_width = 0);
@@ -295,10 +295,11 @@ int XpuKpeExpand(xdnn::Context* ctx, const T* k_pe, T* v_k, int64_t tokens, int6
 
 // ── DeepSeek-V4.1 SWA attention ─────────────────────────────────────────────
 
-// Disabled by default; set KSANA_HYBRID_ATTN_MULTISTREAM=1 before startup to enable.
-bool IsXpuHybridAttentionMultiStreamEnabled();
+// Enabled by default; set KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH=1 before startup to disable.
+bool IsXpuHybridAttentionDualLaunchEnabled();
 
-// DeepSeek-V4.1 sliding-window attention with optional compressed KV; wraps xfa::hybrid_attention.
+// DeepSeek-V4.1 sliding-window attention with optional compressed KV; dispatches
+// to vendored dual launch or the XFA single-stream implementation.
 // q/o: [Σ q_seq, head_num, head_dim]; XB input produces BF16 output, otherwise T.
 // win_indices: [Σ q_seq, max_window_size], indexing head_dim-wide rows in the flat win_kv_cache
 //   with pool-block strides included. com_indices similarly indexes com_kv_cache.
@@ -308,9 +309,12 @@ bool IsXpuHybridAttentionMultiStreamEnabled();
 //   Both use host arrays with optional device copies.
 // max_logits/lse: optional scratch, [Σ q_seq, head_num] or larger; nullptr is allowed.
 // total_win_cache_token_num/total_com_cache_token_num: cache row counts; -1 enables inference.
-// side_stream: optional gather stream for XB compressed attention; wrapper handles synchronization.
-//   Requires KSANA_HYBRID_ATTN_MULTISTREAM=1 and a dedicated L3 context owned by the caller;
-//   nullptr disables the side stream.
+// workspace: primary-stream scratch owned by the device context. XB compressed
+// attention uses the XRE dual launch pair by default; setting
+// KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH=1 disables it. The serving startup injects
+// XPU_DUAL_LAUNCH_RESERVE_HWQ=1 and CUDA_DEVICE_MAX_CONNECTIONS=8 before importing
+// torch; standalone C++ clients must set them before runtime initialization.
+// nullptr selects the single-stream path.
 template <typename T, typename TID = int32_t>
 int XpuHybridAttention(xdnn::Context* ctx, const T* q, const T* win_kv_cache, const TID* win_indices,
                        const T* com_kv_cache, const TID* com_indices,
@@ -320,6 +324,6 @@ int XpuHybridAttention(xdnn::Context* ctx, const T* q, const T* win_kv_cache, co
                        const TID* kvseqlen, int kvseqlen_len, const TID* kvseqlen_device, float softmax_scale,
                        bool is_causal, int64_t max_window_size, int64_t compress_ratio, int64_t com_topk,
                        const float* attn_sink, int64_t total_win_cache_token_num, int64_t total_com_cache_token_num,
-                       void* side_stream);
+                       HybridAttentionWorkspace* workspace);
 
 }  // namespace ksana_llm

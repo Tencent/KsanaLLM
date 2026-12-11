@@ -11,8 +11,9 @@
 #include "runtime/xpu_context.h"          // xmlir_rt::getXpuKernelContext
 #include "xpu/refactor/xpukernel_math.h"  // xpytorch::xpu::api::Context
 
-#include "device/kunlun/xpu_utils.h"
 #include "device/cp_comm_group.h"  // ComputeCpGroupTopology: pure int arithmetic, device-agnostic
+#include "device/kunlun/xpu_utils.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 
@@ -62,39 +63,53 @@ void* KunlunDeviceContextExtension<T>::GetXdnnContext(void* stream) {
 }
 
 template <int T>
-void* KunlunDeviceContextExtension<T>::GetMultiStreamContext() {
-  if (multi_stream_ctx_ == nullptr) {
+void* KunlunDeviceContextExtension<T>::GetHybridAttentionContext() {
+  if (hybrid_attention_ctx_ == nullptr) {
     auto* ctx = xdnn::create_context();
-    KLLM_CHECK_WITH_INFO(ctx != nullptr, "Failed to create multi-stream xdnn context");
+    KLLM_CHECK_WITH_INFO(ctx != nullptr, "Failed to create hybrid attention xdnn context");
     try {
-      constexpr size_t l3_bytes = 90 * 1024 * 1024;
-      void* l3 = nullptr;
-      XPU_CHECK(xpu_malloc(&l3, l3_bytes, XPU_MEM_L3));
-      const int ret = ctx->_l3_mgr.set(l3, l3_bytes, true);
-      if (ret != 0) xpu_free(l3);
-      XPU_CHECK(ret);
-      multi_stream_ctx_ = ctx;
+      // Preserve the existing single-stream arena when dual launch is disabled.
+      // Dual launch owns its persistent L3 ring separately. Do not also reserve
+      // this 90 MiB arena: both allocations would exceed P800's 96 MiB L3.
+      if (IsEnvEnabled("KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH")) {
+        constexpr size_t l3_bytes = 90 * 1024 * 1024;
+        void* l3 = nullptr;
+        XPU_CHECK(xpu_malloc(&l3, l3_bytes, XPU_MEM_L3));
+        const int ret = ctx->_l3_mgr.set(l3, l3_bytes, true);
+        if (ret != 0) xpu_free(l3);
+        XPU_CHECK(ret);
+      }
+      ctx->set_stream(base_ptr_->GetPrimaryComputeStream().Get(), false);
+      hybrid_attention_ctx_ = ctx;
     } catch (...) {
       xdnn::destroy_context(ctx);
       throw;
     }
   }
-  auto* ctx = static_cast<xdnn::Context*>(multi_stream_ctx_);
-  ctx->set_stream(base_ptr_->GetPrimaryComputeStream().Get(), false);
-  return ctx;
+  return hybrid_attention_ctx_;
+}
+
+template <int T>
+HybridAttentionWorkspace* KunlunDeviceContextExtension<T>::GetHybridAttentionWorkspace() {
+  if (!hybrid_workspace_.gathered) {
+    auto* ctx = static_cast<xdnn::Context*>(GetHybridAttentionContext());
+    hybrid_workspace_.Allocate(ctx->nsdnn());
+  }
+  return &hybrid_workspace_;
 }
 
 template <int T>
 void KunlunDeviceContextExtension<T>::Destroy() {
   xpu_wait(base_ptr_->GetPrimaryComputeStream().Get());
   xpu_wait(base_ptr_->GetSecondaryComputeStream().Get());
+  hybrid_workspace_.Free();
   if (secondary_xdnn_ctx_) {
     xdnn::destroy_context(static_cast<xdnn::Context*>(secondary_xdnn_ctx_));
     secondary_xdnn_ctx_ = nullptr;
   }
-  if (multi_stream_ctx_) {
-    xdnn::destroy_context(static_cast<xdnn::Context*>(multi_stream_ctx_));
-    multi_stream_ctx_ = nullptr;
+  if (hybrid_attention_ctx_) {
+    xdnn::destroy_context(static_cast<xdnn::Context*>(hybrid_attention_ctx_));
+    hybrid_attention_ctx_ = nullptr;
   }
   if (xdnn_ctx_) {
     auto* ctx = static_cast<xdnn::Context*>(xdnn_ctx_);
@@ -164,8 +179,7 @@ void KunlunDeviceContextExtension<T>::InitBkclParam(const BKCLUniqueId& bkcl_uid
                          fmt::format("attn_tp_uids has {} entries but this rank needs cp_key {}; the uid list "
                                      "IpcFuncWrapper generated doesn't match cp_size={}",
                                      attn_tp_uids.size(), topo.cp_key, cp_size));
-    BKCL_CHECK(bkcl_init_rank(&bkcl_param_.attn_tp_comm.comm, topo.cp_color, attn_tp_size,
-                              &attn_tp_uids[topo.cp_key]));
+    BKCL_CHECK(bkcl_init_rank(&bkcl_param_.attn_tp_comm.comm, topo.cp_color, attn_tp_size, &attn_tp_uids[topo.cp_key]));
     bkcl_param_.attn_tp_comm.rank = topo.cp_color;
     bkcl_param_.attn_tp_comm.world_size = attn_tp_size;
     KLLM_LOG_INFO << fmt::format("Init ATTN_TP sub-communicator: device_rank {}, attn_tp_rank {}/{}", device_rank,
@@ -173,12 +187,14 @@ void KunlunDeviceContextExtension<T>::InitBkclParam(const BKCLUniqueId& bkcl_uid
   }
 }
 
-template void KunlunDeviceContextExtension<DEVICE_TYPE_KUNLUN>::InitBkclParam(
-    const BKCLUniqueId&, const std::vector<BKCLUniqueId>&, const std::vector<BKCLUniqueId>&, int, int);
-
+template void KunlunDeviceContextExtension<DEVICE_TYPE_KUNLUN>::InitBkclParam(const BKCLUniqueId&,
+                                                                              const std::vector<BKCLUniqueId>&,
+                                                                              const std::vector<BKCLUniqueId>&, int,
+                                                                              int);
 
 template void* KunlunDeviceContextExtension<DEVICE_TYPE_KUNLUN>::GetXdnnContext(void*);
-template void* KunlunDeviceContextExtension<DEVICE_TYPE_KUNLUN>::GetMultiStreamContext();
+template void* KunlunDeviceContextExtension<DEVICE_TYPE_KUNLUN>::GetHybridAttentionContext();
+template HybridAttentionWorkspace* KunlunDeviceContextExtension<DEVICE_TYPE_KUNLUN>::GetHybridAttentionWorkspace();
 
 template <int T>
 void* KunlunDeviceContextExtension<T>::GetXpuKernelContext(void* stream) {

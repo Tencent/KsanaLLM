@@ -1289,7 +1289,21 @@ TEST_F(Dsv41MqaMetaTest, PcpDecodeTpSlicesMatchFullHeadReference) {
       Tensor kv(LOCATION_DEVICE, TYPE_BF16, {rows, kHeadDim});
       Tensor topk(LOCATION_DEVICE, TYPE_INT32, {rows, topk_width});
       std::vector<int32_t> indices(rows * topk_width, -1);
-      for (size_t t = 0; t < rows; ++t) indices[t * topk_width] = 0;
+      if (ratio > 0) {
+        const size_t block_tokens = kBlockTokens / ratio;
+        size_t row_offset = 0;
+        for (const auto& request : requests) {
+          const size_t query_rows = request.GetInputIdsLength();
+          for (size_t t = 0; t < query_rows; ++t) {
+            const size_t compressed_count = std::min<size_t>((request.kv_cached_token_num + t + 1) / ratio, topk_width);
+            // Fill every visible compressed row; only unused top-k columns keep the -1 padding.
+            for (size_t row = 0; row < compressed_count; ++row) {
+              indices[(row_offset + t) * topk_width + row] = row / block_tokens * kPoolStride + row % block_tokens;
+            }
+          }
+          row_offset += query_rows;
+        }
+      }
       Memcpy(sink.GetPtr<void>(), sink_host.data(), sink.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
       Memcpy(topk.GetPtr<void>(), indices.data(), topk.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
       auto reset_kv = [&] {

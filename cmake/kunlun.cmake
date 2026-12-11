@@ -43,6 +43,7 @@ endif()
 # 优先从 SDK 的 _versions.txt 读取，否则用 CACHE 默认值。
 set(XHPC_VERSION_DATE "20260305" CACHE STRING "XHPC date version, override if SDK upgraded")
 if(EXISTS "${XMLIR_DIR}/_versions.txt")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${XMLIR_DIR}/_versions.txt")
   file(READ "${XMLIR_DIR}/_versions.txt" _versions_content)
   string(REGEX MATCH "XHPC:[ \t]*([0-9]+)" _ "${_versions_content}")
   if(CMAKE_MATCH_1)
@@ -149,6 +150,7 @@ set(XPU_SHARED_LIBS
   xpu_dnn
   xpu_blas
   xpu_flash_attention
+  xpucuda
   xpurt
   xpuml
   cudart

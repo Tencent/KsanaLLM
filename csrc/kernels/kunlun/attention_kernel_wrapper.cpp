@@ -13,15 +13,15 @@
 #include <infer_ops.h>       // infer_ops::reshape_and_cache
 #include <infer_ops_rope.h>  // infer_ops::rotary_embedding_neox
 
+#include <algorithm>
 #include <array>
-#include <cstdlib>
 #include <mutex>
-#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include "device/kunlun/xpu_utils.h"
+#include "klx/hybrid_attention_multistream.h"
 #include "utils/logger.h"
 #include "utils/utils.h"
 
@@ -514,24 +514,21 @@ template int XpuXbf16ToBf16<xbfloat16_t, bfloat16>(xdnn::Context*, const xbfloat
 
 // ── MLA: KV Cache Write ──────────────────────────────────────────────────────
 
-extern "C" int launch_sparse_mla_store_kernel(const uint16_t* packed, uint16_t* cache,
-                                               const int32_t* block_table, const int32_t* seq_lens,
-                                               int64_t batch, int64_t num_blocks, int64_t table_cols,
-                                               int64_t block_token_num, int64_t kv_lora_rank,
-                                               int64_t block_stride_elems, void* stream);
+extern "C" int launch_sparse_mla_store_kernel(const uint16_t* packed, uint16_t* cache, const int32_t* block_table,
+                                              const int32_t* seq_lens, int64_t batch, int64_t num_blocks,
+                                              int64_t table_cols, int64_t block_token_num, int64_t kv_lora_rank,
+                                              int64_t block_stride_elems, void* stream);
 
-int XpuMlaStorePackedKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* cache,
-                        const int32_t* block_table, const int32_t* seq_lens, int64_t batch,
-                        int64_t num_blocks, int64_t table_cols, int64_t block_token_num,
-                        int64_t kv_lora_rank, int64_t block_stride_elems) {
+int XpuMlaStorePackedKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* cache, const int32_t* block_table,
+                        const int32_t* seq_lens, int64_t batch, int64_t num_blocks, int64_t table_cols,
+                        int64_t block_token_num, int64_t kv_lora_rank, int64_t block_stride_elems) {
   if (ctx == nullptr || packed == nullptr || cache == nullptr || block_table == nullptr || seq_lens == nullptr ||
       batch <= 0 || num_blocks <= 0 || table_cols <= 0 || block_token_num <= 0 || kv_lora_rank <= 0 ||
       block_stride_elems < block_token_num * kv_lora_rank) {
     return -1;
   }
-  return launch_sparse_mla_store_kernel(packed, cache, block_table, seq_lens, batch, num_blocks,
-                                        table_cols, block_token_num, kv_lora_rank, block_stride_elems,
-                                        ctx->xpu_stream);
+  return launch_sparse_mla_store_kernel(packed, cache, block_table, seq_lens, batch, num_blocks, table_cols,
+                                        block_token_num, kv_lora_rank, block_stride_elems, ctx->xpu_stream);
 }
 
 extern "C" int launch_sparse_mla_store_chain_kernel(const uint16_t* packed, uint16_t* cache, const int32_t* block_table,
@@ -548,10 +545,10 @@ int XpuMlaStoreChainKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* cac
 }
 
 extern "C" int launch_sparse_mla_prefill_store_kernel(const uint16_t* packed, uint16_t* cache,
-                                                      const int32_t* block_table, const int32_t* qlod,
-                                                      int64_t tokens, int64_t batch, int64_t num_blocks,
-                                                      int64_t table_cols, int64_t block_tokens,
-                                                      int64_t width, int64_t block_stride, void* stream);
+                                                      const int32_t* block_table, const int32_t* qlod, int64_t tokens,
+                                                      int64_t batch, int64_t num_blocks, int64_t table_cols,
+                                                      int64_t block_tokens, int64_t width, int64_t block_stride,
+                                                      void* stream);
 
 extern "C" int launch_sparse_mla_prefill_store_prefix_kernel(const uint16_t* packed, uint16_t* cache,
                                                              const int32_t* block_table, const int32_t* qlod,
@@ -565,8 +562,8 @@ int XpuMlaStorePrefillKv(xdnn::Context* ctx, const uint16_t* packed, uint16_t* c
                          int64_t block_token_num, int64_t kv_lora_rank, int64_t block_stride_elems,
                          const uint64_t* prefix_lod) {
   if (ctx == nullptr || packed == nullptr || cache == nullptr || block_table == nullptr || qlod == nullptr ||
-      tokens <= 0 || batch <= 0 || num_blocks <= 0 || table_cols <= 0 || block_token_num <= 0 ||
-      kv_lora_rank <= 0 || block_stride_elems / block_token_num < kv_lora_rank) {
+      tokens <= 0 || batch <= 0 || num_blocks <= 0 || table_cols <= 0 || block_token_num <= 0 || kv_lora_rank <= 0 ||
+      block_stride_elems / block_token_num < kv_lora_rank) {
     return -1;
   }
   // Whole-step sanity bound only: a row needs ceil(len / block_token_num) pages,
@@ -595,19 +592,19 @@ extern "C" int launch_glm5_int8_decode_loc_kernel(int32_t* loc, const int32_t* b
                                                   int64_t batch, int64_t num_blocks, int64_t table_cols,
                                                   int64_t block_tokens, void* stream);
 extern "C" int launch_glm5_int8_paged_indices_kernel(const int32_t* local, int32_t* physical,
-                                                    const int32_t* block_table, const int32_t* qlod,
-                                                    const int32_t* kvlod, int64_t queries, int64_t width,
-                                                    int64_t out_width, int64_t batch, int64_t table_cols,
-                                                    int64_t block_tokens, int64_t num_blocks, void* stream);
+                                                     const int32_t* block_table, const int32_t* qlod,
+                                                     const int32_t* kvlod, int64_t queries, int64_t width,
+                                                     int64_t out_width, int64_t batch, int64_t table_cols,
+                                                     int64_t block_tokens, int64_t num_blocks, void* stream);
 extern "C" int launch_glm5_int8_dequant_gather_kernel(const int8_t* cache, uint16_t* dense, const int32_t* block_table,
-                                                     const int32_t* kvlod, int64_t batch, int64_t table_cols,
-                                                     int64_t block_tokens, int64_t num_blocks, int64_t kv_lora,
-                                                     void* stream);
+                                                      const int32_t* kvlod, int64_t batch, int64_t table_cols,
+                                                      int64_t block_tokens, int64_t num_blocks, int64_t kv_lora,
+                                                      void* stream);
 extern "C" int launch_glm5_int8_expand_slots_kernel(int32_t* slots, const int32_t* block_table, const int32_t* kvlod,
-                                                   int64_t batch, int64_t num_cols, int64_t table_cols,
-                                                   int64_t block_tokens, int64_t num_blocks, void* stream);
+                                                    int64_t batch, int64_t num_cols, int64_t table_cols,
+                                                    int64_t block_tokens, int64_t num_blocks, void* stream);
 extern "C" int launch_glm5_int8_fold_slots_kernel(const int32_t* in, int32_t* out, int64_t rows, int64_t in_width,
-                                                 int64_t out_width, int64_t num_slots, void* stream);
+                                                  int64_t out_width, int64_t num_slots, void* stream);
 extern "C" int launch_glm5_int8_zero_bytes_kernel(uint8_t* dst, int64_t bytes, void* stream);
 extern "C" int launch_sparse_mla_global_indices_kernel(const int32_t* local, int32_t* global, const int32_t* qlod,
                                                        const int32_t* kvlod, int64_t queries, int64_t width,
@@ -645,7 +642,7 @@ int XpuGlm5Int8PagedIndices(void* stream, const int32_t* local, int32_t* physica
   // Never widen a caller-supplied width: the caller sized `physical` with it.
   if (out_width < width) return -1;
   return launch_glm5_int8_paged_indices_kernel(local, physical, block_table, qlod, kvlod, queries, width, out_width,
-                                              batch, table_cols, block_tokens, num_blocks, stream);
+                                               batch, table_cols, block_tokens, num_blocks, stream);
 }
 
 int XpuGlm5Int8DequantGather(void* stream, const int8_t* cache, uint16_t* dense, const int32_t* block_table,
@@ -669,8 +666,8 @@ int XpuGlm5Int8FoldSlots(void* stream, const int32_t* in, int32_t* out, int64_t 
 
 int XpuMlaGlobalIndices(void* stream, const int32_t* local, int32_t* global, const int32_t* qlod, const int32_t* kvlod,
                         int64_t queries, int64_t width, int64_t batch) {
-  if (local == nullptr || global == nullptr || local == global || qlod == nullptr || kvlod == nullptr ||
-      queries <= 0 || width <= 0 || batch <= 0) {
+  if (local == nullptr || global == nullptr || local == global || qlod == nullptr || kvlod == nullptr || queries <= 0 ||
+      width <= 0 || batch <= 0) {
     return -1;
   }
   return launch_sparse_mla_global_indices_kernel(local, global, qlod, kvlod, queries, width, batch, stream);
@@ -1163,36 +1160,10 @@ int XpuKpeExpand<float>(xdnn::Context*, const float*, float*, int64_t, int64_t, 
 
 // ── DeepSeek-V4.1 SWA attention over an indexed window cache ──────────────────
 
-bool IsXpuHybridAttentionMultiStreamEnabled() {
-  static const bool enabled = IsEnvEnabled("KSANA_HYBRID_ATTN_MULTISTREAM");
+bool IsXpuHybridAttentionDualLaunchEnabled() {
+  static const bool enabled = !IsEnvEnabled("KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH");
   return enabled;
 }
-
-namespace {
-
-// XFA reads this process-wide switch during host dispatch. Restore it after enqueue.
-class ScopedHybridAttentionMode {
- public:
-  explicit ScopedHybridAttentionMode(bool multistream) {
-    const char* old = std::getenv(kEnv);
-    present_ = old != nullptr;
-    if (old) previous_ = old;
-    KLLM_CHECK_WITH_INFO(setenv(kEnv, multistream ? "3" : "0", 1) == 0, "Failed to set hybrid attention mode");
-  }
-  ~ScopedHybridAttentionMode() {
-    if (present_)
-      setenv(kEnv, previous_.c_str(), 1);
-    else
-      unsetenv(kEnv);
-  }
-
- private:
-  static constexpr const char* kEnv = "XPU_HYBRID_ATTN_USE_GATHER_MULTISTREAM";
-  bool present_ = false;
-  std::string previous_;
-};
-
-}  // namespace
 
 template <typename T, typename TID>
 int XpuHybridAttention(xdnn::Context* ctx, const T* q, const T* win_kv_cache, const TID* win_indices,
@@ -1203,51 +1174,52 @@ int XpuHybridAttention(xdnn::Context* ctx, const T* q, const T* win_kv_cache, co
                        const TID* kvseqlen, int kvseqlen_len, const TID* kvseqlen_device, float softmax_scale,
                        bool is_causal, int64_t max_window_size, int64_t compress_ratio, int64_t com_topk,
                        const float* attn_sink, int64_t total_win_cache_token_num, int64_t total_com_cache_token_num,
-                       void* side_stream) {
+                       HybridAttentionWorkspace* workspace) {
   using Tr = MlaPagedAttnTrait<T>;
   using TO = std::conditional_t<std::is_same_v<T, xbfloat16_t>, xdnn_bf16, typename Tr::TO>;
 
+  // Uniform host-only offsets are derived by the kernels (PCP uses this path).
+  // Ragged host-only offsets use the SDK fallback, which owns their device staging.
+  const bool dual_launch =
+      IsXpuHybridAttentionDualLaunchEnabled() && std::is_same_v<T, xbfloat16_t> && workspace != nullptr &&
+      com_kv_cache != nullptr && com_indices != nullptr && compress_ratio > 0 && com_topk > 0 && max_seq_com_kv > 0 &&
+      batch_num > 0 && batch_num <= 4096 && head_dim == 512 && total_win_cache_token_num > 0 &&
+      total_com_cache_token_num > 0 && kvseqlen_device != nullptr && qlod != nullptr && qlod_len == batch_num + 1 &&
+      (qlod_device != nullptr ||
+       (qlod[0] == 0 && std::adjacent_find(qlod, qlod + qlod_len, [max_seq_q](TID prev, TID next) {
+                          return static_cast<int64_t>(next) - prev != max_seq_q;
+                        }) == qlod + qlod_len));
+  if (dual_launch) {
+    using namespace baidu::xpu::custom_op;
+    return hybrid_attention_multistream<Dtype::kXbf16, Dtype::kXbf16, Dtype::kBf16, Dtype::kXbf16, Dtype::kF32>(
+        ctx, q, win_kv_cache, win_indices, o, softmax_scale, batch_num, max_seq_q, max_seq_kv, max_seq_com_kv, head_num,
+        head_dim, is_causal, max_window_size, compress_ratio, com_topk, com_kv_cache, com_indices, qlod_device,
+        kvseqlen_device, /*win_kvseqlen=*/nullptr, attn_sink, max_logits, lse, head_dim * sizeof(T),
+        head_dim * sizeof(T), /*packed_kv=*/false, qlod[qlod_len - 1], total_win_cache_token_num,
+        total_com_cache_token_num, workspace->signals, workspace->signal_elems, workspace->gathered,
+        workspace->gathered_elems);
+  }
   xdnn::VectorParam<TID> qlod_param = {const_cast<TID*>(qlod), qlod_len, const_cast<TID*>(qlod_device)};
   xdnn::VectorParam<TID> kvseqlen_param = {const_cast<TID*>(kvseqlen), kvseqlen_len, const_cast<TID*>(kvseqlen_device)};
-
-  const bool multistream = IsXpuHybridAttentionMultiStreamEnabled() && std::is_same_v<T, xbfloat16_t> &&
-                           side_stream != nullptr && side_stream != ctx->xpu_stream && com_kv_cache != nullptr &&
-                           com_indices != nullptr && compress_ratio > 0 && com_topk > 0 && max_seq_com_kv > 0 &&
-                           batch_num <= 4096;
-  if (multistream) {
-    const auto ready = ctx->get_multi_stream_ctx()->get_main_stream_event();
-    XPU_CHECK(xpu_event_record(ready, ctx->xpu_stream));
-    XPU_CHECK(xpu_stream_wait_event(side_stream, ready));
-  }
-  int ret;
-  {
-    ScopedHybridAttentionMode mode(multistream);
-    ret = xfa::hybrid_attention<typename Tr::TQ, typename Tr::TKV, TO, typename Tr::TGEMM0, float, TID, 0>(
-        ctx, reinterpret_cast<const typename Tr::TQ*>(q), reinterpret_cast<const typename Tr::TKV*>(win_kv_cache),
-        win_indices, reinterpret_cast<const typename Tr::TKV*>(com_kv_cache), com_indices, xcast_m(o), max_logits, lse,
-        batch_num, max_seq_q, max_seq_kv, max_seq_com_kv, head_num, head_dim, qlod_param, kvseqlen_param, softmax_scale,
-        is_causal, max_window_size, compress_ratio, com_topk, attn_sink, /*q_maxptr=*/nullptr,
-        /*kv_cache_maxptr=*/nullptr, /*o_maxptr=*/nullptr, multistream ? side_stream : nullptr,
-        total_win_cache_token_num, total_com_cache_token_num);
-  }
-  if (multistream) {
-    const auto done = ctx->get_multi_stream_ctx()->get_side_stream_event();
-    XPU_CHECK(xpu_event_record(done, side_stream));
-    XPU_CHECK(xpu_stream_wait_event(ctx->xpu_stream, done));
-  }
-  return ret;
+  return xfa::hybrid_attention<typename Tr::TQ, typename Tr::TKV, TO, typename Tr::TGEMM0, float, TID, 0>(
+      ctx, reinterpret_cast<const typename Tr::TQ*>(q), reinterpret_cast<const typename Tr::TKV*>(win_kv_cache),
+      win_indices, reinterpret_cast<const typename Tr::TKV*>(com_kv_cache), com_indices, xcast_m(o), max_logits, lse,
+      batch_num, max_seq_q, max_seq_kv, max_seq_com_kv, head_num, head_dim, qlod_param, kvseqlen_param, softmax_scale,
+      is_causal, max_window_size, compress_ratio, com_topk, attn_sink, /*q_maxptr=*/nullptr,
+      /*kv_cache_maxptr=*/nullptr, /*o_maxptr=*/nullptr, nullptr, total_win_cache_token_num, total_com_cache_token_num);
 }
 
 template int XpuHybridAttention<bfloat16, int32_t>(xdnn::Context*, const bfloat16*, const bfloat16*, const int32_t*,
                                                    const bfloat16*, const int32_t*, bfloat16*, float*, float*, int64_t,
                                                    int64_t, int64_t, int64_t, int64_t, int64_t, const int32_t*, int,
                                                    const int32_t*, const int32_t*, int, const int32_t*, float, bool,
-                                                   int64_t, int64_t, int64_t, const float*, int64_t, int64_t, void*);
+                                                   int64_t, int64_t, int64_t, const float*, int64_t, int64_t,
+                                                   HybridAttentionWorkspace*);
 template int XpuHybridAttention<xbfloat16_t, int32_t>(xdnn::Context*, const xbfloat16_t*, const xbfloat16_t*,
                                                       const int32_t*, const xbfloat16_t*, const int32_t*, bfloat16*,
                                                       float*, float*, int64_t, int64_t, int64_t, int64_t, int64_t,
                                                       int64_t, const int32_t*, int, const int32_t*, const int32_t*, int,
                                                       const int32_t*, float, bool, int64_t, int64_t, int64_t,
-                                                      const float*, int64_t, int64_t, void*);
+                                                      const float*, int64_t, int64_t, HybridAttentionWorkspace*);
 
 }  // namespace ksana_llm

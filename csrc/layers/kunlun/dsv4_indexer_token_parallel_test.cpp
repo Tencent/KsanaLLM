@@ -24,6 +24,7 @@
 #include "layers/kunlun/dsv4_indexer_layer.h"
 #include "layers/kunlun/dsv4_indexer_meta.h"
 #include "layers/position_encoding.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 namespace {
@@ -665,6 +666,12 @@ TEST(Dsv4IndexerTokenParallel, GathersIntoOutputViewWithNonzeroOffset) {
 
 // Shared entry point for kunlun_layer_test; XPU runtime initialization requires torch.
 int main(int argc, char** argv) {
+  // XRE reads the dual-launch queue configuration when Torch initializes XPU.
+  // Set defaults before importing Torch, preserving shell overrides.
+  if (!ksana_llm::IsEnvEnabled("KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH")) {
+    setenv("XPU_DUAL_LAUNCH_RESERVE_HWQ", "1", /*overwrite=*/0);
+    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "8", /*overwrite=*/0);
+  }
   ksana_llm::SetupDefaultRuntimeEnv();
   Py_Initialize();
   // C++ XMLIR kernels bypass Torch's lazy initialization of the scratch allocator.

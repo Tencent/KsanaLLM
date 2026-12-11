@@ -105,6 +105,29 @@ set(kunlun_kernels_test_SRCS "")
 set(kunlun_xpu_OBJS "")
 
 if(WITH_KUNLUN)
+  # XHPC's SDK version selects the API generation, independently of the XTDK
+  # compiler version. Legacy date-style versions also use the bundled 706 API.
+  # Vendored headers (e.g. xfa_dtype_map.h) test SGL_KLX_XHPC_710 before
+  # including klx_xhpc_compat.h. Define it explicitly on all compile paths
+  # to avoid include-order-dependent fallback and -Wundef warnings.
+  if(XHPC_VERSION_DATE GREATER_EQUAL 71000000)
+    set(_xsglang_xhpc_generation 710)
+    set(_xsglang_xhpc_710 1)
+  else()
+    set(_xsglang_xhpc_generation 706)
+    set(_xsglang_xhpc_710 0)
+  endif()
+  message(STATUS "Kunlun: xsglang XHPC generation=${_xsglang_xhpc_generation} "
+    "(XHPC_VERSION_DATE=${XHPC_VERSION_DATE}, SGL_KLX_XHPC_710=${_xsglang_xhpc_710})")
+
+  set(_xsglang_root "${PROJECT_SOURCE_DIR}/3rdparty/xsglang/sgl-kernel")
+  set(_xsglang_include "${_xsglang_root}/include")
+  set(_xsglang_kernel_dir "${_xsglang_root}/csrc/custom_op/kernel/flash_attention")
+  set(_xsglang_launcher
+    "${_xsglang_root}/csrc/custom_op/wrapper/flash_attention/hybrid_attention_multistream_xpu3.cpp")
+  set(_xsglang_compat_dir "${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/xsglang_compat")
+  file(GLOB_RECURSE _xsglang_headers CONFIGURE_DEPENDS "${_xsglang_include}/*.h")
+
   # --- 1. 普通 .cpp wrapper (g++ 编译) ---
   # CONFIGURE_DEPENDS：cmake 之后新增的 cpp 也会重新扫描进库（同 cache_manager）。
   file(GLOB_RECURSE kunlun_kernels_SRCS CONFIGURE_DEPENDS
@@ -127,6 +150,36 @@ if(WITH_KUNLUN)
       ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*.xpu)
     file(GLOB_RECURSE kunlun_xpu_HDRS CONFIGURE_DEPENDS
       ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*.h)
+
+    # Keep the upstream SDNN source intact; apply the installed XTDK's
+    # accumulation fix to a generated copy, with no fuzzy patch matching.
+    find_program(_KUNLUN_PATCH_EXECUTABLE NAMES patch)
+    if(NOT _KUNLUN_PATCH_EXECUTABLE)
+      message(FATAL_ERROR "Kunlun hybrid attention requires the patch executable")
+    endif()
+    set(_xsglang_sdnn "${CMAKE_CURRENT_BINARY_DIR}/xsglang/flash_mla_hybrid_attention_multistream_sdnn.xpu")
+    add_custom_command(OUTPUT "${_xsglang_sdnn}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/xsglang"
+      COMMAND ${CMAKE_COMMAND} -E remove -f "${_xsglang_sdnn}"
+      COMMAND ${_KUNLUN_PATCH_EXECUTABLE} --batch --fuzz=0 --no-backup-if-mismatch
+        -o "${_xsglang_sdnn}"
+        "${_xsglang_kernel_dir}/flash_mla_hybrid_attention_multistream_sdnn.xpu"
+        "${_xsglang_compat_dir}/sdnn_accumulation.patch"
+      DEPENDS "${_xsglang_kernel_dir}/flash_mla_hybrid_attention_multistream_sdnn.xpu"
+        "${_xsglang_compat_dir}/sdnn_accumulation.patch"
+      COMMENT "Kunlun: applying XTDK compatibility patch to xsglang SDNN build copy"
+      VERBATIM)
+    list(APPEND kunlun_xpu_SRCS
+      "${_xsglang_kernel_dir}/flash_mla_hybrid_attention_multistream_cluster.xpu"
+      "${_xsglang_sdnn}")
+    # XHPC headers must precede XMLIR's fallback include tree: only XHPC
+    # supplies the XB16 SIMD overloads used by these upstream kernels.
+    set(_xsglang_flags "-I${_xsglang_include}" "-DXHPC_VERSION_DATE=${XHPC_VERSION_DATE}"
+      "-DSGL_KLX_XHPC_710=${_xsglang_xhpc_710}")
+    foreach(_inc IN LISTS XPU_INC_DIRS)
+      list(APPEND _xsglang_flags "-I${_inc}")
+    endforeach()
+
     # All device kernels use XPU3 SDK branches, including newly added .xpu files.
     # SIMD helper calls require XPU inlining.
     # Keep these flags common so renaming or splitting kernels preserves them.
@@ -136,12 +189,23 @@ if(WITH_KUNLUN)
     foreach(xpu_src ${kunlun_xpu_SRCS})
       get_filename_component(kernel_name ${xpu_src} NAME_WE)
       set(_obj ${CMAKE_CURRENT_BINARY_DIR}/kunlun_${kernel_name}.device.o)
+      set(_xpu_extra_flags)
+      set(_xpu_extra_deps)
+      if(xpu_src MATCHES "flash_mla_hybrid_attention_multistream_(cluster|sdnn)\\.xpu$")
+        list(APPEND _xpu_extra_flags ${_xsglang_flags})
+        list(APPEND _xpu_extra_deps ${_xsglang_headers})
+      endif()
+      if(xpu_src STREQUAL _xsglang_sdnn)
+        list(APPEND _xpu_extra_flags -include "${_xsglang_compat_dir}/xtdk_compat.h")
+        list(APPEND _xpu_extra_deps "${_xsglang_compat_dir}/xtdk_compat.h")
+      endif()
       add_custom_command(OUTPUT ${_obj}
         COMMAND ${XPU_CLANG} -std=c++17 -O2
           --target=x86_64-baidu-linux-gnu --xpu-arch=xpu3 --xpu-builtin-lib -fPIC
-          ${_xpu_device_flags} -c ${xpu_src} -o ${_obj}
-        DEPENDS ${xpu_src} ${kunlun_xpu_HDRS}
-        COMMENT "XPU-CLANG: ${kernel_name}.xpu")
+          ${_xpu_extra_flags} ${_xpu_device_flags} -c ${xpu_src} -o ${_obj}
+        DEPENDS ${xpu_src} ${kunlun_xpu_HDRS} ${_xpu_extra_deps}
+        COMMENT "XPU-CLANG: ${kernel_name}.xpu"
+        VERBATIM)
       list(APPEND kunlun_xpu_OBJS ${_obj})
     endforeach()
 
@@ -158,19 +222,27 @@ if(WITH_KUNLUN)
 
     file(GLOB kunlun_launcher_SRCS ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*_launcher.cpp)
     file(GLOB kunlun_launcher_HDRS ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*_launcher.h)
+    list(APPEND kunlun_launcher_SRCS "${_xsglang_launcher}")
     foreach(launcher_src ${kunlun_launcher_SRCS})
       get_filename_component(launcher_name ${launcher_src} NAME_WE)
       set(_obj ${CMAKE_CURRENT_BINARY_DIR}/kunlun_${launcher_name}.o)
+      set(_launcher_extra_flags)
+      set(_launcher_extra_deps)
+      if(launcher_src STREQUAL _xsglang_launcher)
+        set(_launcher_extra_flags ${_xsglang_flags})
+        set(_launcher_extra_deps ${_xsglang_headers})
+      endif()
       add_custom_command(OUTPUT ${_obj}
         COMMAND ${XPU_CLANG} -std=c++17 -O2
           -x xpu --xpu-host-only -fxpu-launch-return
           --target=x86_64-baidu-linux-gnu -fPIC
           -I${XMLIR_DIR}/xre/include
           -I${PROJECT_SOURCE_DIR}/csrc
-          ${_xpu_host_isystem}
+          ${_xpu_host_isystem} ${_launcher_extra_flags}
           -c ${launcher_src} -o ${_obj}
-        DEPENDS ${launcher_src} ${kunlun_xpu_SRCS} ${kunlun_xpu_HDRS} ${kunlun_launcher_HDRS}
-        COMMENT "XPU-CLANG (launcher): ${launcher_name}")
+        DEPENDS ${launcher_src} ${kunlun_xpu_SRCS} ${kunlun_xpu_HDRS} ${kunlun_launcher_HDRS} ${_launcher_extra_deps}
+        COMMENT "XPU-CLANG (launcher): ${launcher_name}"
+        VERBATIM)
       list(APPEND kunlun_xpu_OBJS ${_obj})
     endforeach()
 
@@ -281,6 +353,10 @@ add_library(kernels STATIC
   ${zixiao_kernels_SRCS}
   ${kunlun_kernels_SRCS}
   ${hygon_kernels_SRCS})
+if(WITH_KUNLUN)
+  target_include_directories(kernels PRIVATE "${_xsglang_include}")
+  target_compile_definitions(kernels PRIVATE "SGL_KLX_XHPC_710=${_xsglang_xhpc_710}")
+endif()
 if(WITH_DCU)
   target_include_directories(kernels PRIVATE ${AITER_INCLUDE_DIR} ${CAUSAL_CONV1D_INCLUDE_DIR})
   # custom_all_reduce.cuh includes CK-Tile headers directly. These are

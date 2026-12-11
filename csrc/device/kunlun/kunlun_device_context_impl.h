@@ -8,6 +8,7 @@
 
 #include "device/device_context_impl.h"
 #include "device/kunlun/bkcl_utils.h"
+#include "device/kunlun/hybrid_attention_workspace.h"
 
 namespace ksana_llm {
 
@@ -28,8 +29,17 @@ struct KunlunDeviceContextExtension {
   // 所以这里用void*代替XPUStream和xdnn::Context*。
   void* GetXdnnContext(void* stream);
 
-  // Dedicated xdnn context with L3 workspace for the existing compute stream pair.
-  void* GetMultiStreamContext();
+  // Dedicated primary-stream context for hybrid attention, created lazily
+  // and bound to its stream during creation. Callers must serialize getter calls.
+  // At creation, KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH=1 installs a 90 MiB SDK L3
+  // arena; otherwise no arena is installed, leaving L3 for the workspace's ring.
+  void* GetHybridAttentionContext();
+
+  // Persistent dual-launch workspace, allocated lazily using
+  // GetHybridAttentionContext()->nsdnn() for its cluster count. The same context's
+  // SDK L3 arena policy depends on the disable switch documented above.
+  // Callers must serialize getter calls and kernel submissions using this workspace.
+  HybridAttentionWorkspace* GetHybridAttentionWorkspace();
 
   // Persistent xpukernel::Context for xpytorch/xpukernel API calls (argmax, scatter,
   // gather, sort, etc.). Like xdnn_ctx_, this is a process-level singleton obtained
@@ -79,7 +89,8 @@ struct KunlunDeviceContextExtension {
   DeviceContextT<T>* base_ptr_ = nullptr;
   void* xdnn_ctx_ = nullptr;
   void* secondary_xdnn_ctx_ = nullptr;
-  void* multi_stream_ctx_ = nullptr;
+  void* hybrid_attention_ctx_ = nullptr;
+  HybridAttentionWorkspace hybrid_workspace_;
   void* xpukernel_ctx_ = nullptr;  // cached xpytorch::xpu::api::Context*
 
   std::vector<int32_t> rank_ids_;

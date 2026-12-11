@@ -155,7 +155,7 @@ Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context
     }
     layer.zero_row_needs_clear = false;
   }
-  auto* attn_ctx = static_cast<xdnn::Context*>(context->device->ext->GetMultiStreamContext());
+  auto* attn_ctx = static_cast<xdnn::Context*>(context->device->ext->GetHybridAttentionContext());
   // One joint softmax includes the sink once. DSpark uses one query per draft
   // token and a wider, noncausal window prepared by the metadata.
   int ret = XpuHybridAttention<xbfloat16_t, int32_t>(
@@ -170,7 +170,7 @@ Status ForwardDsv4Swa(const Dsv4AttentionInputs& inputs, Tensor* output, Context
       meta.kv_len_tensor.GetPtr<int32_t>() + request_offset, scale, !meta.noncausal, meta.window_width,
       /*compress_ratio=*/std::max(layer.compress_ratio, uint32_t{1}), /*com_topk=*/topk_columns,
       inputs.attn_sink->GetPtr<float>(), layer.swa_rows, has_compressed_kv ? layer.compressed_rows : -1,
-      context->device->GetSecondaryComputeStream().Get());
+      IsXpuHybridAttentionDualLaunchEnabled() ? context->device->ext->GetHybridAttentionWorkspace() : nullptr);
   if (ret != 0) {
     return Status(RET_INFER_FAILED, fmt::format("Dsv4SwaAttentionLayer: hybrid attention failed, ret={}", ret));
   }
@@ -277,7 +277,7 @@ Status AttendPcp(const Dsv4AttentionInputs& inputs, const Tensor& q, Tensor* out
   const auto& layer = meta.layers->at(layer_index);
   const bool has_com = layer.compress_ratio > 0 && inputs.extra_indices != nullptr;
   const int64_t topk_columns = has_com ? inputs.extra_indices->shape[1] : 0;
-  auto* attn_ctx = static_cast<xdnn::Context*>(context->device->ext->GetMultiStreamContext());
+  auto* attn_ctx = static_cast<xdnn::Context*>(context->device->ext->GetHybridAttentionContext());
   const int64_t max_kv = (row_offset == 0 && size_t(rows) == meta.pcp_rows)
                              ? meta.pcp_max_kv
                              : *std::max_element(meta.pcp_kv_len_host.GetPtr<int32_t>() + row_offset,
@@ -295,7 +295,7 @@ Status AttendPcp(const Dsv4AttentionInputs& inputs, const Tensor& q, Tensor* out
       /*compress_ratio=*/std::max<int64_t>(layer.compress_ratio, 1), /*com_topk=*/topk_columns,
       inputs.attn_sink->GetPtr<float>(), layer.swa_rows,
       /*total_com_cache_token_num=*/has_com ? layer.compressed_rows : -1,
-      context->device->GetSecondaryComputeStream().Get());
+      IsXpuHybridAttentionDualLaunchEnabled() ? context->device->ext->GetHybridAttentionWorkspace() : nullptr);
   if (ret != 0) {
     return Status(RET_INFER_FAILED, fmt::format("PCP attend: hybrid attention failed, ret={}", ret));
   }

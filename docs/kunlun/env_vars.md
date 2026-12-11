@@ -19,6 +19,8 @@ Kunlun 平台环境变量分两层注入：
 |----------|--------|--------|------|
 | `CUDA_DEVICE_ORDER` | `OAM_ID` | PyTorch | 设备排序方式，按 OAM 物理槽位排序 |
 | `PYTORCH_CUDA_ALLOC_CONF` | `expandable_segments:True` | PyTorch | CUDA 内存分配器配置，减少碎片化 |
+| `XPU_DUAL_LAUNCH_RESERVE_HWQ` | `1`（dual 默认开启） | XRE | 在 context 创建前预留 cluster/SDNN 队列；关闭 dual 时不自动预留，保留显式设置 |
+| `CUDA_DEVICE_MAX_CONNECTIONS` | `8`（dual 默认开启） | XRE | dual launch 必须为 `8`；在 `import torch` 前注入，支持 common/kunlun YAML 覆盖；关闭 dual 时保留现有队列配置 |
 
 ### C++ 侧（XPU runtime 初始化前）
 
@@ -47,15 +49,16 @@ Kunlun 平台环境变量分两层注入：
 | `DIST_MULTI_STREAM` | `true` | XMLIR 分布式 | 允许计算/通信重叠 |
 | `XPU_USE_DEFAULT_CTX` | `1` | XPU runtime | 保持单一 XPU context，使不同层捕获的 graph 可互相重放 |
 
-### 运行期由算子封装层设置（非启动注入）
+### 算子路径开关与运行期设置
 
-下面几个变量不由 `env_setup` 注入，而是在具体调用点设置或读取，只影响对应算子路径：
+下面几个变量在具体调用点设置或读取，只影响对应算子路径。dual 的关闭开关需在启动前
+设置；若写在 YAML common/kunlun 中，Python 会在 `import torch` 前处理它及对应队列配置。
 
 | 环境变量 | 默认值 | 读取方 | 说明 |
 |----------|--------|--------|------|
 | `XPU_DSA_USE_GATHER_MULTISTREAM` | 每次 launch 前按调用设置 | xflash-attention DSA 算子 | `1`=启用 L3 作中间 buf 的多流 gather（需调用方 install 90MB L3 arena），`0`=单流。由 `XpuDsaPrefill` 在 launch 前 `setenv`，vendor 每次 launch 都用 `getenv` 读取（无缓存）。该变量是**进程级**的，因此要求同一进程内只有一个线程发起 DSA prefill —— 当前每 rank 只有单个 executor 线程，满足该前提。 |
-| `KSANA_HYBRID_ATTN_MULTISTREAM` | `0`（默认关闭） | KsanaLLM | 启动前设为 `1` 开启 hybrid attention 多 stream gather；仅对带 compressed KV 的 XB attention 且 batch 行数不超过 4096 生效，普通路径和 PCP 路径共用此开关。开关仅控制多 stream 执行，专用的 90 MiB L3 context 仍按原逻辑分配。首次使用时读取并缓存。 |
-| `XPU_HYBRID_ATTN_USE_GATHER_MULTISTREAM` | 每次 launch 前按调用设置 | xflash-attention hybrid attention 算子 | 由封装层临时设为 `3`（多 stream）或 `0`（单 stream），launch 后恢复原值；使用 `KSANA_HYBRID_ATTN_MULTISTREAM` 控制启用。 |
+| `KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH` | 未设置（dual 默认开启） | KsanaLLM | 仅用于关闭：启动前设为 `1` 回退单流（也接受 true/yes），未设置或为 `0` 时默认使用 vendored dual launch。带 compressed KV 的 XB attention 且 batch 行数不超过 4096 时生效，普通路径和 PCP 共用。成对下发后汇回 primary stream；使用每 cluster 3.75 MiB 的持久 L3 ring，L3 分配失败时记录 warning 并回退 GM。signals 保留在 GM；均匀 host-only query offsets 由内核推导，变长 host-only offsets 回退 SDK 单流；关闭 dual 时使用原单流 90 MiB L3 arena，避免同时占用两份 L3。H2D 限流/同步仍需保留；首次读取并缓存。原 `KSANA_HYBRID_ATTN_MULTISTREAM` 不再控制该路径。 |
+| `XPU_HYBRID_ATTN_USE_GATHER_MULTISTREAM` | `0`（SDK 默认） | xflash-attention hybrid attention 算子 | Ksana 不再设置该变量；回退调用沿用 SDK 默认单流路径，dual launch 直接调用源码移植的算子。 |
 | `KSANA_DSA_PREFILL_SIDE` | 未设置即启用（`0` 关闭） | KsanaLLM | 长 query 的 prefill 是否用独立 side stream 做 KV gather，仅对 `max_query_len >= 2048` 生效。关闭后回退串行 gather，用于回归/诊断。 |
 | `KSANA_DSA_PREFILL_SIDE_MIN_ROWS` | `0`（不启用行数门槛） | KsanaLLM | `>0` 时除长度门槛外还要求单步 query 行数达到该值才启用 side stream，用于 A/B。 |
 | `KSANA_PREFILL_KVSTORE_DMA` | `0` | KsanaLLM | 仅用于与旧的逐页 DMA 实现做 A/B 对照，不改变数值路径。 |
@@ -65,6 +68,9 @@ Kunlun 平台环境变量分两层注入：
 如需覆盖默认值，在启动 `serving_server.py` 前 `export` 对应变量即可：
 
 ```bash
+# 关闭默认开启的 hybrid attention dual launch，回退单流
+export KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH=1
+
 # 例如：关闭 XMLIR_ENABLE_FAST_FC
 export XMLIR_ENABLE_FAST_FC=false
 

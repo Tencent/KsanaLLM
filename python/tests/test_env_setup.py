@@ -39,6 +39,10 @@ def clean_env(monkeypatch):
         "CUDA_VISIBLE_DEVICES",
         "CUDA_DEVICE_ORDER",
         "PYTORCH_CUDA_ALLOC_CONF",
+        "KSANA_HYBRID_ATTN_MULTISTREAM",
+        "KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH",
+        "XPU_DUAL_LAUNCH_RESERVE_HWQ",
+        "CUDA_DEVICE_MAX_CONNECTIONS",
         "CUSTOM_YAML_VAR",
         "NVIDIA_VAR_A",
         "NVIDIA_VAR_B",
@@ -46,6 +50,123 @@ def clean_env(monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
+
+
+def test_kunlun_dual_launch_defaults_precede_runtime_initialization(clean_env):
+    kunlun.setup_kunlun_env()
+    import os
+    assert os.environ["XPU_DUAL_LAUNCH_RESERVE_HWQ"] == "1"
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
+    assert "KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH" not in os.environ
+
+
+def test_kunlun_dual_launch_honors_yaml_and_shell_priority(clean_env):
+    import os
+    clean_env.setenv("KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH", "1")
+    clean_env.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "4")
+    kunlun.setup_kunlun_env(yaml_kunlun={"XPU_DUAL_LAUNCH_RESERVE_HWQ": "0",
+                                       "CUDA_DEVICE_MAX_CONNECTIONS": "8"})
+    assert os.environ["XPU_DUAL_LAUNCH_RESERVE_HWQ"] == "0"
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "4"
+
+
+def test_kunlun_dual_launch_rejects_incompatible_queue_count(clean_env):
+    clean_env.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "4")
+    with pytest.raises(ValueError, match="CUDA_DEVICE_MAX_CONNECTIONS=8"):
+        kunlun.setup_kunlun_env()
+
+
+def test_kunlun_single_stream_keeps_existing_queue_configuration(clean_env):
+    import os
+    clean_env.setenv("KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH", "1")
+    clean_env.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "12")
+    kunlun.setup_kunlun_env()
+    assert "XPU_DUAL_LAUNCH_RESERVE_HWQ" not in os.environ
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "12"
+
+
+def test_kunlun_single_stream_keeps_explicit_reservation_and_queue_configuration(clean_env):
+    import os
+    clean_env.setenv("KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH", "1")
+    clean_env.setenv("XPU_DUAL_LAUNCH_RESERVE_HWQ", "1")
+    clean_env.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "12")
+    kunlun.setup_kunlun_env()
+    assert os.environ["KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH"] == "1"
+    assert os.environ["XPU_DUAL_LAUNCH_RESERVE_HWQ"] == "1"
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "12"
+
+
+@pytest.mark.parametrize("section", ["common", "kunlun"])
+def test_kunlun_dual_launch_yaml_disable_is_applied_before_runtime(clean_env, section):
+    import os
+    kunlun.setup_kunlun_env(**{f"yaml_{section}": {"KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH": "yes"}})
+    assert os.environ["KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH"] == "yes"
+    assert "XPU_DUAL_LAUNCH_RESERVE_HWQ" not in os.environ
+    assert "CUDA_DEVICE_MAX_CONNECTIONS" not in os.environ
+
+
+@pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", "Y"])
+def test_kunlun_dual_launch_disable_spellings(clean_env, value):
+    import os
+    clean_env.setenv("KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH", value)
+    kunlun.setup_kunlun_env()
+    assert "XPU_DUAL_LAUNCH_RESERVE_HWQ" not in os.environ
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", ""])
+def test_kunlun_dual_launch_false_disable_keeps_default_enabled(clean_env, value):
+    import os
+    clean_env.setenv("KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH", value)
+    kunlun.setup_kunlun_env()
+    assert os.environ["XPU_DUAL_LAUNCH_RESERVE_HWQ"] == "1"
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
+
+
+def test_kunlun_dual_launch_disable_shell_overrides_yaml(clean_env):
+    import os
+    clean_env.setenv("KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH", "1")
+    clean_env.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "12")
+    kunlun.setup_kunlun_env(yaml_kunlun={"KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH": "0"})
+    assert "XPU_DUAL_LAUNCH_RESERVE_HWQ" not in os.environ
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "12"
+
+
+def test_kunlun_dual_launch_disable_shell_false_overrides_yaml(clean_env):
+    import os
+    clean_env.setenv("KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH", "0")
+    kunlun.setup_kunlun_env(yaml_kunlun={"KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH": "1"})
+    assert os.environ["XPU_DUAL_LAUNCH_RESERVE_HWQ"] == "1"
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
+
+
+def test_kunlun_dual_launch_kunlun_yaml_overrides_common_disable(clean_env):
+    import os
+    kunlun.setup_kunlun_env(yaml_common={"KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH": "1"},
+                           yaml_kunlun={"KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH": "0"})
+    assert os.environ["XPU_DUAL_LAUNCH_RESERVE_HWQ"] == "1"
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
+
+
+def test_kunlun_dual_launch_rejects_missing_queue_reservation_by_default(clean_env):
+    clean_env.setenv("XPU_DUAL_LAUNCH_RESERVE_HWQ", "0")
+    with pytest.raises(ValueError, match="XPU_DUAL_LAUNCH_RESERVE_HWQ=1"):
+        kunlun.setup_kunlun_env()
+
+
+def test_kunlun_dual_launch_disabled_explicit_reservation_defaults_to_eight_connections(clean_env):
+    import os
+    clean_env.setenv("KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH", "1")
+    clean_env.setenv("XPU_DUAL_LAUNCH_RESERVE_HWQ", "1")
+    kunlun.setup_kunlun_env()
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
+
+
+def test_kunlun_old_multistream_switch_no_longer_controls_dual_launch(clean_env):
+    import os
+    clean_env.setenv("KSANA_HYBRID_ATTN_MULTISTREAM", "0")
+    kunlun.setup_kunlun_env()
+    assert os.environ["XPU_DUAL_LAUNCH_RESERVE_HWQ"] == "1"
+    assert os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
 
 
 # ---------------------------------------------------------------------------
@@ -249,8 +370,8 @@ def test_setup_kunlun_env_summary_line(clean_env, capsys):
     summary_lines = [l for l in captured.err.splitlines() if "env vars processed" in l]
     assert summary_lines
     line = summary_lines[0]
-    # 2 defaults + 1 yaml-only = 3 total; yaml-overrides=1 (CUDA_DEVICE_ORDER)
-    assert "defaults=2" in line
+    # 4 defaults + 1 yaml-only = 5 total; yaml-overrides=1 (CUDA_DEVICE_ORDER)
+    assert "defaults=4" in line
     assert "yaml-only=1" in line
     assert "yaml-overrides=1" in line
 

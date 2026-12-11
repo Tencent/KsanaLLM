@@ -22,6 +22,7 @@
 #include "kernels/kunlun/kda_kernel_wrapper.h"
 #include "kernels/kunlun/moe_kernel_wrapper.h"
 #include "utils/logger.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 
@@ -3117,6 +3118,12 @@ TEST_F(KunlunKernelWrapperTest, WhereSelfBf16SameShapeTest) {
 }  // namespace ksana_llm
 
 int main(int argc, char** argv) {
+  // XRE reads the dual-launch queue configuration during runtime initialization.
+  // Set defaults before any test creates a context, preserving shell overrides.
+  if (!ksana_llm::IsEnvEnabled("KSANA_DISABLE_HYBRID_ATTN_DUAL_LAUNCH")) {
+    setenv("XPU_DUAL_LAUNCH_RESERVE_HWQ", "1", /*overwrite=*/0);
+    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "8", /*overwrite=*/0);
+  }
   // Serving injects CUDART_DUMMY_REGISTER=1 unconditionally in the Kunlun env defaults
   // (csrc/configure/kunlun/env_setup.cpp), which lets the CUDA12 libcudart shim tolerate
   // cudaErrorNotSupported(801) on the external XPU stream. Without that default every
