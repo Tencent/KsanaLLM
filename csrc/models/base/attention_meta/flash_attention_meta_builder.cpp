@@ -217,6 +217,29 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
                   MEMCPY_HOST_TO_DEVICE, config_.context->device->GetH2DStream());
     }
   }
+  if (config_.cp_size > 1 && standard_shared.cp_full_rotary_embedding_pos.GetPtr<void>(false) != nullptr) {
+    size_t full_total_tokens = 0;
+    for (const auto& req : meta.dp_reqs) {
+      full_total_tokens += req->GetInputIdsLength();
+    }
+    standard_shared.cp_full_rotary_pos_host.resize(full_total_tokens);
+    size_t full_idx = 0;
+    for (const auto& req : meta.dp_reqs) {
+      const size_t extend_len = req->GetInputIdsLength();
+      std::iota(standard_shared.cp_full_rotary_pos_host.begin() + full_idx,
+                standard_shared.cp_full_rotary_pos_host.begin() + full_idx + extend_len,
+                static_cast<int64_t>(req->GetSkipTokenNum()));
+      full_idx += extend_len;
+    }
+    Tensor cp_full_view = standard_shared.cp_full_rotary_embedding_pos.GetView(
+        {full_total_tokens}, standard_shared.cp_full_rotary_embedding_pos.shape[0]);
+    standard_shared.cp_full_rotary_embedding_pos.shape[0] += full_total_tokens;
+    if (full_total_tokens > 0) {
+      MemcpyAsync(cp_full_view.GetPtr<void>(), standard_shared.cp_full_rotary_pos_host.data(),
+                  sizeof(int64_t) * full_total_tokens, MEMCPY_HOST_TO_DEVICE,
+                  config_.context->device->GetH2DStream());
+    }
+  }
   EventRecord(config_.rotary_embedding_event, config_.context->device->GetH2DStream());
 #if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
   // KUNLUN deliberately keeps the host sync here even though PrepareDecodeRotary dropped it. The

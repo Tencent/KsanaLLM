@@ -44,6 +44,21 @@ TEST(MemoryUtilsTest, ComputeIndexerMaxQChunkSize) {
 #endif
 }
 
+#ifndef ENABLE_KUNLUN
+// NVIDIA aligns to the same 2 GiB logits budget as P800: with max_token_len=1048576 the
+// C1 layer (max_seq_len=1048576) yields a 512-token Q chunk and C2 (max_seq_len=524288)
+// yields 1024, keeping the indexer workspace at ~2.2 GiB instead of ~4.4 GiB.
+TEST(MemoryUtilsTest, IndexerChunkAlignsCudaLogitsBudgetToP800) {
+  constexpr size_t max_token_len = 1048576;
+  EXPECT_EQ(512u, ComputeIndexerMaxQChunkSize(max_token_len, max_token_len));
+  EXPECT_EQ(1024u, ComputeIndexerMaxQChunkSize(max_token_len / 2, max_token_len));
+  // A 4 GiB budget would double this chunk; pin the 2 GiB ceiling here.
+  EXPECT_EQ(32u, ComputeIndexerMaxQChunkSize(1ul << 24, 128));
+  EXPECT_LE((1ul << 24) * 32 * sizeof(float), size_t{2} << 30);
+  EXPECT_GT((1ul << 24) * 64 * sizeof(float), size_t{2} << 30);
+}
+#endif
+
 #ifdef ENABLE_KUNLUN
 TEST(MemoryUtilsTest, IndexerChunkUsesUnpaddedKunlunKVLength) {
   // An unaligned KV length permits three rows; padding KV to 256 would permit only two.

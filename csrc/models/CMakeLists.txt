@@ -3,7 +3,10 @@
 # ==============================================================================
 cmake_minimum_required(VERSION 3.13)
 
-file(GLOB_RECURSE models_SRCS
+# CONFIGURE_DEPENDS: model sources are added/removed by model MRs; without it a reused build
+# directory keeps the old file list, so the archive (and libtorch_serving.so built from it) is
+# missing the new symbols and every test binary - which links only the .so - fails to link.
+file(GLOB_RECURSE models_SRCS CONFIGURE_DEPENDS
   ${PROJECT_SOURCE_DIR}/csrc/models/common/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/communicator/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/draft_model/*.cpp

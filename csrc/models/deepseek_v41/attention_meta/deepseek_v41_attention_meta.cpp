@@ -410,6 +410,10 @@ Status DeepSeekV41TailAttentionMetadata::BuildAttentionMetadata(
   UploadTailVector(positions_host, shared->rotary_embedding_pos, meta.rotary_embedding_pos, h2d_stream);
   shared->rotary_embedding_pos.shape = {mixed_tokens};
   meta.rotary_embedding_pos.shape = {layout.total_tail_tokens};
+  // Rebase note: the pre-rebase fix set shared->c1_indexer.dp_decode_tokens from layout.total_extend_tokens
+  // (not the PCP-narrowed full_flash.total_dp_input_ids_len). Upstream !199 removed c1_indexer and its
+  // dp_decode_tokens field from the V41 meta layer; the same decode-row accounting now happens in Build()
+  // through layout.total_extend_tokens (see global_full_tokens), so there is nothing left to patch here.
   batch.raw_out_loc_tensor = mqa.raw_out_loc_tensor.GetView({mixed_tokens});
   MemcpyAsync(batch.raw_out_loc_tensor.GetPtr<void>(), raw_out_loc_host.data(), mixed_tokens * sizeof(int32_t),
               MEMCPY_HOST_TO_DEVICE, h2d_stream);

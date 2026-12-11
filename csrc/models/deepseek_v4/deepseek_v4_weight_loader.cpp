@@ -1762,17 +1762,51 @@ Status DeepSeekV4WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
     for (auto& [weight_name, weight_tensor] : dev_weights_map) {
       if (weight_tensor.dtype == DataType::TYPE_FP8_E4M3 || weight_tensor.dtype == DataType::TYPE_BLOCK_FP8_E4M3) {
         std::string weight_scale_name = weight_name + "_scale_inv";
-        // dequant wo_a
+        // wo_a: keep the blockwise FP8 weight quantized and hand it to the grouped FP8 BMM.
+        // Dequantizing all layers to BF16 here costs 64 MiB per layer (8 groups x 1024 x 4096)
+        // that the KV pool can use instead; the CUDA Bmm feeds the quantized 3-D weight and its
+        // 3-D block scales straight to the blockwise GEMM. Shapes the grouped kernel cannot
+        // consume keep the historical dequantize-and-permute fallback.
 #ifdef ENABLE_CUDA
         if (weight_name.find("attn.wo_a") != std::string::npos) {
-          Tensor& quant_weight = dev_weights_map.at(weight_name);
-          Tensor& quant_weight_scale = dev_weights_map.at(weight_scale_name);
-          Tensor dev_tensor =
-              weight_impl_->DequantFp8E4m3BlockWiseTensor(quant_weight, quant_weight_scale, dev_rank, base_config);
           size_t o_groups = static_cast<size_t>(deepseek_v4_config_->dsv4_attn_config.o_groups);
           size_t attn_tp_size = context_->global->GetAttentionWeightShardSize();
           size_t o_local_groups = DivRoundUp(o_groups, attn_tp_size);
           size_t o_lora_rank = static_cast<size_t>(deepseek_v4_config_->dsv4_attn_config.o_lora_rank);
+          const bool has_block_size = deepseek_v4_config_->quant_config.weight_block_size.size() >= 2;
+          const size_t block_n = has_block_size ? deepseek_v4_config_->quant_config.weight_block_size[0] : 0;
+          const size_t block_k = has_block_size ? deepseek_v4_config_->quant_config.weight_block_size[1] : 0;
+          auto quant_scale_iter = dev_weights_map.find(weight_scale_name);
+          const bool grouped_fp8_supported =
+              has_block_size && quant_scale_iter != dev_weights_map.end() && block_n == block_k &&
+              (block_k == 32 || block_k == 128) && weight_tensor.shape.size() == 2 &&
+              weight_tensor.shape[1] % block_k == 0 && o_local_groups * o_lora_rank == weight_tensor.shape[0] &&
+              o_lora_rank % block_n == 0;
+          if (grouped_fp8_supported) {
+            Tensor& quant_weight = weight_tensor;
+            Tensor& quant_weight_scale = quant_scale_iter->second;
+            const size_t k_dim = quant_weight.shape[1];
+            const size_t scale_rows = DivRoundUp(o_lora_rank, block_n);
+            const size_t scale_cols = DivRoundUp(k_dim, block_k);
+            if (quant_weight_scale.shape.size() == 2 &&
+                quant_weight_scale.shape[0] == o_local_groups * scale_rows &&
+                quant_weight_scale.shape[1] == scale_cols) {
+              // Shape-only presentation: [o_local_groups * N, K] -> [G, N, K], and the same
+              // grouping for the [o_local_groups * N / block_n, K / block_k] scales.
+              quant_weight.shape = {o_local_groups, o_lora_rank, k_dim};
+              quant_weight_scale.shape = {o_local_groups, scale_rows, scale_cols};
+              quant_weight.weight_scales = &quant_weight_scale;
+              post_processed_weights.insert(weight_name);
+              post_processed_weights.insert(weight_scale_name);
+              KLLM_LOG_DEBUG << fmt::format(
+                  "V4: [PostProcess] keep quantized wo_a: {}, shape: [{}], scale: [{}], dtype: {}", weight_name,
+                  Vector2Str(std::vector<size_t>(quant_weight.shape)),
+                  Vector2Str(std::vector<size_t>(quant_weight_scale.shape)), quant_weight.dtype);
+              continue;
+            }
+          }
+          Tensor dev_tensor = weight_impl_->DequantFp8E4m3BlockWiseTensor(
+              weight_tensor, dev_weights_map.at(weight_scale_name), dev_rank, base_config);
           KLLM_CHECK_WITH_INFO(o_local_groups * o_lora_rank == dev_tensor.shape[0],
                                "o_local_groups * o_lora_rank != wo_a shape[0]");
           dev_tensor.shape = {o_local_groups, o_lora_rank, dev_tensor.shape[1]};

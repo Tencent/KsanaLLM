@@ -101,3 +101,10 @@ if(WITH_TESTING AND WITH_CUDA)
         SRCS ${PROJECT_SOURCE_DIR}/csrc/connector/communicator/nvida/nccl_communicator_test.cpp
         DEPS connector ipc)
 endif()
+
+# Connector unit tests (PushTask + V1 connector predicate).
+if(WITH_TESTING)
+    cpp_test(connector_test
+        SRCS ${PROJECT_SOURCE_DIR}/csrc/connector/connector_test.cpp
+        DEPS connector)
+endif()

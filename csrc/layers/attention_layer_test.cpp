@@ -1045,9 +1045,9 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerSplitEquivalenceTest) {
 #  ifndef ENABLE_CUDA
   GTEST_SKIP();
 #  else
-  // Small synthetic dims. num_heads < kMinNumHeads(64) so both paths exercise the Q/output
+  // Small synthetic dims. num_heads < kMaxNumHeads(64) so both paths exercise the Q/output
   // expand-to-64 branch, matching the production shape (head_num_per_tp is typically < 64 under TP).
-  // 64 == kMinNumHeads: exercises the NON-expansion path (num_heads_ == kMinNumHeads), which is what
+  // 64 == kMaxNumHeads: exercises the NON-expansion path (num_heads_ == kMaxNumHeads), which is what
   // cp2's head_num_per_tp = head_num/attn_tp_size = 64/(tp/cp) = 64 hits -- distinct from cp1's 32
   // (which takes the expand-to-64 branch). The earlier kNumHeads=4 run only covered the expansion
   // path, so a bug specific to the non-expansion branch would have been missed.
@@ -1061,7 +1061,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerSplitEquivalenceTest) {
   constexpr int kBlockTokenNum = 64;                         // ctz(64)=6, one of the allowed page_bits {1,6,8}
   constexpr int kMaxPositionEmbeddings = 2048;
   constexpr int kTokenNum = 10;  // mirrors Part D's real-model short-prompt repro case
-  constexpr int kMinNumHeads = 64;
+  constexpr int kMaxNumHeads = 64;
   constexpr uint32_t kCompressRatio = 0;  // mirrors the real bug repro: layer 0, SWA-only
 
   runtime_config.inter_data_type = TYPE_BF16;  // FlashDsv4AttentionLayer only dispatches BF16
@@ -1226,7 +1226,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerSplitEquivalenceTest) {
 
   // (a) Original, unsplit path.
   //
-  // IMPORTANT: when num_heads_ == kMinNumHeads the original ForwardT expands Q IN PLACE over its
+  // IMPORTANT: when num_heads_ == kMaxNumHeads the original ForwardT expands Q IN PLACE over its
   // `q_ptr` input (`expanded_q_ptr = q_ptr` in its else-branch) -- so running it consumes/destroys
   // the caller's Q buffer. The split path below therefore needs its OWN pristine copy of q/kv, or
   // it would re-normalize/re-RoPE already-processed data and produce NaN (a test artifact, not a
@@ -1249,7 +1249,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerSplitEquivalenceTest) {
   split_inputs.q = &q_for_split;
   split_inputs.kv = &kv_for_split;
   Tensor expanded_q(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
-                    {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMinNumHeads * kHeadDim)});
+                    {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMaxNumHeads * kHeadDim)});
   ASSERT_TRUE(layer.ForwardWriteOnly(split_inputs, &expanded_q).OK());
   ASSERT_TRUE(layer.ForwardAttendOnly(split_inputs, expanded_q, &output_split).OK());
 
@@ -1282,6 +1282,71 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerSplitEquivalenceTest) {
                                << mismatch_count << "/" << n
                                << " elements (see PCP-DEBUG errors above for the first few)";
 
+  // ── (b2) Three-launch PCP split: KV insert over the whole set, then QNorm+RoPE for the same rows
+  // (no CP sharding in this test), then attend. This is the shape the CUDA PCP forward actually
+  // runs: the KV insert still covers every gathered token (the pools are replicas), while only the
+  // rank-local Q rows pay for Q normalization -- so the full-sequence Q and its expansion scratch
+  // no longer exist. Must be bit-identical to (a), the KV pool must come out byte-identical to the
+  // fused write's, and the Q-only launch must leave the pool completely untouched.
+  {
+    tile_sched_meta.shape[2] = 0;  // fresh scheduler state
+    auto [pool_three, layer_swa_ptr_three] = make_pool_and_ptr_tensor();
+    Tensor q_for_three(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                       {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+    Tensor kv_for_three(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                        {static_cast<size_t>(kTokenNum), static_cast<size_t>(kHeadDim)});
+    Memcpy(q_for_three.GetPtr<void>(), q_host.data(), q_host.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE);
+    Memcpy(kv_for_three.GetPtr<void>(), kv_host.data(), kv_host.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE);
+
+    Dsv4AttentionInputs three_inputs = inputs;
+    three_inputs.q = &q_for_three;
+    three_inputs.kv = &kv_for_three;
+    three_inputs.layer_swa_kv_cache = &layer_swa_ptr_three;
+
+    ASSERT_TRUE(layer.ForwardKVInsertOnly(three_inputs).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    const size_t pool_bytes = pool_three->GetTotalBytes();
+    std::vector<uint8_t> pool_after_kv(pool_bytes), pool_fused_host(pool_bytes);
+    Memcpy(pool_after_kv.data(), pool_three->GetPtr<void>(), pool_bytes, MEMCPY_DEVICE_TO_HOST);
+    Memcpy(pool_fused_host.data(), pool_fused->GetPtr<void>(), pool_bytes, MEMCPY_DEVICE_TO_HOST);
+    EXPECT_EQ(std::memcmp(pool_after_kv.data(), pool_fused_host.data(), pool_bytes), 0)
+        << "ForwardKVInsertOnly must write exactly the SWA pool bytes the fused forward writes";
+
+    Tensor expanded_q_three(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                            {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMaxNumHeads * kHeadDim)});
+    ASSERT_TRUE(layer.ForwardQNormRopeOnly(three_inputs, &expanded_q_three).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    std::vector<uint8_t> pool_after_q(pool_bytes);
+    Memcpy(pool_after_q.data(), pool_three->GetPtr<void>(), pool_bytes, MEMCPY_DEVICE_TO_HOST);
+    EXPECT_EQ(std::memcmp(pool_after_q.data(), pool_after_kv.data(), pool_bytes), 0)
+        << "ForwardQNormRopeOnly must not touch the KV pool (the KV phase already inserted it)";
+
+    // The Q-only launch must reproduce the fused write's expanded Q exactly.
+    const size_t n_expanded_q = static_cast<size_t>(kTokenNum) * kMaxNumHeads * kHeadDim;
+    std::vector<uint16_t> expanded_fused(n_expanded_q), expanded_three(n_expanded_q);
+    Memcpy(expanded_fused.data(), expanded_q.GetPtr<void>(), n_expanded_q * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(expanded_three.data(), expanded_q_three.GetPtr<void>(), n_expanded_q * sizeof(uint16_t),
+           MEMCPY_DEVICE_TO_HOST);
+    EXPECT_EQ(std::memcmp(expanded_fused.data(), expanded_three.data(), n_expanded_q * sizeof(uint16_t)), 0)
+        << "ForwardQNormRopeOnly must produce the same normalized/RoPE'd Q the fused write does";
+
+    Tensor output_three(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                        {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+    ASSERT_TRUE(layer.ForwardAttendOnly(three_inputs, expanded_q_three, &output_three).OK());
+
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    std::vector<uint16_t> three_host(n);
+    Memcpy(three_host.data(), output_three.GetPtr<void>(), n * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+    int three_mismatch = 0;
+    for (size_t i = 0; i < n; ++i) {
+      if (a_host[i] != three_host[i]) {
+        ++three_mismatch;
+      }
+    }
+    EXPECT_EQ(three_mismatch, 0) << "ForwardKVInsertOnly+ForwardQNormRopeOnly+ForwardAttendOnly diverges from the "
+                                 << "original Forward on " << three_mismatch << "/" << n << " elements";
+  }
+
   // ── (c) THE decisive experiment: reproduce PCP's actual shape of the problem, in-process. ──
   // PCP writes the FULL gathered token set into the pool, then attends over only THIS rank's local
   // rows. Run exactly that here: write all kTokenNum rows into a fresh pool, then call
@@ -1309,12 +1374,12 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerSplitEquivalenceTest) {
     subset_write_inputs.kv = &kv_for_subset;
     subset_write_inputs.layer_swa_kv_cache = &layer_swa_ptr_subset;
     Tensor expanded_q_full(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
-                           {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMinNumHeads * kHeadDim)});
+                           {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMaxNumHeads * kHeadDim)});
     ASSERT_TRUE(layer.ForwardWriteOnly(subset_write_inputs, &expanded_q_full).OK());
 
     // Attend phase: only the subset's rows, by pointing Q / swa_indices at row kSubsetStart.. and
     // shrinking token_num accordingly -- exactly what ScatterToLocal produces for a zigzag rank.
-    const size_t row_elems_q = static_cast<size_t>(kMinNumHeads) * kHeadDim;
+    const size_t row_elems_q = static_cast<size_t>(kMaxNumHeads) * kHeadDim;
     const size_t row_elems_idx = kSwaSize;
     Tensor subset_q = expanded_q_full.GetView({kSubsetRows, row_elems_q}, kSubsetStart * row_elems_q);
     Tensor subset_swa_indices = swa_indices.GetView({kSubsetRows, row_elems_idx}, kSubsetStart * row_elems_idx);
@@ -1371,6 +1436,199 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerSplitEquivalenceTest) {
 #  endif
 }
 
+// Same three-launch PCP split as (b2) above, but on the kFp8E4M3 KV cache -- the format every
+// production DeepSeek-V4.1 deployment actually serves. That branch of the fused kernel writes a
+// DENSE fp8 Q row at the layer's true head count (rather than a bf16 row expanded to 64 heads), so
+// a Q-only launch has a different output element size and cannot write in place: without its own
+// coverage, a mistake here would only surface as NaN in a served model.
+TEST_F(LayerTest, FlashDsv4AttentionLayerPcpThreePhaseFp8Test) {
+#  ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#  else
+  if (!IsHopper()) {
+    GTEST_SKIP() << "The kFp8E4M3 dense-MLA prefill path needs the SM90/90a sparse-MLA kernels";
+  }
+  constexpr int kNumHeads = 64;
+  constexpr int kQkRopeHeadDim = 64;
+  constexpr int kQkNopeHeadDim = 448;
+  constexpr int kHeadDim = kQkRopeHeadDim + kQkNopeHeadDim;  // 512
+  constexpr int kBlockTokenNum = 64;
+  constexpr int kMaxPositionEmbeddings = 2048;
+  constexpr int kTokenNum = 6;
+  constexpr int kMaxNumHeads = 64;
+  constexpr int kSwaSize = 128;
+  constexpr uint32_t kCompressRatio = 0;
+
+  runtime_config.inter_data_type = TYPE_BF16;
+  runtime_config.attn_backend_config.block_token_num = kBlockTokenNum;
+  runtime_config.max_step_token_num = 128;
+  runtime_config.max_batch_size = 4;
+
+  auto ToBf16 = [](float f) -> uint16_t {
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return static_cast<uint16_t>(bits >> 16);
+  };
+
+  Tensor cos_sin_cache(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                       {static_cast<size_t>(kMaxPositionEmbeddings), static_cast<size_t>(kQkRopeHeadDim)});
+  std::vector<std::any> params = {
+      QuantMode::QUANT_NONE,
+      1e-6f,
+      false,
+      0,
+      1,
+      kMaxPositionEmbeddings,
+      kNumHeads,
+      1,
+      static_cast<uint32_t>(kHeadDim),
+      kNumHeads * kHeadDim,
+      static_cast<size_t>(1),
+      TYPE_FP8_E4M3,
+      1.0f,
+      1.0f,
+      static_cast<uint32_t>(kQkRopeHeadDim),
+      10000.0f,
+      static_cast<uint32_t>(kQkRopeHeadDim),
+      static_cast<uint32_t>(kQkNopeHeadDim),
+      static_cast<uint32_t>(0),
+      static_cast<uint32_t>(0),
+      static_cast<uint32_t>(kHeadDim),
+      false,
+      PositionEncoding::ROPE,
+      std::any(cos_sin_cache.GetPtr<void>()),
+      RoPEScalingFactor{.use_deepseek_rope = true},
+      static_cast<int>(runtime_config.max_batch_size),
+      static_cast<size_t>(0),
+      0.0f,
+      static_cast<size_t>(0),
+      true,
+      Tensor(),
+      false,
+      kCompressRatio,
+  };
+  FlashDsv4AttentionLayer layer;
+  ASSERT_TRUE(layer.Init(params, runtime_config, context_, 0).OK());
+  auto workspace = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
+                                            std::vector<size_t>{layer.GetWorkspaceSize()});
+  layer.SetWorkspaceBuffer(workspace);
+
+  std::vector<uint16_t> q_host(kTokenNum * kNumHeads * kHeadDim);
+  for (size_t i = 0; i < q_host.size(); ++i) {
+    q_host[i] = ToBf16(0.01f * static_cast<float>((i % 97) - 48));
+  }
+  std::vector<uint16_t> kv_host(kTokenNum * kHeadDim);
+  for (size_t i = 0; i < kv_host.size(); ++i) {
+    kv_host[i] = ToBf16(0.02f * static_cast<float>((i % 61) - 30));
+  }
+  Tensor q(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+           {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+  Tensor kv(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+            {static_cast<size_t>(kTokenNum), static_cast<size_t>(kHeadDim)});
+  Memcpy(q.GetPtr<void>(), q_host.data(), q_host.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE);
+  Memcpy(kv.GetPtr<void>(), kv_host.data(), kv_host.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE);
+
+  std::vector<int64_t> rotary_pos_host(kTokenNum);
+  for (int i = 0; i < kTokenNum; ++i) rotary_pos_host[i] = i;
+  Tensor rotary_pos(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {static_cast<size_t>(kTokenNum)});
+  Memcpy(rotary_pos.GetPtr<void>(), rotary_pos_host.data(), rotary_pos_host.size() * sizeof(int64_t),
+         MEMCPY_HOST_TO_DEVICE);
+
+  std::vector<int32_t> raw_out_loc_host(kTokenNum);
+  for (int i = 0; i < kTokenNum; ++i) raw_out_loc_host[i] = i;
+  Tensor raw_out_loc(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kTokenNum)});
+  Memcpy(raw_out_loc.GetPtr<void>(), raw_out_loc_host.data(), raw_out_loc_host.size() * sizeof(int32_t),
+         MEMCPY_HOST_TO_DEVICE);
+
+  std::vector<int32_t> swa_indices_host(kTokenNum * kSwaSize, -1);
+  for (int i = 0; i < kTokenNum; ++i) {
+    for (int j = 0; j <= i; ++j) {
+      swa_indices_host[i * kSwaSize + (kSwaSize - 1 - i + j)] = raw_out_loc_host[j];
+    }
+  }
+  Tensor swa_indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                     {static_cast<size_t>(kTokenNum), static_cast<size_t>(kSwaSize)});
+  Memcpy(swa_indices.GetPtr<void>(), swa_indices_host.data(), swa_indices_host.size() * sizeof(int32_t),
+         MEMCPY_HOST_TO_DEVICE);
+
+  Tensor attn_sink(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+                   {static_cast<size_t>(kNumHeads), static_cast<size_t>(kHeadDim)});
+  Memset(attn_sink.GetPtr<void>(), 0, attn_sink.GetTotalBytes());
+
+  Tensor tile_sched_meta(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                         {static_cast<size_t>(llm_kernels::nvidia::GetNumSmParts(kNumHeads, 1)),
+                          static_cast<size_t>(llm_kernels::nvidia::GetDecodingSchedMetaSize() / sizeof(int32_t)), 1});
+  tile_sched_meta.shape[2] = 0;
+  Tensor num_splits(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(2)});
+
+  // kFp8E4M3 stores one dense fp8 byte per element: 512 bytes per token, no scale plane.
+  const size_t swa_block_size_bytes = static_cast<size_t>(kHeadDim) * kBlockTokenNum;
+  constexpr int64_t kNumBlocks = 4;
+  auto make_pool_and_ptr_tensor = [&]() {
+    auto pool = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
+                                         std::vector<size_t>{static_cast<size_t>(kNumBlocks) * swa_block_size_bytes});
+    Memset(pool->GetPtr<void>(), 0, pool->GetTotalBytes());
+    Tensor ptr_tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(3)});
+    int64_t* i64 = ptr_tensor.GetPtr<int64_t>();
+    i64[0] = kNumBlocks;
+    i64[1] = static_cast<int64_t>(swa_block_size_bytes);
+    reinterpret_cast<void**>(i64)[2] = pool->GetPtr<void>();
+    return std::make_pair(pool, ptr_tensor);
+  };
+  auto [pool_fused, layer_swa_ptr_fused] = make_pool_and_ptr_tensor();
+  auto [pool_three, layer_swa_ptr_three] = make_pool_and_ptr_tensor();
+
+  Dsv4AttentionInputs inputs;
+  inputs.rotary_embedding_pos = &rotary_pos;
+  inputs.q = &q;
+  inputs.kv = &kv;
+  inputs.tile_scheduler_metadata = &tile_sched_meta;
+  inputs.num_splits = &num_splits;
+  inputs.attn_sink = &attn_sink;
+  inputs.raw_out_loc = &raw_out_loc;
+  inputs.swa_indices = &swa_indices;
+  inputs.layer_swa_kv_cache = &layer_swa_ptr_fused;
+
+  Tensor output_fused(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                      {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+  ASSERT_TRUE(layer.Forward(inputs, &output_fused).OK());
+
+  // Forward must not consume the caller's Q/KV here (fp8 Q is written to the layer workspace), so
+  // the same tensors can feed the split path directly.
+  tile_sched_meta.shape[2] = 0;
+  Dsv4AttentionInputs three_inputs = inputs;
+  three_inputs.layer_swa_kv_cache = &layer_swa_ptr_three;
+  ASSERT_TRUE(layer.ForwardKVInsertOnly(three_inputs).OK());
+  Tensor expanded_q(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3,
+                    {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMaxNumHeads * kHeadDim)});
+  ASSERT_TRUE(layer.ForwardQNormRopeOnly(three_inputs, &expanded_q).OK());
+  Tensor output_three(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                      {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+  ASSERT_TRUE(layer.ForwardAttendOnly(three_inputs, expanded_q, &output_three).OK());
+
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  const size_t n = output_fused.GetElementNumber();
+  std::vector<uint16_t> a_host(n), b_host(n);
+  Memcpy(a_host.data(), output_fused.GetPtr<void>(), n * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(b_host.data(), output_three.GetPtr<void>(), n * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  int mismatch_count = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (a_host[i] != b_host[i]) {
+      ++mismatch_count;
+    }
+  }
+  EXPECT_EQ(mismatch_count, 0) << "fp8_e4m3 three-phase split diverges from the fused Forward on " << mismatch_count
+                               << "/" << n << " elements";
+
+  const size_t pool_bytes = pool_fused->GetTotalBytes();
+  std::vector<uint8_t> pool_fused_host(pool_bytes), pool_three_host(pool_bytes);
+  Memcpy(pool_fused_host.data(), pool_fused->GetPtr<void>(), pool_bytes, MEMCPY_DEVICE_TO_HOST);
+  Memcpy(pool_three_host.data(), pool_three->GetPtr<void>(), pool_bytes, MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(std::memcmp(pool_fused_host.data(), pool_three_host.data(), pool_bytes), 0)
+      << "fp8_e4m3: the split KV insert must write exactly the pool bytes the fused forward writes";
+#  endif
+}
+
 // Stronger repro attempt than the trailing-subset experiment above: PCP's zigzag partition (see
 // CpCoordinator::PartitionZigzag) gives a rank a NON-CONTIGUOUS set of local rows (e.g. rank0 of a
 // 2-way split over 10 tokens owns global positions {0,1,2,8,9}), selected via
@@ -1402,7 +1660,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerCPZigzagScatterTest) {
   constexpr int kBlockTokenNum = 64;
   constexpr int kMaxPositionEmbeddings = 2048;
   constexpr int kTokenNum = 10;
-  constexpr int kMinNumHeads = 64;
+  constexpr int kMaxNumHeads = 64;
   constexpr uint32_t kCompressRatio = 0;
 
   runtime_config.inter_data_type = TYPE_BF16;
@@ -1565,7 +1823,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerCPZigzagScatterTest) {
   write_inputs.layer_swa_kv_cache = &layer_swa_ptr_cp;
   write_inputs.raw_out_loc = &raw_out_loc;
   Tensor expanded_q_full(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
-                         {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMinNumHeads * kHeadDim)});
+                         {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMaxNumHeads * kHeadDim)});
   ASSERT_TRUE(layer.ForwardWriteOnly(write_inputs, &expanded_q_full).OK());
 
   constexpr int kLocalRows = 5;
@@ -1575,7 +1833,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerCPZigzagScatterTest) {
          MEMCPY_HOST_TO_DEVICE);
 
   Tensor local_expanded_q(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
-                          {static_cast<size_t>(kLocalRows), static_cast<size_t>(kMinNumHeads * kHeadDim)});
+                          {static_cast<size_t>(kLocalRows), static_cast<size_t>(kMaxNumHeads * kHeadDim)});
   ASSERT_TRUE(gather_layer.Forward(&expanded_q_full, &local_abs_positions, &local_expanded_q).OK());
 
   Tensor local_swa_indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
@@ -1654,7 +1912,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerCPZigzagScatterRealScaleTest) {
   constexpr int kBlockTokenNum = 64;
   constexpr int kMaxPositionEmbeddings = 2048;
   constexpr int kTokenNum = 62;
-  constexpr int kMinNumHeads = 64;
+  constexpr int kMaxNumHeads = 64;
   constexpr uint32_t kCompressRatio = 0;
 
   runtime_config.inter_data_type = TYPE_BF16;
@@ -1827,7 +2085,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerCPZigzagScatterRealScaleTest) {
   write_inputs.layer_swa_kv_cache = &layer_swa_ptr_cp;
   write_inputs.raw_out_loc = &raw_out_loc;
   Tensor expanded_q_full(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
-                         {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMinNumHeads * kHeadDim)});
+                         {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMaxNumHeads * kHeadDim)});
   ASSERT_TRUE(layer.ForwardWriteOnly(write_inputs, &expanded_q_full).OK());
 
   constexpr int kLocalRows = 31;
@@ -1840,7 +2098,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerCPZigzagScatterRealScaleTest) {
          MEMCPY_HOST_TO_DEVICE);
 
   Tensor local_expanded_q(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
-                          {static_cast<size_t>(kLocalRows), static_cast<size_t>(kMinNumHeads * kHeadDim)});
+                          {static_cast<size_t>(kLocalRows), static_cast<size_t>(kMaxNumHeads * kHeadDim)});
   ASSERT_TRUE(gather_layer.Forward(&expanded_q_full, &local_abs_positions, &local_expanded_q).OK());
 
   Tensor local_swa_indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
@@ -1937,7 +2195,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerCPMultiRequestZigzagTest) {
   constexpr int kHeadDim = kQkRopeHeadDim + kQkNopeHeadDim;
   constexpr int kBlockTokenNum = 64;
   constexpr int kMaxPositionEmbeddings = 2048;
-  constexpr int kMinNumHeads = 64;
+  constexpr int kMaxNumHeads = 64;
   constexpr uint32_t kCompressRatio = 0;
   constexpr int kSwaSize = 128;
 
@@ -2127,7 +2385,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerCPMultiRequestZigzagTest) {
   write_inputs.layer_swa_kv_cache = &layer_swa_ptr_cp;
   write_inputs.raw_out_loc = &raw_out_loc;
   Tensor expanded_q_full(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
-                         {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMinNumHeads * kHeadDim)});
+                         {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMaxNumHeads * kHeadDim)});
   ASSERT_TRUE(layer.ForwardWriteOnly(write_inputs, &expanded_q_full).OK());
 
   std::vector<int32_t> local_abs_positions_host;
@@ -2142,7 +2400,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerCPMultiRequestZigzagTest) {
          MEMCPY_HOST_TO_DEVICE);
 
   Tensor local_expanded_q(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
-                          {static_cast<size_t>(kLocalRows), static_cast<size_t>(kMinNumHeads * kHeadDim)});
+                          {static_cast<size_t>(kLocalRows), static_cast<size_t>(kMaxNumHeads * kHeadDim)});
   ASSERT_TRUE(gather_layer.Forward(&expanded_q_full, &local_abs_positions, &local_expanded_q).OK());
 
   Tensor local_swa_indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
@@ -2202,5 +2460,63 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerCPMultiRequestZigzagTest) {
 }
 
 #endif  // ENABLE_CUDA
+
+#ifdef ENABLE_CUDA
+TEST_F(LayerTest, FlashDsv4ThreePhaseNegativeContracts) {
+  constexpr int kMaxPositionEmbeddings = 2048;
+  constexpr int kTokenNum = 2;
+  constexpr int kHeadDim = 512;
+  constexpr int kQkRopeHeadDim = 64;
+
+  runtime_config.inter_data_type = TYPE_BF16;
+  runtime_config.attn_backend_config.block_token_num = 64;
+  runtime_config.max_step_token_num = 128;
+  runtime_config.max_batch_size = 4;
+
+  Tensor cos_sin_cache(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                       std::vector<size_t>{static_cast<size_t>(kMaxPositionEmbeddings),
+                                           static_cast<size_t>(kQkRopeHeadDim)});
+  auto make_layer = [&](int num_heads) {
+    FlashDsv4AttentionLayer layer;
+    std::vector<std::any> params = {
+        QuantMode::QUANT_NONE, 1e-6f, false, 0, 1, kMaxPositionEmbeddings, num_heads, 1,
+        static_cast<uint32_t>(kHeadDim), num_heads * kHeadDim, static_cast<size_t>(1), TYPE_FP8_E4M3, 1.0f, 1.0f,
+        static_cast<uint32_t>(kQkRopeHeadDim), 10000.0f, static_cast<uint32_t>(kQkRopeHeadDim),
+        static_cast<uint32_t>(kHeadDim), static_cast<uint32_t>(0), static_cast<uint32_t>(0),
+        static_cast<uint32_t>(kHeadDim), false, PositionEncoding::ROPE, std::any(cos_sin_cache.GetPtr<void>()),
+        RoPEScalingFactor{.use_deepseek_rope = true}, static_cast<int>(runtime_config.max_batch_size),
+        static_cast<size_t>(0), 0.0f, static_cast<size_t>(0), true, Tensor(), false, uint32_t{0}};
+    EXPECT_TRUE(layer.Init(params, runtime_config, context_, 0).OK());
+    return layer;
+  };
+
+  Tensor q(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+           std::vector<size_t>{static_cast<size_t>(kTokenNum), size_t{4 * kHeadDim}});
+  Tensor positions(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, std::vector<size_t>{static_cast<size_t>(kTokenNum)});
+  Dsv4AttentionInputs inputs{};
+  inputs.q = &q;
+  inputs.rotary_embedding_pos = &positions;
+
+  // 1) expanded_q_out 1 byte too small for TYPE_FP8_E4M3 (kTokenNum * 4 * kHeadDim)
+  {
+    auto layer = make_layer(4);
+    Tensor undersized(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3,
+                      std::vector<size_t>{static_cast<size_t>(kTokenNum) * 4 * kHeadDim - 1});
+    EXPECT_THROW(layer.ForwardQNormRopeOnly(inputs, &undersized), std::runtime_error);
+  }
+  // 2) num_heads_q = 65 exceeds (0, 64] (rejected at Init)
+  {
+    EXPECT_THROW(make_layer(65), std::runtime_error);
+  }
+  // 3) ForwardKVInsertOnly with missing KV pool pointer
+  {
+    auto layer = make_layer(4);
+    Dsv4AttentionInputs kv_inputs{};
+    kv_inputs.kv = &q;
+    kv_inputs.rotary_embedding_pos = &positions;
+    EXPECT_THROW(layer.ForwardKVInsertOnly(kv_inputs), std::runtime_error);
+  }
+}
+#endif
 
 }  // namespace ksana_llm

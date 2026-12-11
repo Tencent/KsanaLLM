@@ -8,6 +8,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <fmt/format.h>
 #include <limits>
 
 #include <vector>
@@ -370,7 +371,9 @@ void DeepSeekDeepGEMMWrapper::Tf32HcPreNormGemm(const Tensor& a_tensor, const Te
 }
 
 void DeepSeekDeepGEMMWrapper::Fp8BlockGemm(void* a_q, void* a_s, void* b, void* b_s, void* out, int m, int n, int k,
-                                           cudaStream_t stream, int block_size, const torch::Tensor* packed_b_s) {
+                                           cudaStream_t stream, int block_size, const torch::Tensor* packed_b_s,
+                                           int b_outer_stride, int b_s_outer_stride, int d_outer_stride,
+                                           int a_s_pitch) {
 #if ENABLE_DEEPSEEK_DEEPGEMM
   auto original_stream = at::cuda::getCurrentCUDAStream();
   const auto consumer_stream = at::cuda::getStreamFromExternal(stream, original_stream.device_index());
@@ -405,10 +408,54 @@ void DeepSeekDeepGEMMWrapper::Fp8BlockGemm(void* a_q, void* a_s, void* b, void* 
     return;
   }
 
-  KLLM_CHECK_WITH_INFO(m % 4 == 0, "M must be a multiple of 4 for TMA alignment");
+  // DeepGEMM builds the A-scale TMA descriptor with a row pitch of align(m, 4), so either the
+  // caller hands in a tight m (m % 4 == 0) or an explicitly pitched scale buffer with exactly
+  // that pitch; the GEMM itself may store fewer rows than the scale buffer holds.
+  const int ld_sfa = a_s_pitch > 0 ? a_s_pitch : m;
+  const int aligned_m = ((m + 3) / 4) * 4;
+  if (a_s_pitch > 0) {
+    KLLM_CHECK_WITH_INFO(a_s_pitch == aligned_m,
+                         fmt::format("A strided A-scale buffer needs a pitch of align(M, 4) = {}, got {}", aligned_m,
+                                     a_s_pitch));
+    KLLM_CHECK_WITH_INFO((reinterpret_cast<uintptr_t>(a_s) & 15) == 0,
+                         fmt::format("A strided A-scale buffer needs a 16-byte aligned base, got {}",
+                                     reinterpret_cast<uintptr_t>(a_s)));
+  } else {
+    KLLM_CHECK_WITH_INFO(m % 4 == 0, "M must be a multiple of 4 for TMA alignment");
+  }
+
+  // D may be one column of a wider output (the grouped Bmm's [T, G, N]): only `m` rows are
+  // stored, and every stored row starts `ld_d` bf16 elements apart.
+  const int ld_d = d_outer_stride > 0 ? d_outer_stride : n;
+  if (d_outer_stride > 0) {
+    KLLM_CHECK_WITH_INFO(ld_d >= n && (ld_d * 2) % 16 == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0,
+                         fmt::format("A strided D needs ld_d {} >= N {}, a 16-byte multiple row and an aligned base, "
+                                     "got out={}",
+                                     ld_d, n, reinterpret_cast<uintptr_t>(out)));
+  }
 
   const int k_groups = k / block_size;
   const int n_groups = (n + block_size - 1) / block_size;
+
+  // `b` may be a zero-copy column shard of a wider checkpoint tensor: its rows are then `ld_b`
+  // elements apart while this GEMM only reads the first `k` of them, and the 2D scales keep the
+  // matching `ld_sfb` row pitch. Both are read through the TMA descriptor / the scale indexing, so
+  // the shard is consumed in place instead of a materialized pitched copy.
+  const int ld_b = b_outer_stride > 0 ? b_outer_stride : k;
+  const int ld_sfb = b_s_outer_stride > 0 ? b_s_outer_stride : k_groups;
+  if (b_outer_stride > 0) {
+    // A TMA global stride must be a 16-byte multiple and so must the base of the shard; the pitch
+    // of a block-quantized weight is itself block aligned, keep that invariant explicit.
+    KLLM_CHECK_WITH_INFO(ld_b >= k && ld_b % 16 == 0 && ld_b % block_size == 0,
+                         fmt::format("Strided B needs ld_b {} to be a {}-aligned multiple of 16 >= K {}", ld_b,
+                                     block_size, k));
+    KLLM_CHECK_WITH_INFO((reinterpret_cast<uintptr_t>(b) & 15) == 0,
+                         fmt::format("Strided B needs a 16-byte aligned base pointer, got {}", b));
+  }
+  if (b_s_outer_stride > 0) {
+    KLLM_CHECK_WITH_INFO(ld_sfb >= k_groups,
+                         fmt::format("Strided B scales need ld_sfb {} >= ceil(K / block_size) {}", ld_sfb, k_groups));
+  }
 
   const auto device = torch::Device(torch::kCUDA, original_stream.device_index());
   const auto fp8_opts = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(device);
@@ -416,15 +463,99 @@ void DeepSeekDeepGEMMWrapper::Fp8BlockGemm(void* a_q, void* a_s, void* b, void* 
   const auto bf16_opts = torch::TensorOptions().dtype(torch::kBFloat16).device(device);
 
   auto a_tensor = torch::from_blob(a_q, {m, k}, {k, 1}, fp8_opts);
-  auto sfa_tensor = torch::from_blob(a_s, {m, k_groups}, {1, m}, f32_opts);
-  auto b_tensor = torch::from_blob(b, {n, k}, {k, 1}, fp8_opts);
-  auto sfb_tensor =
-      packed_b_s != nullptr ? *packed_b_s : torch::from_blob(b_s, {n_groups, k_groups}, {k_groups, 1}, f32_opts);
-  auto d_tensor = torch::from_blob(out, {m, n}, {n, 1}, bf16_opts);
+  auto sfa_tensor = torch::from_blob(a_s, {m, k_groups}, {1, ld_sfa}, f32_opts);
+  auto b_tensor = torch::from_blob(b, {n, k}, {ld_b, 1}, fp8_opts);
+  auto sfb_tensor = packed_b_s != nullptr ? *packed_b_s
+                                          : torch::from_blob(b_s, {n_groups, k_groups}, {ld_sfb, 1}, f32_opts);
+  auto d_tensor = torch::from_blob(out, {m, n}, {ld_d, 1}, bf16_opts);
 
   CUDA_CHECK_LAST_ERROR(
       deepseek::Sm90Fp8Gemm1D2D(a_tensor, sfa_tensor, b_tensor, sfb_tensor, d_tensor, m, n, k, "nk", block_size));
 
+#else
+  KLLM_KERNEL_THROW("ENABLE_DEEPSEEK_DEEPGEMM=0, skipping DeepSeek DeepGEMM kernel.");
+#endif
+}
+
+void DeepSeekDeepGEMMWrapper::Fp8BlockGroupedGemmMasked(void* a_q, void* a_s, void* b, void* b_s, void* out,
+                                                        void* masked_m, int num_groups, int m, int m_pad, int n, int k,
+                                                        cudaStream_t stream, int block_size) {
+#if ENABLE_DEEPSEEK_DEEPGEMM
+  KLLM_CHECK_WITH_INFO(block_size == 32 and num_groups > 0 and m > 0 and m_pad > 0 and n > 0 and k > 0,
+                       fmt::format("Masked grouped FP8 GEMM needs block32 and positive shapes, "
+                                   "got G={}, m={}, m_pad={}, "
+                                   "n={}, k={}, block={}",
+                                   num_groups, m, m_pad, n, k, block_size));
+  KLLM_CHECK_WITH_INFO(n % 8 == 0 and k % 32 == 0 and m <= m_pad,
+                       fmt::format("Masked grouped FP8 GEMM needs N % 8 == 0, K % 32 == 0 and m <= m_pad, got m={}, "
+                                   "m_pad={}, n={}, k={}",
+                                   m, m_pad, n, k));
+  // The masked grouped kernel stores whole BLOCK_M tiles per group and the tallest masked tile is
+  // 128 rows: a capacity that is not a multiple of it would let a padded store run into the next
+  // group's rows instead of being clipped by the tensor bounds.
+  KLLM_CHECK_WITH_INFO(m_pad % 128 == 0, fmt::format("Masked grouped FP8 GEMM needs a 128-row aligned capacity, got {}",
+                                                     m_pad));
+  KLLM_CHECK_WITH_INFO((reinterpret_cast<uintptr_t>(a_q) & 15) == 0 &&
+                           (reinterpret_cast<uintptr_t>(a_s) & 15) == 0 &&
+                           (reinterpret_cast<uintptr_t>(b) & 15) == 0 &&
+                           (reinterpret_cast<uintptr_t>(b_s) & 15) == 0 &&
+                           (reinterpret_cast<uintptr_t>(out) & 15) == 0 &&
+                           (reinterpret_cast<uintptr_t>(masked_m) & 3) == 0,
+                       "Masked grouped FP8 GEMM needs 16-byte aligned buffers and a 4-byte aligned masked_m");
+
+  auto original_stream = at::cuda::getCurrentCUDAStream();
+  c10::cuda::CUDAStreamGuard stream_guard(at::cuda::getStreamFromExternal(stream, original_stream.device_index()));
+
+  const int k_groups = k / block_size;
+  const int n_groups = (n + block_size - 1) / block_size;
+  const auto device = torch::Device(torch::kCUDA, original_stream.device_index());
+  const auto fp8_opts = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(device);
+  const auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+  const auto bf16_opts = torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+  const auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(device);
+
+  auto a_tensor = torch::from_blob(a_q, {num_groups, m_pad, k}, {m_pad * k, k, 1}, fp8_opts);
+  // Activation scales are MN-major over the per-group capacity, one row per 32-element K slice;
+  // the kernel derives that pitch as align(m_pad, 4), so a_tensor and sfa stay consistent.
+  auto sfa_tensor = torch::from_blob(a_s, {num_groups, k_groups, m_pad}, {k_groups * m_pad, m_pad, 1}, f32_opts);
+  auto b_tensor = torch::from_blob(b, {num_groups, n, k}, {n * k, k, 1}, fp8_opts);
+  auto sfb_tensor =
+      torch::from_blob(b_s, {num_groups, n_groups, k_groups}, {n_groups * k_groups, k_groups, 1}, f32_opts);
+  auto d_tensor = torch::from_blob(out, {num_groups, m_pad, n}, {m_pad * n, n, 1}, bf16_opts);
+  auto masked_tensor = torch::from_blob(masked_m, {num_groups}, {1}, i32_opts);
+
+  // `expected_m` only feeds the heuristic, and the heuristic picks the compiled-in tile config, so
+  // tuning it for the capacity keeps one JIT kernel alive for every step instead of one per M.
+  CUDA_CHECK_LAST_ERROR(deepseek::Sm90MGroupedFp8GemmMasked1D2D(a_tensor, sfa_tensor, b_tensor, sfb_tensor, d_tensor,
+                                                               masked_tensor, num_groups, m_pad, n, k, m_pad, "nk",
+                                                               block_size));
+#else
+  KLLM_KERNEL_THROW("ENABLE_DEEPSEEK_DEEPGEMM=0, skipping DeepSeek DeepGEMM kernel.");
+#endif
+}
+
+void DeepSeekDeepGEMMWrapper::BuildFp8BlockGroupedGemmMaskedKernel(int num_groups, int m, int m_pad, int n, int k,
+                                                                  int block_size, cudaStream_t stream) {
+#if ENABLE_DEEPSEEK_DEEPGEMM
+  const int k_groups = k / block_size;
+  const int n_groups = (n + block_size - 1) / block_size;
+  int device = -1;
+  cudaGetDevice(&device);
+  const auto opts = [&](torch::ScalarType dtype) {
+    return torch::TensorOptions().dtype(dtype).device(torch::Device(torch::kCUDA, device));
+  };
+  auto a_q = torch::zeros({num_groups, m_pad, k}, opts(torch::kFloat8_e4m3fn));
+  auto a_s = torch::ones({num_groups, k_groups, m_pad}, opts(torch::kFloat32));
+  auto b = torch::zeros({num_groups, n, k}, opts(torch::kFloat8_e4m3fn));
+  auto b_s = torch::ones({num_groups, n_groups, k_groups}, opts(torch::kFloat32));
+  auto out = torch::empty({num_groups, m_pad, n}, opts(torch::kBFloat16));
+  auto masked_m = torch::full({num_groups}, m, opts(torch::kInt32));
+
+  Fp8BlockGroupedGemmMasked(a_q.data_ptr(), a_s.data_ptr(), b.data_ptr(), b_s.data_ptr(), out.data_ptr(),
+                            masked_m.data_ptr(), num_groups, m, m_pad, n, k, stream, block_size);
+  // The dummies die at scope exit; wait for the launch so their memory is not
+  // recycled while the kernel still reads it.
+  cudaStreamSynchronize(stream);
 #else
   KLLM_KERNEL_THROW("ENABLE_DEEPSEEK_DEEPGEMM=0, skipping DeepSeek DeepGEMM kernel.");
 #endif

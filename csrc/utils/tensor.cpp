@@ -122,6 +122,7 @@ void Tensor::ReallocateMemory(MemoryLocation location, DataType dtype, const std
   reference_ = std::move(reference);
   data_ptr = nullptr;
   is_shared_buffer_ = false;
+  outer_stride = 0;
   this->location = location;
   this->dtype = dtype;
   this->shape = shape;
@@ -155,6 +156,7 @@ void Tensor::AssignMembers(const Tensor& other) {
   dtype = other.dtype;
   shape = other.shape;
   data_format = other.data_format;
+  outer_stride = other.outer_stride;
   data_ptr = other.data_ptr;
 
   is_shared_buffer_ = other.is_shared_buffer_;
@@ -200,6 +202,8 @@ size_t Tensor::GetTotalBytes() const {
   return GetElementNumber() * GetTypeSize(dtype_impl);
 }
 
+// The view is tightly packed for its own shape: a caller that narrows a dim of a wider buffer sets
+// `outer_stride` on the result itself.
 Tensor Tensor::GetView(const std::vector<size_t>& shape, const size_t offset) const {
   Tensor view(location, dtype, shape, reinterpret_cast<void*>(GetPtr<uint8_t>() + offset * GetDTypeSize()));
   view.external_owner_ = external_owner_;

@@ -2,8 +2,10 @@
 
 ==============================================================================*/
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -1835,6 +1837,78 @@ TEST_F(DeepSeekV4WeightLoaderIntegrationTest, CanAbsorbSharedExpertWeightsGuardR
     std::unordered_map<std::string, Tensor> dw;
     EXPECT_TRUE(weight_loader_->PostProcessModelWeights(dw, 0).OK());
   }
+}
+
+// ---------------------------------------------------------------------------
+// wo_a stays quantized: the CUDA Bmm runs it as a grouped blockwise FP8 GEMM, so
+// PostProcess must present the weight as [G, N, K] with matching 3-D block scales
+// instead of dequantizing every layer to BF16.
+// ---------------------------------------------------------------------------
+TEST_F(DeepSeekV4AttnTpSplitTest, KeepsQuantizedWoAForGroupedFp8Bmm) {
+  BuildLoader(/*tp=*/1, /*adp=*/1);
+  auto v4_cfg = std::static_pointer_cast<DeepSeekV4Config>(model_config_);
+  // One 32-block per group row: o_lora_rank == block_n == 32, K == block_k == 32.
+  v4_cfg->dsv4_attn_config.o_lora_rank = kWoADim1;
+  v4_cfg->quant_config.weight_block_size = {32, 32};
+
+  const size_t rows = kOGroups * kWoADim1;
+  Tensor wo_a(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP8_E4M3, {rows, kWoADim1});
+  std::memset(wo_a.GetPtr<void>(), 0x38, wo_a.GetTotalBytes());
+  Tensor wo_a_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {rows / 32, kWoADim1 / 32});
+  std::fill_n(wo_a_scale.GetPtr<float>(), wo_a_scale.GetElementNumber(), 0.5f);
+
+  std::unordered_map<std::string, Tensor> host_weights;
+  host_weights["model.layers.0.attn.wo_a.weight"] = wo_a;
+  host_weights["model.layers.0.attn.wo_a.weight_scale_inv"] = wo_a_scale;
+
+  std::unordered_map<std::string, Tensor> device_weights;
+  std::unordered_map<std::string, Tensor> left_host_weights;
+  ASSERT_TRUE(weight_loader_->PreProcessModelWeights(host_weights).OK());
+  ASSERT_TRUE(weight_loader_->ProcessModelWeights(host_weights, 0, device_weights, left_host_weights).OK());
+  ASSERT_TRUE(weight_loader_->PostProcessModelWeights(device_weights, 0).OK());
+
+  const auto& kept = device_weights.at("model.layers.0.attn.wo_a.weight");
+  EXPECT_EQ(kept.dtype, DataType::TYPE_FP8_E4M3);
+  EXPECT_EQ(kept.shape, (std::vector<size_t>{kOGroups, kWoADim1, kWoADim1}));
+  ASSERT_NE(kept.weight_scales, nullptr);
+  EXPECT_EQ(kept.weight_scales, &device_weights.at("model.layers.0.attn.wo_a.weight_scale_inv"));
+  EXPECT_EQ(kept.weight_scales->shape, (std::vector<size_t>{kOGroups, 1, 1}));
+  EXPECT_EQ(kept.weight_scales->dtype, DataType::TYPE_FP32);
+  // The grouped BMM consumes the [G, N, K] trans_b layout directly: no {0, 2, 1} permute.
+  EXPECT_EQ(weight_loader_->weights_to_permute_[0].count("model.layers.0.attn.wo_a.weight"), 0u);
+}
+
+TEST_F(DeepSeekV4AttnTpSplitTest, DequantizesWoAWhenBlockDoesNotFitTheGroupedKernel) {
+  BuildLoader(/*tp=*/1, /*adp=*/1);
+  auto v4_cfg = std::static_pointer_cast<DeepSeekV4Config>(model_config_);
+  // o_lora_rank 48 is not a multiple of the 32-row block, so the grouped kernel cannot
+  // consume the scale layout; the loader must keep the historical dequant path.
+  constexpr size_t kLora = 48;
+  v4_cfg->dsv4_attn_config.o_lora_rank = kLora;
+  v4_cfg->quant_config.weight_block_size = {32, 32};
+
+  const size_t rows = kOGroups * kLora;
+  const size_t scale_rows = (rows + 31) / 32;
+  Tensor wo_a(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP8_E4M3, {rows, kWoADim1});
+  std::memset(wo_a.GetPtr<void>(), 0x38, wo_a.GetTotalBytes());
+  Tensor wo_a_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {scale_rows, kWoADim1 / 32});
+  std::fill_n(wo_a_scale.GetPtr<float>(), wo_a_scale.GetElementNumber(), 0.5f);
+
+  std::unordered_map<std::string, Tensor> host_weights;
+  host_weights["model.layers.0.attn.wo_a.weight"] = wo_a;
+  host_weights["model.layers.0.attn.wo_a.weight_scale_inv"] = wo_a_scale;
+
+  std::unordered_map<std::string, Tensor> device_weights;
+  std::unordered_map<std::string, Tensor> left_host_weights;
+  ASSERT_TRUE(weight_loader_->PreProcessModelWeights(host_weights).OK());
+  ASSERT_TRUE(weight_loader_->ProcessModelWeights(host_weights, 0, device_weights, left_host_weights).OK());
+  ASSERT_TRUE(weight_loader_->PostProcessModelWeights(device_weights, 0).OK());
+
+  const auto& dequantized = device_weights.at("model.layers.0.attn.wo_a.weight");
+  EXPECT_EQ(dequantized.dtype, DataType::TYPE_BF16);
+  EXPECT_EQ(dequantized.shape, (std::vector<size_t>{kOGroups, kWoADim1, kLora}));
+  EXPECT_EQ(dequantized.weight_scales, nullptr);
+  EXPECT_EQ(device_weights.count("model.layers.0.attn.wo_a.weight_scale_inv"), 0u);
 }
 
 #endif  // ENABLE_CUDA

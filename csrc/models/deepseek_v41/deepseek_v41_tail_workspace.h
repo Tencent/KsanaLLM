@@ -18,8 +18,12 @@ namespace ksana_llm {
 #if defined(ENABLE_CUDA) && !defined(HAS_SM120) && !defined(HAS_SM120A)
 inline bool CanShareV41TailWorkspace(const RuntimeConfig& runtime, const PipelineConfig& pipeline) {
   // Other stream topologies retain private scratch until their consumers have been audited.
+  // attn_cp_size is deliberately not part of the audit: CP only adds collectives on the comm stream
+  // over its own cp_* buffers (fenced back to the primary stream by CpCommunicator), while the tail
+  // gather/restore themselves run on the primary compute stream at the layer boundary. The tail row
+  // space is CP-independent (full packed rows, see DeepSeekV41TailAttentionMetadata::Build), so the
+  // borrow/drop order audited below holds for every CP size.
   return runtime.enable_decoder_swa_bounded_replay && pipeline.world_size == 1 && runtime.max_pp_batch_num == 1 &&
-         runtime.parallel_basic_config.attn_cp_size == 1 &&
          runtime.parallel_basic_config.attn_data_parallel_size == 1 &&
          runtime.parallel_basic_config.expert_world_size == 1 &&
          runtime.moe_all_to_all_mode == MoeAllToAllMode::DISABLED && !runtime.enable_cuda_graph &&

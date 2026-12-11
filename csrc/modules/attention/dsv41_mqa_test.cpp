@@ -119,8 +119,11 @@ class Dsv41MqaTestWeight : public BaseWeight {
     return weights_map_.count(name) ? weights_map_.at(name) : Tensor();
   }
 
+  // `decode_tp` publishes the `.decode_tp` shards of the same weights: the CP peers split the decode
+  // heads/output groups and wo_b's input channels, exactly like CreateDsv41DecodeTpWeights does.
+  // `heads_override`/`groups_override` keep the Kunlun CP/SP fixtures on their wider head geometry.
   void Init(uint32_t ratio, bool zero_query = false, bool int8_queries = false, size_t tp_size = 1,
-            size_t heads_override = 0, size_t groups_override = 0) {
+            size_t decode_tp = 1, size_t heads_override = 0, size_t groups_override = 0) {
     const std::string p = "model.layers.0.self_attn";
     const size_t heads = heads_override ? heads_override : std::max(size_t{8}, 4 * tp_size);
     // Sparse projections give the single-token SWA case an independent CPU reference.
@@ -149,15 +152,47 @@ class Dsv41MqaTestWeight : public BaseWeight {
     Add(p + ".wo_a.weight", {2, 2048, 64}, [](size_t i) { return (i / 64) % 2048 == i % 64 ? 1.0f : 0.0f; });
     AddLinear(p + ".wo_b.weight", 128, 512, [](size_t k, size_t n) { return k == n % 128 ? 1.0f : 0.0f; });
 #endif
-    Tensor sink(LOCATION_DEVICE, TYPE_FP32, {heads / tp_size});
-    const std::vector<float> sink_host(heads / tp_size, 0.0f);
+#ifdef ENABLE_KUNLUN
+    const size_t sink_rows = heads / tp_size;
+#else
+    // CUDA keeps the checkpoint's full sink vector: the loader only rotates it so this rank's local
+    // heads come first, and the attention kernel reads the leading n_local_heads entries.
+    const size_t sink_rows = heads;
+#endif
+    Tensor sink(LOCATION_DEVICE, TYPE_FP32, {sink_rows});
+    const std::vector<float> sink_host(sink_rows, 0.0f);
     Memcpy(sink.GetPtr<void>(), sink_host.data(), sink.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
     weights_map_[p + ".attn_sink"] = sink;
 
+#ifdef ENABLE_KUNLUN
     if (ratio == 0) {
       CreateDecodeWeights();
       return;
     }
+#else  // ENABLE_KUNLUN
+    if (decode_tp > 1) {
+      const size_t local_heads = heads / tp_size;
+      const size_t rank = static_cast<size_t>(context_->device->GetDeviceId());
+      const size_t decode_heads = local_heads / decode_tp;
+      // wq_b: this peer's block of the decode-head columns.
+      AddLinearShard(p + ".wq_b.decode_tp.weight", 128, rank * decode_heads * 512, decode_heads * 512,
+                     [zero_query](size_t k, size_t n) { return !zero_query && k == n % 128 ? 0.03125f : 0.0f; });
+      // wo_a: this peer's block of the output groups; every group holds the same values, so the block
+      // is the same [groups, K, N] pattern at 1/decode_tp of the group count.
+      Add(p + ".wo_a.decode_tp.weight", {2 / decode_tp, 2048, 64},
+          [](size_t i) { return (i / 64) % 2048 == i % 64 ? 1.0f : 0.0f; });
+      // wo_b: this peer's block of the input channels (o_groups * o_lora_rank = 128 rows).
+      AddLinearRowShard(p + ".wo_b.decode_tp.weight", rank * (128 / decode_tp), 128 / decode_tp, 512,
+                        [](size_t k, size_t n) { return k == n % 128 ? 1.0f : 0.0f; });
+      Tensor decode_sink(LOCATION_DEVICE, TYPE_FP32, {local_heads / decode_tp});
+      const std::vector<float> decode_sink_host(local_heads / decode_tp, 0.0f);
+      Memcpy(decode_sink.GetPtr<void>(), decode_sink_host.data(), decode_sink.GetTotalBytes(),
+             MEMCPY_HOST_TO_DEVICE);
+      weights_map_[p + ".attn_sink.decode_tp"] = decode_sink;
+    }
+
+    if (ratio == 0) return;
+#endif  // ENABLE_KUNLUN
     auto pseudo = [](size_t k, size_t n) {
       const size_t i = k * 128 + n;
       return (i % 3 == 0 ? -1.0f : 1.0f) / (32.0f * (i % 97 * 0.1f + 1.0f));
@@ -200,6 +235,18 @@ class Dsv41MqaTestWeight : public BaseWeight {
     weights_map_[name] = tensor;
   }
 
+  // [in, out] weight whose output columns start at `out_offset` of the full weight.
+  void AddLinearShard(const std::string& name, size_t in, size_t out_offset, size_t out_count,
+                      const std::function<float(size_t, size_t)>& value) {
+    AddLinear(name, in, out_count, [&](size_t k, size_t n) { return value(k, out_offset + n); });
+  }
+
+  // [in, out] weight whose input rows start at `in_offset` of the full weight.
+  void AddLinearRowShard(const std::string& name, size_t in_offset, size_t in_count, size_t out,
+                         const std::function<float(size_t, size_t)>& value) {
+    AddLinear(name, in_count, out, [&](size_t k, size_t n) { return value(in_offset + k, n); });
+  }
+
   void AddLinear(const std::string& name, size_t in, size_t out, const std::function<float(size_t, size_t)>& value) {
 #ifdef ENABLE_KUNLUN
     // Kunlun keeps checkpoint [N,K] for trans_b=true.
@@ -214,6 +261,10 @@ class Dsv41MqaTestWeight : public BaseWeight {
 class Dsv41MqaTestModel : public CommonModel {
  public:
   using CommonModel::forwarding_context_;
+
+  // The same decision Forward makes for its output target, and the decoder makes before its
+  // ATTN_TP all-reduce. Lets a fixture pin which of the two output paths it exercised.
+  bool CanBypassAttnTpAllReduce() { return mqa_->CanBypassSingleRankAttnTpAllReduce(*forwarding_context_); }
   Dsv41AttnBuffer attn_buffers_{};
   LayerCreationContext query_creation_;
   ModelCreationConfig query_config_;
@@ -285,7 +336,7 @@ class Dsv41MqaTestModel : public CommonModel {
       for (size_t t = 0; t < request->GetInputIdsLength(); ++t)
         for (size_t d = 0; d < 512; ++d) host.push_back(HiddenValue(prefix + t, d));
     }
-    if (cp && !input.GetFlashMeta().dp_reqs.empty() && !pcp_sp) {
+    if (cp && cp_collective_active && !input.GetFlashMeta().dp_reqs.empty() && !pcp_sp) {
       // Mirror DecoderLayer's scatter before entering MQA; decode rows remain local.
       std::vector<c10::BFloat16> local;
       for (int position : input.GetFlashMeta().local_abs_positions)
@@ -371,7 +422,13 @@ class Dsv41MqaTestModel : public CommonModel {
     }
 #endif
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
-    const Tensor& result = forwarding_context_->GetModelCommunicator() ? reduce[0] : hidden[0];
+    // With a communicator Forward normally stages its output in the reduce buffer and the decoder's
+    // all-reduce copies it into hidden_buffer_0; the single-rank ATTN_TP bypass writes hidden_buffer_0
+    // directly (see Dsv41Mqa::CanBypassSingleRankAttnTpAllReduce).
+    const Tensor& result = forwarding_context_->GetModelCommunicator() &&
+                                   !mqa_->CanBypassSingleRankAttnTpAllReduce(*forwarding_context_)
+                               ? reduce[0]
+                               : hidden[0];
     EXPECT_EQ(result.shape, (std::vector<size_t>{output_rows, 512}));
     host.resize(result.GetElementNumber());
     if (!host.empty()) Memcpy(host.data(), result.GetPtr<void>(), result.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
@@ -657,13 +714,10 @@ TEST(Dsv41IndexerScratchTest, AllocatesDedicatedQForLocalAndCpProfiles) {
     const Tensor& q = buffers.q_indexer_buffer->PeekTensor();
     const size_t rows = cp_size == 1 ? runtime.max_step_token_num : buffers.topk_indices_buffer->PeekTensor().shape[0];
     ASSERT_GE(rows, runtime.max_step_token_num);
-    // Kunlun's PCP indexer runs on rank-owned rows only (see Dsv41Mqa::CreateBuffers), so its Q scratch
-    // stays at the global budget instead of the CP full-sequence width.
-#ifdef ENABLE_KUNLUN
+    // The indexer's Q scratch is sized by the step budget on every backend: under PCP the indexer runs on
+    // this rank's own rows (cp_local_tokens), but the late-layer tail replay runs it without CP over up to
+    // total_tail_tokens rows, and max_step_token_num bounds both.
     const size_t q_rows = runtime.max_step_token_num;
-#else
-    const size_t q_rows = rows;
-#endif
     EXPECT_EQ(q.dtype, TYPE_BF16);
     EXPECT_EQ(q.GetElementNumber(), q_rows * base.dsa_config.index_n_heads * base.dsa_config.index_head_dim);
     ASSERT_NE(q.GetPtr<void>(false), nullptr);
@@ -1024,11 +1078,13 @@ void Dsv41MqaTest::CheckCpSpMixed(uint32_t ratio) {
   model_config->mhc_config.hc_use_shift = true;
   runtime_config.enable_full_shared_expert = false;
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
-  weight->Init(ratio, false, true, 1, 16, 4);
+  weight->Init(ratio, false, true, 1, /*decode_tp=*/1, /*heads_override=*/16, /*groups_override=*/4);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
   // The old PCP reference also needs its fixture's projection width to fit.
   model->attn_buffers_.cp_full_workspace_buffer = model->GetBufferManager()->CreateBufferTensor(
       "cp_sp_mixed_test.projection", {runtime_config.max_step_token_num * 2048}, TYPE_BF16);
+  // Kunlun's meta refuses to Prepare without a registered SWA pool base (CUDA has no such gate).
+  ASSERT_TRUE(ResolveSwaPool(*model).OK());
   SpCommunicator sp(runtime_config, model_config->mhc_config, context, 1, true, true);
   ASSERT_TRUE(sp.Reserve(512, 4096, 4096).OK());
   auto cp = std::make_shared<CpCommunicator>(runtime_config, context);
@@ -1129,12 +1185,13 @@ void Dsv41MqaTest::CheckCpSpDecode(uint32_t ratio) {
   model_config->mhc_config.hc_use_shift = true;
   runtime_config.enable_full_shared_expert = false;
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
-  weight->Init(ratio, false, true, 1, 16, 4);
+  weight->Init(ratio, false, true, 1, /*decode_tp=*/1, /*heads_override=*/16, /*groups_override=*/4);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
   // The synthetic hidden width512 is smaller than the packed qkv/compressor
   // fields; real DS41 hidden5120 accommodates them in the original allocation.
   model->attn_buffers_.cp_full_workspace_buffer = model->GetBufferManager()->CreateBufferTensor(
       "cp_sp_decode_test.projection", {runtime_config.max_step_token_num * 2048}, TYPE_BF16);
+  ASSERT_TRUE(ResolveSwaPool(*model).OK());
   SpCommunicator sp(runtime_config, model_config->mhc_config, context, 1, true, true);
   ASSERT_TRUE(sp.Reserve(512, 2048, 2048).OK());
   auto cp = std::make_shared<CpCommunicator>(runtime_config, context);
@@ -1383,7 +1440,7 @@ TEST_F(Dsv41MqaTest, ForwardCpSwaMatchesCpuReference) {
   auto cp = std::make_shared<CpCommunicator>(runtime_config, context);
   cp->Reserve(2, runtime_config.max_step_token_num, 8 * 512);
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
-  weight->Init(0, /*zero_query=*/true);
+  weight->Init(0, /*zero_query=*/true, /*int8_queries=*/false, /*tp_size=*/1, /*decode_tp=*/2);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
   ASSERT_TRUE(ResolveSwaPool(*model).OK());
   auto inflight = std::make_shared<InflightResourceManager>();
@@ -1422,6 +1479,16 @@ TEST_F(Dsv41MqaTest, ForwardCpSwaMatchesCpuReference) {
   std::vector<float> output;
   // Five tokens give unequal zigzag shard sizes and exercise gather padding.
   ASSERT_TRUE(model->Run({request}, output, cp, /*cp_collective_active=*/true).OK());
+  // tp == cp == 2 with attn_tp == 1 and a single attention-DP group: on CUDA the step above ran the
+  // P0-1a in-place bypass instead of the reduce-buffer + D2D round trip. Checked after the first Run
+  // because the decision also requires a non-empty step, and every step below keeps that shape.
+  // Kunlun deliberately keeps its BKCL reduce (BkclAllReduceSumLayer already turns it into a memcpy)
+  // and ForwardKunlunPcp publishes its own output layout, so the bypass must stay off there.
+#ifdef ENABLE_KUNLUN
+  EXPECT_FALSE(model->CanBypassAttnTpAllReduce());
+#else
+  EXPECT_TRUE(model->CanBypassAttnTpAllReduce());
+#endif
   const auto& flash = model->forwarding_context_->GetModelInput()->GetFlashMeta();
   ASSERT_FALSE(flash.local_abs_positions.empty());
   ASSERT_LT(flash.local_abs_positions.size(), tokens.size());
@@ -1487,6 +1554,7 @@ TEST_F(Dsv41MqaTest, ForwardCpC2RetainsCapacityAfterDecode) {
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
   weight->Init(2);
   auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  ASSERT_TRUE(ResolveSwaPool(*model).OK());
   auto inflight = std::make_shared<InflightResourceManager>();
   auto slots = std::make_shared<CompressorSlotResource>();
   slots->Init(runtime_config);
@@ -1528,6 +1596,161 @@ TEST_F(Dsv41MqaTest, ForwardCpC2RetainsCapacityAfterDecode) {
   for (auto id : {short_request.req_id, long_request.req_id, reference_request.req_id}) slots->Free(id);
 }
 #endif
+
+#ifndef ENABLE_KUNLUN
+// With CP enabled but no context rows for this step (the decoder's late-layer tail), Forward takes the
+// non-CP branch while decode TP is still on: the context rows run at the full head width and the decode
+// rows at 1/decode_tp of it, in one batch. Both CP peers hold the same batch here, so each one computes
+// its own head/group shard and the wo_b partial products are summed across the peers.
+TEST_F(Dsv41MqaTest, ForwardDecodeTpMixedStepMatchesCpuReference) {
+  const char* rank_env = std::getenv("KLLM_DSV41_TEST_CP_RANK");
+  if (rank_env == nullptr) {
+    int device_count = 0;
+    GetDeviceCount(&device_count);
+    if (device_count < 2) GTEST_SKIP() << "decode TP test requires two visible devices";
+    RunCpTestRanks();
+    return;
+  }
+  const int rank = std::stoi(rank_env);
+  ASSERT_GE(rank, 0);
+  ASSERT_LT(rank, 2);
+  SetDevice(rank);
+#ifndef ENABLE_KUNLUN
+  // Serving's allocator configuration (see run_pcp4_qps.sh): without it both all-reduce layers
+  // synchronize their stream after every call, which would also disable the TRT route checked below.
+  setenv("PYTORCH_CUDA_ALLOC_CONF", "backend:cudaMallocAsync", 1);
+#endif
+  InitWithRatio(0, kCompressorStateType, /*cp_size=*/2);
+  ASSERT_FALSE(HasFatalFailure());
+  const char* uid_path = std::getenv("KLLM_DSV41_TEST_CP_UIDS");
+  ASSERT_NE(uid_path, nullptr);
+#ifdef ENABLE_KUNLUN
+  std::array<BKCLUniqueId, 4> ids;
+#else
+  std::array<ncclUniqueId, 1> ids;
+#endif
+  std::ifstream file(uid_path, std::ios::binary);
+  ASSERT_TRUE(file.read(reinterpret_cast<char*>(&ids), sizeof(ids)));
+#ifdef ENABLE_KUNLUN
+  context->device->ext->InitBkclParam(ids[0], {ids[1]}, {ids[2], ids[3]}, /*attn_tp_size=*/1, /*cp_size=*/2);
+#else
+  context->device->ext->InitNcclParam(ids[0], /*attn_tp_size=*/1, /*cp_size=*/2);
+#endif
+  auto cp = std::make_shared<CpCommunicator>(runtime_config, context);
+  cp->Reserve(2, runtime_config.max_step_token_num, 8 * 512);
+  auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
+  weight->Init(0, /*zero_query=*/true, /*int8_queries=*/false, /*tp_size=*/1, /*decode_tp=*/2);
+  auto model = std::make_shared<Dsv41MqaTestModel>(runtime_config, context, weight, block_cache_layout_);
+  auto inflight = std::make_shared<InflightResourceManager>();
+  auto slots = std::make_shared<CompressorSlotResource>();
+  slots->Init(runtime_config);
+  inflight->RegisterResource("compressor_slot", slots);
+  model->SetInflightResourceManager(inflight.get());
+#ifndef ENABLE_KUNLUN
+  ASSERT_TRUE(model->forwarding_context_->GetModelInput()
+                  ->shared_attention_meta->GetMqaV41()
+                  ->ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4)
+                  .OK());
+  // P0-1b: tp == cp == 2 with attn_tp == 1, so cp_comm and the TP group are the same two ranks in the
+  // same order -- the topology the TRT reduction may serve. This fixture never runs the engine's IPC
+  // bootstrap (InitCustomCommunication), so the TRT workspaces have no peer pointers: the guard has to
+  // refuse them, and the in-place NCCL fallback still has to be numerically exact. The TRT route
+  // itself is exercised by the serving runs (temperature=0 consistency + PCP4 QPS gate).
+  {
+    auto communicator = model->forwarding_context_->GetModelCommunicator();
+    ASSERT_NE(communicator, nullptr);
+    const auto& decode_cp_comm = context->device->ext->GetNCCLParam().cp_comm;
+    constexpr size_t kRows = 3;
+    constexpr size_t kWidth = 512;
+    Tensor values(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kRows, kWidth});
+    std::vector<c10::BFloat16> per_rank(kRows * kWidth);
+    for (size_t i = 0; i < per_rank.size(); ++i) {
+      // Exactly representable in bf16, so the sum must be bit-exact.
+      per_rank[i] = static_cast<c10::BFloat16>((rank + 1) * 0.5f + 0.25f * (i % 4));
+    }
+    Memcpy(values.GetPtr<void>(), per_rank.data(), values.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    Stream& stream = context->device->GetPrimaryComputeStream();
+    StreamSynchronize(stream);
+    EXPECT_FALSE(communicator->CanReuseTrtReduceForCpSum(decode_cp_comm, values))
+        << "rank " << rank << ": the TRT reduction needs IPC-exchanged peer workspaces";
+    ASSERT_TRUE(communicator->ReduceCpSum(values, decode_cp_comm, stream).OK());
+    StreamSynchronize(stream);
+    std::vector<c10::BFloat16> summed(kRows * kWidth);
+    Memcpy(summed.data(), values.GetPtr<void>(), values.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    for (size_t i = 0; i < summed.size(); ++i) {
+      // Rank 0 contributes 0.5 + 0.25 * (i % 4), rank 1 contributes 1.0 + 0.25 * (i % 4).
+      ASSERT_FLOAT_EQ(static_cast<float>(summed[i]), 1.5f + 0.5f * static_cast<float>(i % 4))
+          << "rank " << rank << " element " << i;
+    }
+  }
+#endif
+  // Uniform attention over the cached KV (Q=0, sink=0), so the expected value of a row at position p is
+  // the sum of the normalized KV values of positions [0, p] divided by (p + 2).
+  auto check_output = [&](const std::vector<float>& output, const std::vector<int>& positions) {
+    ASSERT_EQ(output.size(), positions.size() * 512);
+    double dot = 0.0;
+    double lhs_norm = 0.0;
+    double rhs_norm = 0.0;
+    for (size_t row = 0; row < positions.size(); ++row) {
+      const int position = positions[row];
+      std::vector<float> expected(64, 0.0f);
+      for (int p = 0; p <= position; ++p) {
+        float squares = 0.0f;
+        for (size_t d = 0; d < 512; ++d) {
+          const float x = static_cast<float>(HiddenValue(p, d));
+          squares += x * x;
+        }
+        const float inv_rms = 1.0f / std::sqrt(squares / 512 + model_config->layernorm_eps);
+        for (size_t d = 0; d < expected.size(); ++d)
+          expected[d] += static_cast<float>(HiddenValue(p, d)) * inv_rms / (position + 2);
+      }
+      for (size_t d = 0; d < 512; ++d) {
+        const float actual = output[row * 512 + d];
+        EXPECT_NEAR(actual, expected[d % 64], 0.03f + 0.05f * std::fabs(expected[d % 64]))
+            << "rank " << rank << " position " << position << " channel " << d;
+        dot += static_cast<double>(actual) * expected[d % 64];
+        lhs_norm += static_cast<double>(actual) * actual;
+        rhs_norm += static_cast<double>(expected[d % 64]) * expected[d % 64];
+      }
+    }
+    ASSERT_GT(lhs_norm, 0.0);
+    ASSERT_GT(rhs_norm, 0.0);
+    // The test cache stores fp8_e4m3/DS-MLA, so the reference can only match to the quantization
+    // error of the cached KV; a wrong head/group shard is off by orders of magnitude more.
+    const double cos = dot / std::sqrt(lhs_norm * rhs_norm);
+    EXPECT_GE(cos, 0.999) << "rank " << rank << " cos " << cos;
+  };
+
+  std::vector<FlexibleCachedCopyTask> tasks;
+  EmbeddingSlice slice;
+  // The decode request builds its own cache first, so its later single-token step is a real decode.
+  std::vector<int> decode_tokens = {233, 1681};
+  auto decode_request = MakeRequest(decode_tokens, tasks, slice);
+  slots->Alloc(decode_request.req_id);
+  std::vector<float> output;
+  ASSERT_TRUE(model->Run({decode_request}, output, cp, /*cp_collective_active=*/false).OK());
+  // The steps below -- a pure decode step and then a mixed prefill+decode step -- all run the P0-1a
+  // in-place bypass (tp == cp == 2, attn_tp == 1, single attention-DP group).
+  EXPECT_TRUE(model->CanBypassAttnTpAllReduce());
+  check_output(output, {0, 1});
+
+  // One three-token context request plus one single-token decode request: dp_context_tokens = 3 and
+  // dp_decode_tokens = 1 in the same batch, which is the only shape that reaches Forward's mixed
+  // decode-TP output path.
+  std::vector<int> context_tokens = {42, 17, 99};
+  auto context_request = MakeRequest(context_tokens, tasks, slice);
+  slots->Alloc(context_request.req_id);
+  decode_request.kv_cached_token_num = decode_tokens.size();
+  decode_request.forwarding_tokens->push_back(321);
+  ASSERT_TRUE(model->Run({context_request, decode_request}, output, cp, /*cp_collective_active=*/false).OK());
+  const auto& input = *model->forwarding_context_->GetModelInput();
+  EXPECT_EQ(input.dp_context_tokens, 3u);
+  EXPECT_EQ(input.dp_decode_tokens, 1u);
+  check_output(output, {0, 1, 2, 2});
+  slots->Free(context_request.req_id);
+  slots->Free(decode_request.req_id);
+}
+#endif  // ENABLE_KUNLUN
 
 TEST_F(Dsv41MqaTest, SingleTokenSwaMatchesCpuReference) {
   InitWithRatio(0);
@@ -1587,6 +1810,8 @@ TEST_F(Dsv41MqaTest, ForwardZeroPadsAttentionDpRowsOutsideOwnGroup) {
   Tensor comm_input(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {4, 512});
   model->forwarding_context_->GetModelCommunicator() =
       std::make_shared<ModelCommunicator>(&comm_input, 0, runtime_config, context);
+  // cp_size == 1 in this fixture, so the ATTN_TP bypass must stay off and the DP zero-fill path runs.
+  EXPECT_FALSE(model->CanBypassAttnTpAllReduce());
 
   std::vector<int> tokens = {233, 1681, 321, 42};
   std::vector<FlexibleCachedCopyTask> tasks;
@@ -1711,6 +1936,36 @@ TEST_F(Dsv41MqaTest, ForwardingBuffersSkipDpReduceBufferForNonV41Models) {
   EXPECT_EQ(buffers.dp_reduce_buffer, nullptr);
 }
 #endif
+
+// ── P0-1a: the attn_tp == 1 bypass decision ─────────────────────────────────
+// Boundary cases of the pure decision core. The runtime wrapper only adds the context lookups; the CP
+// fixtures above cover it end to end through Dsv41MqaTestModel::CanBypassAttnTpAllReduce.
+TEST(Dsv41MqaAttnTpBypassTest, RejectsEveryNonMatchingTopology) {
+  constexpr size_t kHidden = 5120;
+  constexpr size_t kQStride = 8192;  // DSv4.1 PCP4: full local heads at head_dim 128 (excerpt)
+  // PCP4 (tp == cp == 4, attn_tp == 1, a single attention-DP group): the shape P0-1a targets.
+  EXPECT_TRUE(Dsv41Mqa::CanBypassSingleRankAttnTpAllReduceFor(4, 1, 1, 32, kHidden, kQStride));
+  // cp_size == 1: no CP staging of the attention output, nothing to bypass.
+  EXPECT_FALSE(Dsv41Mqa::CanBypassSingleRankAttnTpAllReduceFor(1, 1, 1, 32, kHidden, kQStride));
+  // attn_tp > 1: the ATTN_TP collective really sums other ranks' head/output shards.
+  EXPECT_FALSE(Dsv41Mqa::CanBypassSingleRankAttnTpAllReduceFor(4, 2, 1, 32, kHidden, kQStride));
+  EXPECT_FALSE(Dsv41Mqa::CanBypassSingleRankAttnTpAllReduceFor(4, 4, 1, 32, kHidden, kQStride));
+  // Attention-DP routing groups (add-card CP): a group owns only a sub-range of the batch, so the
+  // outer all-reduce still has to scatter and the other groups' rows still have to be zeroed.
+  EXPECT_FALSE(Dsv41Mqa::CanBypassSingleRankAttnTpAllReduceFor(4, 1, 2, 32, kHidden, kQStride));
+  EXPECT_FALSE(Dsv41Mqa::CanBypassSingleRankAttnTpAllReduceFor(4, 1, 4, 32, kHidden, kQStride));
+  // An empty group has no rows to place; keep the historical shape bookkeeping on that edge.
+  EXPECT_FALSE(Dsv41Mqa::CanBypassSingleRankAttnTpAllReduceFor(4, 1, 1, 0, kHidden, kQStride));
+}
+
+TEST(Dsv41MqaAttnTpBypassTest, RequiresTrunkToFitInsideOneAttentionRow) {
+  // In-place safety: the trunk row must fit inside one q_stride-wide attention row. The boundary is
+  // inclusive -- at hidden == q_stride a mixed step's prefill output ends exactly where attn_output's
+  // decode region starts, so it still cannot clobber it.
+  EXPECT_TRUE(Dsv41Mqa::CanBypassSingleRankAttnTpAllReduceFor(4, 1, 1, 8, 5120, 8192));
+  EXPECT_TRUE(Dsv41Mqa::CanBypassSingleRankAttnTpAllReduceFor(4, 1, 1, 8, 8192, 8192));
+  EXPECT_FALSE(Dsv41Mqa::CanBypassSingleRankAttnTpAllReduceFor(4, 1, 1, 8, 8193, 8192));
+}
 
 }  // namespace
 }  // namespace ksana_llm

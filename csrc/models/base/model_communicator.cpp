@@ -11,6 +11,7 @@
 #include "utils/singleton.h"
 
 #ifdef ENABLE_CUDA
+#  include "device/nvidia/nccl_utils.h"
 #  if defined(HAS_SM120) || defined(HAS_SM120A)
 #    include "layers/layer_workspace_manager.h"
 #    include "models/deepseek_v41/deepseek_v41_config.h"
@@ -355,5 +356,54 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
 
   return Status();
 }
+
+#ifdef ENABLE_CUDA
+bool ModelCommunicator::ShouldReuseTrtReduceForCpSum(bool has_trt_layer, bool trt_need_sync, bool trt_peers_ready,
+                                                     bool trt_supports_tensor, int cp_world_size, int cp_rank,
+                                                     size_t tp_size, int rank, size_t bytes,
+                                                     size_t trt_threshold_bytes) {
+  // 1) There must be a TRT reduction to borrow, and a real collective to run: a single-rank group
+  //    already holds the full sum, so there is nothing to accelerate.
+  if (!has_trt_layer || cp_world_size <= 1) return false;
+  // 2) The TRT layer binds the node-wide TP topology (its workspaces are indexed by TP rank), while
+  //    cp_comm is ncclCommSplit(cp_color, cp_key). The two coincide only when the attention weight
+  //    shard is 1 (attn_tp == 1), where ComputeCpGroupTopology yields cp_rank == node rank for every
+  //    member. Under add-card CP (8 devices, two CP groups of 4) cp_comm is narrower than the TP group
+  //    and reusing the TP reduce would mix two unrelated request groups -- never take this route.
+  if (cp_world_size != static_cast<int>(tp_size) || cp_rank != rank) return false;
+  // 3) The TRT workspace is sized for the layer-wise TP reduce threshold.
+  if (bytes == 0 || bytes > trt_threshold_bytes) return false;
+  // 4) The layer must actually reach its peers (the engine's IPC bootstrap ran) and must not
+  //    cudaStreamSynchronize after each call: this collective runs once per layer inside a step, so
+  //    inheriting the cudaMallocAsync workaround's sync would serialize the whole step 40+ times.
+  if (!trt_peers_ready || trt_need_sync) return false;
+  // 5) Its own dtype/shape contract.
+  return trt_supports_tensor;
+}
+
+bool ModelCommunicator::CanReuseTrtReduceForCpSum(const NCCLSubComm& cp_comm, const Tensor& tensor) const {
+  const bool has_trt_layer = tp_trt_all_reduce_sum_layer_ != nullptr;
+  const bool trt_need_sync = has_trt_layer && tp_trt_all_reduce_sum_layer_->NeedSync();
+  const bool trt_peers_ready = has_trt_layer && tp_trt_all_reduce_sum_layer_->PeersReady();
+  const bool trt_supports_tensor = has_trt_layer && tp_trt_all_reduce_sum_layer_->CanReduceOnStream(tensor);
+  return ShouldReuseTrtReduceForCpSum(has_trt_layer, trt_need_sync, trt_peers_ready, trt_supports_tensor,
+                                      cp_comm.world_size, cp_comm.rank, tp_size_, rank_, tensor.GetTotalBytes(),
+                                      kTrtReduceThreshold);
+}
+
+Status ModelCommunicator::ReduceCpSum(Tensor& tensor, const NCCLSubComm& cp_comm, Stream& stream) {
+  // A null or single-rank communicator already holds the full sum on every member, so an in-place
+  // reduction is a no-op (the same thing ncclAllReduce with world_size 1 amounts to).
+  if (cp_comm.comm == nullptr || cp_comm.world_size <= 1) {
+    return Status();
+  }
+  if (CanReuseTrtReduceForCpSum(cp_comm, tensor)) {
+    return tp_trt_all_reduce_sum_layer_->ForwardOnStream(&tensor, &tensor, stream.Get());
+  }
+  NCCL_CHECK(ncclAllReduce(tensor.GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetElementNumber(),
+                           GetNcclDataType(tensor.dtype), ncclSum, cp_comm.comm, stream.Get()));
+  return Status();
+}
+#endif
 
 }  // namespace ksana_llm

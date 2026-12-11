@@ -6,11 +6,13 @@
 
 #include <algorithm>
 
+#include "device/device_utils.h"
 #include "models/base/host_weight_utils.h"
 #include "models/base/utils.h"
 #include "models/quant/kunlun_int8_weight_quant.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
+#include "utils/weight_layout.h"
 #include "utils/string_utils.h"
 
 #ifdef ENABLE_KUNLUN
@@ -317,7 +319,144 @@ Status CreateDsv41DecodeTpWeights(std::unordered_map<std::string, Tensor>& weigh
   StreamSynchronize(stream);
   return Status();
 }
-#endif
+#else  // ENABLE_KUNLUN
+
+namespace {
+
+// Linear weights reach the model in one of two layouts: a blockwise-FP8 projection keeps the
+// checkpoint's [n, k] (the blockwise GEMM reads its output width from shape[0]), while a dense
+// bf16/fp16 projection is transposed to [k, n] by the loader. Return the dim holding the output
+// channels.
+size_t OutputChannelDim(const std::string& name, const Tensor& weight) {
+  const bool output_first = weight.dtype == DataType::TYPE_FP8_E4M3 ||
+                            weight.dtype == DataType::TYPE_BLOCK_FP8_E4M3 || IsUntransposedWeight(name);
+  return output_first ? size_t{0} : size_t{1};
+}
+
+// Split `full` into `cp_size` equal parts along `dim` for `cp_rank`. A leading-dim split is a
+// contiguous block of rows and stays a zero-copy view; an inner-dim split interleaves inside every
+// row, so the shard is a zero-copy view that keeps the checkpoint row pitch and only narrows each
+// row - `outer_stride` carries that pitch to the GEMM.
+Tensor ShardTensorDim(const Tensor& full, size_t dim, int cp_rank, int cp_size) {
+  KLLM_CHECK_WITH_INFO(!full.shape.empty() && dim < full.shape.size() && full.shape[dim] % cp_size == 0,
+                       fmt::format("decode TP cannot split a {}-D tensor along dim {} into {} parts", full.shape.size(),
+                                   dim, cp_size));
+  std::vector<size_t> shape = full.shape;
+  shape[dim] /= cp_size;
+  if (dim == 0) {
+    KLLM_CHECK_WITH_INFO(full.outer_stride == 0, "decode TP cannot re-shard a strided tensor along dim 0");
+    return full.GetView(shape, static_cast<size_t>(cp_rank) * (full.GetElementNumber() / cp_size));
+  }
+
+  // wo_b's input channels are the innermost dim of a 2-D [n, k] weight, so each checkpoint row still
+  // starts at `full.shape[1]` while this shard only owns `shape[1]` of its elements.
+  KLLM_CHECK_WITH_INFO(full.shape.size() == 2 && dim == 1,
+                       fmt::format("decode TP can only split the innermost dim of a 2-D tensor, got dim {} of {}-D",
+                                   dim, full.shape.size()));
+  KLLM_CHECK_WITH_INFO(full.GetElementNumber() > 0 && shape.back() > 0, "decode TP cannot split an empty tensor");
+  Tensor shard = full.GetView(shape, static_cast<size_t>(cp_rank) * shape[dim]);
+  shard.outer_stride = full.shape[1];
+  return shard;
+}
+
+}  // namespace
+
+Status CreateDsv41DecodeTpWeights(std::unordered_map<std::string, Tensor>& weights, int cp_rank, int cp_size,
+                                  Context& context) {
+  KLLM_CHECK_WITH_INFO(cp_size > 1 && cp_rank >= 0 && cp_rank < cp_size,
+                       fmt::format("decode TP needs 0 <= cp_rank < cp_size, got rank {} of {}", cp_rank, cp_size));
+  auto& stream = context.device->GetMemoryManageStream();
+
+  // Collect the full weights first: the loop inserts `*.decode_tp.*` entries, and the `*_scale_inv`
+  // entries never match these suffixes anyway (they are published together with their weight).
+  std::vector<std::string> names;
+  for (const auto& [name, weight] : weights) {
+    if (CheckWeightNameEndMatched(name, {".self_attn.wq_b.weight", ".self_attn.wo_a.weight", ".self_attn.wo_b.weight",
+                                        ".attn_sink"})) {
+      names.push_back(name);
+    }
+  }
+
+  for (const auto& name : names) {
+    const Tensor full = weights.at(name);
+    const bool sink = name.size() > 10 && name.compare(name.size() - 10, 10, ".attn_sink") == 0;
+    std::string decode_name = name;
+    decode_name.insert(sink ? name.size() : name.size() - 7, ".decode_tp");
+
+    if (sink) {
+      // The V4 loader already rotated the sink vector so this rank's local heads come first: only
+      // that prefix belongs to this rank's full PCP Q weight, and only its share of those heads
+      // belongs to this decode rank.
+      KLLM_CHECK_WITH_INFO(full.dtype == DataType::TYPE_FP32 && (full.shape.size() == 1 || full.shape.size() == 2) &&
+                               full.shape[0] > 0,
+                           fmt::format("decode TP needs a non-empty 1-D/2-D fp32 attention sink: {}", name));
+      const size_t attn_tp = context.global->GetAttentionWeightShardSize();
+      KLLM_CHECK_WITH_INFO(attn_tp > 0 && full.shape[0] % (attn_tp * static_cast<size_t>(cp_size)) == 0,
+                           fmt::format("decode TP cannot split the {} sink heads of {} over attn_tp {} x cp {}",
+                                       full.shape[0], name, attn_tp, cp_size));
+      const size_t row_elements = full.GetElementNumber() / full.shape[0];
+      std::vector<size_t> shape = full.shape;
+      shape[0] = full.shape[0] / attn_tp / static_cast<size_t>(cp_size);
+      weights[decode_name] = full.GetView(shape, static_cast<size_t>(cp_rank) * shape[0] * row_elements);
+      continue;
+    }
+
+    KLLM_CHECK_WITH_INFO(full.dtype == DataType::TYPE_BF16 || full.dtype == DataType::TYPE_FP16 ||
+                             full.dtype == DataType::TYPE_FP8_E4M3 || full.dtype == DataType::TYPE_BLOCK_FP8_E4M3,
+                         fmt::format("decode TP does not support {} weights: {}", GetTypeString(full.dtype), name));
+    if (full.weight_scales != nullptr) {
+      // Blockwise scales follow the weight's own dim order with one entry per block (2-D for a linear
+      // projection, 3-D for the grouped wo_a), so the split can reuse the weight's dim index.
+      KLLM_CHECK_WITH_INFO(full.weight_scales->dtype == DataType::TYPE_FP32 &&
+                               full.weight_scales->shape.size() == full.shape.size(),
+                           fmt::format("decode TP needs fp32 blockwise scales of the same rank as the weight: {}",
+                                       name));
+    }
+
+    size_t shard_dim = 0;
+    if (name.find(".wo_a.weight") != std::string::npos) {
+      // Grouped wo_a: [G, N, K] blockwise or [G, K, N] dense, one output group per leading row
+      // block, so the CP peers own disjoint groups.
+      KLLM_CHECK_WITH_INFO(full.shape.size() >= 2 && full.shape[0] % cp_size == 0,
+                           fmt::format("decode TP cannot split the {} output groups of {} over cp {}", full.shape[0],
+                                       name, cp_size));
+    } else {
+      KLLM_CHECK_WITH_INFO(full.shape.size() == 2, fmt::format("decode TP needs a 2-D projection weight: {}", name));
+      // wq_b splits its output channels (the decode heads); wo_b splits the matching input
+      // channels, because the CP peers' partial products are summed after the GEMM.
+      const size_t output_dim = OutputChannelDim(name, full);
+      shard_dim = name.find(".wo_b.weight") != std::string::npos ? size_t{1} - output_dim : output_dim;
+    }
+
+    Tensor shard = ShardTensorDim(full, shard_dim, cp_rank, cp_size);
+    if (full.weight_scales != nullptr) {
+      const Tensor& full_scale = *full.weight_scales;
+      // Blockwise scales are [n / block, k / block], i.e. the weight's own dim order with one entry
+      // per block, so the shard dim maps across unchanged. The split must also land on a block
+      // boundary, otherwise every rank would read a scale that describes other channels' blocks.
+      const size_t scale_dim = shard_dim;
+      KLLM_CHECK_WITH_INFO(scale_dim < full_scale.shape.size() && full_scale.shape[scale_dim] > 0,
+                           fmt::format("decode TP scale of {} has no dim {}", name, scale_dim));
+      const size_t block = full.shape[shard_dim] / full_scale.shape[scale_dim];
+      KLLM_CHECK_WITH_INFO(block > 0 && full.shape[shard_dim] == block * full_scale.shape[scale_dim] &&
+                               (full.shape[shard_dim] / cp_size) % block == 0,
+                           fmt::format("decode TP split of {} (dim {} of {}) is not aligned to its quant block {}",
+                                       name, shard_dim, full.shape[shard_dim], block));
+      Tensor scale = ShardTensorDim(full_scale, scale_dim, cp_rank, cp_size);
+      auto [it, inserted] = weights.insert_or_assign(decode_name + "_scale_inv", scale);
+      shard.weight_scales = &it->second;
+    }
+    weights[decode_name] = shard;
+    KLLM_LOG_DEBUG << fmt::format("V4.1: [decode-tp] {} -> {} rank[{}] shape: {} dtype: {}", name, decode_name, cp_rank,
+                                  Vector2Str(std::vector<size_t>(shard.shape)), shard.dtype);
+  }
+
+  // Every shard above is a view of the original storage, which the weight map keeps alive; the pad
+  // stays for the loader's own asynchronous copies of the pre-processed weights.
+  StreamSynchronize(stream);
+  return Status();
+}
+#endif  // ENABLE_KUNLUN
 
 Status DeepSeekV41WeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& weights,
                                                         int dev_rank) {
@@ -331,12 +470,24 @@ Status DeepSeekV41WeightLoader::PostProcessModelWeights(std::unordered_map<std::
   }
 #endif
   STATUS_CHECK_RETURN(DeepSeekV4WeightLoader::PostProcessModelWeights(weights, dev_rank));
-#ifdef ENABLE_KUNLUN
   const auto& parallel = runtime_config_.parallel_basic_config;
+#ifdef ENABLE_KUNLUN
   if (parallel.attn_cp_size > 1 && !parallel.IsAddCardDpGrouping()) {
     const size_t attn_tp = context_->global->GetAttentionWeightShardSize();
     const int cp_rank = (dev_rank / attn_tp) % parallel.attn_cp_size;
     return CreateDsv41DecodeTpWeights(weights, cp_rank, parallel.attn_cp_size, *context_);
+  }
+#else
+  // PCP decodes on head/group shards of the same attention weights: publish those views once the V4
+  // post-process has finalized the layouts, the grouped wo_a reshape and every scale binding above.
+  // Add-card decode DP grouping deliberately routes different requests to the CP peers, so their
+  // decode rows are not the same requests and must keep the full-weight path.
+  if (parallel.attn_cp_size > 1 && !parallel.IsAddCardDpGrouping()) {
+    const size_t attn_tp = context_->global->GetAttentionWeightShardSize();
+    KLLM_CHECK_WITH_INFO(attn_tp > 0,
+                         fmt::format("decode TP needs a positive attention weight shard size, got {}", attn_tp));
+    const int cp_rank = static_cast<int>((static_cast<size_t>(dev_rank) / attn_tp) % parallel.attn_cp_size);
+    return CreateDsv41DecodeTpWeights(weights, cp_rank, static_cast<int>(parallel.attn_cp_size), *context_);
   }
 #endif
   return Status();

@@ -34,6 +34,16 @@ std::unique_ptr<SharedAttentionMeta> DeepSeekV41AttentionMetaCreator::CreateShar
     meta->dsa.hierarchical_candidate_blocks =
         Tensor(LOCATION_DEVICE, TYPE_INT32, {config_.max_token_num, dsv41_cfg->candidate_topk_blocks});
   }
+  if (runtime_config.parallel_basic_config.attn_cp_size > 1) {
+    // PCP runs the indexer rank-local, so it needs a second owner whose Q side covers only this rank's
+    // zigzag rows (the K side stays global). Allocated only when CP is actually configured.
+    meta->shared_indexer_local.Init(runtime_config, config_.model_config, config_.layer_num_on_node,
+                                    config_.max_table_block_num, config_.rank);
+    // Both owners read the same replicated indexer cache: share the per-layer pointer table the
+    // builder fills through dsa.layer_indexer_kv_cache_ptr (a fresh table here would stay all-zero and
+    // the rank-local run would dereference null cache pointers).
+    meta->shared_indexer_local.layer_kv_cache_ptr_tensor = meta->shared_indexer.layer_kv_cache_ptr_tensor;
+  }
 #  endif
   meta->mqa_v41.Init(runtime_config, config_.model_config, config_.layer_num_on_node, config_.layer_start_on_node,
                      *config_.block_cache_layout);
@@ -74,9 +84,21 @@ AttentionMetaCreator::MetaArrays DeepSeekV41AttentionMetaCreator::BuildAttention
   if (!mqa.batch.noncausal) {
     compressor.Partition(forward_reqs, attn_dp_group_id);
     indexer.Partition(forward_reqs, attn_dp_group_id);
+#ifndef ENABLE_KUNLUN
+    if (config_.runtime_config.parallel_basic_config.attn_cp_size > 1) {
+      // PCP twin: same requests, but its prefill rows are narrowed to this rank's zigzag share by
+      // Dsv4IndexerMeta::SetPcpPrefillRows in the flash builder.
+      dsv41_shared.shared_indexer_local.Partition(forward_reqs, attn_dp_group_id);
+    }
+#endif
   } else {
     compressor.ResetCursor();
     indexer.ResetCursor();
+#ifndef ENABLE_KUNLUN
+    if (config_.runtime_config.parallel_basic_config.attn_cp_size > 1) {
+      dsv41_shared.shared_indexer_local.ResetCursor();
+    }
+#endif
   }
 #endif
 

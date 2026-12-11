@@ -74,6 +74,40 @@ class ModelCommunicator {
                    bool is_multi_token_forward, bool use_custom);
 #endif
 
+#ifdef ENABLE_CUDA
+  // Sum `tensor` in place over the CP communicator, on `stream`.
+  //
+  // With a single attention weight shard (attn_tp == 1, the PCP configuration) cp_comm holds exactly
+  // the node TP group's members in the same rank order (ComputeCpGroupTopology gives cp_rank == rank
+  // only then), so the TP TRT reduction computes precisely this sum: ~15.7 us -> ~9.7 us per call at
+  // the decode-TP message size, with no extra workspace (the layer already exists for the layer-wise
+  // TP reduce) and no cross-stream event pair, since it is issued inline on the caller's stream.
+  // trtllm_all_reduce's oneshot_lamport kernel reads allreduce_in into registers before writing the
+  // sum, so input == output is safe.
+  //
+  // Every guard in CanReuseTrtReduceForCpSum must hold; otherwise this falls back to a plain
+  // ncclAllReduce on the same stream, which is still event-free because the caller's stream is also
+  // the consumer of the result.
+  Status ReduceCpSum(Tensor& tensor, const NCCLSubComm& cp_comm, Stream& stream);
+
+  // Pure routing decision of ReduceCpSum, exposed so every guard combination stays unit-testable
+  // without a live NCCL communicator (see forwarding_context_dp_reduce_test.cpp).
+  //   has_trt_layer          : the TP TRT reduction exists at all (tp in {2,4} and P2P supported).
+  //   trt_need_sync          : the layer would cudaStreamSynchronize after every call.
+  //   trt_peers_ready        : its workspaces are IPC-exchanged with every node rank.
+  //   trt_supports_tensor    : inter dtype + 2D tile with a 16-byte-multiple row width.
+  //   cp_world_size/cp_rank  : the CP communicator this reduction must cover.
+  //   tp_size/rank           : this communicator's node-wide TP group.
+  //   bytes                  : the message size; trt_threshold_bytes is the layer's workspace size.
+  static bool ShouldReuseTrtReduceForCpSum(bool has_trt_layer, bool trt_need_sync, bool trt_peers_ready,
+                                           bool trt_supports_tensor, int cp_world_size, int cp_rank, size_t tp_size,
+                                           int rank, size_t bytes, size_t trt_threshold_bytes);
+
+  // The live form of ShouldReuseTrtReduceForCpSum: gathers this communicator's values and the TRT
+  // layer's tensor preconditions.
+  bool CanReuseTrtReduceForCpSum(const NCCLSubComm& cp_comm, const Tensor& tensor) const;
+#endif
+
 #if defined(ENABLE_CUDA) && (defined(HAS_SM120) || defined(HAS_SM120A))
   Status InitializeWorkspace(const std::shared_ptr<LayerWorkspaceManager>& workspace_manager);
 #endif

@@ -14,6 +14,7 @@ namespace ksana_llm {
 void Dsv4IndexerMeta::Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config,
                            int layer_num_on_node, size_t max_table_block_num, int /*rank*/) {
   global_prefill_ = runtime_config.parallel_basic_config.IsAddCardDpGrouping();
+  pcp_enabled_ = runtime_config.parallel_basic_config.attn_cp_size > 1;
   max_token_num_ = runtime_config.max_step_token_num;
   max_batch_size_ = runtime_config.max_batch_size;
   block_token_num_ = runtime_config.attn_backend_config.block_token_num;
@@ -220,6 +221,95 @@ void Dsv4IndexerMeta::PreparePrefillChunks(const Dsv4IndexerBatchMeta& meta, Dsv
   ratio_meta.chunk_max_compressed_kv_lens_host.shape = {chunks};
 }
 
+void Dsv4IndexerMeta::SetPcpPrefillRows(Dsv4IndexerBatchMeta& meta, const std::vector<int>& local_abs_positions) {
+  KLLM_CHECK_WITH_INFO(pcp_enabled_ && meta.type == Dsv4IndexerBatchMeta::Type::kPrefill,
+                       "SetPcpPrefillRows requires a CP-enabled prefill batch");
+  KLLM_CHECK_WITH_INFO(local_abs_positions.size() <= max_token_num_,
+                       "PCP local indexer rows exceed the token capacity");
+  meta.pcp_local = true;
+  meta.pcp_local_abs_positions = local_abs_positions;
+  const size_t rows = local_abs_positions.size();
+  meta.token_num = rows;
+  // The views bound by BindBatchViews start at this rank's slice of each backing tensor, so narrowing
+  // their leading dimension keeps the same storage while making every upload cover only local rows.
+  meta.positions_tensor.shape = {rows};
+  meta.positions_host.shape = {rows};
+  meta.store_out_loc_tensor.shape = {rows};
+  meta.store_out_loc_host.shape = {rows};
+  meta.batch_indices_tensor.shape = {rows};
+  meta.batch_indices_host.shape = {rows};
+  for (auto& ratio : meta.ratio_metas) {
+    ratio.seq_lens_tensor.shape = {rows};
+    ratio.seq_lens_host.shape = {rows};
+    ratio.cu_seq_len_k_start_tensor.shape = {rows};
+    ratio.cu_seq_len_k_start_host.shape = {rows};
+    ratio.cu_seq_len_k_end_tensor.shape = {rows};
+    ratio.cu_seq_len_k_end_host.shape = {rows};
+    if (candidate_block_size_ > 0) {
+      ratio.cu_seq_len_blocks_tensor.shape = {rows};
+      ratio.cu_seq_len_blocks_host.shape = {rows};
+    }
+    PreparePcpPrefillChunks(meta, ratio);
+  }
+}
+
+void Dsv4IndexerMeta::PreparePcpPrefillChunks(const Dsv4IndexerBatchMeta& meta, Dsv4IndexerRatioMeta& ratio_meta) {
+  const int ratio = ratio_meta.compress_ratio;
+  const int q_limit = max_chunked_q_tokens_[ratio - 1];
+  const int kv_limit = max_chunked_kv_tokens_;
+  int* starts = ratio_meta.chunk_token_starts_host.GetPtr<int32_t>();
+  int* ranges = ratio_meta.chunk_kv_token_ranges_host.GetPtr<int32_t>();
+  int* maxima = ratio_meta.chunk_max_compressed_kv_lens_host.GetPtr<int32_t>();
+  const auto& reqs = meta.requests;
+  const auto& local_abs = meta.pcp_local_abs_positions;
+  std::vector<int> extend_start(reqs.size() + 1, 0);
+  std::vector<int> compressed_start(reqs.size() + 1, 0);
+  std::vector<int> prefix_len(reqs.size(), 0);
+  for (size_t r = 0; r < reqs.size(); ++r) {
+    const int seq = static_cast<int>(reqs[r]->forwarding_tokens->size());
+    const int extend = static_cast<int>(reqs[r]->GetInputIdsLength());
+    prefix_len[r] = seq - extend;
+    extend_start[r + 1] = extend_start[r] + extend;
+    compressed_start[r + 1] = compressed_start[r] + seq / ratio;
+  }
+  size_t chunks = 0;
+  size_t cur_q = 0;
+  int r = 0;
+  int chunk_kv_start = 0;
+  int chunk_kv_end = 0;
+  starts[0] = 0;
+  auto close = [&](int q_end) {
+    KLLM_CHECK_WITH_INFO(chunks < chunk_capacity_, "PCP indexer host chunk capacity exceeded");
+    starts[chunks + 1] = q_end;
+    ranges[2 * chunks] = chunk_kv_start;
+    ranges[2 * chunks + 1] = chunk_kv_end;
+    maxima[chunks] = chunk_kv_end - chunk_kv_start;
+    ++chunks;
+    cur_q = 0;
+    chunk_kv_start = 0;
+    chunk_kv_end = 0;
+  };
+  // local_abs is monotonically non-decreasing (zigzag row order), so the request index only advances.
+  for (size_t idx = 0; idx < local_abs.size(); ++idx) {
+    const int abs_pos = local_abs[idx];
+    while (r + 1 < static_cast<int>(reqs.size()) && abs_pos >= extend_start[r + 1]) ++r;
+    const int pos = prefix_len[r] + abs_pos - extend_start[r];
+    const int visible = (pos + 1) / ratio;
+    const int global_k = compressed_start[r] + visible;
+    if (cur_q > 0 &&
+        (cur_q >= static_cast<size_t>(q_limit) || (global_k - chunk_kv_start) >= kv_limit)) {
+      close(static_cast<int>(idx));
+    }
+    if (cur_q == 0) chunk_kv_start = compressed_start[r];
+    ++cur_q;
+    chunk_kv_end = global_k;
+  }
+  if (cur_q > 0) close(static_cast<int>(local_abs.size()));
+  ratio_meta.chunk_token_starts_host.shape = {chunks + 1};
+  ratio_meta.chunk_kv_token_ranges_host.shape = {2 * chunks};
+  ratio_meta.chunk_max_compressed_kv_lens_host.shape = {chunks};
+}
+
 void Dsv4IndexerMeta::Prepare(Dsv4IndexerBatchMeta& meta, Stream& stream) {
   if (meta.prepared || meta.requests.empty()) return;
   const size_t pages = meta.block_table_tensor.shape[1];
@@ -232,6 +322,84 @@ void Dsv4IndexerMeta::Prepare(Dsv4IndexerBatchMeta& meta, Stream& stream) {
       ratio.compressed_seq_len_offset_host.GetPtr<uint64_t>()[0] = 0;
     }
   }
+  if (meta.pcp_local) {
+    const auto& reqs = meta.requests;
+    const size_t rows = meta.token_num;
+    if (rows == 0) {
+      meta.prepared = true;
+      return;
+    }
+    std::fill_n(meta.block_table_host.GetPtr<int32_t>(), meta.block_table_host.GetElementNumber(), -1);
+    for (size_t r = 0; r < reqs.size(); ++r) {
+      const auto& blocks = reqs[r]->atb_kv_cache_base_blk_ids;
+      std::copy(blocks.begin(), blocks.end(), table + r * pages);
+    }
+    std::vector<size_t> extend_start(reqs.size() + 1, 0);
+    std::vector<size_t> prefix_len(reqs.size(), 0);
+    for (size_t r = 0; r < reqs.size(); ++r) {
+      const size_t seq = reqs[r]->forwarding_tokens->size();
+      const size_t extend = reqs[r]->GetInputIdsLength();
+      prefix_len[r] = seq - extend;
+      extend_start[r + 1] = extend_start[r] + extend;
+    }
+    // Row -> (request, position inside the request's sequence). The row's Q index is local, its
+    // position indexes the full sequence, which is what keeps the K side global.
+    std::vector<size_t> row_request(rows, 0);
+    std::vector<size_t> row_position(rows, 0);
+    size_t r = 0;
+    for (size_t row = 0; row < rows; ++row) {
+      const size_t abs_pos = static_cast<size_t>(meta.pcp_local_abs_positions[row]);
+      while (r + 1 < reqs.size() && abs_pos >= extend_start[r + 1]) ++r;
+      KLLM_CHECK_WITH_INFO(abs_pos < extend_start[r + 1], "PCP indexer row falls outside its request");
+      const size_t pos = prefix_len[r] + abs_pos - extend_start[r];
+      const auto& blocks = reqs[r]->atb_kv_cache_base_blk_ids;
+      KLLM_CHECK_WITH_INFO(pos / block_token_num_ < blocks.size(), "Indexer write position has no cache block");
+      meta.positions_host.GetPtr<int64_t>()[row] = static_cast<int64_t>(pos);
+      meta.batch_indices_host.GetPtr<int32_t>()[row] = static_cast<int32_t>(r);
+      meta.store_out_loc_host.GetPtr<int32_t>()[row] =
+          blocks[pos / block_token_num_] * block_token_num_ + pos % block_token_num_;
+      row_request[row] = r;
+      row_position[row] = pos;
+    }
+    for (auto& ratio : meta.ratio_metas) {
+      const int compress = ratio.compress_ratio;
+      std::vector<size_t> compressed_start(reqs.size() + 1, 0);
+      for (size_t i = 0; i < reqs.size(); ++i) {
+        compressed_start[i + 1] = compressed_start[i] + reqs[i]->forwarding_tokens->size() / compress;
+      }
+      const size_t chunks = ratio.chunk_token_starts_host.GetElementNumber() - 1;
+      const int32_t* starts = ratio.chunk_token_starts_host.GetPtr<int32_t>();
+      const int32_t* ranges = ratio.chunk_kv_token_ranges_host.GetPtr<int32_t>();
+      size_t chunk = 0;
+      for (size_t row = 0; row < rows; ++row) {
+        const size_t visible = (row_position[row] + 1) / compress;
+        ratio.seq_lens_host.GetPtr<int32_t>()[row] = static_cast<int32_t>(visible);
+        if (candidate_block_size_ > 0) {
+          ratio.cu_seq_len_blocks_host.GetPtr<int32_t>()[row] = DivRoundUp(visible, candidate_block_size_);
+        }
+        while (chunk + 1 < chunks && row >= static_cast<size_t>(starts[chunk + 1])) ++chunk;
+        const int32_t range_begin = ranges[2 * chunk];
+        const int32_t range_end = ranges[2 * chunk + 1];
+        const int32_t start = static_cast<int32_t>(compressed_start[row_request[row]]) - range_begin;
+        KLLM_CHECK_WITH_INFO(start >= 0 && start + static_cast<int32_t>(visible) <= range_end - range_begin,
+                             "PCP indexer query falls outside its chunk KV range");
+        ratio.cu_seq_len_k_start_host.GetPtr<int32_t>()[row] = start;
+        ratio.cu_seq_len_k_end_host.GetPtr<int32_t>()[row] = start + static_cast<int32_t>(visible);
+      }
+      // The K side stays global: the logits column bound and the compressed offsets use full requests.
+      ratio.max_seq_kv = 0;
+      for (size_t i = 0; i < reqs.size(); ++i) {
+        ratio.max_seq_kv = std::max(ratio.max_seq_kv, reqs[i]->forwarding_tokens->size() / compress);
+      }
+      ratio.compressed_seq_len_offset_host.GetPtr<uint64_t>()[0] = 0;
+      for (size_t i = 0; i < reqs.size(); ++i) {
+        ratio.compressed_seq_len_offset_host.GetPtr<uint64_t>()[i + 1] = compressed_start[i + 1];
+      }
+    }
+    Upload(meta, stream);
+    return;
+  }
+
   size_t row = 0;
   for (size_t r = 0; r < meta.requests.size(); ++r) {
     const auto* request = meta.requests[r];

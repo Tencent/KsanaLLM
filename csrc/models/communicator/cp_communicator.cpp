@@ -61,6 +61,8 @@ void CpCommunicator::Reserve(int cp_size, size_t max_tokens_per_rank, size_t max
   padded_local_buffer_ =
       Tensor(MemoryLocation::LOCATION_DEVICE, inter_data_type_, {max_tokens_per_rank, max_feature_dim});
   reserved_max_tokens_per_rank_ = max_tokens_per_rank;
+  reserved_padded_local_bytes_ = padded_local_buffer_.GetTotalBytes();
+  reserved_gather_bytes_ = raw_gather_buffer_.GetTotalBytes();
   reserved_ = true;
 #endif
 }
@@ -88,6 +90,20 @@ Status CpCommunicator::AllGatherImpl(const Tensor& local, Tensor& output, size_t
       fmt::format("CpCommunicator::AllGatherImpl: this step's max_rank_tokens={} exceeds the capacity Reserve() "
                   "allocated ({}) -- padded_local_buffer_/raw_gather_buffer_ are undersized for this workload",
                   max_rank_tokens, reserved_max_tokens_per_rank_));
+  // Reserve() sizes both scratch buffers in inter_data_type_ elements, but the collective moves the
+  // caller's own element width: an INT32 top-k/candidate row addresses twice the bytes of a BF16 row of
+  // the same width. Refuse a step whose byte footprint does not fit instead of corrupting the gather.
+  KLLM_CHECK_WITH_INFO(
+      max_rank_tokens * local.shape[1] * local.GetDTypeSize() <= reserved_padded_local_bytes_,
+      fmt::format("CP gather row width exceeds reserved scratch capacity: rows={}, width={}, element_bytes={}, "
+                  "scratch_bytes={}",
+                  max_rank_tokens, local.shape[1], local.GetDTypeSize(), reserved_padded_local_bytes_));
+  KLLM_CHECK_WITH_INFO(
+      static_cast<size_t>(cp_comm.world_size) * max_rank_tokens * local.shape[1] * local.GetDTypeSize() <=
+          reserved_gather_bytes_,
+      fmt::format("CP gather output buffer capacity exceeded: ranks={}, rows={}, width={}, element_bytes={}, "
+                  "output_bytes={}",
+                  cp_comm.world_size, max_rank_tokens, local.shape[1], local.GetDTypeSize(), reserved_gather_bytes_));
   if (local.shape[0] < max_rank_tokens) {
     padded_local_buffer_.shape = {max_rank_tokens, local.shape[1]};
     padded_local_buffer_.dtype = local.dtype;
@@ -206,24 +222,41 @@ Status CpCommunicator::AllGatherHidden(const Tensor& local_hidden, Tensor& full_
   return AllGatherImpl(local_hidden, full_hidden, max_rank_tokens);
 }
 
-#ifdef ENABLE_KUNLUN
 Status CpCommunicator::AllGatherKvWithLocalTail(const Tensor& local, Tensor& full, const Tensor& token_reverse_index,
                                                 size_t max_rank_tokens, size_t local_prefill) {
   const size_t width = local.shape[1];
   const size_t full_prefill = token_reverse_index.shape[0];
   KLLM_CHECK(local_prefill <= local.shape[0]);
   const size_t decode = local.shape[0] - local_prefill;
-  KLLM_CHECK(full.shape[0] == full_prefill + decode && full.shape[1] == width && local.dtype == full.dtype);
+  // The prefill part is scattered straight into `full`, so gathering with `full` aliasing the local
+  // buffer would overwrite the decode rows that still have to be copied verbatim from behind the local
+  // prefill rows (they only survive because this rank's own bytes are read before the scatter).
+  KLLM_CHECK_WITH_INFO(full.GetPtr<void>() != local.GetPtr<void>() || full_prefill == local_prefill,
+                       "CP gather with local tail must not scatter over the local buffer's decode rows");
+  KLLM_CHECK_WITH_INFO(full.shape.size() == 2 && full.shape[0] == full_prefill + decode && full.shape[1] == width &&
+                           local.dtype == full.dtype,
+                       fmt::format("CP gather with local tail: full=[{}, {}] does not match local=[{}, {}] with "
+                                   "prefill={} and full_prefill={}",
+                                   full.shape[0], full.shape[1], local.shape[0], width, local_prefill,
+                                   full_prefill));
   const Tensor prefill_src = local.GetView({local_prefill, width});
   Tensor prefill_dst = full.GetView({full_prefill, width});
   STATUS_CHECK_RETURN(AllGatherKv(prefill_src, prefill_dst, token_reverse_index, max_rank_tokens));
   if (decode > 0) {
     const Tensor decode_src = local.GetView({decode, width}, local_prefill * width);
     Tensor decode_dst = full.GetView({decode, width}, full_prefill * width);
+#ifdef ENABLE_KUNLUN
     STATUS_CHECK_RETURN(copy_layer_->Forward(&decode_src, &decode_dst));
+#else
+    // CUDA keeps no CopyLayer in this communicator: the decode rows are one contiguous block on both
+    // sides (they are the step's last rows in the local layout and in the full one).
+    MemcpyAsync(decode_dst.GetPtr<void>(), decode_src.GetPtr<void>(), decode_src.GetTotalBytes(),
+                MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
+#endif
   }
   return Status();
 }
+#ifdef ENABLE_KUNLUN
 Status CpCommunicator::AllGatherKvToTokenShard(const Tensor& local, Tensor& shard, const Tensor& token_reverse_index,
                                                size_t max_rank_tokens, size_t local_prefill, size_t shard_offset,
                                                size_t valid_rows) {

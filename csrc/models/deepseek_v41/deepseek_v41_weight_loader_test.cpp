@@ -1070,6 +1070,177 @@ TEST_F(KunlunWeightLoadingTest, HostCastingOnlyChangesRequiredFp32Weights) {
 
 #endif  // ENABLE_KUNLUN
 
+#ifdef ENABLE_CUDA
+namespace {
+
+// A blockwise-FP8 device tensor filled with a byte ramp, plus its fp32 [n/block, k/block] scales
+// filled with a float ramp, so every published shard can be traced back to its source element.
+void AddFp8BlockTensor(std::unordered_map<std::string, Tensor>& weights, const std::string& name,
+                       const std::vector<size_t>& shape, const std::vector<size_t>& scale_shape, uint8_t seed) {
+  Tensor weight(LOCATION_DEVICE, TYPE_FP8_E4M3, shape);
+  std::vector<uint8_t> values(weight.GetElementNumber());
+  for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<uint8_t>((i + seed) % 251);
+  Memcpy(weight.GetPtr<void>(), values.data(), values.size(), MEMCPY_HOST_TO_DEVICE);
+  Tensor scale(LOCATION_DEVICE, TYPE_FP32, scale_shape);
+  std::vector<float> scales(scale.GetElementNumber());
+  for (size_t i = 0; i < scales.size(); ++i) scales[i] = static_cast<float>(i + 1);
+  Memcpy(scale.GetPtr<void>(), scales.data(), scales.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE);
+  auto [it, inserted] = weights.insert_or_assign(name + "_scale_inv", scale);
+  weight.weight_scales = &it->second;
+  weights.insert_or_assign(name, weight);
+}
+
+// Reads a strided view row by row: the shard shares the checkpoint storage, so its rows are still
+// `outer_stride` elements apart while only `shape.back()` of them belong to this rank.
+template <typename T>
+std::vector<T> ReadStridedRows(Context& context, const Tensor& tensor) {
+  KLLM_CHECK_WITH_INFO(tensor.outer_stride > 0 && tensor.shape.size() == 2, "expected a strided 2-D view");
+  StreamSynchronize(context.device->GetMemoryManageStream());
+  const size_t cols = tensor.shape[1];
+  std::vector<T> host(tensor.GetElementNumber());
+  for (size_t row = 0; row < tensor.shape[0]; ++row) {
+    const void* src = tensor.GetPtr<uint8_t>() + row * tensor.outer_stride * sizeof(T);
+    Memcpy(host.data() + row * cols, src, cols * sizeof(T), MEMCPY_DEVICE_TO_HOST);
+  }
+  return host;
+}
+
+}  // namespace
+
+// Decode TP publishes views of the post-processed PCP attention weights: wq_b, wo_a, wo_b and attn_sink
+// all stay zero-copy shards of the full weights, wo_b included - its K columns interleave inside every
+// checkpoint row, so the shard keeps that row pitch in `outer_stride` instead of materializing a copy.
+// Cover both the blockwise-FP8 [n, k] layout of the production checkpoint and the scale handling that
+// goes with it.
+TEST(V41DecodeTpWeightsTest, Fp8BlockViewsKeepTheCheckpointPitchesInPlace) {
+  auto context = std::make_shared<Context>();
+  context->global = std::make_shared<GlobalContext>(4, 1, 1, nullptr, 4);
+  context->device = std::make_shared<DeviceContext>(1);
+  const std::string prefix = "model.layers.0.self_attn";
+  constexpr size_t kBlock = 32;
+
+  std::unordered_map<std::string, Tensor> original;
+  AddFp8BlockTensor(original, prefix + ".wq_b.weight", {128, 64}, {128 / kBlock, 64 / kBlock}, 0);
+  AddFp8BlockTensor(original, prefix + ".wo_b.weight", {128, 256}, {128 / kBlock, 256 / kBlock}, 7);
+  // The V4 post-process hands wo_a over already grouped: [groups, n, k] with [groups, n/block, k/block].
+  AddFp8BlockTensor(original, prefix + ".wo_a.weight", {4, 32, 64}, {4, 32 / kBlock, 64 / kBlock}, 13);
+  {
+    Tensor sink(LOCATION_DEVICE, TYPE_FP32, {64});
+    std::vector<float> values(64);
+    for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<float>(i + 1);
+    Memcpy(sink.GetPtr<void>(), values.data(), values.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE);
+    original.insert_or_assign(prefix + ".attn_sink", sink);
+  }
+
+  for (int rank = 0; rank < 4; ++rank) {
+    auto weights = original;
+    ASSERT_TRUE(CreateDsv41DecodeTpWeights(weights, rank, 4, *context).OK());
+
+    // wq_b: this peer's block of the decode heads, aliasing the full weight and its scales.
+    const Tensor& q = weights.at(prefix + ".wq_b.decode_tp.weight");
+    EXPECT_EQ(q.shape, (std::vector<size_t>{32, 64}));
+    EXPECT_EQ(q.outer_stride, 0u);
+    EXPECT_EQ(q.GetPtr<uint8_t>(), original.at(prefix + ".wq_b.weight").GetPtr<uint8_t>() + rank * 32 * 64);
+    ASSERT_NE(q.weight_scales, nullptr);
+    EXPECT_EQ(q.weight_scales, &weights.at(prefix + ".wq_b.decode_tp.weight_scale_inv"));
+    EXPECT_EQ(q.weight_scales->shape, (std::vector<size_t>{1, 2}));
+    EXPECT_EQ(q.weight_scales->GetPtr<float>(),
+              original.at(prefix + ".wq_b.weight_scale_inv").GetPtr<float>() + rank * 2);
+
+    // wo_a: this peer's block of the output groups.
+    const Tensor& a = weights.at(prefix + ".wo_a.decode_tp.weight");
+    EXPECT_EQ(a.shape, (std::vector<size_t>{1, 32, 64}));
+    EXPECT_EQ(a.GetPtr<uint8_t>(), original.at(prefix + ".wo_a.weight").GetPtr<uint8_t>() + rank * 32 * 64);
+    ASSERT_NE(a.weight_scales, nullptr);
+    EXPECT_EQ(a.weight_scales->shape, (std::vector<size_t>{1, 1, 2}));
+    EXPECT_EQ(a.weight_scales->GetPtr<float>(),
+              original.at(prefix + ".wo_a.weight_scale_inv").GetPtr<float>() + rank * 2);
+
+    // wo_b: the input channels split inside every row, so the shard aliases the checkpoint rows and
+    // only narrows them; `outer_stride` carries the full row width to the GEMM.
+    const Tensor& b = weights.at(prefix + ".wo_b.decode_tp.weight");
+    EXPECT_EQ(b.shape, (std::vector<size_t>{128, 64}));
+    EXPECT_EQ(b.outer_stride, 256u);
+    EXPECT_EQ(b.GetPtr<uint8_t>(), original.at(prefix + ".wo_b.weight").GetPtr<uint8_t>() + rank * 64);
+    ASSERT_NE(b.weight_scales, nullptr);
+    EXPECT_EQ(b.weight_scales, &weights.at(prefix + ".wo_b.decode_tp.weight_scale_inv"));
+    EXPECT_EQ(b.weight_scales->shape, (std::vector<size_t>{4, 2}));
+    EXPECT_EQ(b.weight_scales->outer_stride, 8u);
+    EXPECT_EQ(b.weight_scales->GetPtr<float>(),
+              original.at(prefix + ".wo_b.weight_scale_inv").GetPtr<float>() + rank * 2);
+    // Copies keep the pitch, so a Linear's private weight copy still reads the same shard.
+    const Tensor b_copy = b;
+    EXPECT_EQ(b_copy.outer_stride, 256u);
+    EXPECT_EQ(b_copy.GetPtr<uint8_t>(), b.GetPtr<uint8_t>());
+
+    const std::vector<uint8_t> strided = ReadStridedRows<uint8_t>(*context, b);
+    ASSERT_EQ(strided.size(), b.GetElementNumber());
+    for (size_t n = 0; n < 128; ++n) {
+      for (size_t k = 0; k < 64; ++k) {
+        EXPECT_EQ(strided[n * 64 + k], static_cast<uint8_t>((n * 256 + rank * 64 + k + 7) % 251))
+            << "rank " << rank << " row " << n << " column " << k;
+      }
+    }
+    const std::vector<float> strided_scales = ReadStridedRows<float>(*context, *b.weight_scales);
+    ASSERT_EQ(strided_scales.size(), 8u);
+    for (size_t n = 0; n < 4; ++n) {
+      for (size_t k = 0; k < 2; ++k) {
+        EXPECT_EQ(strided_scales[n * 2 + k], static_cast<float>(n * 8 + rank * 2 + k + 1));
+      }
+    }
+
+    // attn_sink: this peer's heads out of the rotated local block (attn_tp == 1 here).
+    const Tensor& sink = weights.at(prefix + ".attn_sink.decode_tp");
+    EXPECT_EQ(sink.shape, (std::vector<size_t>{16}));
+    EXPECT_EQ(sink.outer_stride, 0u);
+    EXPECT_EQ(sink.GetPtr<float>(), original.at(prefix + ".attn_sink").GetPtr<float>() + rank * 16);
+  }
+}
+
+TEST(V41DecodeTpWeightsTest, SinkViewsStayInsideTheRotatedAttentionTpShard) {
+  auto context = std::make_shared<Context>();
+  // tp8/cp4 => attn_tp 2, so this rank's local sink block is half of the rotated vector.
+  context->global = std::make_shared<GlobalContext>(8, 1, 1, nullptr, 4);
+  context->device = std::make_shared<DeviceContext>(1);
+  const std::string name = "model.layers.0.self_attn.attn_sink";
+  std::unordered_map<std::string, Tensor> weights;
+  weights.insert_or_assign(name, Tensor(LOCATION_DEVICE, TYPE_FP32, {64}));
+  const Tensor full = weights.at(name);
+  ASSERT_TRUE(CreateDsv41DecodeTpWeights(weights, 1, 4, *context).OK());
+  const Tensor& sink = weights.at(name + ".decode_tp");
+  EXPECT_EQ(sink.shape, (std::vector<size_t>{8}));
+  EXPECT_EQ(sink.GetPtr<float>(), full.GetPtr<float>() + 8);
+}
+
+TEST(V41DecodeTpWeightsTest, RejectsLayoutsItCannotSplit) {
+  auto context = std::make_shared<Context>();
+  context->global = std::make_shared<GlobalContext>(4, 1, 1, nullptr, 4);
+  context->device = std::make_shared<DeviceContext>(1);
+  const std::string name = "model.layers.0.self_attn.wq_b.weight";
+  {  // a dtype whose GEMM layout decode TP does not know
+    std::unordered_map<std::string, Tensor> weights;
+    weights.insert_or_assign(name, Tensor(LOCATION_DEVICE, TYPE_INT8, {128, 64}));
+    EXPECT_THROW(CreateDsv41DecodeTpWeights(weights, 0, 4, *context), std::runtime_error);
+  }
+  {  // a split that would cut a quantization block in half
+    std::unordered_map<std::string, Tensor> weights;
+    AddFp8BlockTensor(weights, name, {64, 64}, {2, 2}, 0);
+    EXPECT_THROW(CreateDsv41DecodeTpWeights(weights, 0, 4, *context), std::runtime_error);
+  }
+  {  // scales that are not the fp32 blockwise layout
+    std::unordered_map<std::string, Tensor> weights;
+    weights.insert_or_assign(name, Tensor(LOCATION_DEVICE, TYPE_FP8_E4M3, {128, 64}));
+    weights.insert_or_assign(name + "_scale_inv", Tensor(LOCATION_DEVICE, TYPE_BF16, {128, 1}));
+    weights.at(name).weight_scales = &weights.at(name + "_scale_inv");
+    EXPECT_THROW(CreateDsv41DecodeTpWeights(weights, 0, 4, *context), std::runtime_error);
+  }
+  {  // a decode rank outside the CP group
+    std::unordered_map<std::string, Tensor> weights;
+    EXPECT_THROW(CreateDsv41DecodeTpWeights(weights, 4, 4, *context), std::runtime_error);
+  }
+}
+#endif  // ENABLE_CUDA
+
 }  // namespace ksana_llm
 
 #ifdef ENABLE_KUNLUN

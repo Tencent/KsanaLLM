@@ -309,6 +309,20 @@ void Sm90Fp8Gemm1D2D(const torch::Tensor& a, const torch::Tensor& sfa, const tor
 #  endif
 }
 
+void Sm90MGroupedFp8GemmMasked1D2D(const torch::Tensor& a, const torch::Tensor& sfa, const torch::Tensor& b,
+                                   const torch::Tensor& sfb, const torch::Tensor& d, const torch::Tensor& masked_m,
+                                   int num_groups, int m, int n, int k, int expected_m,
+                                   const std::string& compiled_dims, int sf_granularity) {
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // The SM120 fork exposes no masked M-grouped blockwise entry point.
+  TORCH_CHECK(false, "Masked M-grouped block32 FP8 GEMM is only implemented on the SM90 bridge");
+#else
+  deep_gemm::sm90_m_grouped_fp8_gemm_masked_1d2d(a, sfa, b, sfb, d, masked_m, num_groups, m, n, k, expected_m,
+                                                cute::UMMA::Major::K, cute::UMMA::Major::K, cute::UMMA::Major::K,
+                                                compiled_dims, sf_granularity);
+#endif
+}
+
 torch::Tensor Sm120PrepareFp8BlockWeightScales(const torch::Tensor& scales, int n, int k, int block_size) {
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
   return deep_gemm::layout::transform_sf_into_required_layout(
@@ -340,6 +354,10 @@ void Sm90Tf32HcPreNormGemm(const torch::Tensor&, const torch::Tensor&, const tor
 
 void Sm90Fp8Gemm1D2D(const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
                      const torch::Tensor&, const int&, const int&, const int&, const std::string&, const int) {}
+
+void Sm90MGroupedFp8GemmMasked1D2D(const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
+                                   const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, int, int, int,
+                                   int, int, const std::string&, int) {}
 
 torch::Tensor Sm120PrepareFp8BlockWeightScales(const torch::Tensor&, int, int, int) { return {}; }
 

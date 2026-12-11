@@ -16,6 +16,8 @@
 namespace ksana_llm {
 
 class DeepSeekV41DecoderLayer;
+class ModelInput;
+struct StandardSharedAttentionMeta;
 
 // One DSpark stage of DeepSeek-V4.1's speculative head.
 //

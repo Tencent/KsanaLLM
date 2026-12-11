@@ -193,6 +193,16 @@ void StandardPagedAttentionMetaBuilder::PrepareDecodeRotary(PagedAttentionMeta& 
   const auto pos_end = rotary_pos_host.begin() + static_cast<std::ptrdiff_t>(total_input_len);
   standard_shared.decode_rotary_pos_cache.assign(rotary_pos_host.begin(), pos_end);
 
+  if (config_.cp_size > 1 && !config_.xpu_graph_mode &&
+      standard_shared.cp_full_rotary_embedding_pos.GetPtr<void>(false) != nullptr) {
+    Tensor cp_decode_view = standard_shared.cp_full_rotary_embedding_pos.GetView(
+        {total_input_len}, standard_shared.cp_full_rotary_embedding_pos.shape[0]);
+    standard_shared.cp_full_rotary_embedding_pos.shape[0] += total_input_len;
+    if (total_input_len > 0) {
+      MemcpyAsync(cp_decode_view.GetPtr<void>(), rotary_pos_host.data(), sizeof(int64_t) * total_input_len,
+                  MEMCPY_HOST_TO_DEVICE, rotary_h2d_stream);
+    }
+  }
   EventRecord(config_.rotary_embedding_event, rotary_h2d_stream);
 #if defined(ENABLE_ACL)
   // ACL needs host-side sync; KUNLUN uses StreamWaitEvent in common_attention instead.

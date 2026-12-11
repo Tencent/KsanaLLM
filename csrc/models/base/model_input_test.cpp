@@ -2580,6 +2580,136 @@ TEST_F(ModelInputTest, PrepareBatchSharedTest) {
   }
 }
 
+TEST_F(ModelInputTest, CpFlashAdmitsMultiRowOnlyForTheDsparkDraftForward) {
+  // Reproduces the 1P(PCP4) + DSpark failure: the pd_v2 Prefill role forwards 1 real token +
+  // block_size draft rows as one short flash "prefill" and samples all of them, so own_logits_row_num
+  // is 1 + block_size instead of 1. CP must admit that step (every cp_rank holds the identical
+  // full-sequence trunk after each layer's attention all-gather), while still refusing any other
+  // multi-row flash step.
+  constexpr size_t kPrefixTokens = 17;
+  constexpr size_t kDraftRows = 5;  // DSpark block_size
+  std::vector<int> tokens(kPrefixTokens + kDraftRows, 1);
+  std::vector<FlexibleCachedCopyTask> empty_tasks;
+
+  auto make_draft_req = [&](size_t own_rows) {
+    ForwardRequest req{};
+    req.req_id = 7;
+    req.infer_stage = InferStage::kContext;
+    req.forwarding_tokens = std::make_shared<std::vector<int>>(tokens);
+    req.kv_cached_token_num = kPrefixTokens;
+    req.prefix_cache_len = kPrefixTokens;
+    req.flexible_cached_copy_tasks = &empty_tasks;
+    req.sampling_token_num = own_rows;
+    req.own_logits_row_num = own_rows;
+    return req;
+  };
+
+  model_input->cp_size_ = 4;
+  model_input->cp_rank_ = 0;
+  model_input->dp_total_prefix_len = kPrefixTokens;
+  ASSERT_EQ(make_draft_req(kDraftRows).GetType(), ForwardRequestType::kFlash);
+
+  // DSpark draft forward: admitted, and its logits rows are the last kDraftRows of the new span.
+  {
+    std::vector<ForwardRequest> reqs = {make_draft_req(kDraftRows)};
+    model_input->PrepareInputInfo(reqs);
+    model_input->total_sampling_token_num_ = kDraftRows;
+    ASSERT_NO_THROW(model_input->PrepareInputIds(reqs, RunMode::kDSpark));
+    EXPECT_EQ(model_input->input_ids_cpu.size(), kDraftRows);
+    EXPECT_EQ(model_input->dp_multi_token_request_max_new_tokens, kDraftRows);
+    std::vector<uint64_t> rows(kDraftRows);
+    Memcpy(rows.data(), model_input->logits_idx_uint64_tensor.GetPtr<void>(), rows.size() * sizeof(uint64_t),
+           MEMCPY_DEVICE_TO_HOST);
+    EXPECT_EQ(rows, (std::vector<uint64_t>{0, 1, 2, 3, 4}))
+        << "the draft forward must sample all kDraftRows rows of its own token span";
+  }
+
+  // The same shape on a main forward stays rejected -- this is the guard the CP draft pass needed relaxed.
+  {
+    std::vector<ForwardRequest> reqs = {make_draft_req(kDraftRows)};
+    model_input->PrepareInputInfo(reqs);
+    model_input->total_sampling_token_num_ = kDraftRows;
+    EXPECT_THROW(model_input->PrepareInputIds(reqs, RunMode::kMain), std::runtime_error);
+  }
+
+  // Regression: the ordinary one-row prefill under CP is still accepted.
+  {
+    std::vector<ForwardRequest> reqs = {make_draft_req(1)};
+    model_input->PrepareInputInfo(reqs);
+    model_input->total_sampling_token_num_ = 1;
+    ASSERT_NO_THROW(model_input->PrepareInputIds(reqs, RunMode::kMain));
+    std::vector<uint64_t> row(1);
+    Memcpy(row.data(), model_input->logits_idx_uint64_tensor.GetPtr<void>(), sizeof(uint64_t), MEMCPY_DEVICE_TO_HOST);
+    EXPECT_EQ(row[0], static_cast<uint64_t>(kDraftRows - 1));
+  }
+
+  // One-row DSpark forward under CP is also admitted.
+  {
+    std::vector<ForwardRequest> reqs = {make_draft_req(1)};
+    model_input->PrepareInputInfo(reqs);
+    model_input->total_sampling_token_num_ = 1;
+    ASSERT_NO_THROW(model_input->PrepareInputIds(reqs, RunMode::kDSpark));
+  }
+}
+
+TEST_F(ModelInputTest, CpFullRotaryPosMatchesPrefillAndDecode) {
+  // Mixed batch under cp_size=4: one prefill request with prefix cache hit (skip=10, new=16)
+  // and one verify-style paged decode request (cached=20, new=1).
+  std::vector<int> prefill_tokens(26, 1);
+  std::vector<int> decode_tokens(21, 2);
+  std::vector<FlexibleCachedCopyTask> empty_tasks;
+  std::vector<ForwardRequest> forward_reqs(2);
+  forward_reqs[0].req_id = 1;
+  forward_reqs[0].infer_stage = InferStage::kContext;
+  forward_reqs[0].forwarding_tokens = std::make_shared<std::vector<int>>(prefill_tokens);
+  forward_reqs[0].kv_cached_token_num = 10;
+  forward_reqs[0].prefix_cache_len = 10;
+  forward_reqs[0].flexible_cached_copy_tasks = &empty_tasks;
+  forward_reqs[0].sampling_token_num = 1;
+  forward_reqs[0].own_logits_row_num = 1;
+
+  forward_reqs[1].req_id = 2;
+  forward_reqs[1].infer_stage = InferStage::kDecode;
+  forward_reqs[1].forwarding_tokens = std::make_shared<std::vector<int>>(decode_tokens);
+  forward_reqs[1].kv_cached_token_num = 20;
+  forward_reqs[1].prefix_cache_len = 20;
+  forward_reqs[1].flexible_cached_copy_tasks = &empty_tasks;
+  forward_reqs[1].sampling_token_num = 5;
+  forward_reqs[1].own_logits_row_num = 5;
+
+  model_input->cp_size_ = 4;
+  model_input->cp_rank_ = 1;
+  model_input->dp_total_prefix_len = 10;
+  model_input->PrepareInputInfo(forward_reqs);
+
+  auto builder_cfg = MakeAttentionBuilderConfig();
+  builder_cfg.enable_blocked_multi_token_forwarding_kv = true;
+  builder_cfg.cp_size = 4;
+  builder_cfg.cp_rank = 1;
+  StandardFlashAttentionMetaBuilder flash_builder(builder_cfg);
+  StandardPagedAttentionMetaBuilder paged_builder(builder_cfg);
+  auto& shared_meta = *model_input->shared_attention_meta;
+  auto& standard_shared = *shared_meta.GetStandard();
+  standard_shared.dp_dst_flexible_kv_cache_tensor.shape = {0};
+
+  flash_builder.PrepareFlashRotary(*model_input->flash_meta, shared_meta, model_input->dp_total_prefix_len);
+  ASSERT_EQ(model_input->page_metas.size(), 1u);
+  paged_builder.PrepareDecodeRotary(*model_input->page_metas[0], shared_meta);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+
+  // Local rotary_embedding_pos only holds cp_rank=1's zigzag slice (4 prefill) + 1 decode = 5.
+  EXPECT_EQ(standard_shared.rotary_embedding_pos.shape[0], 5u);
+  // cp_full_rotary_embedding_pos holds full 16 prefill + 1 decode = 17 positions.
+  ASSERT_EQ(standard_shared.cp_full_rotary_embedding_pos.shape[0], 17u);
+  std::vector<int64_t> actual(17);
+  Memcpy(actual.data(), standard_shared.cp_full_rotary_embedding_pos.GetPtr<void>(),
+         actual.size() * sizeof(int64_t), MEMCPY_DEVICE_TO_HOST);
+  for (int i = 0; i < 16; ++i) {
+    EXPECT_EQ(actual[i], 10 + i);
+  }
+  EXPECT_EQ(actual[16], 20);
+}
+
 #ifdef ENABLE_KUNLUN
 class QwenMhaPrefixTest : public ATBKVCacheTest {
  protected:
@@ -2757,4 +2887,84 @@ TEST_F(QwenMhaPrefixTest, FlashTableClearedForPlainPrefillAndPageOnlyBatch) {
 }
 
 #endif
+
+namespace {
+
+ForwardRequest MakeRotaryRequest(size_t token_len, int kv_cached_token_num, int prefix_cache_len) {
+  ForwardRequest req;
+  req.req_id = 0;
+  req.forwarding_tokens = std::make_shared<std::vector<int>>(token_len, 0);
+  req.kv_cached_token_num = kv_cached_token_num;
+  req.prefix_cache_len = prefix_cache_len;
+  return req;
+}
+
+}  // namespace
+
+// The step-level CP rotary upload is shared by every CP attention layer, so its host source must be
+// exactly what the previous per-layer build produced: for each request in dispatch order, the rope
+// positions of that request's EXTEND tokens (skip..seq_len), where skip = max(kv_cached, prefix).
+TEST(CpFullRotaryPosTest, BuildsExtendPositionsPerRequestInDispatchOrder) {
+  ForwardRequest prefixed = MakeRotaryRequest(/*token_len=*/5, /*kv_cached=*/2, /*prefix_cache=*/0);
+  ForwardRequest fresh = MakeRotaryRequest(3, 0, 0);
+  ForwardRequest flexible = MakeRotaryRequest(4, 0, /*prefix_cache=*/1);
+  std::vector<ForwardRequest*> dp_reqs{&prefixed, &fresh, &flexible};
+
+  std::vector<int64_t> host(9, -1);
+  EXPECT_EQ(ModelInput::BuildCpFullRotaryPosHost(dp_reqs, host), 9u);
+  EXPECT_EQ(host, (std::vector<int64_t>{2, 3, 4, 0, 1, 2, 1, 2, 3}));
+
+  // A row space narrower than the extend rows truncates instead of overflowing it.
+  std::vector<int64_t> narrow(5, -1);
+  EXPECT_EQ(ModelInput::BuildCpFullRotaryPosHost(dp_reqs, narrow), 5u);
+  EXPECT_EQ(narrow, (std::vector<int64_t>{2, 3, 4, 0, 1}));
+
+  // An empty batch keeps the buffer untouched and reports nothing written.
+  std::vector<ForwardRequest*> none;
+  std::vector<int64_t> untouched(3, -1);
+  EXPECT_EQ(ModelInput::BuildCpFullRotaryPosHost(none, untouched), 0u);
+  EXPECT_EQ(untouched, (std::vector<int64_t>{-1, -1, -1}));
+}
+
+// One Prepare per step must publish exactly one shared tensor holding this step's positions, and
+// Clear must retire it so the next step cannot read stale positions.
+TEST_F(ModelInputTest, PrepareCpFullRotaryPosUploadsOncePerStep) {
+  ASSERT_NE(model_input, nullptr);
+  EXPECT_EQ(model_input->GetCpFullRotaryPos(), nullptr);
+
+  auto flash = std::make_unique<FlashAttentionMeta>();
+  // Rows are the CP group's full-sequence prefill rows; 4 = one request with 2 cached + 4 extend.
+  flash->token_reverse_index = Tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_INT32, {4});
+  ForwardRequest req = MakeRotaryRequest(/*token_len=*/6, /*kv_cached=*/2, /*prefix_cache=*/0);
+  flash->dp_reqs = {&req};
+  model_input->flash_meta = std::move(flash);
+
+  Tensor scratch(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT64, {4});
+  ASSERT_TRUE(model_input->PrepareCpFullRotaryPos(scratch).OK());
+  const Tensor* published = model_input->GetCpFullRotaryPos();
+  ASSERT_NE(published, nullptr);
+  EXPECT_EQ(published->shape, std::vector<size_t>({4}));
+  EXPECT_EQ(published->GetPtr<void>(), scratch.GetPtr<void>());
+
+  std::vector<int64_t> readback(4, -1);
+  Memcpy(readback.data(), published->GetPtr<void>(), sizeof(int64_t) * readback.size(), MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(readback, (std::vector<int64_t>{2, 3, 4, 5}));
+
+  model_input->ClearCpFullRotaryPos();
+  EXPECT_EQ(model_input->GetCpFullRotaryPos(), nullptr);
+}
+
+TEST_F(ModelInputTest, PrepareCpFullRotaryPosRejectsTruncatedRows) {
+  ASSERT_NE(model_input, nullptr);
+  auto flash = std::make_unique<FlashAttentionMeta>();
+  // token_reverse_index claims 6 rows while dp_reqs only provides 4 extend tokens.
+  flash->token_reverse_index = Tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_INT32, {6});
+  ForwardRequest req = MakeRotaryRequest(/*token_len=*/6, /*kv_cached=*/2, /*prefix_cache=*/0);
+  flash->dp_reqs = {&req};
+  model_input->flash_meta = std::move(flash);
+
+  Tensor scratch(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT64, {6});
+  EXPECT_THROW(model_input->PrepareCpFullRotaryPos(scratch), std::runtime_error);
+}
+
 }  // namespace ksana_llm

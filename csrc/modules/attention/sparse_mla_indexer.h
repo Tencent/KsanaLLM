@@ -54,10 +54,17 @@ class SparseMlaIndexer {
   //     context_use_dsa, index_kpool <= 1, dedicated q_indexer_out, and latent on KV-source layers.
   // When query_workspace_mgr is supplied, qr contains pre-quantized INT8 rows in that workspace,
   // with per-token FP32 scales at the Q projection's fixed offset. Requires context_use_dsa.
+  //
+  // pcp_local: PCP (cp_size > 1) rank-local run. x/qr and the produced top-k rows then cover only
+  // this rank's own prefill rows followed by its decode rows, instead of the CP group's gathered
+  // full width, and the indexer reads the CP-localized metadata pair (Q side rank-local, K side --
+  // chunks, seq_len offsets, compressed-KV ranges -- still global) from DeepSeekV41's local indexer
+  // metas. The K store is unaffected: it always covers every token because the indexer KV pool is
+  // replicated, and its input (the compressor's full-width latent) is already full-sequence.
   Status Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, const bool context_use_dsa,
                  Tensor& topk_indices, ForwardingContext& forwarding_context, const Tensor* latent,
                  const Tensor* cp_full_rotary_pos = nullptr, Tensor* q_indexer_out = nullptr,
-                 const Tensor* projected_input = nullptr);
+                 const Tensor* projected_input = nullptr, bool pcp_local = false);
 
   struct PreparedForward {
     size_t total_tokens{0};
@@ -77,7 +84,7 @@ class SparseMlaIndexer {
 
   Status ForwardIndexLayers(const PreparedForward& prep, Tensor& topk_indices, ForwardingContext& forwarding_context,
                             const Tensor* cp_full_rotary_pos = nullptr,
-                            const LayerExecContext& exec_ctx = LayerExecContext{});
+                            const LayerExecContext& exec_ctx = LayerExecContext{}, bool pcp_local = false);
 
 #ifdef ENABLE_KUNLUN
   bool SupportsSpInputGather(bool context_use_dsa, size_t dp_context_tokens) const;

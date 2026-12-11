@@ -3,8 +3,11 @@
 ==============================================================================*/
 
 #include "connector/connector.h"
+
 #include <gtest/gtest.h>
 #include <memory>
+
+#include "connector/config.h"
 #include "transfer/transfer_types.h"
 
 namespace ksana_llm {
@@ -69,5 +72,53 @@ TEST_F(ConnectorPushTaskTest, PushTaskPrefixCached) {
   // 推送任务
   EXPECT_NO_THROW({ connector_->PushTask(task); });
 }
+
+
+namespace {
+
+ConnectorConfig MakeConnectorConfig(GroupRole role, CommunicationType type, bool is_pd_v2 = false) {
+  ConnectorConfig config;
+  config.group_role = role;
+  config.communication_type = type;
+  config.is_pd_v2 = is_pd_v2;
+  return config;
+}
+
+// A single-machine run has no setting.connector block at all, so
+// Environment::GetConnectorConfigs fails and leaves the caller's struct at its
+// defaults. Those defaults must not buy the 704 MiB staging pool.
+TEST(ConnectorConfigTest, SingleMachineDeploymentSkipsTheNcclExecutorHandler) {
+  EXPECT_FALSE(UsesV1NcclConnector(ConnectorConfig{}));
+  EXPECT_FALSE(UsesV1NcclConnector(MakeConnectorConfig(GroupRole::NONE, CommunicationType::NCCL)));
+}
+
+// V1 PD over NCCL is exactly the deployment whose communicators drive the
+// ConnectorNccl* callables, so every role keeps the handler.
+TEST(ConnectorConfigTest, V1PdOverNcclKeepsTheNcclExecutorHandler) {
+  for (const auto role : {GroupRole::PREFILL, GroupRole::DECODE, GroupRole::BOTH}) {
+    EXPECT_TRUE(UsesV1NcclConnector(MakeConnectorConfig(role, CommunicationType::NCCL)));
+  }
+}
+
+// The V1 connector only routes through the handler when communication_type is
+// NCCL; ZMQ/TCP transfer over host buffers instead.
+TEST(ConnectorConfigTest, V1PdOverOtherTransportSkipsTheNcclExecutorHandler) {
+  for (const auto type : {CommunicationType::TCP, CommunicationType::ZMQ, CommunicationType::MPI,
+                          CommunicationType::SHM}) {
+    EXPECT_FALSE(UsesV1NcclConnector(MakeConnectorConfig(GroupRole::PREFILL, type)));
+    EXPECT_FALSE(UsesV1NcclConnector(MakeConnectorConfig(GroupRole::DECODE, type)));
+    EXPECT_FALSE(UsesV1NcclConnector(MakeConnectorConfig(GroupRole::BOTH, type)));
+  }
+}
+
+// pd_v2 moves KV through Mooncake and never allocates the handler's pool, even
+// though it keeps connector_config.group_role set and defaults to NCCL.
+TEST(ConnectorConfigTest, PdV2SkipsTheNcclExecutorHandler) {
+  EXPECT_FALSE(UsesV1NcclConnector(MakeConnectorConfig(GroupRole::PREFILL, CommunicationType::NCCL, true)));
+  EXPECT_FALSE(UsesV1NcclConnector(MakeConnectorConfig(GroupRole::DECODE, CommunicationType::NCCL, true)));
+  EXPECT_FALSE(UsesV1NcclConnector(MakeConnectorConfig(GroupRole::NONE, CommunicationType::NCCL, true)));
+}
+
+}  // namespace
 
 }  // namespace ksana_llm

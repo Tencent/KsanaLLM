@@ -8,6 +8,7 @@
 
 #include <algorithm>
 
+#include "device/device_utils.h"
 #include "models/deepseek_v41/attention_meta/deepseek_v41_attention_meta.h"
 #include "models/deepseek_v41/deepseek_v41_model.h"
 #include "pd_v2/prefill/pd_v2_layer_event_tracker.h"
@@ -166,6 +167,7 @@ Status DeepSeekV41DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& fo
   void* kcache_ptr = layer.swa_cache;
   const int64_t swa_block_size = layer.swa_block_bytes;
   const int64_t num_blocks = layer.swa_blocks;
+  const Tensor& positions_tensor = meta.positions_tensor;
 #else
   // Per-layer SWA cache base ptr lives at slots [2 + local_layer_idx_].
   const auto& swa_cache_ptrs = shared.mqa_v41.layer_swa_kv_cache_ptr_tensor;
@@ -175,8 +177,22 @@ Status DeepSeekV41DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& fo
   void* kcache_ptr = swa_cache_ptrs.GetPtr<void*>()[2 + local_layer_idx_];
   const int64_t swa_block_size = swa_cache_ptrs.GetPtr<int64_t>()[1];
   const int64_t num_blocks = swa_cache_ptrs.GetPtr<int64_t>()[0];
-#endif
+  // The merged batch meta carries the full-sequence positions for the rows this injection writes: under
+  // PCP every rank replicates the SWA pool, so `batch` is bound over the CP group's whole gathered set,
+  // and the late-layer tail binds its own compacted [tail_prefill | decode] rows. Positions and
+  // raw_out_loc therefore always come from the same owner, in the same order and length.
   const Tensor& positions_tensor = meta.positions_tensor;
+  KLLM_CHECK_WITH_INFO(positions_tensor.shape[0] >= dp_total_tokens,
+                       fmt::format("DSpark injection positions ({}) shorter than dp_total_tokens ({})",
+                                   positions_tensor.shape[0], dp_total_tokens));
+  KLLM_CHECK_WITH_INFO(meta.raw_out_loc_tensor.shape[0] >= dp_total_tokens,
+                       fmt::format("DSpark injection raw_out_loc ({}) shorter than dp_total_tokens ({})",
+                                   meta.raw_out_loc_tensor.shape[0], dp_total_tokens));
+  if (!forwarding_context.IsGraphCapturing()) {
+    StreamWaitEvent(forwarding_context.GetContext()->device->GetPrimaryComputeStream(),
+                    model_input->rotary_embedding_event);
+  }
+#endif
   const int32_t* raw_out_loc_ptr = meta.raw_out_loc_tensor.GetPtr<int32_t>();
   const int64_t* positions_ptr = positions_tensor.GetPtr<int64_t>();
 

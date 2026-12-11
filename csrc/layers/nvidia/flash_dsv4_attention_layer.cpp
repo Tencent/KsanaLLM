@@ -30,8 +30,8 @@ Status FlashDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, co
 
   // InvokeFusedQNormRopeKVInsert's q_out scratch is 64 heads wide under BOTH KV dtypes and requires
   // num_heads_q <= 64; check here so every path (incl. ForwardAttendOnlyT's kFp8E4M3 branch) is guarded.
-  constexpr int kMinNumHeads = 64;
-  KLLM_CHECK_WITH_INFO(num_heads_ <= kMinNumHeads, "num_heads of dsv4 must be <= 64");
+  constexpr int kMaxNumHeads = 64;
+  KLLM_CHECK_WITH_INFO(num_heads_ <= kMaxNumHeads, "num_heads of dsv4 must be <= 64");
 
   // Compute page_bits = ctz(block_token_num / compress_ratio)
   KLLM_CHECK(block_token_num_ > 0 && (block_token_num_ & (block_token_num_ - 1)) == 0);
@@ -185,9 +185,9 @@ Status FlashDsv4AttentionLayer::ForwardWriteOnlyT(const Dsv4AttentionInputs& inp
 
   auto stream = this->context_->device->GetPrimaryComputeStream().Get();
 
-  constexpr int kMinNumHeads = 64;  // q_out scratch is 64 heads wide under both KV dtypes
-  KLLM_CHECK_WITH_INFO(this->num_heads_ <= kMinNumHeads, "num_heads of dsv4 must be <= 64");
-  // expanded_q_out is caller-owned scratch, sized [token_num, kMinNumHeads, head_size_] -- NOT
+  constexpr int kMaxNumHeads = 64;  // q_out scratch is 64 heads wide under both KV dtypes
+  KLLM_CHECK_WITH_INFO(this->num_heads_ <= kMaxNumHeads, "num_heads of dsv4 must be <= 64");
+  // expanded_q_out is caller-owned scratch, sized [token_num, kMaxNumHeads, head_size_] -- NOT
   // workspace_buffer_, since ForwardAttendOnlyT (called later, on a different row subset) reuses
   // that for its own scratch and would otherwise clobber this. Must persist between this call and
   // the caller's ScatterToLocal + ForwardAttendOnlyT.
@@ -206,6 +206,75 @@ Status FlashDsv4AttentionLayer::ForwardWriteOnlyT(const Dsv4AttentionInputs& inp
 
   return Status();
 }
+
+#ifndef ENABLE_KUNLUN
+template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
+Status FlashDsv4AttentionLayer::ForwardKVInsertOnlyT(const Dsv4AttentionInputs& inputs) {
+  // KV-only phase: num_heads_q == 0 makes the fused kernel launch one warp per token and never touch
+  // q_in/q_out (see fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu), so the caller does not need a
+  // full-sequence Q or Q scratch. Everything else is byte-identical to ForwardWriteOnlyT's write.
+  KLLM_CHECK_WITH_INFO(
+      inputs.kv != nullptr && inputs.layer_swa_kv_cache != nullptr && inputs.rotary_embedding_pos != nullptr &&
+          inputs.raw_out_loc != nullptr,
+      "ForwardKVInsertOnly requires non-null kv, layer_swa_kv_cache, rotary_embedding_pos, and raw_out_loc");
+  const Tensor& kv_tensor = *inputs.kv;
+  const Tensor& layer_swa_kv_cache_ptr_tensor = *inputs.layer_swa_kv_cache;
+  CACHE_T* const kcache_ptr =
+      reinterpret_cast<CACHE_T*>(layer_swa_kv_cache_ptr_tensor.GetPtr<void*>()[2 + this->layer_index_]);
+  const int64_t swa_block_size = layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[1];
+  const size_t token_num = kv_tensor.shape[0];
+
+  auto stream = this->context_->device->GetPrimaryComputeStream().Get();
+  KLLM_CHECK_WITH_INFO(this->rotary_embedding_cuda_.has_value(), "rotary_embedding_cuda must be set!");
+  llm_kernels::nvidia::InvokeFusedQNormRopeKVInsert<KV_DTYPE>(
+      /*q_in=*/nullptr, reinterpret_cast<const SCALAR_T*>(kv_tensor.GetPtr<void>()), /*q_out=*/nullptr, kcache_ptr,
+      inputs.rotary_embedding_pos->GetPtr<int64_t>(),
+      reinterpret_cast<const SCALAR_T*>(this->rotary_embedding_cuda_->cos_sin_cache_),
+      inputs.raw_out_loc->GetPtr<int>(), this->layernorm_eps_, token_num, /*num_heads_q=*/0, swa_block_size,
+      this->page_bits_,
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+      /*q_head_norm=*/this->use_qk_norm_, stream, this->num_heads_, /*insert_kv=*/true);
+#else
+      /*q_head_norm=*/this->use_qk_norm_, stream, /*insert_kv=*/true);
+#endif
+  return Status();
+}
+
+template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
+Status FlashDsv4AttentionLayer::ForwardQNormRopeOnlyT(const Dsv4AttentionInputs& inputs, Tensor* expanded_q_out) {
+  // Q-only phase of ForwardWriteOnlyT: same normalization, RoPE and expansion/quantization on the
+  // same Q rows, with the KV warp suppressed so the caller can restrict Q work to this rank's rows.
+  const Tensor& q_tensor = *inputs.q;
+  const size_t token_num = q_tensor.shape[0];
+  constexpr int kMaxNumHeads = 64;
+  const int num_heads_q = static_cast<int>(this->num_heads_);
+  KLLM_CHECK_WITH_INFO(num_heads_q > 0 && num_heads_q <= kMaxNumHeads, "num_heads of dsv4 must be in (0, 64]");
+  // Row pitch the fused kernel writes: GetExpandedQueryHeadCount() heads in the format's element
+  // size (dense fp8 at the true head count for kFp8E4M3, 64 heads bf16 otherwise).
+  const size_t out_elem_bytes = KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3 ? 1 : sizeof(SCALAR_T);
+  const size_t out_bytes = token_num * GetExpandedQueryHeadCount() * this->head_size_ * out_elem_bytes;
+  KLLM_CHECK_WITH_INFO(expanded_q_out != nullptr && expanded_q_out->GetTotalBytes() >= out_bytes,
+                       fmt::format("ForwardQNormRopeOnly needs {} bytes of Q scratch ({} rows x {} heads x {}), got {}",
+                                   out_bytes, token_num, GetExpandedQueryHeadCount(), out_elem_bytes,
+                                   expanded_q_out == nullptr ? 0 : expanded_q_out->GetTotalBytes()));
+  KLLM_CHECK_WITH_INFO(expanded_q_out->GetPtr<void>() != q_tensor.GetPtr<void>(),
+                       "ForwardQNormRopeOnly writes Q out of place; pass a distinct scratch buffer");
+
+  auto stream = this->context_->device->GetPrimaryComputeStream().Get();
+  KLLM_CHECK_WITH_INFO(this->rotary_embedding_cuda_.has_value(), "rotary_embedding_cuda must be set!");
+  llm_kernels::nvidia::InvokeFusedQNormRopeKVInsert<KV_DTYPE>(
+      reinterpret_cast<const SCALAR_T*>(q_tensor.GetPtr<void>()), /*kv_in=*/nullptr, expanded_q_out->GetPtr<void>(),
+      /*swa_kv_cache=*/nullptr, inputs.rotary_embedding_pos->GetPtr<int64_t>(),
+      reinterpret_cast<const SCALAR_T*>(this->rotary_embedding_cuda_->cos_sin_cache_),
+      /*raw_out_loc=*/nullptr, this->layernorm_eps_, token_num, num_heads_q, /*page_stride=*/0, this->page_bits_,
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+      /*q_head_norm=*/this->use_qk_norm_, stream, GetExpandedQueryHeadCount(), /*insert_kv=*/false);
+#else
+      /*q_head_norm=*/this->use_qk_norm_, stream, /*insert_kv=*/false);
+#endif
+  return Status();
+}
+#endif  // ENABLE_KUNLUN
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 Status FlashDsv4AttentionLayer::ForwardAttendOnlyT(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in,
@@ -258,16 +327,16 @@ Status FlashDsv4AttentionLayer::ForwardAttendOnlyT(const Dsv4AttentionInputs& in
 
   auto stream = this->context_->device->GetPrimaryComputeStream().Get();
 
-  constexpr int kMinNumHeads = 64;
+  constexpr int kMaxNumHeads = 64;
   void* expanded_q_ptr = expanded_q_in.GetPtr<void>();
   SCALAR_T* expanded_out_ptr = out_ptr;
   uint8_t* workspace_ptr = workspace_buffer_->GetPtr<uint8_t>();
   // num_heads passed to the attend kernel. MUST mirror ForwardT's identical decision, which keys off
-  // KV_DTYPE: only the kFp8DsMla path expands Q to kMinNumHeads (and therefore needs a wide scratch
+  // KV_DTYPE: only the kFp8DsMla path expands Q to kMaxNumHeads (and therefore needs a wide scratch
   // to squeeze from). Under kFp8E4M3 the write kernel emits DENSE fp8 Q at the true num_heads_ width
   // (see fused_deepseek_v4_qnorm_rope_kv_insert_kernel.h's q_out contract: "kFp8E4M3: fp8_e4m3 dense
   // Q"), so the kernel must be told num_heads_ and writes straight into out_ptr at that width --
-  // exactly what ForwardT does. Hardcoding kMinNumHeads here (and unconditionally squeezing) made the
+  // exactly what ForwardT does. Hardcoding kMaxNumHeads here (and unconditionally squeezing) made the
   // CP attend disagree with the non-CP fused call for the same inputs on an fp8_e4m3 KV cache: the
   // kernel read a 64-head Q that was never written and wrote 64-wide rows the caller squeezed from
   // the wrong offsets.
@@ -277,24 +346,24 @@ Status FlashDsv4AttentionLayer::ForwardAttendOnlyT(const Dsv4AttentionInputs& in
   if (!is_sm120_sparse_mla_) {
 #endif
     if constexpr (KV_DTYPE != llm_kernels::utils::KVCacheType::kFp8E4M3) {
-      // kFp8DsMla: Q was expanded to kMinNumHeads by the write phase.
+      // kFp8DsMla: Q was expanded to kMaxNumHeads by the write phase.
       //
-      // NOTE: this must key off kMinNumHeads, not `num_heads_ < kMinNumHeads`. An earlier version used
+      // NOTE: this must key off kMaxNumHeads, not `num_heads_ < kMaxNumHeads`. An earlier version used
       // the latter, which silently took the "no squeeze needed" branch for num_heads_ == 64 while the
       // kernel still wrote 64-wide rows into a buffer the caller had sized for num_heads_ rows -- the
       // row pitch matched but every row past the expected width overran the caller's allocation,
       // yielding NaN in the real model (and reproducible in-process with head_num_per_tp == 64, which
       // is exactly what CP produces: tp/cp == 2/2 == 1, so all 64 heads land on one rank).
-      attend_num_heads = kMinNumHeads;
-      if (this->num_heads_ > kMinNumHeads) {
-        // Rejected at Init (KLLM_CHECK num_heads_ <= kMinNumHeads); unreachable belt-and-braces.
-        KLLM_THROW(fmt::format("{}: num_heads_ ({}) must not exceed kMinNumHeads ({})", __PRETTY_FUNCTION__,
-                               this->num_heads_, kMinNumHeads));
+      attend_num_heads = kMaxNumHeads;
+      if (this->num_heads_ > kMaxNumHeads) {
+        // Rejected at Init (KLLM_CHECK num_heads_ <= kMaxNumHeads); unreachable belt-and-braces.
+        KLLM_THROW(fmt::format("{}: num_heads_ ({}) must not exceed kMaxNumHeads ({})", __PRETTY_FUNCTION__,
+                               this->num_heads_, kMaxNumHeads));
       }
-      if (this->num_heads_ != kMinNumHeads) {
+      if (this->num_heads_ != kMaxNumHeads) {
         squeeze_from_scratch = true;
         expanded_out_ptr = reinterpret_cast<SCALAR_T*>(workspace_ptr);
-        workspace_ptr += token_num * kMinNumHeads * this->head_size_ * sizeof(SCALAR_T);
+        workspace_ptr += token_num * kMaxNumHeads * this->head_size_ * sizeof(SCALAR_T);
       }
     }
 #if defined(HAS_SM120) || defined(HAS_SM120A)
@@ -325,7 +394,7 @@ Status FlashDsv4AttentionLayer::ForwardAttendOnlyT(const Dsv4AttentionInputs& in
       /*extra_kcache_batch_stride*/ this->block_size_));
   if (squeeze_from_scratch) {
     const size_t dst_pitch = this->num_heads_ * this->head_size_ * sizeof(SCALAR_T);
-    const size_t src_pitch = kMinNumHeads * this->head_size_ * sizeof(SCALAR_T);
+    const size_t src_pitch = kMaxNumHeads * this->head_size_ * sizeof(SCALAR_T);
     Memcpy2DAsync(out_ptr, dst_pitch, expanded_out_ptr, src_pitch, dst_pitch, token_num, MEMCPY_DEVICE_TO_DEVICE,
                   this->context_->device->GetPrimaryComputeStream());
   }
@@ -365,6 +434,46 @@ Status FlashDsv4AttentionLayer::ForwardWriteOnly(const Dsv4AttentionInputs& inpu
   }
 #undef DISPATCH_FLASH_DSV4_WRITE_BY_KVTYPE
 }
+
+#ifndef ENABLE_KUNLUN
+Status FlashDsv4AttentionLayer::ForwardKVInsertOnly(const Dsv4AttentionInputs& inputs) {
+#define DISPATCH_FLASH_DSV4_KVINSERT_BY_KVTYPE(dtype, kv_cache_dtype, func, ...)                              \
+  switch (kv_cache_dtype) {                                                                                   \
+    case TYPE_FP8_DS_MLA:                                                                                     \
+      return func<dtype, uint8_t, llm_kernels::utils::KVCacheType::kFp8DsMla>(__VA_ARGS__);                   \
+    case TYPE_FP8_E4M3:                                                                                       \
+      return func<dtype, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3>(__VA_ARGS__);                    \
+    default:                                                                                                  \
+      KLLM_THROW(fmt::format("{}: Unsupported KVCacheDtype type: {}.", __PRETTY_FUNCTION__, kv_cache_dtype)); \
+  }
+  switch (inter_data_type_) {
+    case DataType::TYPE_BF16:
+      DISPATCH_FLASH_DSV4_KVINSERT_BY_KVTYPE(bfloat16, kv_cache_dtype_, ForwardKVInsertOnlyT, inputs);
+    default:
+      KLLM_THROW(fmt::format("{}: Unsupported Dtype type: {}.", __PRETTY_FUNCTION__, inter_data_type_));
+  }
+#undef DISPATCH_FLASH_DSV4_KVINSERT_BY_KVTYPE
+}
+
+Status FlashDsv4AttentionLayer::ForwardQNormRopeOnly(const Dsv4AttentionInputs& inputs, Tensor* expanded_q_out) {
+#define DISPATCH_FLASH_DSV4_QNORM_BY_KVTYPE(dtype, kv_cache_dtype, func, ...)                                 \
+  switch (kv_cache_dtype) {                                                                                   \
+    case TYPE_FP8_DS_MLA:                                                                                     \
+      return func<dtype, uint8_t, llm_kernels::utils::KVCacheType::kFp8DsMla>(__VA_ARGS__);                   \
+    case TYPE_FP8_E4M3:                                                                                       \
+      return func<dtype, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3>(__VA_ARGS__);                    \
+    default:                                                                                                  \
+      KLLM_THROW(fmt::format("{}: Unsupported KVCacheDtype type: {}.", __PRETTY_FUNCTION__, kv_cache_dtype)); \
+  }
+  switch (inter_data_type_) {
+    case DataType::TYPE_BF16:
+      DISPATCH_FLASH_DSV4_QNORM_BY_KVTYPE(bfloat16, kv_cache_dtype_, ForwardQNormRopeOnlyT, inputs, expanded_q_out);
+    default:
+      KLLM_THROW(fmt::format("{}: Unsupported Dtype type: {}.", __PRETTY_FUNCTION__, inter_data_type_));
+  }
+#undef DISPATCH_FLASH_DSV4_QNORM_BY_KVTYPE
+}
+#endif  // ENABLE_KUNLUN
 
 Status FlashDsv4AttentionLayer::ForwardAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in,
                                                   Tensor* output) {
@@ -477,14 +586,14 @@ Status FlashDsv4AttentionLayer::ForwardT(const Dsv4AttentionInputs& inputs, Tens
 
   // ── Fused Q-Norm + RoPE + KV Store + Q Expand ────────────────────────────
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
-  constexpr int kMinNumHeads = 64;  // SM90 FlashMLA requires at least 64 heads.
+  constexpr int kMaxNumHeads = 64;  // SM90 FlashMLA requires at least 64 heads.
 #else
-  constexpr int kMinNumHeads = 64;  // flashmla (fp8_ds_mla) only supports num_heads >= 64
+  constexpr int kMaxNumHeads = 64;  // flashmla (fp8_ds_mla) only supports num_heads >= 64
 #endif
-  KLLM_CHECK_WITH_INFO(this->num_heads_ <= kMinNumHeads, "num_heads of dsv4 must be <= 64");
+  KLLM_CHECK_WITH_INFO(this->num_heads_ <= kMaxNumHeads, "num_heads of dsv4 must be <= 64");
   int num_heads = this->num_heads_;
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
-  const bool expand_heads = !is_sm120_sparse_mla_ && this->num_heads_ < kMinNumHeads;
+  const bool expand_heads = !is_sm120_sparse_mla_ && this->num_heads_ < kMaxNumHeads;
 #endif
 
   uint8_t* workspace_ptr = workspace_buffer_->GetPtr<uint8_t>();
@@ -494,20 +603,20 @@ Status FlashDsv4AttentionLayer::ForwardT(const Dsv4AttentionInputs& inputs, Tens
     expanded_q_ptr = workspace_ptr;
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
     const size_t expanded_q_bytes =
-        is_sm120_sparse_mla_ ? sm120_q_workspace_bytes_ : token_num * kMinNumHeads * this->head_size_;
+        is_sm120_sparse_mla_ ? sm120_q_workspace_bytes_ : token_num * kMaxNumHeads * this->head_size_;
 #else
-    const size_t expanded_q_bytes = token_num * kMinNumHeads * this->head_size_;
+    const size_t expanded_q_bytes = token_num * kMaxNumHeads * this->head_size_;
 #endif
     workspace_ptr += expanded_q_bytes;
   } else {
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
     if (expand_heads) {
 #else
-    if (this->num_heads_ < kMinNumHeads) {
+    if (this->num_heads_ < kMaxNumHeads) {
 #endif
-      num_heads = kMinNumHeads;
+      num_heads = kMaxNumHeads;
       expanded_q_ptr = workspace_ptr;
-      const size_t expanded_q_bytes = token_num * kMinNumHeads * this->head_size_ * sizeof(SCALAR_T);
+      const size_t expanded_q_bytes = token_num * kMaxNumHeads * this->head_size_ * sizeof(SCALAR_T);
       workspace_ptr += expanded_q_bytes;
       expanded_out_ptr = reinterpret_cast<SCALAR_T*>(workspace_ptr);
       workspace_ptr += expanded_q_bytes;  // expanded_out_bytes == expanded_q_bytes
@@ -520,7 +629,7 @@ Status FlashDsv4AttentionLayer::ForwardT(const Dsv4AttentionInputs& inputs, Tens
       rotary_embedding_pos_ptr, reinterpret_cast<const SCALAR_T*>(this->rotary_embedding_cuda_->cos_sin_cache_),
       raw_out_loc_ptr, this->layernorm_eps_, token_num, this->num_heads_, swa_block_size, this->page_bits_,
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
-      /*q_head_norm=*/this->use_qk_norm_, stream, expand_heads ? kMinNumHeads : this->num_heads_);
+      /*q_head_norm=*/this->use_qk_norm_, stream, expand_heads ? kMaxNumHeads : this->num_heads_);
 
   int* swa_topk_length_ptr = nullptr;
   int* extra_topk_length_sm120_ptr = nullptr;
@@ -554,10 +663,10 @@ Status FlashDsv4AttentionLayer::ForwardT(const Dsv4AttentionInputs& inputs, Tens
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
     if (expand_heads) {
 #else
-    if (this->num_heads_ < kMinNumHeads) {
+    if (this->num_heads_ < kMaxNumHeads) {
 #endif
       const size_t dst_pitch = this->num_heads_ * this->head_size_ * sizeof(SCALAR_T);
-      const size_t src_pitch = kMinNumHeads * this->head_size_ * sizeof(SCALAR_T);
+      const size_t src_pitch = kMaxNumHeads * this->head_size_ * sizeof(SCALAR_T);
       // Squeeze expanded_out_ptr to out_ptr
       Memcpy2DAsync(out_ptr, dst_pitch, expanded_out_ptr, src_pitch, dst_pitch, token_num, MEMCPY_DEVICE_TO_DEVICE,
                     this->context_->device->GetPrimaryComputeStream());

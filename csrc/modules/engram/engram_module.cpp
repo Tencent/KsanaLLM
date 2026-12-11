@@ -431,13 +431,22 @@ bool EngramModule::CanReuseKvWorkspace(const EngramModuleConfig& config, const L
   const auto* base = creation_context.base_cfg;
   const auto& runtime = creation_context.runtime_config;
   const auto& parallel = runtime.parallel_basic_config;
+  // attn_cp_size is deliberately absent: the reused workspace is borrowed at the Engram layer, which
+  // sits on the residual trunk outside attention, so CP only changes how the following attention
+  // splits its rows (over its own cp_* buffers). See DeepSeekV41Model::BuildEngramConfig.
   return backend_supports_reuse && config.allow_kv_workspace_reuse && config.allow_rank_major_kv &&
          !config.embed_on_device && config.max_token_num > 0 && config.max_token_num == runtime.max_step_token_num &&
          base != nullptr && base->hidden_units == 5120 && base->weight_data_type == TYPE_BF16 && base->mhc != nullptr &&
          base->mhc->hc_mult == 4 && base->quant != nullptr && base->quant->expert_dtype == "fp4" &&
          runtime.inter_data_type == TYPE_BF16 && runtime.fp4_moe_backend == FP4_MOE_BACKEND_TYPE::FP4HummingW4A8 &&
-         parallel.tensor_parallel_size == 4 && parallel.expert_parallel_size == 4 && parallel.expert_world_size == 1 &&
-         parallel.attn_cp_size == 1 && parallel.attn_data_parallel_size == 1 &&
+         parallel.tensor_parallel_size == 4 &&
+         // EP only shards the MoE experts: the Engram KV gather is a TP collective over the residual
+         // rows this rank owns, and the wkv projection is replicated. Neither the borrowed workspace's
+         // lifetime nor its geometry depends on the expert split, so the reviewed EP4 deployment and
+         // EP1 (PCP squeeze: every rank holds every expert) are both safe. Any other count is still
+         // unreviewed.
+         (parallel.expert_parallel_size == 1 || parallel.expert_parallel_size == 4) &&
+         parallel.expert_world_size == 1 && parallel.attn_data_parallel_size == 1 &&
          creation_context.pipeline_config.world_size == 1 && runtime.max_pp_batch_num == 1 &&
          !runtime.enable_cuda_graph && !runtime.enable_executor_build_ahead && !runtime.separate_prefill_decode &&
          !runtime.is_decode_only && !runtime.enable_batch_shared &&

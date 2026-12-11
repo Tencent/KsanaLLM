@@ -22,6 +22,13 @@ void PrepareBatchMetadata(DeepSeekV41SharedAttentionMeta& shared, const Attentio
   }
   if (config.run_mode == RunMode::kMain) {
     shared.shared_indexer.Prepare(shared.shared_indexer.decode, stream);
+#  ifndef ENABLE_KUNLUN
+    if (config.cp_size > 1) {
+      // The PCP rank-local runtime indexer reads the twin's decode rows (they are CP-independent, but
+      // the twin owns its own upload staging and scheduler views).
+      shared.shared_indexer_local.Prepare(shared.shared_indexer_local.decode, stream);
+    }
+#  endif
   }
 #  ifdef ENABLE_KUNLUN
   shared.mqa_v41.Prepare(shared.layer_kv_cache_ptr, stream);
@@ -64,6 +71,18 @@ void DeepSeekV41FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Share
 #  endif
   if (config_.run_mode == RunMode::kMain) {
     dsv41_shared.shared_indexer.Prepare(dsv41_shared.shared_indexer.prefill, stream);
+#  ifndef ENABLE_KUNLUN
+    if (config_.cp_size > 1) {
+      // PCP: the runtime indexer runs rank-local (this rank's zigzag prefill rows followed by its decode
+      // rows), so its Q side covers only those rows while the K side -- chunks, seq-len offsets,
+      // compressed-KV ranges -- stays global. The full-sequence shared_indexer above is still built every
+      // prefill step because the late-layer tail replay derives its own metadata from it
+      // (Dsv4IndexerMeta::PrepareReplay).
+      dsv41_shared.shared_indexer_local.SetPcpPrefillRows(dsv41_shared.shared_indexer_local.prefill,
+                                                          meta.local_abs_positions);
+      dsv41_shared.shared_indexer_local.Prepare(dsv41_shared.shared_indexer_local.prefill, stream);
+    }
+#  endif
   }
 #endif
 }

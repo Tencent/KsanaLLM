@@ -281,6 +281,20 @@ void BlockwiseMatMulLayer::BuildDeepGemmKernels() {
                                ProfileTimer::GetCurrentTimeInMs() - start_time);
 }
 
+void BlockwiseMatMulLayer::EnablePitchedRowOutput(int output_outer_stride) {
+  KLLM_CHECK_WITH_INFO(skip_quant_, "A pitched grouped output requires a pre-quantized activation");
+  KLLM_CHECK_WITH_INFO(!scale_ue8m0_, "A pitched grouped output does not support SM120 UE8M0 scales");
+  KLLM_CHECK_WITH_INFO(inter_data_type_ == DataType::TYPE_BF16,
+                       "A pitched grouped output requires the bf16 DeepGEMM bridge output");
+  KLLM_CHECK_WITH_INFO(output_outer_stride >= static_cast<int>(n_),
+                       fmt::format("Pitched grouped output stride {} is narrower than N {}", output_outer_stride, n_));
+  KLLM_CHECK_WITH_INFO((static_cast<size_t>(output_outer_stride) * 2) % 16 == 0,
+                       fmt::format("Pitched grouped output stride {} must keep bf16 rows 16-byte aligned",
+                                   output_outer_stride));
+  output_outer_stride_ = output_outer_stride;
+  real_row_output_ = true;
+}
+
 void BlockwiseMatMulLayer::BuildBridgeDeepGemmKernel() {
   if (!bridge_deepgemm_enabled_) {
     return;
@@ -390,6 +404,25 @@ Status BlockwiseMatMulLayer::ForwardT(const Tensor& input, const Tensor& weight,
   void* b_s = weight.weight_scales->GetPtr<void>();
   void* out = output.GetPtr<void>();
 
+  // A decode-TP weight can be a zero-copy column shard of a wider checkpoint tensor, whose rows keep
+  // the checkpoint pitch. Only the DeepGEMM bridge reads a pitch; every other backend would silently
+  // consume the shard as if it were tightly packed.
+  const int b_outer_stride = static_cast<int>(weight.outer_stride);
+  const int b_s_outer_stride =
+      weight.weight_scales != nullptr ? static_cast<int>(weight.weight_scales->outer_stride) : 0;
+  if (b_outer_stride != 0 || b_s_outer_stride != 0 || real_row_output_) {
+    KLLM_CHECK_WITH_INFO(gemm_type == BlockwiseMatMulLayer::Fp8GemmType::BridgeDeepGemm,
+                         fmt::format("A strided (zero-copy sharded) weight or a pitched grouped output needs the "
+                                     "DeepGEMM bridge kernel, got gemm type {} for n={}, k={}",
+                                     static_cast<int>(gemm_type), n_, k_));
+  }
+
+  // A grouped output only stores the `m` real rows, but the quantized activation keeps the
+  // RoundUp(m, 4) row count: DeepGEMM's scale TMA descriptor derives its row pitch as
+  // align(m, 4), so the two must stay in lock-step (the pre-quant kernel zero-fills the tail).
+  const int gemm_m = real_row_output_ ? static_cast<int>(m) : static_cast<int>(cur_m);
+  const int a_s_pitch = real_row_output_ ? static_cast<int>(cur_m) : 0;
+
   switch (gemm_type) {
     case BlockwiseMatMulLayer::Fp8GemmType::DeepGemmSwapAB:
       trtllm_deepgemm_wrapper_->GemmSwapAB(a_q, a_s, b, b_s, out, cur_m, n_, k_, compute_stream);
@@ -404,9 +437,10 @@ Status BlockwiseMatMulLayer::ForwardT(const Tensor& input, const Tensor& weight,
       break;
     }
     case BlockwiseMatMulLayer::Fp8GemmType::BridgeDeepGemm:
-      bridge_deepgemm_wrapper_->Fp8BlockGemm(a_q, a_s, b, b_s, out, cur_m, n_, k_, compute_stream,
+      bridge_deepgemm_wrapper_->Fp8BlockGemm(a_q, a_s, b, b_s, out, gemm_m, n_, k_, compute_stream,
                                              static_cast<int>(block_size_),
-                                             packed_weight_scales_.defined() ? &packed_weight_scales_ : nullptr);
+                                             packed_weight_scales_.defined() ? &packed_weight_scales_ : nullptr,
+                                             b_outer_stride, b_s_outer_stride, output_outer_stride_, a_s_pitch);
       break;
     default:
       KLLM_THROW(fmt::format("Invalid or unsupported gemm type: {}", static_cast<int>(gemm_type)));

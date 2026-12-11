@@ -197,11 +197,11 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
 Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, const bool context_use_dsa,
                                  Tensor& topk_indices, ForwardingContext& forwarding_context, const Tensor* latent,
                                  const Tensor* cp_full_rotary_pos, Tensor* q_indexer_out,
-                                 const Tensor* projected_input) {
+                                 const Tensor* projected_input, bool pcp_local) {
   PreparedForward prep;
   STATUS_CHECK_RETURN(ForwardProjections(x, qr, workspace, context_use_dsa, forwarding_context, latent, q_indexer_out,
                                          projected_input, &prep));
-  return ForwardIndexLayers(prep, topk_indices, forwarding_context, cp_full_rotary_pos);
+  return ForwardIndexLayers(prep, topk_indices, forwarding_context, cp_full_rotary_pos, LayerExecContext{}, pcp_local);
 }
 
 Status SparseMlaIndexer::ForwardProjections(const Tensor& x, const Tensor& qr, const Tensor& workspace,
@@ -470,16 +470,29 @@ Status SparseMlaIndexer::ForwardSpQueryAndQuant(const Tensor& qr, Tensor* q_inde
 
 Status SparseMlaIndexer::ForwardIndexLayers(const PreparedForward& prep, Tensor& topk_indices,
                                             ForwardingContext& forwarding_context, const Tensor* cp_full_rotary_pos,
-                                            const LayerExecContext& exec_ctx) {
+                                            const LayerExecContext& exec_ctx, bool pcp_local) {
   const auto& model_input = forwarding_context.GetModelInput();
   auto* flash_indexer = model_input->GetFlashMeta().GetIndexer();
   auto* shared_indexer = model_input->GetSharedAttentionMeta().GetIndexer();
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+  // V4.1 keeps its indexer metadata in the layer-owned Dsv4IndexerMeta. PCP (pcp_local) runs the indexer
+  // rank-local, so it reads the twin owner whose prefill rows cover only this rank's zigzag share while the
+  // K side stays global; the full-sequence owner above is what the late-layer tail replay is built from.
+  const auto* v41_shared =
+      is_v41_model_ ? &static_cast<const DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta())
+                    : nullptr;
+  const Dsv4IndexerMeta* v41_indexer =
+      v41_shared == nullptr ? nullptr
+                            : (pcp_local ? &v41_shared->shared_indexer_local : &v41_shared->shared_indexer);
+#endif
   const size_t total_tokens = prep.total_tokens;
   const size_t dp_decode_tokens = prep.dp_decode_tokens;
   const size_t dp_context_tokens = prep.dp_context_tokens;
   const bool context_use_dsa = prep.context_use_dsa;
   Tensor quant_workspace = prep.quant_workspace;
   auto& attn_ctx = forwarding_context.GetAttentionForwardContext();
+  // Owned here so a rank-local candidate view below outlives the layer call that borrows its address.
+  Tensor candidates_local;
 
   if (dp_context_tokens > 0) {
     // Flash attention for prefill tokens (first dp_context_tokens)
@@ -506,8 +519,7 @@ Status SparseMlaIndexer::ForwardIndexLayers(const PreparedForward& prep, Tensor&
     // views below, so the downcast must not run for them.
     const bool v41_indexer_meta = is_v41_model_;
     if (v41_indexer_meta) {
-      fparams.indexer_meta = &static_cast<const DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta())
-                                  .shared_indexer.prefill;
+      fparams.indexer_meta = &v41_indexer->prefill;
     }
     if (!v41_indexer_meta) {
 #else
@@ -581,7 +593,17 @@ Status SparseMlaIndexer::ForwardIndexLayers(const PreparedForward& prep, Tensor&
     }
     if (hierarchical_mode_ != 0) {
       auto* dsa_shared = model_input->GetSharedAttentionMeta().GetDSA();
-      fparams.hierarchical_candidate_blocks = &dsa_shared->hierarchical_candidate_blocks;
+      auto& candidate_blocks = dsa_shared->hierarchical_candidate_blocks;
+      if (pcp_local) {
+        // The rank-local run owns candidate-vector rows [0, dp_context_tokens): the candidate source
+        // layer writes them (and the consumer layers read them) at this rank's own row indices, which
+        // also index the same tensor the decode rows follow at dp_context_tokens. Dsv41Mqa publishes
+        // them into the global packed layout when the late-layer tail replay needs it.
+        candidates_local = candidate_blocks.GetView({dp_context_tokens, candidate_blocks.shape[1]}, 0);
+        fparams.hierarchical_candidate_blocks = &candidates_local;
+      } else {
+        fparams.hierarchical_candidate_blocks = &candidate_blocks;
+      }
       if (!is_v41_model_) fparams.cu_seq_len_blocks = &flash_indexer->cu_seq_len_blocks_tensor;
     }
     STATUS_CHECK_RETURN(flash_sparse_mla_indexer_layer_->Forward(fparams, &context_output_tensors[0], exec_ctx));
@@ -626,9 +648,7 @@ Status SparseMlaIndexer::ForwardIndexLayers(const PreparedForward& prep, Tensor&
 
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
     if (is_v41_model_) {
-      const auto& merged_decode =
-          static_cast<const DeepSeekV41SharedAttentionMeta&>(model_input->GetSharedAttentionMeta())
-              .shared_indexer.decode;
+      const auto& merged_decode = v41_indexer->decode;
       PagedSparseMlaIndexerLayer::PagedSparseMlaIndexerParams pparams{};
       pparams.indexer_meta = &merged_decode;
       pparams.block_table = &merged_decode.block_table_tensor;

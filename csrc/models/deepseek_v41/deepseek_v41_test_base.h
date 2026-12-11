@@ -28,6 +28,14 @@ class DeepSeekV41TestBase : public DeepSeekV4TestBaseT<DeepSeekV41Model> {
     }
     SetDevice(kDeviceId);
     model_path_ = "/model/DeepSeek-V4.1-Flash-3L-31404";
+    // The 3-layer V4.1 fixture lives outside this repository (CI mounts it at /model). Without it
+    // Environment::ParseConfig has nothing to read and the fixture dies with "model_config not
+    // initialized" instead of reporting a missing external fixture, so skip by convention here --
+    // the host-only cases in the same binaries still run.
+    if (!std::filesystem::exists(model_path_)) {
+      GTEST_SKIP() << "DeepSeek-V4.1 3-layer checkpoint not found at " << model_path_
+                   << "; set up the fixture (see SKIP_TEST_IF_MODEL_NOT_FOUND) to run this forward";
+    }
     Initialize();
   }
 

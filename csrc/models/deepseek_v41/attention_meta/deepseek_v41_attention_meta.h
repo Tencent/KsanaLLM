@@ -34,6 +34,12 @@ struct DeepSeekV41TailAttentionMetadata;
 struct DeepSeekV41SharedAttentionMeta : public StandardSharedAttentionMeta {
   DSASharedAttentionMeta dsa;
   Dsv4IndexerMeta shared_indexer;
+  // PCP (cp_size > 1) rank-local twin of shared_indexer: its prefill rows are this rank's zigzag share
+  // while the K side (chunks, seq-len offsets, compressed-KV ranges) stays global. The full-sequence
+  // shared_indexer above is still built every prefill step because the late-layer tail replay derives
+  // its own metadata from it (Dsv4IndexerMeta::PrepareReplay), so the runtime indexer reads this twin
+  // whenever Dsv41Mqa's PCP path runs rank-local.
+  Dsv4IndexerMeta shared_indexer_local;
   CompressorMeta shared_compressor_v41;
   MqaV41SharedAttentionMeta mqa_v41;
   std::unique_ptr<DeepSeekV41TailAttentionMetadata> late_layer_tail;

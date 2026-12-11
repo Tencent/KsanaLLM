@@ -175,8 +175,16 @@ Status FlashDsv4AttentionLayer::ForwardWriteOnly(const Dsv4AttentionInputs& inpu
   KLLM_THROW("FlashDsv4AttentionLayer::ForwardWriteOnly is not implemented on DCU.");
 }
 
+Status FlashDsv4AttentionLayer::ForwardKVInsertOnly(const Dsv4AttentionInputs& inputs) {
+  KLLM_THROW("FlashDsv4AttentionLayer::ForwardKVInsertOnly is not implemented on DCU.");
+}
+
+Status FlashDsv4AttentionLayer::ForwardQNormRopeOnly(const Dsv4AttentionInputs& inputs, Tensor* expanded_q_out) {
+  KLLM_THROW("FlashDsv4AttentionLayer::ForwardQNormRopeOnly is not implemented on DCU.");
+}
+
 Status FlashDsv4AttentionLayer::ForwardAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in,
-                                                  Tensor* output) {
+                                            Tensor* output) {
   KLLM_THROW("FlashDsv4AttentionLayer::ForwardAttendOnly is not implemented on DCU.");
 }
 

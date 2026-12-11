@@ -6,6 +6,7 @@
 
 #include <fmt/core.h>
 
+#include "device/device_utils.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
 #include "models/deepseek_v4/deepseek_v4_model.h"
 #include "profiler/profile_event.h"
@@ -114,8 +115,20 @@ Status DeepSeekV4DSparkLayer::InjectKV(Tensor& kv_buffer, ForwardingContext& for
   void* kcache_ptr = mqa_shared->layer_swa_kv_cache_ptr_tensor.GetPtr<void*>()[2 + local_layer_idx_];
   const int64_t swa_block_size = mqa_shared->layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>()[1];
   const int32_t* raw_out_loc_ptr = mqa_shared->raw_out_loc_tensor.GetPtr<int32_t>();
-  const int64_t* positions_ptr =
-      model_input->shared_attention_meta->GetStandard()->rotary_embedding_pos.GetPtr<int64_t>();
+  const auto* standard_shared = model_input->shared_attention_meta->GetStandard();
+  const Tensor& positions_tensor =
+      model_input->cp_size_ > 1 ? standard_shared->cp_full_rotary_embedding_pos : standard_shared->rotary_embedding_pos;
+  KLLM_CHECK_WITH_INFO(positions_tensor.shape[0] >= dp_total_tokens,
+                       fmt::format("DSpark injection positions ({}) shorter than dp_total_tokens ({})",
+                                   positions_tensor.shape[0], dp_total_tokens));
+  KLLM_CHECK_WITH_INFO(mqa_shared->raw_out_loc_tensor.shape[0] >= dp_total_tokens,
+                       fmt::format("DSpark injection raw_out_loc ({}) shorter than dp_total_tokens ({})",
+                                   mqa_shared->raw_out_loc_tensor.shape[0], dp_total_tokens));
+  if (!forwarding_context.IsGraphCapturing()) {
+    StreamWaitEvent(forwarding_context.GetContext()->device->GetPrimaryComputeStream(),
+                    model_input->rotary_embedding_event);
+  }
+  const int64_t* positions_ptr = positions_tensor.GetPtr<int64_t>();
 
   return dspark_layer_->ForwardInjectKV(kv_local.GetPtr<void>(), kv_norm_weight_.GetPtr<void>(), kcache_ptr,
                                         positions_ptr, cos_sin_cache_ptr_, raw_out_loc_ptr, layernorm_eps_,

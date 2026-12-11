@@ -151,7 +151,7 @@ inline size_t ComputeIndexerMaxQChunkSize(size_t max_seq_len, size_t max_step_to
   constexpr size_t kSeqLenAlignment = 1;
   constexpr size_t kKVLenAlignment = 1;
 #else
-  constexpr size_t kMaxLogitsBytes = 4ul << 30;  // 4 GB
+  constexpr size_t kMaxLogitsBytes = 2ul << 30;  // 2 GB
   constexpr size_t kSeqLenAlignment = 4;
   constexpr size_t kKVLenAlignment = 256;
 #endif

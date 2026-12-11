@@ -4,6 +4,8 @@
 
 #include "layers/trt_all_reduce_sum_layer.h"
 
+#include <algorithm>
+
 #include "kernels/nvidia/basic_kernel_wrapper.h"
 
 namespace ksana_llm {
@@ -46,6 +48,77 @@ void TrtAllReduceSumLayer::Clear() {
   }
 }
 
+bool TrtAllReduceSumLayer::PeersReady() const {
+  if (context_ == nullptr || context_->device == nullptr || context_->device->ext == nullptr) {
+    return false;
+  }
+  const auto& ext = context_->device->ext;
+  const auto& workspaces = ext->GetTrtAllReduceWorkspaces();
+  const auto& flags = ext->GetTrtAllReduceFlags();
+  const auto& buffers = ext->GetTrtAllReduceBuffers();
+  // Every rank needs all three of its workspace pieces: the pointer table, the flag cell and the three
+  // communication buffers (data / non-lamport flag / lamport triple buffer).
+  if (workspaces.empty() || flags.size() != workspaces.size() || buffers.size() != 3 * workspaces.size()) {
+    return false;
+  }
+  const auto non_null = [](void* pointer) { return pointer != nullptr; };
+  return std::all_of(workspaces.begin(), workspaces.end(), non_null) &&
+         std::all_of(flags.begin(), flags.end(), non_null) && std::all_of(buffers.begin(), buffers.end(), non_null);
+}
+
+bool TrtAllReduceSumLayer::CanReduceOnStream(const Tensor& tensor) const {
+  // ForwardOnStream dispatches on this layer's inter dtype, so a tensor of any other type would be
+  // reinterpreted (a silently wrong sum).
+  if (tensor.dtype != inter_data_type_) {
+    return false;
+  }
+  // trtllm_all_reduce asserts params.size % params.hidden_dim == 0 and
+  // params.hidden_dim % kElemsPerAccess<T> == 0: a 2D tile whose ROW width is a 16-byte multiple.
+  // The element count alone does not imply that (bf16 [2, 12] has 24 elements, 24 % 8 == 0, yet
+  // 12 % 8 != 0 is rejected by the kernel).
+  if (tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[1] == 0) {
+    return false;
+  }
+  const size_t dtype_size = tensor.GetDTypeSize();
+  if (dtype_size == 0) {
+    return false;
+  }
+  return tensor.shape[1] % (16 / dtype_size) == 0;
+}
+
+template <typename T>
+Status TrtAllReduceSumLayer::ForwardTOnStream(const Tensor& input, Tensor& output, cudaStream_t stream) {
+  if (context_->global->GetTensorParallelSize() > 1) {
+    void* inp = input.GetPtr<void>();
+    void* result = output.GetPtr<void>();
+    // Initialize the workspace on the first forward
+    {
+      std::lock_guard<std::mutex> lock(init_mutex_);
+      if (!is_init_) {
+        InitTrtAllReduceWorkspace(rank_, context_->device->ext->GetTrtAllReduceBuffers(),
+                                  context_->device->ext->GetTrtAllReduceFlags(),
+                                  context_->device->ext->GetTrtAllReduceWorkspaces(), stream);
+        is_init_ = true;
+      }
+    }
+    const size_t token_num = input.shape[0];
+    const size_t hidden_dim = input.shape[1];
+    RunTrtAllReduce<T>(inp, rank_, token_num, hidden_dim, context_->device->ext->GetTrtAllReduceWorkspaces(), result,
+                       stream);
+    // To avoid getting stuck during TrtAllReduce.
+    if (need_sync_) {
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+  } else {
+    void* src = input.GetPtr<void>();
+    void* dst = output.GetPtr<void>();
+    CUDA_CHECK(cudaMemcpyAsync(dst, src, input.GetTotalBytes(), cudaMemcpyDeviceToDevice, stream));
+  }
+  output.shape = input.shape;
+  output.dtype = input.dtype;
+  return Status();
+}
+
 template <typename T>
 Status TrtAllReduceSumLayer::ForwardT(const Tensor& input, Tensor& output) {
   cudaStream_t* stream;
@@ -54,36 +127,21 @@ Status TrtAllReduceSumLayer::ForwardT(const Tensor& input, Tensor& output) {
   } else {
     stream = &(context_->device->GetCommStream().Get());
   }
-  if (context_->global->GetTensorParallelSize() > 1) {
-    void* inp = input.GetPtr<void>();
-    void* result = output.GetPtr<void>();
-    // Initialize the workspace on the first forward
-    if (!is_init_) {
-      InitTrtAllReduceWorkspace(rank_, context_->device->ext->GetTrtAllReduceBuffers(),
-                                context_->device->ext->GetTrtAllReduceFlags(),
-                                context_->device->ext->GetTrtAllReduceWorkspaces(), *stream);
-      is_init_ = true;
-    }
-    const size_t token_num = input.shape[0];
-    const size_t hidden_dim = input.shape[1];
-    RunTrtAllReduce<T>(inp, rank_, token_num, hidden_dim, context_->device->ext->GetTrtAllReduceWorkspaces(), result,
-                       *stream);
-    // To avoid getting stuck during TrtAllReduce.
-    if (need_sync_) {
-      CUDA_CHECK(cudaStreamSynchronize(*stream));
-    }
-  } else {
-    void* src = input.GetPtr<void>();
-    void* dst = output.GetPtr<void>();
-    CUDA_CHECK(cudaMemcpyAsync(dst, src, input.GetTotalBytes(), cudaMemcpyDeviceToDevice, *stream));
-  }
-  output.shape = input.shape;
-  output.dtype = input.dtype;
-  return Status();
+  return ForwardTOnStream<T>(input, output, *stream);
 }
 
 Status TrtAllReduceSumLayer::Forward(const Tensor* input, Tensor* output, const LayerExecContext& exec_ctx) {
   DISPATCH_BY_3_DTYPE(inter_data_type_, ForwardT, *input, *output);
+}
+
+Status TrtAllReduceSumLayer::ForwardOnStream(const Tensor* input, Tensor* output, cudaStream_t stream) {
+  if (context_->global->GetTensorParallelSize() > 1) {
+    KLLM_CHECK_WITH_INFO(
+        CanReduceOnStream(*input),
+        "TrtAllReduceSumLayer::ForwardOnStream requires a compatible 2D tensor with matching dtype and 16-byte "
+        "alignment");
+  }
+  DISPATCH_BY_3_DTYPE(inter_data_type_, ForwardTOnStream, *input, *output, stream);
 }
 
 }  // namespace ksana_llm

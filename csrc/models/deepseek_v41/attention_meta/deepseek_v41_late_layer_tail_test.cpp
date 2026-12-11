@@ -280,9 +280,8 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceSharesOnlyAuditedStreamTopolog
   const auto expect_private = [&](const RuntimeConfig& changed) {
     EXPECT_FALSE(CanShareV41TailWorkspace(changed, pipeline));
   };
-  for (size_t ParallelismBasicConfig::* field :
-       {&ParallelismBasicConfig::attn_cp_size, &ParallelismBasicConfig::attn_data_parallel_size,
-        &ParallelismBasicConfig::expert_world_size}) {
+  for (size_t ParallelismBasicConfig::*field :
+       {&ParallelismBasicConfig::attn_data_parallel_size, &ParallelismBasicConfig::expert_world_size}) {
     auto changed = runtime;
     changed.parallel_basic_config.*field = 2;
     expect_private(changed);
@@ -307,6 +306,24 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceSharesOnlyAuditedStreamTopolog
   expect_private(changed);
   pipeline.world_size = 2;
   EXPECT_FALSE(CanShareV41TailWorkspace(runtime, pipeline));
+}
+
+TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceSharingCoversEveryContextParallelSize) {
+  RuntimeConfig runtime{};
+  PipelineConfig pipeline{};
+  runtime.enable_decoder_swa_bounded_replay = true;
+  for (const size_t cp_size : {size_t{1}, size_t{2}, size_t{4}, size_t{8}}) {
+    SCOPED_TRACE(cp_size);
+    auto changed = runtime;
+    changed.parallel_basic_config.attn_cp_size = cp_size;
+#if defined(ENABLE_CUDA) && !defined(HAS_SM120) && !defined(HAS_SM120A)
+    // CP keeps the tail borrow on the primary stream: its collectives run on the comm stream over
+    // their own cp_* buffers, and the tail row space is CP-independent, so every CP size is audited.
+    EXPECT_TRUE(CanShareV41TailWorkspace(changed, pipeline));
+#else
+    EXPECT_FALSE(CanShareV41TailWorkspace(changed, pipeline));
+#endif
+  }
 }
 
 TEST_F(DeepSeekV41LateLayerTailTest, TailWorkspaceRejectsOverflowingByteGeometry) {
@@ -1232,9 +1249,6 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailMetadataReusesStorageAndMigratesSourceR
   EXPECT_FALSE(tail.GatherSourceRows(stale_topk, full_shared, gather).OK());
 }
 
-#endif
-
-#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
 TEST_F(DeepSeekV41LateLayerTailTest, SourceAttentionPostThenTailFfnPrePreservesRows) {
   constexpr size_t kRows = 307, kHidden = 5120, kHc = 4;
 #  ifdef ENABLE_CUDA

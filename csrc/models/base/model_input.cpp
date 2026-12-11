@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <unordered_map>
 
@@ -603,6 +604,7 @@ void ModelInput::PrepareInputInfo(const std::vector<ForwardRequest>& forward_req
   shared_attention_meta.kv_list.shape = {0};
   shared_attention_meta.kv_cache_offset.shape = {0};
   shared_attention_meta.rotary_embedding_pos.shape = {0};
+  shared_attention_meta.cp_full_rotary_embedding_pos.shape = {0};
   shared_attention_meta.rotary_embedding_mask.shape = {0};
   shared_attention_meta.cp_token_reverse_index.shape = {0};
   shared_attention_meta.cp_local_abs_positions.shape = {0};
@@ -2128,12 +2130,35 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
       // Kunlun V4.1 restores the full packed trunk after each PCP attention block.
       // Verification/warmup can therefore select every trailing logits row on all
       // ranks, including rows owned by different zigzag shards. Other model
-      // backends retain the single-row restriction until their paths are validated.
+      // backends retain the single-row restriction outside the DSpark draft forward.
       bool supports_multi_row_logits = false;
 #ifdef ENABLE_KUNLUN
       supports_multi_row_logits = base_cfg_->model_arch == ModelArchitecture::ARCH_DEEPSEEK_V41;
 #endif
-      KLLM_CHECK_WITH_INFO(supports_multi_row_logits || req.own_logits_row_num <= 1,
+      // Multi-row sampling is additionally admitted for the DSpark draft forward (RunMode::kDSpark).
+      // That pass forwards 1 real token + block_size draft rows as one short flash step and samples every
+      // row, and it is the only multi-row flash step the tree produces (the pd_v2 Prefill role proposes
+      // the drafts Decode then verifies). It is sound under PCP because CP never changes which rows a
+      // rank can sample: every attention block scatters this rank's zigzag rows out of the full-sequence
+      // trunk, attends them, then all-gathers the shard back to full width before the FFN (see
+      // DeepSeekV41DecoderLayer::ForwardAttention), so after every layer all cp_ranks hold the identical
+      // full-sequence trunk. The logits rows registered below are the last own_logits_row_num rows of
+      // the request's own token span, gathered from that same trunk -- exactly how a multi-row paged
+      // decode step already samples 1 + draft rows under CP (see
+      // ModelInputTest.CpFullRotaryPosMatchesPrefillAndDecode). The draft layers are also pure SWA
+      // (compress_ratio == 0), so no CP compressor/indexer path is involved.
+      //
+      // Any other multi-row flash step under CP keeps failing loudly: nothing in the tree produces one,
+      // and the custom-logits / batch-shared guards below still gate every CP prefill step.
+      const bool dspark_draft = run_mode == RunMode::kDSpark;
+      // The second producer of a multi-row flash step is the adaptive-MTP (dynamic DSpark) cost profiler
+      // that runs before external traffic: its synthetic requests are prefix + N new tokens with N logits
+      // rows, so the startup curve can be measured per draft width. It samples the same trailing rows of
+      // each request's own span out of the identical full-sequence trunk, which is why the multi-row case
+      // is sound for it for exactly the reasons above.
+      const bool adaptive_mtp_profile = runtime_config_.enable_adaptive_mtp;
+      KLLM_CHECK_WITH_INFO(supports_multi_row_logits || dspark_draft || adaptive_mtp_profile ||
+                               req.own_logits_row_num <= 1,
                            "PCP (prefill context parallelism) only supports sampling the last token, not "
                            "speculative/multi-row logits on this model backend");
       KLLM_CHECK_WITH_INFO(req.own_logits_row_num <= req.GetInputIdsLength(),
@@ -2430,6 +2455,62 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
   StreamSynchronize(GetParseH2DStream());
 #  endif
 #endif
+}
+
+bool ModelInput::PcpMixedStage3Enabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("KSANA_DISABLE_PCP_MIXED_OPT");
+    return value == nullptr || std::strcmp(value, "1") != 0;
+  }();
+  return enabled;
+}
+
+size_t ModelInput::BuildCpFullRotaryPosHost(const std::vector<ForwardRequest*>& dp_reqs,
+                                            std::vector<int64_t>& host) {
+  size_t idx = 0;
+  for (const auto* req : dp_reqs) {
+    if (req == nullptr) {
+      continue;
+    }
+    const size_t seq_len = req->forwarding_tokens != nullptr ? req->forwarding_tokens->size() : 0;
+    const size_t extend_len = req->GetInputIdsLength();
+    const size_t prefix_len = SaturatingSub(seq_len, extend_len);
+    for (size_t p = prefix_len; p < seq_len && idx < host.size(); ++p) {
+      host[idx++] = static_cast<int64_t>(p);
+    }
+  }
+  return idx;
+}
+
+Status ModelInput::PrepareCpFullRotaryPos(const Tensor& dst) {
+  ClearCpFullRotaryPos();
+  if (context_ == nullptr || context_->device == nullptr) {
+    return Status();
+  }
+  const auto& flash = GetFlashMeta();
+  if (flash.token_reverse_index.shape.empty()) {
+    return Status();
+  }
+  // Row count is the CP group's full-sequence prefill row space -- the same value the per-layer
+  // fallback builds, so the two uploads are byte-identical.
+  const size_t rows = flash.token_reverse_index.shape[0];
+  if (rows == 0 || dst.GetPtr<void>(false) == nullptr) {
+    return Status();
+  }
+  KLLM_CHECK_WITH_INFO(dst.GetTotalBytes() >= rows * sizeof(int64_t),
+                       fmt::format("CP full rotary scratch too small: {} bytes for {} rows",
+                                   dst.GetTotalBytes(), rows));
+  cp_full_rotary_pos_host_.assign(rows, 0);
+  const size_t filled = BuildCpFullRotaryPosHost(flash.dp_reqs, cp_full_rotary_pos_host_);
+  KLLM_CHECK_WITH_INFO(filled == rows,
+                       fmt::format("PrepareCpFullRotaryPos filled {} rows, expected {}", filled, rows));
+  Tensor view = dst.GetView({rows}, 0);
+  if (filled > 0) {
+    MemcpyAsync(view.GetPtr<void>(), cp_full_rotary_pos_host_.data(), filled * sizeof(int64_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetPrimaryComputeStream());
+  }
+  cp_full_rotary_pos = view;
+  return Status();
 }
 
 void ModelInput::SetGraphCapturing(bool capturing) {

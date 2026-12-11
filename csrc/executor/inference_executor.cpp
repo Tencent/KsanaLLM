@@ -278,40 +278,57 @@ Status InferenceExecutor::Initialize() {
   ipc_func_wrapper_->SetMulticastCommunicationContext(context_);
 
 #ifdef ENABLE_CUDA
-  // Create NCCL executor handler for this executor's GPU
+  // Create the NCCL executor handler only when the V1 NCCL PD connector is actually in use.
+  // The handler pre-allocates 2 * send_thread_num staging blocks up front (704 MiB with the
+  // default transfer_batch/send_thread_num), while single-machine and pd_v2 (Mooncake)
+  // deployments never issue a single ConnectorNccl* call. A missing connector config
+  // (single machine) leaves group_role NONE and fails UsesV1NcclConnector below; the
+  // callables tolerate a null handler by failing their own call instead of dereferencing it.
   ConnectorConfig connector_config;
-  env_->GetConnectorConfigs(connector_config);
-  nccl_executor_handler_ = std::make_shared<NcclExecutorHandler>(context_->device->GetDeviceId(), connector_config);
+  const Status connector_config_status = env_->GetConnectorConfigs(connector_config);
+  if (UsesV1NcclConnector(connector_config)) {
+    nccl_executor_handler_ =
+        std::make_shared<NcclExecutorHandler>(context_->device->GetDeviceId(), connector_config);
 
-  // Set NCCL handler to all Connector NCCL IPC callables
-  auto init_callable =
-      ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorInitNcclCommGroupCallable>(
-          IPC_FUNC_CONNECTOR_INIT_NCCL_COMM_GROUP);
-  init_callable->SetNcclExecutorHandler(nccl_executor_handler_);
+    // Set NCCL handler to all Connector NCCL IPC callables
+    auto init_callable =
+        ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorInitNcclCommGroupCallable>(
+            IPC_FUNC_CONNECTOR_INIT_NCCL_COMM_GROUP);
+    init_callable->SetNcclExecutorHandler(nccl_executor_handler_);
 
-  auto send_callable = ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorNcclSendDataCallable>(
-      IPC_FUNC_CONNECTOR_NCCL_SEND_DATA);
-  send_callable->SetNcclExecutorHandler(nccl_executor_handler_);
+    auto send_callable = ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorNcclSendDataCallable>(
+        IPC_FUNC_CONNECTOR_NCCL_SEND_DATA);
+    send_callable->SetNcclExecutorHandler(nccl_executor_handler_);
 
-  auto recv_callable = ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorNcclRecvDataCallable>(
-      IPC_FUNC_CONNECTOR_NCCL_RECV_DATA);
-  recv_callable->SetNcclExecutorHandler(nccl_executor_handler_);
+    auto recv_callable = ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorNcclRecvDataCallable>(
+        IPC_FUNC_CONNECTOR_NCCL_RECV_DATA);
+    recv_callable->SetNcclExecutorHandler(nccl_executor_handler_);
 
-  auto send_blocks_callable =
-      ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorNcclSendBlocksCallable>(
-          IPC_FUNC_CONNECTOR_NCCL_SEND_BLOCKS);
-  send_blocks_callable->SetNcclExecutorHandler(nccl_executor_handler_);
+    auto send_blocks_callable =
+        ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorNcclSendBlocksCallable>(
+            IPC_FUNC_CONNECTOR_NCCL_SEND_BLOCKS);
+    send_blocks_callable->SetNcclExecutorHandler(nccl_executor_handler_);
 
-  auto recv_blocks_callable =
-      ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorNcclRecvBlocksCallable>(
-          IPC_FUNC_CONNECTOR_NCCL_RECV_BLOCKS);
-  recv_blocks_callable->SetNcclExecutorHandler(nccl_executor_handler_);
+    auto recv_blocks_callable =
+        ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorNcclRecvBlocksCallable>(
+            IPC_FUNC_CONNECTOR_NCCL_RECV_BLOCKS);
+    recv_blocks_callable->SetNcclExecutorHandler(nccl_executor_handler_);
 
-  auto info_callable = ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorGetNcclCommInfoCallable>(
-      IPC_FUNC_CONNECTOR_GET_NCCL_COMM_INFO);
-  info_callable->SetNcclExecutorHandler(nccl_executor_handler_);
+    auto info_callable =
+        ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorGetNcclCommInfoCallable>(
+            IPC_FUNC_CONNECTOR_GET_NCCL_COMM_INFO);
+    info_callable->SetNcclExecutorHandler(nccl_executor_handler_);
 
-  KLLM_LOG_INFO << "Created NcclExecutorHandler for device " << context_->device->GetDeviceId();
+    KLLM_LOG_INFO << "Created NcclExecutorHandler for device " << context_->device->GetDeviceId();
+  } else {
+    KLLM_LOG_INFO << "Skip NcclExecutorHandler GPU staging buffers on device " << context_->device->GetDeviceId()
+                  << ": PD disaggregation over the V1 NCCL connector is not enabled (group_role="
+                  << GroupRoleToString(connector_config.group_role)
+                  << ", communication_type="
+                  << ConnectorConfig::CommunicationTypeToString(connector_config.communication_type)
+                  << ", is_pd_v2=" << connector_config.is_pd_v2 << ")"
+                  << (connector_config_status.OK() ? "" : " [no connector config]");
+  }
 #endif
 
   // Set block manager, created in ipc function.

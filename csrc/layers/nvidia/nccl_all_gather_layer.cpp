@@ -39,10 +39,16 @@ Status NcclAllGatherLayer::ForwardT(const Tensor& local, Tensor& output, const T
   {
     PROFILE_EVENT_SCOPE(nccl_allgather_, "nccl_allgather_{}", rank_);
     void* output_ptr = gather_along_dim_0 ? output.GetPtr<void>() : permute_buf->GetPtr<void>();
+    // The dim-0 gather forwards the caller's own tensor, so it has to move exactly that tensor's element
+    // width: PCP's tail boundary gathers TYPE_INT32 top-k and hierarchical-candidate rows through here
+    // while inter_data_type_ is the 2-byte communication type, and casting the type down ships only half
+    // of every row. It also leaves the gathered buffer stamped with the wrong dtype, which halves the row
+    // stride GatherFirstDimLayer uses when it reorders those rows back into sequence order.
+    const DataType nccl_dtype = gather_along_dim_0 ? local.dtype : inter_data_type_;
     NCCL_CHECK(ncclGroupStart());
     ncclResult_t ncclError =
         ncclAllGather(reinterpret_cast<const void*>(local.GetPtr<void>()), output_ptr, local.GetElementNumber(),
-                      GetNcclDataType(inter_data_type_), comm, *stream);
+                      GetNcclDataType(nccl_dtype), comm, *stream);
     if (ncclError != ncclSuccess) {
       KLLM_LOG_ERROR << fmt::format("NCCL error: {}\n", ncclGetErrorString(ncclError));
       return Status(RetCode::RET_INFER_FAILED, "NCCL error");
@@ -52,6 +58,9 @@ Status NcclAllGatherLayer::ForwardT(const Tensor& local, Tensor& output, const T
 
   if (gather_along_dim_0) {
     output.shape = {group_size * h, w_per};
+    // Describe what the collective actually wrote: every downstream row-stride computation reads this
+    // dtype (GatherFirstDimLayer re-derives its stride from it), and callers may hand in INT32.
+    output.dtype = local.dtype;
   } else {
     InvokePermute<T>(permute_buf->GetPtr<void>(), output.GetPtr<void>(), {group_size, h, w_per}, {1, 0, 2}, *stream);
     output.shape = {h, group_size * w_per};

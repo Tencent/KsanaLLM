@@ -494,6 +494,13 @@ class ModelInput {
   size_t graph_fixed_max_blocks_per_query_{0};
   Tensor graph_rotary_pos_buf;
 #endif
+
+  // Stage-3 PCP: this step's full-sequence rotary positions (int64, one entry per CP-group prefill
+  // row), built and uploaded ONCE per step by the model and then shared read-only by every CP
+  // attention layer. Without it each of V4.1's 21 CP layers rebuilt the same host vector and
+  // re-issued the same H2D. Empty whenever CP did not prepare them.
+  Tensor cp_full_rotary_pos;
+  std::vector<int64_t> cp_full_rotary_pos_host_;
   // Shared attention tensors, flexible-cache tensors, and lazy-initialized kv-cache pointer state.
   std::unique_ptr<SharedAttentionMeta> shared_attention_meta;
 
@@ -660,6 +667,28 @@ class ModelInput {
   }
   bool IsLateLayerTailActive() const { return attention_flash_override_ != nullptr; }
   Tensor* GetAttentionTopkOverride() const { return attention_topk_override_; }
+
+  // Stage-3 PCP full-sequence rotary positions for this step; nullptr when the model did not prepare
+  // them (CP inactive, late-layer tail step, graph capture, or a caller driving the attention module
+  // directly), in which case a CP attention layer builds its own copy exactly as before.
+  const Tensor* GetCpFullRotaryPos() const {
+    if (cp_full_rotary_pos.GetPtr<void>(false) == nullptr || cp_full_rotary_pos.shape.size() != 1) {
+      return nullptr;
+    }
+    return &cp_full_rotary_pos;
+  }
+  void ClearCpFullRotaryPos() { cp_full_rotary_pos = Tensor(); }
+  // Build (once per step, before the decoder layer loop) the CP full-sequence rotary positions from
+  // the flash meta's requests and upload them into `dst`, the CP scratch the layers already own.
+  Status PrepareCpFullRotaryPos(const Tensor& dst);
+  // Host-side single source of truth for those positions: for every request in dispatch order, the
+  // rope positions of its extend tokens (prefix_len..seq_len). Returns the number of entries written
+  // (never more than host.size()); unused tail entries keep their previous value.
+  static size_t BuildCpFullRotaryPosHost(const std::vector<ForwardRequest*>& dp_reqs,
+                                         std::vector<int64_t>& host);
+  // Stage-3 PCP Mixed-step optimizations off switch (KSANA_DISABLE_PCP_MIXED_OPT=1) so the previous
+  // formulation stays reproducible from the same binary in one A/B window.
+  static bool PcpMixedStage3Enabled();
   void SetLateLayerTailView(const Tensor& ids, size_t context_tokens, size_t prefix_tokens, FlashAttentionMeta* flash,
                             SharedAttentionMeta* shared, Tensor* topk) {
     input_ids = ids;

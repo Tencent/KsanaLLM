@@ -51,6 +51,9 @@ struct Dsv4IndexerBatchMeta {
   bool prepared = false;
 
   size_t token_num = 0;
+  // PCP: this batch was narrowed to this rank's zigzag-local prefill rows by SetPcpPrefillRows.
+  bool pcp_local = false;
+  std::vector<int> pcp_local_abs_positions;
 
   std::vector<ForwardRequest*> requests;
   std::array<Dsv4IndexerRatioMeta, 2> ratio_metas;
@@ -91,6 +94,13 @@ class Dsv4IndexerMeta {
   // Enqueues preparation once per BindBatchViews; repeated calls are no-ops.
   void Prepare(Dsv4IndexerBatchMeta& meta, Stream& stream);
 
+  // Narrows a prefill batch to this rank's zigzag-local rows (PCP): the Q side -- sequential lengths,
+  // chunk boundaries, positions, store locations -- covers only the rows in local_abs_positions, while
+  // the K side stays global (per-request compressed offsets and the visible-length walk into the full
+  // sequence). local_abs_positions is expressed in the new-token-only space, monotonically increasing
+  // (see ModelInput::PrepareCpFlashSlots). Must run after BindBatchViews/Partition and before Prepare.
+  void SetPcpPrefillRows(Dsv4IndexerBatchMeta& meta, const std::vector<int>& local_abs_positions);
+
   // Select replay Q rows while retaining each source chunk's KV coordinates.
   // Replay has independent upload storage; only immutable cache/offset views are borrowed.
   Status PrepareReplay(const Dsv4IndexerBatchMeta& full, const std::vector<int64_t>& token_indices,
@@ -99,6 +109,8 @@ class Dsv4IndexerMeta {
  private:
   void BindViews(Dsv4IndexerBatchMeta& meta, bool replay);
   void PreparePrefillChunks(const Dsv4IndexerBatchMeta& meta, Dsv4IndexerRatioMeta& ratio_meta);
+  // PCP-local variant: Q chunks span this rank's rows only, KV ranges stay in the global packed space.
+  void PreparePcpPrefillChunks(const Dsv4IndexerBatchMeta& meta, Dsv4IndexerRatioMeta& ratio_meta);
   void Upload(Dsv4IndexerBatchMeta& meta, Stream& stream);
 
   struct RatioStorage {
@@ -123,6 +135,8 @@ class Dsv4IndexerMeta {
   std::array<RatioStorage, 2> ratio_storage_;
 
   bool global_prefill_ = false;
+  // Context-parallel (PCP) prefill: stateful flag consumed by PreparePrefillChunks/Prepare.
+  bool pcp_enabled_ = false;
 
   size_t max_token_num_ = 0;
   size_t max_batch_size_ = 0;

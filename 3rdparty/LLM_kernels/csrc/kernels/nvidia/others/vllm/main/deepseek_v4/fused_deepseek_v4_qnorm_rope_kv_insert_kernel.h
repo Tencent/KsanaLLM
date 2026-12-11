@@ -46,7 +46,9 @@ namespace nvidia {
  *                       -1 means skip store for that token.
  * @param eps            RMSNorm epsilon (e.g. 1e-6)
  * @param num_tokens     Total number of tokens (N)
- * @param num_heads_q    Number of Q heads (must be <= 64)
+ * @param num_heads_q    Number of Q heads (must be <= 64). 0 with insert_kv=true is the pure
+ *                       KV-insert phase: every token still launches its KV warp, no Q is read or
+ *                       written (q_in/q_out may be null).
  * @param page_stride    Stride in bytes between pages in swa_kv_cache
  * @param page_bits      log2(page_size): 1, 6, or 8
  * @param q_head_norm    Normalize each 512-dim Q head
@@ -54,15 +56,20 @@ namespace nvidia {
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
  * @param q_out_stride_heads  Output Q stride for kFp8DsMla (64 for FlashMLA, native heads for SM120)
 #endif
+ * @param insert_kv      false = Q-only phase (norm + RoPE + expand/quantize, no KV warp, so
+ *                       kv_in/swa_kv_cache/raw_out_loc may be null). Lets PCP insert the CP group's
+ *                       full gathered KV once and still normalize only this rank's own Q rows.
  */
 template <llm_kernels::utils::KVCacheType KV_DTYPE = llm_kernels::utils::KVCacheType::kFp8DsMla>
 void InvokeFusedQNormRopeKVInsert(const __nv_bfloat16* q_in, const __nv_bfloat16* kv_in, void* q_out,
                                   void* swa_kv_cache, const int64_t* positions, const __nv_bfloat16* cos_sin_cache,
                                   const int32_t* raw_out_loc, float eps, int num_tokens, int num_heads_q,
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
-                                  int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream, int q_out_stride_heads = 64);
+                                  int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream,
+                                  int q_out_stride_heads = 64, bool insert_kv = true);
 #else
-                                  int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream);
+                                  int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream,
+                                  bool insert_kv = true);
 #endif
 
 }  // namespace nvidia

@@ -940,6 +940,10 @@ TEST_F(IndexerAttentionMetaTest, CpLocalIndexerHierarchicalFallsThrough) {
   EnableHierarchicalIndexer();
   BuildFlashInput(/*extend_lens=*/{16, 8}, /*prefix_lens=*/{0, 0});
 
+  // Simulate PrepareCpFlashSlots narrowing flash_meta_.total_dp_input_ids_len to the zigzag-local
+  // share while hierarchical indexer metadata must still cover the global gathered batch.
+  flash_meta_.total_dp_input_ids_len = 12;
+
   // No local_abs_positions set: the hierarchical branch must not read them.
   auto config = MakeConfig();
   config.cp_size = 2;
@@ -953,7 +957,124 @@ TEST_F(IndexerAttentionMetaTest, CpLocalIndexerHierarchicalFallsThrough) {
   }
 
   EXPECT_EQ(indexer_shared_.dp_context_tokens, size_t{24});
+  EXPECT_EQ(indexer_meta_.total_dp_input_ids_len, size_t{24});
   EXPECT_EQ(indexer_meta_.cu_seq_len_end_host.size(), size_t{24});
+}
+
+// PrepareFlashIndexerLocal is the rank-local entry point the CUDA PCP indexer run reads. For a
+// non-hierarchical model it must produce exactly what the CP-local branch of PrepareFlashIndexer does,
+// row for row, with dp_context_tokens equal to this rank's own share.
+TEST_F(IndexerAttentionMetaTest, CpLocalFlashIndexerLocalMatchesCpBranch) {
+  const int ratio = 4;
+  InitIndexerShared(ratio, runtime_config_);
+  BuildFlashInput(/*extend_lens=*/{16, 8}, /*prefix_lens=*/{3, 1});
+
+  std::vector<int> seq_lens = {16, 8};
+  std::vector<int> split_list, cp_reverse_index, per_rank_logical, per_rank_actual, local_abs;
+  CpCoordinator::PartitionZigzag(seq_lens, 2, 0, split_list, cp_reverse_index, per_rank_logical, per_rank_actual,
+                                 local_abs);
+  ASSERT_FALSE(local_abs.empty());
+  flash_meta_.local_abs_positions = local_abs;
+  const size_t local_rows = flash_meta_.total_dp_input_ids_len = local_abs.size();
+
+  // Reference: the CP-local branch of PrepareFlashIndexer (cp_size > 1, non-hierarchical model).
+  auto config = MakeConfig();
+  config.cp_size = 2;
+  config.cp_rank = 0;
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, config);
+  const std::vector<int> branch_end = indexer_meta_.cu_seq_len_end_host;
+  const std::vector<int> branch_k_start = indexer_meta_.cu_seq_len_k_start_host;
+  const std::vector<int> branch_k_end = indexer_meta_.cu_seq_len_k_end_host;
+  const std::vector<int> branch_batch = indexer_meta_.batch_indices_host;
+  const std::vector<size_t> branch_max = indexer_meta_.chunk_max_compressed_seq_lens;
+
+  ResetSharedOffsets();
+  indexer_meta_ = IndexerAttentionMeta{};
+  PrepareFlashIndexerLocal(indexer_meta_, indexer_shared_, flash_meta_, config);
+
+  EXPECT_EQ(indexer_meta_.cu_seq_len_end_host, branch_end);
+  EXPECT_EQ(indexer_meta_.cu_seq_len_k_start_host, branch_k_start);
+  EXPECT_EQ(indexer_meta_.cu_seq_len_k_end_host, branch_k_end);
+  EXPECT_EQ(indexer_meta_.batch_indices_host, branch_batch);
+  EXPECT_EQ(indexer_meta_.chunk_max_compressed_seq_lens, branch_max);
+  EXPECT_EQ(indexer_meta_.total_dp_input_ids_len, local_rows);
+  EXPECT_EQ(indexer_shared_.dp_context_tokens, local_rows);
+}
+
+// Hierarchical (DSV4.1 candidate-block) top-k: the rank-local meta must also carry the per-row
+// candidate-block count, keep the K side in the global compressed space, and stay empty (not invalid)
+// on a rank that owns no prefill rows.
+TEST_F(IndexerAttentionMetaTest, CpLocalFlashIndexerLocalHierarchicalCandidateBlocks) {
+  const int ratio = 1;
+  InitIndexerShared(ratio, runtime_config_);
+  EnableHierarchicalIndexer();
+  if (!dsv41_attn_cfg_.IsHierarchicalIndexerEnabled()) {
+    GTEST_SKIP() << "the hierarchical indexer is disabled on this backend";
+  }
+  BuildFlashInput(/*extend_lens=*/{16, 8}, /*prefix_lens=*/{4, 2});
+
+  std::vector<int> seq_lens = {16, 8};
+  std::vector<int> split_list, cp_reverse_index, per_rank_logical, per_rank_actual, local_abs;
+  CpCoordinator::PartitionZigzag(seq_lens, 2, 0, split_list, cp_reverse_index, per_rank_logical, per_rank_actual,
+                                 local_abs);
+  ASSERT_FALSE(local_abs.empty());
+  flash_meta_.local_abs_positions = local_abs;
+  flash_meta_.total_dp_input_ids_len = local_abs.size();
+
+  // Reference: the full-sequence walk, which is what the late-layer tail replay reads.
+  PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, MakeConfig());
+  const std::vector<int> full_end = indexer_meta_.cu_seq_len_end_host;
+  const std::vector<int> full_blocks = indexer_meta_.cu_seq_len_blocks_host;
+  const std::vector<int> full_batch = indexer_meta_.batch_indices_host;
+
+  ResetSharedOffsets();
+  indexer_meta_ = IndexerAttentionMeta{};
+  auto config = MakeConfig();
+  config.cp_size = 2;
+  config.cp_rank = 0;
+  PrepareFlashIndexerLocal(indexer_meta_, indexer_shared_, flash_meta_, config);
+
+  const size_t local_rows = local_abs.size();
+  ASSERT_EQ(indexer_meta_.cu_seq_len_end_host.size(), local_rows);
+  ASSERT_EQ(indexer_meta_.cu_seq_len_blocks_host.size(), local_rows);
+  ASSERT_EQ(indexer_meta_.cu_seq_len_k_start_host.size(), local_rows);
+  ASSERT_EQ(indexer_meta_.cu_seq_len_k_end_host.size(), local_rows);
+  ASSERT_EQ(indexer_meta_.batch_indices_host.size(), local_rows);
+  const int group = static_cast<int>(dsv41_attn_cfg_.candidate_block_size);
+  ASSERT_EQ(group, 8);
+  for (size_t i = 0; i < local_rows; ++i) {
+    const int full_row = local_abs[i];
+    EXPECT_EQ(indexer_meta_.cu_seq_len_end_host[i], full_end[full_row]) << "row " << i;
+    EXPECT_EQ(indexer_meta_.cu_seq_len_blocks_host[i], full_blocks[full_row]) << "row " << i;
+    EXPECT_EQ(indexer_meta_.cu_seq_len_blocks_host[i], (full_end[full_row] + group - 1) / group) << "row " << i;
+    EXPECT_EQ(indexer_meta_.batch_indices_host[i], full_batch[full_row]) << "row " << i;
+    // K side stays in the global compressed space: the span is the row's own visible length.
+    EXPECT_EQ(indexer_meta_.cu_seq_len_k_end_host[i] - indexer_meta_.cu_seq_len_k_start_host[i],
+              indexer_meta_.cu_seq_len_end_host[i])
+        << "row " << i;
+  }
+  // Chunk capacities agree with the host arrays the flash layer walks.
+  EXPECT_EQ(indexer_shared_.chunk_token_starts_host.shape[0],
+            indexer_shared_.chunk_kv_token_ranges_host.shape[0] / 2 + 1);
+  EXPECT_EQ(indexer_shared_.chunk_max_compressed_kv_lens_host.shape[0],
+            indexer_shared_.chunk_token_starts_host.shape[0] - 1);
+  EXPECT_EQ(indexer_shared_.dp_context_tokens, local_rows);
+
+  // A rank that owns no prefill rows must still produce a valid, empty meta: zero chunks, zero rows.
+  ResetSharedOffsets();
+  indexer_meta_ = IndexerAttentionMeta{};
+  flash_meta_.local_abs_positions.clear();
+  flash_meta_.total_dp_input_ids_len = 0;
+  PrepareFlashIndexerLocal(indexer_meta_, indexer_shared_, flash_meta_, config);
+  EXPECT_EQ(indexer_meta_.total_dp_input_ids_len, size_t{0});
+  EXPECT_TRUE(indexer_meta_.cu_seq_len_end_host.empty());
+  EXPECT_TRUE(indexer_meta_.cu_seq_len_blocks_host.empty());
+  EXPECT_TRUE(indexer_meta_.cu_seq_len_k_start_host.empty());
+  EXPECT_TRUE(indexer_meta_.batch_indices_host.empty());
+  EXPECT_EQ(indexer_shared_.chunk_token_starts_host.shape[0], size_t{1});
+  EXPECT_EQ(indexer_shared_.chunk_kv_token_ranges_host.shape[0], size_t{0});
+  EXPECT_EQ(indexer_shared_.chunk_max_compressed_kv_lens_host.shape[0], size_t{0});
+  EXPECT_EQ(indexer_shared_.dp_context_tokens, size_t{0});
 }
 
 }  // namespace ksana_llm

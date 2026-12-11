@@ -121,9 +121,9 @@ TEST_F(EngramWorkspacePolicyTest, UnreviewedExecutionProfilesRetainPrivateBuffer
       [](auto& c) { c.runtime_config.parallel_basic_config.tensor_parallel_size = 1; },
       [](auto& c) { c.runtime_config.parallel_basic_config.tensor_parallel_size = 2; },
       [](auto& c) { c.runtime_config.parallel_basic_config.tensor_parallel_size = 8; },
-      [](auto& c) { c.runtime_config.parallel_basic_config.expert_parallel_size = 1; },
+      [](auto& c) { c.runtime_config.parallel_basic_config.expert_parallel_size = 2; },
+      [](auto& c) { c.runtime_config.parallel_basic_config.expert_parallel_size = 8; },
       [](auto& c) { c.runtime_config.parallel_basic_config.expert_world_size = 2; },
-      [](auto& c) { c.runtime_config.parallel_basic_config.attn_cp_size = 2; },
       [](auto& c) { c.runtime_config.parallel_basic_config.attn_data_parallel_size = 2; },
       [](auto& c) { c.pipeline_config.world_size = 2; },
       [](auto& c) { c.runtime_config.max_pp_batch_num = 2; },
@@ -148,6 +148,28 @@ TEST_F(EngramWorkspacePolicyTest, UnreviewedExecutionProfilesRetainPrivateBuffer
     LayerCreationContext changed(creation_);
     unsupported[i](changed);
     EXPECT_FALSE(EngramModule::CanReuseKvWorkspace(config_, changed, true));
+  }
+}
+
+TEST_F(EngramWorkspacePolicyTest, ExpertParallelSizeDoesNotOwnTheKvWorkspace) {
+  for (const size_t ep_size : {size_t{1}, size_t{4}}) {
+    SCOPED_TRACE(ep_size);
+    LayerCreationContext changed(creation_);
+    changed.runtime_config.parallel_basic_config.expert_parallel_size = ep_size;
+    // EP shards MoE experts only; the Engram KV gather is a TP collective, so both the PCP squeeze
+    // (EP1) and the full-EP deployment (EP4) can borrow the shared workspace.
+    EXPECT_TRUE(EngramModule::CanReuseKvWorkspace(config_, changed, true));
+  }
+}
+
+TEST_F(EngramWorkspacePolicyTest, ContextParallelSizeKeepsWorkspaceReuseEligible) {
+  for (const size_t cp_size : {size_t{1}, size_t{2}, size_t{4}, size_t{8}}) {
+    SCOPED_TRACE(cp_size);
+    LayerCreationContext changed(creation_);
+    changed.runtime_config.parallel_basic_config.attn_cp_size = cp_size;
+    // Engram sits on the residual trunk, so CP re-shapes the following attention only, not the
+    // borrowed KV workspace.
+    EXPECT_TRUE(EngramModule::CanReuseKvWorkspace(config_, changed, true));
   }
 }
 

@@ -137,7 +137,207 @@ TEST_F(DeepSeekDeepGEMMWrapperTest, Fp8Block32V41Shapes) {
   }
 }
 
+// A decode-TP wo_b is a zero-copy column shard of a wider checkpoint tensor: the GEMM keeps reading
+// `k` columns per row while the rows themselves are `ld_b` elements apart. The shard must produce the
+// same result as a materialized contiguous copy, for the weight and for its 2-D scales.
+TEST_F(DeepSeekDeepGEMMWrapperTest, Fp8Block32StridedWeightMatchesContiguousSlice) {
+  if (llm_kernels::utils::GetSMVersion() != 90) GTEST_SKIP() << "The strided weight path is the SM90 bridge";
+  c10::cuda::CUDAGuard device_guard(0);
+  const auto stream = c10::cuda::getStreamFromPool(false, 0);
+  c10::cuda::CUDAStreamGuard stream_guard(stream);
+  const auto options = torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+  // V4.1 wo_b: [n, 8192] split over cp4 into [5120, 2048] shards, scales [160, 256] into [160, 64].
+  const int n = 5120, k = 2048, ld_b = 8192, block = 32;
+  const int k_groups = k / block, ld_sfb = ld_b / block, n_groups = n / block;
+  auto b_full = torch::randn({n, ld_b}, options).to(torch::kFloat8_e4m3fn);
+  auto sb_full = torch::exp2(torch::randint(-4, 2, {n_groups, ld_sfb}, options));
+  auto* wrapper = DeepSeekDeepGEMMWrapper::GetInstance();
+
+  for (int m : {4, 64, 68}) {
+    // a_s must be column-major [k / block, m], i.e. stride (1, m) on the [m, k / block] tensor.
+    auto a = torch::randn({m, k}, options).to(torch::kFloat8_e4m3fn);
+    auto sa = torch::exp2(torch::randint(-4, 2, {m, k_groups}, options)).t().contiguous().t();
+    for (int rank = 0; rank < 4; ++rank) {
+      SCOPED_TRACE(::testing::Message() << "M=" << m << " rank=" << rank);
+      auto b = b_full.narrow(1, rank * k, k).contiguous();
+      auto sb = sb_full.narrow(1, rank * k_groups, k_groups).contiguous();
+      auto expected = torch::empty({m, n}, options.dtype(torch::kBFloat16));
+      auto actual = torch::empty({m, n}, options.dtype(torch::kBFloat16));
+      wrapper->Fp8BlockGemm(a.data_ptr(), sa.data_ptr(), b.data_ptr(), sb.data_ptr(), expected.data_ptr(), m, n, k,
+                            stream.stream(), block);
+      wrapper->Fp8BlockGemm(a.data_ptr(), sa.data_ptr(),
+                            static_cast<uint8_t*>(b_full.data_ptr()) + static_cast<size_t>(rank) * k,
+                            sb_full.data_ptr<float>() + static_cast<size_t>(rank) * k_groups, actual.data_ptr(),
+                            m, n, k,
+                            stream.stream(), block, nullptr, ld_b, ld_sfb);
+      stream.synchronize();
+      ASSERT_TRUE(torch::isfinite(actual).all().item<bool>());
+      // Same bytes, same pitch-independent kernel: the shard must reproduce the copy exactly.
+      EXPECT_TRUE(torch::equal(actual, expected));
+
+      auto ref_b = b.to(torch::kFloat32) *
+                   sb.repeat_interleave(block, 0).narrow(0, 0, n).repeat_interleave(block, 1);
+      auto reference = torch::matmul(a.to(torch::kFloat32) * sa.repeat_interleave(block, 1), ref_b.t());
+      auto diff = (actual.to(torch::kFloat32) - reference).abs();
+      EXPECT_LT(diff.norm().item<float>() / reference.norm().item<float>(), 0.008f);
+      EXPECT_LT(diff.max().item<float>() / reference.abs().max().item<float>(), 0.015f);
+    }
+  }
+}
+
+// A pitched D view lets the grouped Bmm write one group column of [T, G, N] in place: only the
+// `m` real rows may be stored, and the activation scales may keep the align(m, 4) pitch.
+TEST_F(DeepSeekDeepGEMMWrapperTest, Fp8Block32PitchedOutputStoresOnlyRealRows) {
+  if (llm_kernels::utils::GetSMVersion() != 90) GTEST_SKIP() << "The pitched output path is the SM90 bridge";
+  c10::cuda::CUDAGuard device_guard(0);
+  const auto stream = c10::cuda::getStreamFromPool(false, 0);
+  c10::cuda::CUDAStreamGuard stream_guard(stream);
+  const auto options = torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+  const int n = 256, k = 4096, block = 32;
+  const int k_groups = k / block;
+  const auto fp8 = torch::TensorOptions().device(device_).dtype(torch::kFloat8_e4m3fn);
+  const auto bf16 = torch::TensorOptions().device(device_).dtype(torch::kBFloat16);
+  auto* wrapper = DeepSeekDeepGEMMWrapper::GetInstance();
+
+  auto a = torch::randn({8, k}, options).to(torch::kFloat8_e4m3fn);
+  auto b = torch::randn({n, k}, options).to(torch::kFloat8_e4m3fn);
+  auto sb = torch::exp2(torch::randint(-4, 2, {n / block, k_groups}, options));
+  for (int m : {1, 3, 5, 7}) {
+    SCOPED_TRACE(::testing::Message() << "M=" << m);
+    const int aligned_m = ((m + 3) / 4) * 4;
+    // Column-major scales whose pitch is exactly align(m, 4); the merged tensor keeps it.
+    auto sa = torch::exp2(torch::randint(-4, 2, {aligned_m, k_groups}, options)).t().contiguous().t();
+    // Tight reference: the same 8-row activation buffer, every aligned row stored.
+    auto ref = torch::zeros({aligned_m, n}, bf16);
+    wrapper->Fp8BlockGemm(a.data_ptr(), sa.data_ptr(), b.data_ptr(), sb.data_ptr(), ref.data_ptr(), aligned_m, n, k,
+                          stream.stream(), block);
+    // Pitched: two interleaved group columns, only `m` rows each.
+    auto pitched = torch::full({aligned_m + 1, 2 * n}, -1024.0, bf16);
+    auto* d0 = static_cast<uint8_t*>(pitched.data_ptr());
+    wrapper->Fp8BlockGemm(a.data_ptr(), sa.data_ptr(), b.data_ptr(), sb.data_ptr(), d0, m, n, k, stream.stream(), block,
+                          nullptr, 0, 0, 2 * n, aligned_m);
+    wrapper->Fp8BlockGemm(a.data_ptr(), sa.data_ptr(), b.data_ptr(), sb.data_ptr(),
+                          d0 + static_cast<size_t>(n) * sizeof(__nv_bfloat16), m, n, k, stream.stream(), block, nullptr,
+                          0, 0, 2 * n, aligned_m);
+    stream.synchronize();
+    auto got = pitched.narrow(1, 0, n);
+    // Same activation and weight, so the real rows must reproduce the tight run byte for byte.
+    EXPECT_TRUE(torch::equal(got.narrow(0, 0, m), ref.narrow(0, 0, m)));
+    EXPECT_TRUE(torch::equal(pitched.narrow(1, n, n).narrow(0, 0, m), ref.narrow(0, 0, m)));
+    // The padded rows and the row after them must stay untouched: a store there would either
+    // clobber the next group column or run past the caller's buffer.
+    EXPECT_TRUE((got.narrow(0, m, aligned_m - m) == -1024.0).all().item<bool>());
+    EXPECT_TRUE((pitched.narrow(0, aligned_m, 1) == -1024.0).all().item<bool>());
+  }
+
+  // A pitch the TMA descriptor cannot encode, or a scale pitch that is not align(M, 4), must be
+  // rejected rather than silently reading or writing a neighbouring column.
+  auto out = torch::zeros({8, 2 * n}, bf16);
+  auto sa7 = torch::exp2(torch::randint(-4, 2, {8, k_groups}, options)).t().contiguous().t();
+  const auto pitched_call = [&](int d_outer_stride, int a_s_pitch) {
+    wrapper->Fp8BlockGemm(a.data_ptr(), sa7.data_ptr(), b.data_ptr(), sb.data_ptr(), out.data_ptr(), 7, n, k,
+                          stream.stream(), block, nullptr, 0, 0, d_outer_stride, a_s_pitch);
+  };
+  EXPECT_THROW(pitched_call(n - 8, 8), std::runtime_error);
+  EXPECT_THROW(pitched_call(n + 4, 8), std::runtime_error);
+  EXPECT_THROW(pitched_call(2 * n, 16), std::runtime_error);
+  EXPECT_THROW(pitched_call(2 * n, 0), std::runtime_error);
+}
+
+// A pitch the TMA descriptor cannot express, or one that would alias outside the shard, must be
+// rejected instead of silently reading neighbouring columns.
+TEST_F(DeepSeekDeepGEMMWrapperTest, Fp8Block32RejectsInvalidWeightPitch) {
+  if (llm_kernels::utils::GetSMVersion() != 90) GTEST_SKIP() << "The strided weight path is the SM90 bridge";
+  c10::cuda::CUDAGuard device_guard(0);
+  const auto stream = c10::cuda::getStreamFromPool(false, 0);
+  c10::cuda::CUDAStreamGuard stream_guard(stream);
+  const auto options = torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+  const int m = 4, n = 64, k = 2048, block = 32;
+  const int k_groups = k / block;
+  auto a = torch::zeros({m, k}, options).to(torch::kFloat8_e4m3fn);
+  auto sa = torch::ones({m, k_groups}, options).t().contiguous().t();
+  auto b = torch::zeros({n, k}, options).to(torch::kFloat8_e4m3fn);
+  auto sb = torch::ones({n / block, k_groups}, options);
+  auto out = torch::zeros({m, n}, options.dtype(torch::kBFloat16));
+  auto* wrapper = DeepSeekDeepGEMMWrapper::GetInstance();
+  const auto call = [&](int b_outer_stride, int b_s_outer_stride) {
+    wrapper->Fp8BlockGemm(a.data_ptr(), sa.data_ptr(), b.data_ptr(), sb.data_ptr(), out.data_ptr(), m, n, k,
+                          stream.stream(), block, nullptr, b_outer_stride, b_s_outer_stride);
+  };
+  // A pitch smaller than K would let the TMA read the previous row's tail.
+  EXPECT_THROW(call(k - 32, 0), std::runtime_error);
+  // A pitch that is not a 16-byte multiple cannot be encoded as a TMA global stride.
+  EXPECT_THROW(call(k + 8, 0), std::runtime_error);
+  // Scale pitches must still cover every K block of this GEMM.
+  EXPECT_THROW(call(0, k_groups - 1), std::runtime_error);
+}
+
 // Invalid packed metadata must fail before a CUDA launch or a current-stream change.
+// The masked M-grouped entry produces every group of a block32 weight in one launch, so it has
+// to match a dequantized FP32 reference per group and leave the padded rows of each group zeroed
+// (the grouped store writes whole BLOCK_M tiles inside the group's own row range).
+TEST_F(DeepSeekDeepGEMMWrapperTest, Fp8Block32GroupedMaskedMatchesPerGroupGemm) {
+  if (llm_kernels::utils::GetSMVersion() != 90) GTEST_SKIP() << "The masked grouped path is the SM90 bridge";
+  c10::cuda::CUDAGuard device_guard(0);
+  const auto stream = c10::cuda::getStreamFromPool(false, 0);
+  c10::cuda::CUDAStreamGuard stream_guard(stream);
+  const auto f32 = torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+  const auto fp8 = torch::TensorOptions().device(device_).dtype(torch::kFloat8_e4m3fn);
+  const auto bf16 = torch::TensorOptions().device(device_).dtype(torch::kBFloat16);
+  const auto i32 = torch::TensorOptions().device(device_).dtype(torch::kInt32);
+  // The real decode-TP wo_a: G=2, N=1024, K=4096, block 32. M is the decode row count of one step.
+  const int groups = 2, n = 1024, k = 4096, block = 32;
+  const int k_groups = k / block, n_groups = n / block;
+  auto* wrapper = DeepSeekDeepGEMMWrapper::GetInstance();
+
+  auto b = (torch::randn({groups, n, k}, f32) * 0.05f).to(torch::kFloat8_e4m3fn);
+  auto sb = torch::rand({groups, n_groups, k_groups}, f32) * 0.02f + 0.01f;
+
+  for (int m : {1, 3, 4, 5, 8, 10, 16, 32, 48, 64, 96, 128, 192}) {
+    SCOPED_TRACE(::testing::Message() << "M=" << m);
+    const int m_pad = (m + 127) / 128 * 128;
+    // A is [G, m_pad, K] with data on the live rows only; the pre-quant zeroes the rest.
+    auto a = torch::zeros({groups, m_pad, k}, fp8);
+    a.narrow(1, 0, m).copy_((torch::randn({groups, m, k}, f32) * 0.5f).to(torch::kFloat8_e4m3fn));
+    // MN-major activation scales: [G, K / 32, m_pad] with the live rows filled.
+    auto sa = torch::zeros({groups, k_groups, m_pad}, f32);
+    sa.narrow(2, 0, m).copy_(torch::rand({groups, k_groups, m}, f32) * 0.02f + 0.01f);
+    auto masked_m = torch::full({groups}, m, i32);
+    // Pre-fill so that a missing store (or one that ran into the next group) is visible.
+    auto d = torch::full({groups, m_pad, n}, 1.0f, bf16);
+
+    wrapper->Fp8BlockGroupedGemmMasked(a.data_ptr(), sa.data_ptr(), b.data_ptr(), sb.data_ptr(), d.data_ptr(),
+                                       masked_m.data_ptr(), groups, m, m_pad, n, k, stream.stream(), block);
+    stream.synchronize();
+    ASSERT_TRUE(torch::isfinite(d).all().item<bool>());
+
+    for (int g = 0; g < groups; ++g) {
+      auto a_g = a[g].narrow(0, 0, m).to(torch::kFloat32) *
+                 sa[g].narrow(1, 0, m).t().repeat_interleave(block, 1);
+      auto b_g = b[g].to(torch::kFloat32) *
+                 sb[g].repeat_interleave(block, 0).narrow(0, 0, n).repeat_interleave(block, 1);
+      auto reference = torch::matmul(a_g, b_g.t());
+      auto actual = d[g].narrow(0, 0, m).to(torch::kFloat32);
+      auto diff = (actual - reference).abs();
+      EXPECT_LT(diff.norm().item<float>() / reference.norm().item<float>(), 0.008f) << "group " << g;
+      EXPECT_LT(diff.max().item<float>() / reference.abs().max().item<float>(), 0.015f) << "group " << g;
+      // The masked kernel stores whole M tiles of this group only: every row past the last tile
+      // must still hold the pre-fill (nothing may spill into the next group's row range), and the
+      // tile padding itself may only be the zero-fill the pre-quant leaves there.
+      const int tile_end = (m + 127) / 128 * 128;
+      if (m_pad > tile_end) {
+        EXPECT_TRUE((d[g].narrow(0, tile_end, m_pad - tile_end) == 1.0f).all().item<bool>())
+            << "group " << g << " wrote past its own M tiles";
+      }
+      if (tile_end > m) {
+        const auto tail = d[g].narrow(0, m, tile_end - m);
+        EXPECT_TRUE(((tail == 0.0f) | (tail == 1.0f)).all().item<bool>())
+            << "group " << g << " padded rows hold something other than the zero-fill";
+      }
+    }
+  }
+}
+
 TEST_F(DeepSeekDeepGEMMWrapperTest, Sm120PrepackedScalesRejectInvalidMetadata) {
   if (llm_kernels::utils::GetSMVersion() != 120) GTEST_SKIP() << "SM120 prepacked scales only";
   c10::cuda::CUDAGuard device_guard(0);

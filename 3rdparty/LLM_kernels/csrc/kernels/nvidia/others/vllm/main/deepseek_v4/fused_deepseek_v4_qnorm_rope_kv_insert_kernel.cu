@@ -66,6 +66,9 @@ struct FusedQNormRopeKVInsertParam {
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
   int q_out_stride_heads;
 #endif
+  // false: run the Q branch only (no KV warp is launched, KV inputs may be null). The caller uses
+  // this to normalize this rank's own Q rows after another launch already inserted the full KV set.
+  bool insert_kv;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -154,7 +157,7 @@ __device__ __forceinline__ void apply_rope_gptj(float* elements, int dim_base, c
 //
 // Grid / block layout:
 //   blockDim = 256 (8 warps × 32 lanes)
-//   gridDim  = ceil(num_tokens × (num_heads_q + 1) / 8)
+//   gridDim  = ceil(num_tokens × (num_heads_q + (insert_kv ? 1 : 0)) / 8)
 //
 // Each warp independently handles one (token, slot) pair:
 //   slot ∈ [0, num_heads_q)  →  Q branch
@@ -201,9 +204,9 @@ __global__ void fused_qnorm_rope_kv_insert_kernel(const __grid_constant__ FusedQ
 
   const auto& [q_in, kv_in, q_out, swa_kv_cache, positions, cos_sin_cache, raw_out_loc, eps, num_tokens, num_heads_q,
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
-               page_stride, q_head_norm, q_out_stride_heads] = param;
+               page_stride, q_head_norm, q_out_stride_heads, insert_kv] = param;
 #else
-               page_stride, q_head_norm] = param;
+               page_stride, q_head_norm, insert_kv] = param;
 #endif
 
   // KV_DTYPE-dependent compile-time constant
@@ -224,7 +227,9 @@ __global__ void fused_qnorm_rope_kv_insert_kernel(const __grid_constant__ FusedQ
   // Global warp index → (token_idx, slot)
   // Each token needs (num_heads_q + 1) warps: num_heads_q for Q, 1 for KV
   const int global_warp_id = blockIdx.x * kWarpsPerBlock + warp_id;
-  const int total_slots_per_token = num_heads_q + 1;
+  // insert_kv == false launches num_heads_q warps per token only, so slot_idx never reaches the KV
+  // branch and the KV-only arguments stay untouched.
+  const int total_slots_per_token = num_heads_q + (insert_kv ? 1 : 0);
   const int token_idx = global_warp_id / total_slots_per_token;
   const int slot_idx = global_warp_id % total_slots_per_token;
 
@@ -404,7 +409,9 @@ __global__ void fused_qnorm_rope_kv_insert_kernel(const __grid_constant__ FusedQ
 // ─────────────────────────────────────────────────────────────────────────────
 template <uint32_t kPageBits, llm_kernels::utils::KVCacheType KV_DTYPE>
 inline void LaunchFusedQNormRopeKVInsert(const FusedQNormRopeKVInsertParam& param, cudaStream_t stream) {
-  const int total_warps = param.num_tokens * (param.num_heads_q + /*num_heads_k*/ 1);  // Each warp handles one head dim
+  // Each warp handles one (token, slot); the KV slot exists only when insert_kv is requested.
+  const int slots_per_token = param.num_heads_q + (param.insert_kv ? 1 : 0);
+  const int total_warps = param.num_tokens * slots_per_token;
   const int num_blocks = (total_warps + kWarpsPerBlock - 1) / kWarpsPerBlock;
 
   if (num_blocks == 0) return;
@@ -423,19 +430,37 @@ void InvokeFusedQNormRopeKVInsert(const __nv_bfloat16* q_in, const __nv_bfloat16
                                   void* swa_kv_cache, const int64_t* positions, const __nv_bfloat16* cos_sin_cache,
                                   const int32_t* raw_out_loc, float eps, int num_tokens, int num_heads_q,
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
-                                  int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream, int q_out_stride_heads) {
+                                  int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream,
+                                  int q_out_stride_heads, bool insert_kv) {
   if (q_out_stride_heads < num_heads_q) {
     KLLM_KERNEL_THROW("Q output stride (%d) must cover all %d heads", q_out_stride_heads, num_heads_q);
   }
 #else
-                                  int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream) {
+                                  int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream,
+                                  bool insert_kv) {
 #endif
+  if (num_tokens <= 0 || (!insert_kv && num_heads_q <= 0)) return;
+  if (num_heads_q < 0) {
+    KLLM_KERNEL_THROW("InvokeFusedQNormRopeKVInsert: num_heads_q (%d) must be non-negative", num_heads_q);
+  }
+  if (cos_sin_cache == nullptr) {
+    KLLM_KERNEL_THROW("InvokeFusedQNormRopeKVInsert: cos_sin_cache is null");
+  }
+  if (num_heads_q > 0 && (q_in == nullptr || q_out == nullptr)) {
+    KLLM_KERNEL_THROW("InvokeFusedQNormRopeKVInsert: %d Q heads requested but q_in/q_out is null", num_heads_q);
+  }
+  if (insert_kv && (kv_in == nullptr || positions == nullptr || raw_out_loc == nullptr || swa_kv_cache == nullptr)) {
+    KLLM_KERNEL_THROW("InvokeFusedQNormRopeKVInsert: KV insert requested with a null KV input");
+  }
+  if (num_heads_q > 0 && positions == nullptr) {
+    KLLM_KERNEL_THROW("InvokeFusedQNormRopeKVInsert: Q normalization requested without positions");
+  }
   const FusedQNormRopeKVInsertParam param{
       q_in,        kv_in, q_out,      swa_kv_cache, positions,   cos_sin_cache,
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
-      raw_out_loc, eps,   num_tokens, num_heads_q,  page_stride, q_head_norm, q_out_stride_heads,
+      raw_out_loc, eps,   num_tokens, num_heads_q,  page_stride, q_head_norm, q_out_stride_heads, insert_kv,
 #else
-      raw_out_loc, eps,   num_tokens, num_heads_q,  page_stride, q_head_norm,
+      raw_out_loc, eps,   num_tokens, num_heads_q,  page_stride, q_head_norm, insert_kv,
 #endif
   };
 
@@ -460,13 +485,15 @@ void InvokeFusedQNormRopeKVInsert(const __nv_bfloat16* q_in, const __nv_bfloat16
   template void InvokeFusedQNormRopeKVInsert<KV_DTYPE>(                                                    \
       const __nv_bfloat16* q_in, const __nv_bfloat16* kv_in, void* q_out, void* swa_kv_cache,              \
       const int64_t* positions, const __nv_bfloat16* cos_sin_cache, const int32_t* raw_out_loc, float eps, \
-      int num_tokens, int num_heads_q, int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream, int q_out_stride_heads);
+      int num_tokens, int num_heads_q, int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream, \
+      int q_out_stride_heads, bool insert_kv);
 #else
 #define INVOKE_FUSED_DSV4_QNORM_ROPE_KV_INSERT_DECLARATION(KV_DTYPE)                                       \
   template void InvokeFusedQNormRopeKVInsert<KV_DTYPE>(                                                    \
       const __nv_bfloat16* q_in, const __nv_bfloat16* kv_in, void* q_out, void* swa_kv_cache,              \
       const int64_t* positions, const __nv_bfloat16* cos_sin_cache, const int32_t* raw_out_loc, float eps, \
-      int num_tokens, int num_heads_q, int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream);
+      int num_tokens, int num_heads_q, int64_t page_stride, int page_bits, bool q_head_norm, cudaStream_t stream, \
+      bool insert_kv);
 #endif
 INVOKE_FUSED_DSV4_QNORM_ROPE_KV_INSERT_DECLARATION(llm_kernels::utils::KVCacheType::kFp8DsMla);
 INVOKE_FUSED_DSV4_QNORM_ROPE_KV_INSERT_DECLARATION(llm_kernels::utils::KVCacheType::kFp8E4M3);

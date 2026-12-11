@@ -101,6 +101,12 @@ class Tensor {
   // The data format, for ascend only now.
   DataFormat data_format = DataFormat::FORMAT_DEFAULT;
 
+  // The element stride between two consecutive leading rows when this tensor is a strided view of a
+  // wider buffer, 0 when it is tightly packed (i.e. `shape.back()` elements per row). Only the
+  // outermost dimension may be strided; consumers that cannot read a pitch must reject a non-zero
+  // value instead of assuming a contiguous layout.
+  size_t outer_stride = 0;
+
  private:
   // Get location in string.
   std::string GetLocationString() const;

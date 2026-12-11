@@ -54,6 +54,7 @@ add_subdirectory(attention_meta)
 add_subdirectory(dspark)
 add_subdirectory(attn_res)
 add_subdirectory(kda)
+add_subdirectory(bmm_fp8_prequant)
 
 # Configure-time Triton/TileLang gens were queued in the subdirs above.
 # MULTI_GPU jobs occupy the whole pool; single-GPU jobs pack on leftover cards.

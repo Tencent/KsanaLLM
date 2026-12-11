@@ -1,5 +1,5 @@
 diff --git a/csrc/apis/gemm.hpp b/csrc/apis/gemm.hpp
-index 991eabc..52d1c10 100644
+index 991eabc..ed722be 100644
 --- a/csrc/apis/gemm.hpp
 +++ b/csrc/apis/gemm.hpp
 @@ -108,12 +108,17 @@ static void fp8_fp4_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
@@ -29,14 +29,20 @@ index 991eabc..52d1c10 100644
          const auto major_sfb = get_major_type_ab(sfb);
          sm90_m_grouped_fp8_gemm_contiguous_1d2d(a.first, sfa, b.first, sfb, d, grouped_layout,
                                                  num_groups, m, n, k, major_a, major_b, major_sfb,
-@@ -284,6 +290,7 @@ static void m_grouped_fp8_fp4_gemm_nt_masked(const std::pair<torch::Tensor, torc
+@@ -284,9 +290,12 @@ static void m_grouped_fp8_fp4_gemm_nt_masked(const std::pair<torch::Tensor, torc
  
      // Dispatch implementation
      if (arch_major == 9 and sfa.scalar_type() == torch::kFloat) {
-+        DG_HOST_ASSERT(gran_k_a == 128 and gran_k_b == 128);
++        DG_HOST_ASSERT(gran_k_a == gran_k_b);
++        DG_HOST_ASSERT(gran_k_a == 128 or (gran_k_a == 32 and n % 8 == 0 and k % 32 == 0));
          const auto major_sfb = get_major_type_ab(sfb);
          sm90_m_grouped_fp8_gemm_masked_1d2d(a.first, sfa, b.first, sfb, d, masked_m,
-                                             num_groups, m, n, k, expected_m, major_a, major_b, major_sfb, compiled_dims);
+-                                            num_groups, m, n, k, expected_m, major_a, major_b, major_sfb, compiled_dims);
++                                            num_groups, m, n, k, expected_m, major_a, major_b, major_sfb, compiled_dims,
++                                            gran_k_a);
+     } else if (arch_major == 10 and sfa.scalar_type() == torch::kInt) {
+         sm100_m_grouped_fp8_fp4_gemm_masked_1d1d(a.first, sfa, b.first, sfb, d, masked_m,
+                                                  num_groups, m, n, k, expected_m, gran_k_a, gran_k_b,
 diff --git a/csrc/apis/layout.hpp b/csrc/apis/layout.hpp
 index 800484d..ddfe17d 100644
 --- a/csrc/apis/layout.hpp
@@ -180,18 +186,21 @@ index c411fb7..b514b08 100644
          // Extra tensormap for 1D1D kernels
          const int smem_tensormap =
 diff --git a/csrc/jit_kernels/impls/sm90_fp8_gemm_1d2d.hpp b/csrc/jit_kernels/impls/sm90_fp8_gemm_1d2d.hpp
-index 892edae..fca4a06 100644
+index 892edae..c22b7eb 100644
 --- a/csrc/jit_kernels/impls/sm90_fp8_gemm_1d2d.hpp
 +++ b/csrc/jit_kernels/impls/sm90_fp8_gemm_1d2d.hpp
-@@ -29,6 +29,7 @@ public:
+@@ -29,6 +29,10 @@ public:
          CUtensorMap tensor_map_b;
          CUtensorMap tensor_map_d;
          CUtensorMap tensor_map_sfa;
 +        int sf_granularity = 128;
++        // Row pitch of `sfb` in elements: larger than `ceil(k / sf_granularity)` when the weights are
++        // consumed in place as a column shard of a wider tensor. 0 keeps the packed layout.
++        uint32_t stride_n_sfb = 0;
      };
  
      static std::string generate_impl(const Args& args) {
-@@ -49,7 +50,7 @@ static void __instantiate_kernel() {{
+@@ -49,7 +53,7 @@ static void __instantiate_kernel() {{
          {}, {},
          {}, {},
          {},
@@ -200,7 +209,7 @@ index 892edae..fca4a06 100644
      >);
  }};
  )",
-@@ -65,7 +66,7 @@ static void __instantiate_kernel() {{
+@@ -65,7 +69,7 @@ static void __instantiate_kernel() {{
          args.gemm_config.layout.get_cluster_size(), args.gemm_config.layout.cluster_n > 1,
          args.gemm_config.launch_config.num_sms, to_string(args.gemm_desc.gemm_type),
          to_string(args.gemm_desc.cd_dtype),
@@ -209,7 +218,16 @@ index 892edae..fca4a06 100644
      }
  
      static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-@@ -85,10 +86,15 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
+@@ -74,7 +78,7 @@ static void __instantiate_kernel() {{
+             args.sfb, args.grouped_layout,
+             args.gemm_desc.m, args.gemm_desc.n, args.gemm_desc.k,
+             args.tensor_map_a, args.tensor_map_b,
+-            args.tensor_map_d, args.tensor_map_sfa));
++            args.tensor_map_d, args.tensor_map_sfa, args.stride_n_sfb));
+     }
+ };
+ 
+@@ -85,10 +89,18 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
                                 const int& m, const int& n, const int& k,
                                 const cute::UMMA::Major& major_a, const cute::UMMA::Major& major_b, const cute::UMMA::Major& major_sfb,
                                 const std::string& compiled_dims,
@@ -220,13 +238,16 @@ index 892edae..fca4a06 100644
 +    DG_HOST_ASSERT(sf_granularity == 128 or sf_granularity == 32);
 +    DG_HOST_ASSERT(sf_granularity != 32 or (n % 8 == 0 and k % 32 == 0));
      DG_HOST_ASSERT(major_a == cute::UMMA::Major::K and major_b == cute::UMMA::Major::K);
++    // Only the K-major scale layout lets the kernel walk `sfb` row by row, so require unit innermost
++    // stride there; the row pitch itself may be wider than this GEMM's K (a zero-copy weight shard).
++    DG_HOST_ASSERT(major_sfb != cute::UMMA::Major::K or sfb.stride(-1) == 1);
  
 +    // Specialize fixed N/K to simplify scale indexing for block32; keep M dynamic.
 +    const std::string spec_dims = (sf_granularity == 32 and compiled_dims.empty()) ? "nk" : compiled_dims;
      const auto desc = GemmDesc {
          .gemm_type = GemmType::Normal,
          .kernel_type = KernelType::Kernel1D2D,
-@@ -98,7 +104,8 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
+@@ -98,7 +110,8 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
          .major_a = major_a, .major_b = major_b,
          .with_accumulation = c.has_value(),
          .num_sms = device_runtime->get_num_sms(),
@@ -236,7 +257,7 @@ index 892edae..fca4a06 100644
      };
      const auto config = get_best_config<SM90ArchSpec>(desc);
  
-@@ -121,7 +128,8 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
+@@ -121,7 +134,8 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
                                                 static_cast<int>(d.stride(-2)), 1,
                                                 config.storage_config.swizzle_cd_mode);
      const auto tensor_map_sfa = make_tma_sf_desc(cute::UMMA::Major::MN, sfa, m, k,
@@ -246,11 +267,79 @@ index 892edae..fca4a06 100644
  
      // Launch
      const SM90FP8Gemm1D2DRuntime::Args& args = {
-@@ -138,6 +146,7 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
+@@ -138,6 +152,8 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
          .tensor_map_b = tensor_map_b,
          .tensor_map_d = tensor_map_d,
          .tensor_map_sfa = tensor_map_sfa,
 +        .sf_granularity = sf_granularity,
++        .stride_n_sfb = static_cast<uint32_t>(sfb.stride(-2)),
+     };
+     const auto code = SM90FP8Gemm1D2DRuntime::generate(args);
+     const auto runtime = compiler->build("sm90_fp8_gemm_1d2d", code);
+@@ -215,6 +231,7 @@ static void sm90_m_grouped_fp8_gemm_contiguous_1d2d(const torch::Tensor& a, cons
+         .tensor_map_b = tensor_map_b,
+         .tensor_map_d = tensor_map_d,
+         .tensor_map_sfa = tensor_map_sfa,
++        .stride_n_sfb = static_cast<uint32_t>(sfb.stride(-2)),
+     };
+     const auto code = SM90FP8Gemm1D2DRuntime::generate(args);
+     const auto runtime = compiler->build("sm90_m_grouped_fp8_gemm_contiguous_1d2d", code);
+@@ -228,10 +245,17 @@ static void sm90_m_grouped_fp8_gemm_masked_1d2d(const torch::Tensor& a, const to
+                                                 const int& num_groups, const int& m, const int& n, const int& k,
+                                                 const int& expected_m,
+                                                 const cute::UMMA::Major& major_a, const cute::UMMA::Major& major_b, const cute::UMMA::Major& major_sfb,
+-                                                const std::string& compiled_dims) {
++                                                const std::string& compiled_dims,
++                                                const int sf_granularity = 128) {
+     DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
+     DG_HOST_ASSERT(major_a == cute::UMMA::Major::K and major_b == cute::UMMA::Major::K);
++    // Block32 needs no per-group rework: `sfa` is indexed by the scale TMA's group stride and
++    // `sfb` by the scheduler's per-group offset, and both are already granularity agnostic.
++    DG_HOST_ASSERT(sf_granularity == 128 or sf_granularity == 32);
++    DG_HOST_ASSERT(sf_granularity != 32 or (n % 8 == 0 and k % 32 == 0));
+ 
++    // Specialize fixed N/K to simplify scale indexing for block32; keep M dynamic.
++    const std::string spec_dims = (sf_granularity == 32 and compiled_dims.empty()) ? "nk" : compiled_dims;
+     const auto desc = GemmDesc {
+         .gemm_type = GemmType::MGroupedMasked,
+         .kernel_type = KernelType::Kernel1D2D,
+@@ -241,7 +265,8 @@ static void sm90_m_grouped_fp8_gemm_masked_1d2d(const torch::Tensor& a, const to
+         .major_a = major_a, .major_b = major_b,
+         .with_accumulation = false,
+         .num_sms = device_runtime->get_num_sms(),
+-        .tc_util = device_runtime->get_tc_util(), .compiled_dims = compiled_dims,
++        .tc_util = device_runtime->get_tc_util(), .compiled_dims = spec_dims,
++        .max_gran_k = sf_granularity,
+         .expected_m = expected_m, .expected_n = n, .expected_k = k, .expected_num_groups = num_groups
+     };
+     const auto config = get_best_config<SM90ArchSpec>(desc);
+@@ -264,8 +289,11 @@ static void sm90_m_grouped_fp8_gemm_masked_1d2d(const torch::Tensor& a, const to
+                                                config.storage_config.store_block_n,
+                                                static_cast<int>(d.stride(-2)), num_groups,
+                                                config.storage_config.swizzle_cd_mode);
++    // Each group owns `ceil(k / sf_granularity)` scale rows above `align(m, 4)` MN-major
++    // entries, and one TMA stage carries `block_k / sf_granularity` of them.
+     const auto tensor_map_sfa = make_tma_sf_desc(cute::UMMA::Major::MN, sfa, m, k,
+-                                                 config.layout.block_m, config.layout.block_k, num_groups, 0);
++                                                 config.layout.block_m, sf_granularity, num_groups, 0, 0, false,
++                                                 config.layout.block_k / sf_granularity);
+ 
+     // Launch
+     const SM90FP8Gemm1D2DRuntime::Args& args = {
+@@ -282,6 +310,8 @@ static void sm90_m_grouped_fp8_gemm_masked_1d2d(const torch::Tensor& a, const to
+         .tensor_map_b = tensor_map_b,
+         .tensor_map_d = tensor_map_d,
+         .tensor_map_sfa = tensor_map_sfa,
++        .sf_granularity = sf_granularity,
++        .stride_n_sfb = static_cast<uint32_t>(sfb.stride(-2)),
+     };
+     const auto code = SM90FP8Gemm1D2DRuntime::generate(args);
+     const auto runtime = compiler->build("sm90_fp8_m_grouped_gemm_masked_1d2d", code);
+@@ -353,6 +383,7 @@ static void sm90_fp8_bmm(const torch::Tensor& a, const torch::Tensor& sfa,
+         .tensor_map_b = tensor_map_b,
+         .tensor_map_d = tensor_map_d,
+         .tensor_map_sfa = tensor_map_sfa,
++        .stride_n_sfb = static_cast<uint32_t>(sfb.stride(-2)),
      };
      const auto code = SM90FP8Gemm1D2DRuntime::generate(args);
      const auto runtime = compiler->build("sm90_fp8_gemm_1d2d", code);
@@ -309,10 +398,10 @@ index 386b1b4..7d04a76 100644
      std::shared_ptr<T> ptr;
      std::function<std::shared_ptr<T>()> factory;
 diff --git a/deep_gemm/include/deep_gemm/impls/sm90_fp8_gemm_1d2d.cuh b/deep_gemm/include/deep_gemm/impls/sm90_fp8_gemm_1d2d.cuh
-index 5a61743..41bea13 100644
+index 5a61743..5976dd2 100644
 --- a/deep_gemm/include/deep_gemm/impls/sm90_fp8_gemm_1d2d.cuh
 +++ b/deep_gemm/include/deep_gemm/impls/sm90_fp8_gemm_1d2d.cuh
-@@ -45,7 +45,7 @@ template <cute::UMMA::Major kMajorSFB,
+@@ -45,17 +45,26 @@ template <cute::UMMA::Major kMajorSFB,
            uint32_t kNumTMAMulticast, bool kIsTMAMulticastOnA,
            uint32_t kNumSMs, GemmType kGemmType,
            typename cd_dtype_t,
@@ -321,19 +410,28 @@ index 5a61743..41bea13 100644
  CUTLASS_GLOBAL __launch_bounds__(kNumTMAThreads + kNumMathThreads, 1) void
  sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
                          uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
-@@ -55,7 +55,10 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
-                         const __grid_constant__ cute::TmaDescriptor tensor_map_sfa) {
+                         const __grid_constant__ cute::TmaDescriptor tensor_map_a,
+                         const __grid_constant__ cute::TmaDescriptor tensor_map_b,
+                         const __grid_constant__ cute::TmaDescriptor tensor_map_d,
+-                        const __grid_constant__ cute::TmaDescriptor tensor_map_sfa) {
++                        const __grid_constant__ cute::TmaDescriptor tensor_map_sfa,
++                        uint32_t sfb_row_stride) {
  #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900)) or defined(__CLION_IDE__)
      // Scaling checks
 -    DG_STATIC_ASSERT(BLOCK_K == 128, "Only support per-128-channel FP8 scaling");
 +    DG_STATIC_ASSERT(BLOCK_K == 128, "TMA stages use K=128");
 +    DG_STATIC_ASSERT(SF_GRAN == 32 or SF_GRAN == 128, "Unsupported scale granularity");
-+    DG_STATIC_ASSERT(SF_GRAN != 32 or (BLOCK_N % 32 == 0 and kGemmType == GemmType::Normal),
-+                     "Block32 currently supports dense GEMM with aligned N tiles");
++    // Block32 keeps one activation scale per 32-element K slice and one B-scale row per
++    // 32-wide N slice; neither depends on the block scheduler, so the masked M-grouped layout
++    // (whose per-group base offsets and `masked_m` row limits live in the scheduler and the TMA
++    // descriptors) supports it as well.
++    DG_STATIC_ASSERT(SF_GRAN != 32 or (BLOCK_N % 32 == 0 and
++                     (kGemmType == GemmType::Normal or kGemmType == GemmType::MGroupedMasked)),
++                     "Block32 supports dense GEMM and masked M-grouped GEMM with aligned N tiles");
      DG_STATIC_ASSERT(
          math::constexpr_ceil_div(BLOCK_N, BLOCK_K) == 1 or
          (math::constexpr_gcd(BLOCK_N, BLOCK_K) == BLOCK_N - BLOCK_K), "Too much B scales in a single block");
-@@ -67,6 +70,21 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+@@ -67,6 +76,21 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
      using WGMMA = typename mma::sm90::FP8MMASelector<BLOCK_N>::type;
      using Barrier = cutlass::arch::ClusterTransactionBarrier;
      DG_STATIC_ASSERT(BLOCK_M % WGMMA::M == 0 or BLOCK_M < WGMMA::M, "Invalid block size");
@@ -355,7 +453,7 @@ index 5a61743..41bea13 100644
  
      // Overwrite shape constants if the compiler gives
      shape_m = SHAPE_M != 0 ? SHAPE_M : shape_m;
-@@ -78,11 +96,12 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+@@ -78,11 +102,12 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
      static constexpr uint32_t SMEM_D_SIZE = math::constexpr_align(BLOCK_M * BLOCK_N * static_cast<uint32_t>(sizeof(__nv_bfloat16)), 1024u);
      static constexpr uint32_t SMEM_A_SIZE_PER_STAGE = BLOCK_M * BLOCK_K * sizeof(__nv_fp8_e4m3);
      static constexpr uint32_t SMEM_B_SIZE_PER_STAGE = BLOCK_N * BLOCK_K * sizeof(__nv_fp8_e4m3);
@@ -372,7 +470,7 @@ index 5a61743..41bea13 100644
  
      // NOTES: Make sure we have enough shared memory for WGMMA padding
      static constexpr uint32_t WGMMA_A_SIZE_PER_STAGE = WGMMA::M * BLOCK_K * sizeof(__nv_fp8_e4m3);
-@@ -194,8 +213,8 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+@@ -194,8 +219,8 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
                      tma::copy<BLOCK_K, BLOCK_M, kSwizzleAMode, __nv_fp8_e4m3, kIsBatchedMM>(&tensor_map_a, &full_barrier,
                               smem_a[stage_idx], k_idx, scheduler.get_global_idx<kWithGroupOffsetA>(shape_m, BLOCK_M, m_block_idx),
                               num_tma_multicast_a, batch_idx);
@@ -383,7 +481,7 @@ index 5a61743..41bea13 100644
                               num_tma_multicast_a);
  
                      // Issue TMA B
-@@ -234,7 +253,9 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+@@ -234,26 +259,38 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
                  num_former_iters = min(BLOCK_N, BLOCK_K - n_block_idx * BLOCK_N % BLOCK_K) / 8;
                  num_full_iters = min(shape_n - n_block_idx * BLOCK_N, BLOCK_N) / 8;
              }
@@ -394,9 +492,13 @@ index 5a61743..41bea13 100644
  
              // Load B scales with math warp-groups
              // NOTES: except the first warp, we want to overlap loading B scales with TMA stores between tasks
-@@ -242,18 +263,25 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+             if (threadIdx.x >= 32) {
                  auto previous_group_offset = scheduler.template get_global_idx<true, sched::IndexType::SF_K>(shape_n_sfb * shape_k_scales, 0, 0, m_block_idx);
-                 const uint32_t stride_n_sfb = kMajorSFB == cute::UMMA::Major::MN ? 1 : shape_k_scales;
+-                const uint32_t stride_n_sfb = kMajorSFB == cute::UMMA::Major::MN ? 1 : shape_k_scales;
++                // `sfb_row_stride` is the caller's SFB row pitch: it is wider than `shape_k_scales` when the
++                // weight scales are read in place from a column shard of a wider tensor; 0 means packed.
++                const uint32_t stride_n_sfb = kMajorSFB == cute::UMMA::Major::MN ? 1 :
++                                              (sfb_row_stride != 0 ? sfb_row_stride : shape_k_scales);
                  const uint32_t stride_k_sfb = kMajorSFB == cute::UMMA::Major::MN ? shape_n_sfb : 1;
 -                auto local_sfb = sfb + previous_group_offset + ((n_block_idx * BLOCK_N) / BLOCK_K) * stride_n_sfb;
 -
@@ -428,7 +530,7 @@ index 5a61743..41bea13 100644
              
              // Pick threads whose WGMMA results are to be stored in shared memory
              DG_STATIC_ASSERT(BLOCK_M >= 64 or kNumMathThreads == 128, "Only one math warp group for `BLOCK_M < 64`");
-@@ -273,7 +301,7 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+@@ -273,7 +310,7 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
              // Skip useless computations
              if (scheduler.is_computation_valid(m_block_idx, math_wg_idx * WGMMA::M)) {
                  // The compiler must know the dynamic variable `num_former_iters`'s real value
@@ -437,7 +539,7 @@ index 5a61743..41bea13 100644
                  constexpr uint32_t kGap = math::constexpr_gcd(BLOCK_K, BLOCK_N) / 8;
                  constexpr uint32_t kEnd = kShouldOptimize ? BLOCK_K / 8 : 0;
  
-@@ -284,66 +312,151 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+@@ -284,66 +321,151 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
                          const auto a_desc_base_lo = a_desc_lo + stage_idx * (SMEM_A_SIZE_PER_STAGE / 16);
                          const auto b_desc_base_lo = b_desc_lo + stage_idx * (SMEM_B_SIZE_PER_STAGE / 16);
  

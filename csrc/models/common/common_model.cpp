@@ -270,6 +270,11 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
 #endif
 
   size_t free_device_mem_before_init, free_device_mem_after_init, total_device_mem;
+#ifdef ENABLE_CUDA
+  // 权重加载（含 wo_a 反量化）期间的临时 tensor 释放后仍滞留在 PyTorch caching
+  // allocator 中，会让 Pre-init/Init 边界账本低估真实占用；采样前先归还驱动。
+  c10::cuda::CUDACachingAllocator::emptyCache();
+#endif
   MemGetInfo(&free_device_mem_before_init, &total_device_mem);
 
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);

@@ -315,7 +315,10 @@ class ScheduleConfigParserTest : public ::testing::Test {
   // 生成可指定并行度（tp/dp/cp）的临时 YAML，供 CP 配置校验单测使用。
   // 只写入触发 ParseRuntimeConfig 所需的最小字段，避免其它校验掩盖 CP 校验结果。
   std::string CreateTempYamlConfigWithCp(size_t tensor_para_size, size_t attn_data_para_size, size_t attn_cp_size,
-                                         int decode_grouping = 0, bool enable_swa_bounded_replay = false) {
+                                         int decode_grouping = 0, bool enable_swa_bounded_replay = false,
+                                         int deployment_mode = 0, size_t expert_para_size = 1,
+                                         size_t mtp_step_num = 0, bool enable_adaptive_mtp = false,
+                                         bool enable_auto_prefix_cache = false) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_cp_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -338,14 +341,19 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "    tensor_para_size: " << tensor_para_size << "\n";
     file << "    pipeline_para_size: 1\n";
     file << "    attn_data_para_size: " << attn_data_para_size << "\n";
+    file << "    expert_para_size: " << expert_para_size << "\n";
     file << "  context_parallel:\n";
     file << "    attn_cp_size: " << attn_cp_size << "\n";
+    file << "    deployment_mode: " << deployment_mode << "\n";
     file << "    decode_grouping: " << decode_grouping << "\n";
     file << "  batch_scheduler:\n";
     file << "    max_waiting_queue_len: 100\n";
     file << "    max_token_len: 4096\n";
     file << "    max_step_tokens: 4096\n";
     file << "    max_batch_size: 32\n";
+    file << "    mtp_step_num: " << mtp_step_num << "\n";
+    file << "    enable_adaptive_mtp: " << (enable_adaptive_mtp ? "true" : "false") << "\n";
+    file << "    enable_auto_prefix_cache: " << (enable_auto_prefix_cache ? "true" : "false") << "\n";
     file << "    enable_decoder_swa_bounded_replay: " << (enable_swa_bounded_replay ? "true" : "false") << "\n";
     file << "  block_manager:\n";
     file << "    block_token_num: 16\n";
@@ -4636,11 +4644,9 @@ TEST_F(ScheduleConfigParserTest, DecoderSwaBoundedReplayRejectsAddCardDecodeGrou
   }
 }
 
-// Control for the test above: the same topology with decode_grouping=0 must parse, so the
-// rejection is attributable to decode_grouping alone. Kunlun only: it is the one backend that has
-// wired PCP into the bounded replay path, so CUDA rejects this topology outright (see
-// DecoderSwaBoundedReplayRejectsCpOnCuda).
-#ifdef ENABLE_KUNLUN
+// Control for the test above: squeeze CP without decode_grouping parses with bounded replay on both
+// CUDA and Kunlun.
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
 TEST_F(ScheduleConfigParserTest, DecoderSwaBoundedReplayAcceptsCpWithoutDecodeGrouping) {
   int device_num = 0;
   GetDeviceCount(&device_num);
@@ -4663,12 +4669,9 @@ TEST_F(ScheduleConfigParserTest, DecoderSwaBoundedReplayAcceptsCpWithoutDecodeGr
 
   EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 }
-#endif  // ENABLE_KUNLUN
 
-// PCP + bounded replay is only wired up on Kunlun, so every other backend must reject the
-// combination at parse time instead of accepting a topology it cannot run.
-#ifdef ENABLE_CUDA
-TEST_F(ScheduleConfigParserTest, DecoderSwaBoundedReplayRejectsCpOnCuda) {
+// Combined capability matrix: squeeze CP + bounded replay + MTP/DSpark parses cleanly.
+TEST_F(ScheduleConfigParserTest, DecoderSwaBoundedReplayAndMtpAcceptsSqueezeCp) {
   int device_num = 0;
   GetDeviceCount(&device_num);
   if (device_num < 2) {
@@ -4676,7 +4679,8 @@ TEST_F(ScheduleConfigParserTest, DecoderSwaBoundedReplayRejectsCpOnCuda) {
                  << " device(s) visible.";
   }
   std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*decode_grouping=*/0,
-                                                     /*enable_swa_bounded_replay=*/true);
+                                                     /*enable_swa_bounded_replay=*/true, /*deployment_mode=*/0,
+                                                     /*expert_para_size=*/1, /*mtp_step_num=*/5);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
@@ -4686,17 +4690,273 @@ TEST_F(ScheduleConfigParserTest, DecoderSwaBoundedReplayRejectsCpOnCuda) {
   model_config->mla = nullptr;
   model_config->dsv4_attn = nullptr;
   model_config->num_key_value_heads = 1;
+  model_config->num_nextn_predict_layers = 3;
+  model_config->dspark_config.dspark_block_size = 5;
+  model_config->dspark = &model_config->dspark_config;
+  model_config->max_training_seq_len = 4096;
+
+  EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+}
+
+// Combined capability matrix: add-card deployment_mode=1 is rejected when MTP is active with CP + replay.
+TEST_F(ScheduleConfigParserTest, DecoderSwaBoundedReplayAndMtpRejectsAddCardDeploymentMode) {
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+  if (device_num < 2) {
+    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
+                 << " device(s) visible.";
+  }
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*decode_grouping=*/0,
+                                                     /*enable_swa_bounded_replay=*/true, /*deployment_mode=*/1,
+                                                     /*expert_para_size=*/2, /*mtp_step_num=*/5);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = std::make_shared<DeepSeekV41Config>();
+  model_config->moe = nullptr;
+  model_config->mla = nullptr;
+  model_config->dsv4_attn = nullptr;
+  model_config->num_key_value_heads = 1;
+  model_config->num_nextn_predict_layers = 3;
+  model_config->dspark_config.dspark_block_size = 5;
+  model_config->dspark = &model_config->dspark_config;
   model_config->max_training_seq_len = 4096;
 
   try {
     parser_->ParseScheduleConfig(yaml_reader, *model_config);
-    FAIL() << "bounded replay must reject context parallelism on non-Kunlun backends (attn_cp_size=2)";
+    FAIL() << "bounded replay + MTP must reject deployment_mode=1 (add_card) when attn_cp_size > 1";
   } catch (const std::exception &error) {
     const std::string message = error.what();
-    EXPECT_NE(message.find("only supported on Kunlun"), std::string::npos) << message;
+    EXPECT_NE(message.find("deployment_mode=0"), std::string::npos) << message;
   }
 }
-#endif  // ENABLE_CUDA
+
+// Combined capability matrix: decode_grouping=1 is still rejected when bounded replay + MTP are combined.
+TEST_F(ScheduleConfigParserTest, DecoderSwaBoundedReplayAndMtpRejectsAddCardDecodeGrouping) {
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+  if (device_num < 2) {
+    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
+                 << " device(s) visible.";
+  }
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*decode_grouping=*/1,
+                                                     /*enable_swa_bounded_replay=*/true, /*deployment_mode=*/1,
+                                                     /*expert_para_size=*/2, /*mtp_step_num=*/5);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = std::make_shared<DeepSeekV41Config>();
+  model_config->moe = nullptr;
+  model_config->mla = nullptr;
+  model_config->dsv4_attn = nullptr;
+  model_config->num_key_value_heads = 1;
+  model_config->num_nextn_predict_layers = 3;
+  model_config->dspark_config.dspark_block_size = 5;
+  model_config->dspark = &model_config->dspark_config;
+  model_config->max_training_seq_len = 4096;
+
+  try {
+    parser_->ParseScheduleConfig(yaml_reader, *model_config);
+    FAIL() << "bounded replay + MTP must reject decode_grouping=1 when attn_cp_size > 1";
+  } catch (const std::exception &error) {
+    const std::string message = error.what();
+    EXPECT_NE(message.find("decode_grouping=1"), std::string::npos) << message;
+  }
+}
+#endif  // ENABLE_CUDA || ENABLE_KUNLUN
+
+// Verified PCP + DSpark/MTP combination: squeeze CP (deployment_mode=0, decode_grouping=0) parses.
+TEST_F(ScheduleConfigParserTest, Eagle3WithContextParallelIsRejected) {
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+  if (device_num < 2) {
+    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
+                 << " device(s) visible.";
+  }
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*decode_grouping=*/0,
+                                                     /*enable_swa_bounded_replay=*/false, /*deployment_mode=*/0,
+                                                     /*expert_para_size=*/1, /*mtp_step_num=*/0);
+  ASSERT_FALSE(yaml_path.empty());
+  std::string content;
+  {
+    std::ifstream in(yaml_path);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    content = ss.str();
+  }
+  const size_t pos = content.find("mtp_step_num: 0");
+  ASSERT_NE(pos, std::string::npos);
+  content.replace(pos, std::string("mtp_step_num: 0").size(), "mtp_step_num: 0\n    eagle3_step_num: 1");
+  {
+    std::ofstream out(yaml_path);
+    out << content;
+  }
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = std::make_shared<DeepSeekV41Config>();
+  model_config->moe = nullptr;
+  model_config->mla = nullptr;
+  model_config->dsv4_attn = nullptr;
+  model_config->num_key_value_heads = 1;
+  // HasEagle3Draft() keys on the draft checkpoint path, so the rejection must see a real draft model.
+  model_config->eagle3_config.draft_model_path = "/synthetic/eagle3/draft_model";
+  model_config->eagle3_config.architecture = Eagle3Architecture::kLlamaForCausalLMEagle3;
+  model_config->eagle3 = &model_config->eagle3_config;
+  model_config->max_training_seq_len = 4096;
+
+  try {
+    parser_->ParseScheduleConfig(yaml_reader, *model_config);
+    FAIL() << "eagle3_step_num > 0 must be rejected when attn_cp_size > 1";
+  } catch (const std::exception& error) {
+    EXPECT_NE(std::string(error.what()).find("eagle3_step_num"), std::string::npos) << error.what();
+  }
+}
+
+TEST_F(ScheduleConfigParserTest, MtpAcceptsSqueezeCpWithoutDecodeGrouping) {
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+  if (device_num < 2) {
+    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
+                 << " device(s) visible.";
+  }
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*decode_grouping=*/0,
+                                                     /*enable_swa_bounded_replay=*/false, /*deployment_mode=*/0,
+                                                     /*expert_para_size=*/1, /*mtp_step_num=*/5);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = std::make_shared<DeepSeekV41Config>();
+  model_config->moe = nullptr;
+  model_config->mla = nullptr;
+  model_config->dsv4_attn = nullptr;
+  model_config->num_key_value_heads = 1;
+  model_config->num_nextn_predict_layers = 3;
+  model_config->dspark_config.dspark_block_size = 5;
+  model_config->dspark = &model_config->dspark_config;
+  model_config->max_training_seq_len = 4096;
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+}
+
+// Rejected: MTP/DSpark under PCP is not supported with deployment_mode=1 (add_card).
+TEST_F(ScheduleConfigParserTest, MtpRejectsAddCardCp) {
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+  if (device_num < 2) {
+    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
+                 << " device(s) visible.";
+  }
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*decode_grouping=*/0,
+                                                     /*enable_swa_bounded_replay=*/false, /*deployment_mode=*/1,
+                                                     /*expert_para_size=*/2, /*mtp_step_num=*/5);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = std::make_shared<DeepSeekV41Config>();
+  model_config->moe = nullptr;
+  model_config->mla = nullptr;
+  model_config->dsv4_attn = nullptr;
+  model_config->num_key_value_heads = 1;
+  model_config->num_nextn_predict_layers = 3;
+  model_config->dspark_config.dspark_block_size = 5;
+  model_config->dspark = &model_config->dspark_config;
+  model_config->max_training_seq_len = 4096;
+
+  try {
+    parser_->ParseScheduleConfig(yaml_reader, *model_config);
+    FAIL() << "MTP/DSpark must reject deployment_mode=1 (add_card) when attn_cp_size > 1";
+  } catch (const std::exception &error) {
+    const std::string message = error.what();
+    EXPECT_NE(message.find("deployment_mode=0"), std::string::npos) << message;
+  }
+}
+
+// Rejected: MTP/DSpark under PCP is not supported with decode_grouping=1.
+TEST_F(ScheduleConfigParserTest, MtpRejectsDecodeGroupingCp) {
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+  if (device_num < 2) {
+    GTEST_SKIP() << "CP config validation needs tensor_parallel_size=2, but only " << device_num
+                 << " device(s) visible.";
+  }
+  std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/2, /*dp=*/1, /*cp=*/2, /*decode_grouping=*/1,
+                                                     /*enable_swa_bounded_replay=*/false, /*deployment_mode=*/1,
+                                                     /*expert_para_size=*/2, /*mtp_step_num=*/5);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+  auto model_config = std::make_shared<DeepSeekV41Config>();
+  model_config->moe = nullptr;
+  model_config->mla = nullptr;
+  model_config->dsv4_attn = nullptr;
+  model_config->num_key_value_heads = 1;
+  model_config->num_nextn_predict_layers = 3;
+  model_config->dspark_config.dspark_block_size = 5;
+  model_config->dspark = &model_config->dspark_config;
+  model_config->max_training_seq_len = 4096;
+
+  try {
+    parser_->ParseScheduleConfig(yaml_reader, *model_config);
+    FAIL() << "MTP/DSpark must reject decode_grouping=1 when attn_cp_size > 1";
+  } catch (const std::exception &error) {
+    const std::string message = error.what();
+    EXPECT_NE(message.find("decode_grouping=0"), std::string::npos) << message;
+  }
+}
+
+// Accepted: adaptive MTP (dynamic DSpark) is verified with squeeze PCP, i.e. deployment_mode=0 and
+// decode_grouping=0. The per-request confidence matrix does not scale with CP (decode rows are
+// replicated on every CP rank), so the only CP restrictions that remain are the two squeeze ones.
+TEST_F(ScheduleConfigParserTest, AdaptiveMtpAcceptedWithSqueezeCp) {
+  int device_num = 0;
+  GetDeviceCount(&device_num);
+
+  const auto parse_once = [&](size_t cp_size) {
+    SCOPED_TRACE(cp_size);
+    if (device_num < static_cast<int>(cp_size)) {
+      GTEST_SKIP() << "CP config validation needs tensor_parallel_size=" << cp_size << ", but only " << device_num
+                   << " device(s) visible.";
+    }
+    std::string yaml_path = CreateTempYamlConfigWithCp(/*tp=*/cp_size, /*dp=*/1, /*cp=*/cp_size,
+                                                       /*decode_grouping=*/0, /*enable_swa_bounded_replay=*/false,
+                                                       /*deployment_mode=*/0, /*expert_para_size=*/1,
+                                                       /*mtp_step_num=*/5, /*enable_adaptive_mtp=*/true,
+                                                       /*enable_auto_prefix_cache=*/true);
+    ASSERT_FALSE(yaml_path.empty());
+    YamlReader yaml_reader;
+    ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+
+    auto model_config = std::make_shared<DeepSeekV41Config>();
+    model_config->moe = nullptr;
+    model_config->mla = nullptr;
+    model_config->dsv4_attn = nullptr;
+    model_config->num_key_value_heads = 1;
+    model_config->num_nextn_predict_layers = 3;
+    model_config->dspark_config.dspark_block_size = 5;
+    model_config->dspark = &model_config->dspark_config;
+    model_config->max_training_seq_len = 4096;
+
+    ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+    BatchSchedulerConfig batch_config;
+    ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
+    // Dynamic DSpark must survive the CP validation unchanged.
+    EXPECT_TRUE(batch_config.enable_adaptive_mtp);
+    EXPECT_EQ(batch_config.mtp_step_num, 5u);
+    EXPECT_EQ(batch_config.dspark_block_size, 5u);
+    EXPECT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
+  };
+
+  parse_once(/*cp_size=*/2);
+  parse_once(/*cp_size=*/4);
+}
 
 TEST_F(ScheduleConfigParserTest, SwaEncoderReplayAndApproxAltBothForcedOff) {
   std::string yaml_path = CreateTempYamlConfig(/*enable_prefix_caching=*/true, 0, false, 0, 4096, false,

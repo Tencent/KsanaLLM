@@ -11,12 +11,15 @@
 
 namespace ksana_llm {
 
-#ifdef ENABLE_KUNLUN
-// Build decode head/group views from final, post-processed PCP weights. Only wo_b's
-// non-contiguous input-column shard needs its own allocation. Also used by synthetic tests.
+// Build the decode-TP views/slices of the PCP attention weights from the final, post-processed
+// weights: wq_b and wo_a split their output channels / output groups, wo_b splits the matching
+// input channels (its per-rank partial products are summed over the CP communicator) and attn_sink
+// splits this rank's local heads. Every split that a row block of the stored layout can express
+// stays a zero-copy view; only an inner-dim split (the blockwise `wo_b`) allocates. Prefill keeps
+// consuming the full weights, so both geometries coexist side by side. Also called directly by the
+// synthetic weight-loader tests.
 Status CreateDsv41DecodeTpWeights(std::unordered_map<std::string, Tensor>& weights, int cp_rank, int cp_size,
                                   Context& context);
-#endif
 
 // The deepseek v4.1 weight loader.
 //
@@ -33,6 +36,11 @@ Status CreateDsv41DecodeTpWeights(std::unordered_map<std::string, Tensor>& weigh
 //   * Kunlun PCP decode-TP views, published after the V4 post-process has finalized
 //     weight layout and scales. Prefill retains the original full PCP weights.
 // Everything else is delegated to DeepSeekV4WeightLoader::ProcessModelWeights.
+//
+// PCP decode-TP views are published after that V4 post-process has finalized the weight layouts and
+// scales (PostProcessModelWeights): the decode path runs on head/group shards of the same weights
+// while prefill keeps the full PCP geometry, so no weight is moved and only `wo_b`'s inner-dim shard
+// is materialized.
 
 // DSpark MTP checkpoint names are also normalized by the weight map: V4.1's
 // `mtp.N.markov_head.{embed,head}.weight` are mapped onto V4's `markov_{w1,w2}` slots so the shared
@@ -53,7 +61,10 @@ class DeepSeekV41WeightLoader : public DeepSeekV4WeightLoader {
                                      std::unordered_map<std::string, Tensor>& device_model_weights,
                                      std::unordered_map<std::string, Tensor>& left_host_weights) override;
 
-  Status PostProcessModelWeights(std::unordered_map<std::string, Tensor>& device_model_weights, int dev_rank) override;
+  // Publish the decode-TP attention shards (see CreateDsv41DecodeTpWeights) once the V4 post-process
+  // has finalized every layout and scale.
+  virtual Status PostProcessModelWeights(std::unordered_map<std::string, Tensor>& device_model_weights,
+                                         int dev_rank) override;
 
  protected:
   size_t GetSharedExpertTensorParallelSize() const override;

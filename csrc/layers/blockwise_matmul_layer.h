@@ -26,6 +26,13 @@ class BlockwiseMatMulLayer : public MatMulBaseLayer {
 
   virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
 
+  // Grouped-Bmm fast path (see Bmm::ForwardFp8Grouped): the caller pre-quantized the
+  // activation into this layer's workspace and the [m, n] result belongs to one column of a
+  // wider [rows, outer_stride] output. `outer_stride` is that row pitch in elements; with it
+  // the GEMM stores only the `m` real rows, while the activation scales keep the
+  // RoundUp(m, 4) pitch DeepGEMM derives for its scale TMA descriptor.
+  void EnablePitchedRowOutput(int output_outer_stride);
+
   // --- test access ---
   void SetGemmType(BlockwiseMatMulLayer::Fp8GemmType gemm_type);
   BlockwiseMatMulLayer::Fp8GemmType PickGemmType(size_t m);
@@ -71,6 +78,11 @@ class BlockwiseMatMulLayer : public MatMulBaseLayer {
 
   // When true, it indicates that quantization has already been performed elsewhere and stored in the workspace buffer
   bool skip_quant_ = false;
+
+  // Grouped-Bmm fast path (see EnablePitchedRowOutput): store only the real rows and let the
+  // bridge write into a wider output whose row pitch is output_outer_stride_ elements.
+  bool real_row_output_ = false;
+  int output_outer_stride_ = 0;
 
   float swiglu_limit_ = 0.0f;
 

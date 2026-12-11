@@ -122,6 +122,13 @@ struct StandardSharedAttentionMeta : public SharedAttentionMeta {
   // like rotary_embedding_pos, since it stays unused (and cheap) when cp_size == 1.
   Tensor cp_token_reverse_index;
 
+  // Full-sequence rotary positions [prefill_full | decode] for consumers that operate on the
+  // replicated full sequence under CP (e.g. DSpark InjectKV writing into each rank's SWA KV
+  // pool), whereas `rotary_embedding_pos` holds only this rank's local zigzag prefill positions
+  // when attn_cp_size > 1.
+  Tensor cp_full_rotary_embedding_pos;
+  std::vector<int64_t> cp_full_rotary_pos_host;
+
   // One group-major decode layout per input slot, shared by routing and output merges.
   Tensor decode_group_reverse_index;
   std::vector<int> decode_group_reverse_index_host;

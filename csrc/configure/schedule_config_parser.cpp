@@ -491,27 +491,49 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
     // holds only the tail rows, so a nonzero group offset indexes past them. With a single routing
     // group (the non-add-card case) the offset is always 0 and the slice is the whole trunk, which is
     // exactly right.
-    KLLM_CHECK_WITH_INFO(!runtime_config_.parallel_basic_config.IsAddCardDpGrouping(),
-                         "enable_decoder_swa_bounded_replay does not support decode_grouping=1 (add-card decode DP "
-                         "grouping); the tail row space and the DP group offsets disagree");
-#if !defined(ENABLE_CUDA) && !defined(ENABLE_KUNLUN)
-    KLLM_CHECK_WITH_INFO(false, "enable_decoder_swa_bounded_replay requires CUDA or Kunlun");
+    // Unified backend x CP x replay capability matrix (checked alongside MTP x CP in ParseBatchSchedulerConfig).
+    enum class ConfigBackend { kCuda, kKunlun, kOther };
+    struct CpReplayCapabilities {
+      bool bounded_replay;
+      bool bounded_replay_adp;
+      bool bounded_replay_cp;
+      bool bounded_replay_add_card_grouping;
+    };
+#if defined(ENABLE_CUDA)
+    constexpr ConfigBackend kBackend = ConfigBackend::kCuda;
+#elif defined(ENABLE_KUNLUN)
+    constexpr ConfigBackend kBackend = ConfigBackend::kKunlun;
+#else
+    constexpr ConfigBackend kBackend = ConfigBackend::kOther;
 #endif
-#if !defined(ENABLE_CUDA)
-    // Only the CUDA tail path has been migrated to the cross-DP trunk layout; non-CUDA
-    // backends still expect single-group local layouts and must reject ADP > 1.
+    constexpr auto GetCpReplayCapabilities = [](ConfigBackend backend) -> CpReplayCapabilities {
+      switch (backend) {
+        case ConfigBackend::kCuda:
+          return {/*bounded_replay=*/true, /*bounded_replay_adp=*/true, /*bounded_replay_cp=*/true,
+                  /*bounded_replay_add_card_grouping=*/false};
+        case ConfigBackend::kKunlun:
+          return {/*bounded_replay=*/true, /*bounded_replay_adp=*/false, /*bounded_replay_cp=*/true,
+                  /*bounded_replay_add_card_grouping=*/false};
+        case ConfigBackend::kOther:
+          return {/*bounded_replay=*/false, /*bounded_replay_adp=*/false, /*bounded_replay_cp=*/false,
+                  /*bounded_replay_add_card_grouping=*/false};
+      }
+      return {};
+    };
+    const CpReplayCapabilities caps = GetCpReplayCapabilities(kBackend);
+    KLLM_CHECK_WITH_INFO(caps.bounded_replay, "enable_decoder_swa_bounded_replay requires CUDA or Kunlun");
     KLLM_CHECK_WITH_INFO(
-        runtime_config_.parallel_basic_config.attn_data_parallel_size <= 1,
+        caps.bounded_replay_adp || runtime_config_.parallel_basic_config.attn_data_parallel_size <= 1,
         fmt::format("enable_decoder_swa_bounded_replay with attn_data_para_size {} > 1 is only supported on CUDA",
                     runtime_config_.parallel_basic_config.attn_data_parallel_size));
-#endif
-#if !defined(ENABLE_KUNLUN)
-    // Only the Kunlun backend has wired PCP into the bounded replay path.
     KLLM_CHECK_WITH_INFO(
-        runtime_config_.parallel_basic_config.attn_cp_size <= 1,
-        fmt::format("enable_decoder_swa_bounded_replay with attn_cp_size {} > 1 is only supported on Kunlun",
+        caps.bounded_replay_cp || runtime_config_.parallel_basic_config.attn_cp_size <= 1,
+        fmt::format("enable_decoder_swa_bounded_replay with attn_cp_size {} > 1 is not supported on this backend",
                     runtime_config_.parallel_basic_config.attn_cp_size));
-#endif
+    KLLM_CHECK_WITH_INFO(
+        caps.bounded_replay_add_card_grouping || !runtime_config_.parallel_basic_config.IsAddCardDpGrouping(),
+        "enable_decoder_swa_bounded_replay does not support decode_grouping=1 (add-card decode DP grouping); "
+        "the tail row space and the DP group offsets disagree");
   }
 
   if (runtime_config_.parallel_basic_config.tensor_parallel_size == 0) {
@@ -880,6 +902,36 @@ Status ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, 
       (batch_scheduler_config_.dspark_block_size == 0 || batch_scheduler_config_.mtp_step_num == 0)) {
     batch_scheduler_config_.enable_adaptive_mtp = false;
     KLLM_LOG_WARNING << "DSpark is disabled, enable_adaptive_mtp will be set to false.";
+  }
+
+  if (runtime_config_.parallel_basic_config.attn_cp_size > 1) {
+    KLLM_CHECK_WITH_INFO(
+        batch_scheduler_config_.eagle3_step_num == 0,
+        fmt::format("eagle3_step_num={} with attn_cp_size={} > 1 is not supported yet; "
+                    "set setting.batch_scheduler.eagle3_step_num=0 or setting.context_parallel.attn_cp_size=1.",
+                    batch_scheduler_config_.eagle3_step_num, runtime_config_.parallel_basic_config.attn_cp_size));
+  }
+  if (runtime_config_.parallel_basic_config.attn_cp_size > 1 && batch_scheduler_config_.mtp_step_num > 0) {
+    // DSpark / MTP under PCP is verified for squeeze CP without decode grouping
+    // (deployment_mode=0, decode_grouping=0, attn_data_parallel_size=1; works with or without
+    // enable_decoder_swa_bounded_replay on CUDA and Kunlun). Reject add_card / decode_grouping
+    // upfront instead of hitting out-of-bounds KV injection at runtime.
+    KLLM_CHECK_WITH_INFO(
+        runtime_config_.parallel_basic_config.decode_grouping == 0,
+        fmt::format("mtp_step_num={} with attn_cp_size={} > 1 does not support decode_grouping=1; "
+                    "set setting.batch_scheduler.mtp_step_num=0 or setting.context_parallel.decode_grouping=0.",
+                    batch_scheduler_config_.mtp_step_num, runtime_config_.parallel_basic_config.attn_cp_size));
+    KLLM_CHECK_WITH_INFO(
+        runtime_config_.parallel_basic_config.deployment_mode == 0,
+        fmt::format("mtp_step_num={} with attn_cp_size={} > 1 only supports deployment_mode=0 (squeeze); "
+                    "deployment_mode={} (add_card) is not supported with MTP/DSpark yet. "
+                    "Set setting.batch_scheduler.mtp_step_num=0 or setting.context_parallel.deployment_mode=0.",
+                    batch_scheduler_config_.mtp_step_num, runtime_config_.parallel_basic_config.attn_cp_size,
+                    runtime_config_.parallel_basic_config.deployment_mode));
+    // Adaptive MTP (dynamic DSpark: a per-request confidence score picks the draft length) is verified
+    // with squeeze PCP as well, so it is admitted here via the same two conditions above. The
+    // confidence matrix is per decode request -- decode rows are replicated on every CP rank and the
+    // D2H copy rides the primary compute stream -- so CP does not add any indexing of its own.
   }
 
   KLLM_LOG_INFO << "mtp_step_num: " << batch_scheduler_config_.mtp_step_num

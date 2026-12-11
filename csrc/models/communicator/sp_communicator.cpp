@@ -159,7 +159,9 @@ Status SpCommunicator::GatherInputs(const std::vector<Tensor*>& inputs) {
 
   size_t row_bytes = 0;
   for (const auto* input : inputs) {
-    KLLM_CHECK_WITH_INFO(input != nullptr && input->shape.size() == 2 && input->shape[0] == valid_rows_,
+    // Callers pass either a full-row view (Rows()) or a valid-row view; the documented contract is a
+    // Rows()-row reservation, so the logical row count only has to cover this rank's valid rows.
+    KLLM_CHECK_WITH_INFO(input != nullptr && input->shape.size() == 2 && input->shape[0] >= valid_rows_,
                          "SP input field must contain this rank's valid rows");
     row_bytes += input->shape[1] * input->GetDTypeSize();
   }

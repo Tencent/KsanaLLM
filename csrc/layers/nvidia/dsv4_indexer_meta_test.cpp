@@ -457,5 +457,154 @@ TEST_F(NvidiaIndexerMetaTest, RejectsBatchBeyondTokenCapacity) {
   EXPECT_THROW(owner_.BindBatchViews(requests, Dsv4IndexerBatchMeta::Type::kPrefill, meta), std::runtime_error);
 }
 
+// PCP shards the indexer's Q side: SetPcpPrefillRows narrows every Q-side view to this rank's zigzag rows
+// and rebuilds the host chunk table over exactly those rows, while the K side (per-request compressed
+// offsets and the visible-length walk) keeps addressing the CP group's global packed space. Nothing else
+// drives that path -- it needs cp_size > 1 at Init and a prefill batch bound first -- so pin it here.
+TEST_F(NvidiaIndexerMetaTest, PcpLocalPrefillRowsNarrowQAndKeepTheKvSideGlobal) {
+  runtime_.parallel_basic_config.attn_cp_size = 4;
+  Dsv4IndexerMeta owner;
+  owner.Init(runtime_, model_, 2, 2048, 0);
+
+  // Zero prefix and a real cached prefix, so both the extend-only and the prefix-offset row mapping run.
+  for (const std::vector<int>& prefixes : std::vector<std::vector<int>>{{0, 0}, {11, 20}}) {
+    SCOPED_TRACE(testing::PrintToString(prefixes));
+    owner.ResetCursor();
+    Dsv4IndexerBatchMeta meta;
+    owner.BindBatchViews(Requests({6, 5}, prefixes), Dsv4IndexerBatchMeta::Type::kPrefill, meta);
+    EXPECT_EQ(meta.token_num, 11u);
+
+    // Zigzag share of two requests in the new-token-only space: request 0 owns {0,2,4}, request 1 {6,8,10}.
+    const std::vector<int> local{0, 2, 4, 6, 8, 10};
+    owner.SetPcpPrefillRows(meta, local);
+    EXPECT_TRUE(meta.pcp_local);
+    EXPECT_EQ(meta.pcp_local_abs_positions, local);
+    EXPECT_EQ(meta.token_num, local.size());
+    const std::vector<size_t> rows{local.size()};
+    EXPECT_EQ(meta.positions_tensor.shape, rows);
+    EXPECT_EQ(meta.positions_host.shape, rows);
+    EXPECT_EQ(meta.store_out_loc_host.shape, rows);
+    EXPECT_EQ(meta.batch_indices_host.shape, rows);
+    for (auto& ratio : meta.ratio_metas) {
+      EXPECT_EQ(ratio.seq_lens_host.shape, rows);
+      EXPECT_EQ(ratio.cu_seq_len_k_start_host.shape, rows);
+      EXPECT_EQ(ratio.cu_seq_len_k_end_host.shape, rows);
+      EXPECT_EQ(ratio.cu_seq_len_blocks_host.shape, rows);
+    }
+
+    owner.Prepare(meta, UploadStream());
+    StreamSynchronize(UploadStream());
+
+    const size_t seq0 = 6 + prefixes[0];
+    const size_t seq1 = 5 + prefixes[1];
+    // One Q index per rank-local row, but every position stays absolute in the request's full sequence.
+    std::vector<int64_t> positions;
+    std::vector<int32_t> owners;
+    std::vector<int32_t> store_loc;
+    for (size_t r = 0; r < 2; ++r) {
+      const int extend = r == 0 ? 6 : 5;
+      const int prefix = prefixes[r];
+      const int block = 17 + 8 * static_cast<int>(r);
+      for (int abs_pos = 0; abs_pos < extend; abs_pos += 2) {
+        const int pos = prefix + abs_pos;
+        positions.push_back(pos);
+        owners.push_back(static_cast<int32_t>(r));
+        store_loc.push_back((block + pos / 16) * 16 + pos % 16);
+      }
+    }
+    EXPECT_EQ(HostValues<int64_t>(meta.positions_host), positions);
+    EXPECT_EQ(HostValues<int32_t>(meta.batch_indices_host), owners);
+    EXPECT_EQ(HostValues<int32_t>(meta.store_out_loc_host), store_loc);
+    EXPECT_EQ(DeviceValues<int64_t>(meta.positions_tensor), positions);
+    EXPECT_EQ(DeviceValues<int32_t>(meta.store_out_loc_tensor), store_loc);
+
+    // Six local rows fit a single chunk that still spans both requests' global compressed rows.
+    EXPECT_EQ(HostValues<int32_t>(meta.ratio_metas[0].chunk_token_starts_host), (std::vector<int32_t>{0, 6}));
+    EXPECT_EQ(HostValues<int32_t>(meta.ratio_metas[0].chunk_kv_token_ranges_host),
+              (std::vector<int32_t>{0, static_cast<int32_t>(seq0 + seq1)}));
+    EXPECT_EQ(HostValues<int32_t>(meta.ratio_metas[0].chunk_max_compressed_kv_lens_host),
+              (std::vector<int32_t>{static_cast<int32_t>(seq0 + seq1)}));
+    // K side stays global: the compressed offsets are the full requests', not this rank's rows.
+    EXPECT_EQ(HostValues<uint64_t>(meta.ratio_metas[0].compressed_seq_len_offset_host),
+              (std::vector<uint64_t>{0, seq0, seq0 + seq1}));
+    EXPECT_EQ(HostValues<uint64_t>(meta.ratio_metas[1].compressed_seq_len_offset_host),
+              (std::vector<uint64_t>{0, seq0 / 2, seq0 / 2 + seq1 / 2}));
+
+    for (size_t i = 0; i < meta.ratio_metas.size(); ++i) {
+      const int ratio = static_cast<int>(i) + 1;
+      std::vector<int32_t> visible;
+      std::vector<int32_t> k_start;
+      std::vector<int32_t> k_end;
+      std::vector<int32_t> blocks;
+      for (size_t row = 0; row < positions.size(); ++row) {
+        const int32_t pos = static_cast<int32_t>(positions[row]);
+        const int32_t vis = (pos + 1) / ratio;
+        // The single chunk starts at 0, and request 1's rows start at request 0's compressed length.
+        const int32_t base = row < 3 ? 0 : static_cast<int32_t>(seq0 / ratio);
+        visible.push_back(vis);
+        k_start.push_back(base);
+        k_end.push_back(base + vis);
+        blocks.push_back(static_cast<int32_t>(DivRoundUp(static_cast<size_t>(vis),
+                                                         static_cast<size_t>(attention_.candidate_block_size))));
+      }
+      EXPECT_EQ(HostValues<int32_t>(meta.ratio_metas[i].seq_lens_host), visible);
+      EXPECT_EQ(HostValues<int32_t>(meta.ratio_metas[i].cu_seq_len_k_start_host), k_start);
+      EXPECT_EQ(HostValues<int32_t>(meta.ratio_metas[i].cu_seq_len_k_end_host), k_end);
+      EXPECT_EQ(HostValues<int32_t>(meta.ratio_metas[i].cu_seq_len_blocks_host), blocks);
+    }
+  }
+}
+
+// A PCP-local batch whose visible-length walk crosses the per-chunk KV budget splits into several
+// chunks; each chunk restarts its KV range at the owner request's compressed start, which is what keeps
+// every row's K offsets inside its own chunk.
+TEST_F(NvidiaIndexerMetaTest, PcpLocalPrefillRowsSplitChunksWhenTheKvBudgetIsReached) {
+  runtime_.parallel_basic_config.attn_cp_size = 4;
+  Dsv4IndexerMeta owner;
+  owner.Init(runtime_, model_, 2, 2048, 0);
+
+  Dsv4IndexerBatchMeta meta;
+  owner.BindBatchViews(Requests({64, 64}, {0, 0}), Dsv4IndexerBatchMeta::Type::kPrefill, meta);
+  ASSERT_EQ(meta.token_num, 128u);
+  // This rank owns the whole (small) batch, in order: visible lengths then grow one per row and cross
+  // the default 100-row KV budget, so the local chunker has to close a chunk mid-batch.
+  std::vector<int> local(128);
+  std::iota(local.begin(), local.end(), 0);
+  owner.SetPcpPrefillRows(meta, local);
+  owner.Prepare(meta, UploadStream());
+  StreamSynchronize(UploadStream());
+
+  const auto starts = HostValues<int32_t>(meta.ratio_metas[0].chunk_token_starts_host);
+  ASSERT_GE(starts.size(), 3u) << "the 128-row local batch must not fit a single KV chunk";
+  EXPECT_EQ(starts.front(), 0);
+  EXPECT_EQ(starts.back(), 128);
+  for (size_t chunk = 0; chunk + 1 < starts.size(); ++chunk) {
+    EXPECT_LT(starts[chunk], starts[chunk + 1]) << "chunk " << chunk << " made no progress";
+  }
+  // Every row still lands inside its own chunk's KV range.
+  const auto k_start = HostValues<int32_t>(meta.ratio_metas[0].cu_seq_len_k_start_host);
+  const auto k_end = HostValues<int32_t>(meta.ratio_metas[0].cu_seq_len_k_end_host);
+  ASSERT_EQ(k_start.size(), 128u);
+  for (size_t row = 0; row < k_start.size(); ++row) {
+    EXPECT_GE(k_start[row], 0) << "row " << row;
+    EXPECT_LE(k_start[row], k_end[row]) << "row " << row;
+  }
+}
+
+// A PCP-local prefill batch with no rows of its own must still prepare cleanly (a short request can be
+// owned solely by other ranks), and the block table keeps one row per request rather than per token.
+TEST_F(NvidiaIndexerMetaTest, PcpLocalPrefillRowsWithoutLocalRowsPrepares) {
+  runtime_.parallel_basic_config.attn_cp_size = 4;
+  Dsv4IndexerMeta owner;
+  owner.Init(runtime_, model_, 2, 2048, 0);
+  Dsv4IndexerBatchMeta meta;
+  owner.BindBatchViews(Requests({3, 2}, {0, 0}), Dsv4IndexerBatchMeta::Type::kPrefill, meta);
+  owner.SetPcpPrefillRows(meta, {});
+  EXPECT_TRUE(meta.pcp_local);
+  EXPECT_EQ(meta.token_num, 0u);
+  owner.Prepare(meta, UploadStream());
+  EXPECT_TRUE(meta.prepared);
+}
+
 }  // namespace
 }  // namespace ksana_llm

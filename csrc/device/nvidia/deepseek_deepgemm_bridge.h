@@ -34,6 +34,17 @@ void Sm90Fp8Gemm1D2D(const torch::Tensor& a, const torch::Tensor& sfa, const tor
                      const torch::Tensor& d, const int& m, const int& n, const int& k, const std::string& compiled_dims,
                      const int sf_granularity = 128);
 
+// Masked M-grouped blockwise FP8 GEMM (sm90_m_grouped_fp8_gemm_masked_1d2d): every group is
+// produced by a single launch. `a` is [G, m, k] FP8, `sfa` [G, ceil(k / sf_granularity),
+// align(m, 4)] FP32 MN-major, `b` [G, n, k] FP8, `sfb` [G, ceil(n / sf_granularity),
+// ceil(k / sf_granularity)] FP32, `d` [G, m, n] BF16 and `masked_m` a [G] int32 device tensor
+// holding each group's live row count. `m` is the per-group row capacity and must be a multiple
+// of the tallest M tile (128) so that a padded store stays inside its own group.
+void Sm90MGroupedFp8GemmMasked1D2D(const torch::Tensor& a, const torch::Tensor& sfa, const torch::Tensor& b,
+                                  const torch::Tensor& sfb, const torch::Tensor& d, const torch::Tensor& masked_m,
+                                  int num_groups, int m, int n, int k, int expected_m,
+                                  const std::string& compiled_dims, int sf_granularity = 32);
+
 // Prepare the exact UE8M0 layout used by the SM120 bridge once for static weights.
 torch::Tensor Sm120PrepareFp8BlockWeightScales(const torch::Tensor& scales, int n, int k, int block_size);
 

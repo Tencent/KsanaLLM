@@ -50,9 +50,14 @@ class CpCommunicator {
   // deadlocks on mismatched counts.
   Status AllGatherKv(const Tensor& local_kv, Tensor& full_kv, const Tensor& token_reverse_index,
                      size_t max_rank_tokens);
-#ifdef ENABLE_KUNLUN
+  // Gathers the rank-local PREFILL rows of `local` into the full-sequence order (the same reorder as
+  // AllGatherKv) and copies this rank's own DECODE rows -- rows [local_prefill, local.shape[0]) of
+  // `local`, which every CP rank carries identically -- verbatim onto the tail of `full`, so the
+  // result is laid out exactly like a non-CP tensor whose prefill rows are followed by the decode
+  // rows. `full` must therefore have token_reverse_index.shape[0] + decode rows.
   Status AllGatherKvWithLocalTail(const Tensor& local, Tensor& full, const Tensor& token_reverse_index,
                                   size_t max_rank_tokens, size_t local_prefill);
+#ifdef ENABLE_KUNLUN
   // Already-reduced CP attention output -> contiguous token shard. Reorder
   // only this shard's prefill rows; copy only its owned replicated decode tail.
   // No full-order hidden materialization and no additional head reduction.
@@ -92,6 +97,11 @@ class CpCommunicator {
   // itself checking this, so an undersized Reserve would otherwise corrupt memory silently instead
   // of failing loudly.
   size_t reserved_max_tokens_per_rank_ = 0;
+  // Byte capacity Reserve() allocated for each scratch buffer. Their Tensor shapes are restamped every
+  // step (padded_local_buffer_ is rewritten to {max_rank_tokens, width}), so the live shape describes
+  // the last call rather than the reservation and cannot answer a capacity question.
+  size_t reserved_padded_local_bytes_ = 0;
+  size_t reserved_gather_bytes_ = 0;
   // Scratch for AllGatherImpl's pre-collective padding: local's rows get copied here (sized up to
   // max_tokens_per_rank, same bound Reserve sized raw_gather_buffer_'s per-rank block with) whenever
   // local.shape[0] < max_rank_tokens, since local itself may not have that many spare rows to read.
@@ -109,6 +119,10 @@ class CpCommunicator {
   std::shared_ptr<CopyLayer> copy_layer_ = nullptr;
   Tensor raw_gather_buffer_;
   size_t reserved_max_tokens_per_rank_ = 0;
+  // Same byte-capacity bookkeeping as the CUDA members above: Reserve() stamps both backends' scratch
+  // sizes, and AllGatherImpl restamps the Tensor shapes on every step.
+  size_t reserved_padded_local_bytes_ = 0;
+  size_t reserved_gather_bytes_ = 0;
   Tensor padded_local_buffer_;
   bool reserved_ = false;
   Event input_ready_event_;

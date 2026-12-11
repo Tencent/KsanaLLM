@@ -42,6 +42,21 @@ class FlashDsv4AttentionLayer : public AttentionLayer {
   // way; inputs.q/inputs.kv/inputs.raw_out_loc are unused (no write happens here). Writes this
   // rank's local-row attention output into *output.
   Status ForwardAttendOnly(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in, Tensor* output);
+#ifndef ENABLE_KUNLUN
+  // PCP (cp_size > 1) refinement of ForwardWriteOnly: it inserts the CP group's full gathered KV
+  // (the O(n) part every rank must replicate) while only this rank's own rows pay for Q
+  // normalization/expansion (the part the full-sequence split pointlessly duplicated).
+  //
+  // ForwardKVInsertOnly: inserts inputs.kv's KV into the persistent SWA pool over inputs.q's row
+  // count, launching the fused kernel's KV warp only (num_heads_q == 0). inputs.q/inputs.raw_out_loc
+  // are unused; no Q is read or written, so callers do not need a full-sequence Q or Q scratch.
+  Status ForwardKVInsertOnly(const Dsv4AttentionInputs& inputs);
+  // ForwardQNormRopeOnly: writes this rank's Q-normed + RoPE'd, head-expanded/quantized Q into
+  // expanded_q_out (same layout ForwardWriteOnly produces) and inserts no KV: inputs.q and
+  // inputs.rotary_embedding_pos are read, inputs.kv/inputs.raw_out_loc/the SWA cache are unused.
+  // Feed the result to ForwardAttendOnly.
+  Status ForwardQNormRopeOnly(const Dsv4AttentionInputs& inputs, Tensor* expanded_q_out);
+#endif
 #ifdef ENABLE_KUNLUN
   // Writes the gathered KV to the replicated SWA pool and attends with compact, rank-local Q.
   Status ForwardPcpLocal(const Dsv4AttentionInputs& inputs, Tensor* output, size_t row_offset = 0,
@@ -66,6 +81,12 @@ class FlashDsv4AttentionLayer : public AttentionLayer {
   Status ForwardWriteOnlyT(const Dsv4AttentionInputs& inputs, Tensor* expanded_q_out);
   template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
   Status ForwardAttendOnlyT(const Dsv4AttentionInputs& inputs, Tensor& expanded_q_in, Tensor* output);
+#ifndef ENABLE_KUNLUN
+  template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
+  Status ForwardKVInsertOnlyT(const Dsv4AttentionInputs& inputs);
+  template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
+  Status ForwardQNormRopeOnlyT(const Dsv4AttentionInputs& inputs, Tensor* expanded_q_out);
+#endif
 
   size_t max_token_num_ = 0;
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
