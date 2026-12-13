@@ -21,7 +21,7 @@ namespace mooncake_backend {
 // Executor-side wrapper around mooncake::TransferEngine. Used by
 // MooncakeExecutorConnector for two things:
 //   1. Boot-time: registerLocalMemory(KV pool) so peer Prefill can
-//      RDMA-WRITE into it (mooncake handles the network protocol).
+//      write into it through the configured Mooncake transport.
 //   2. Per-request (Prefill side, future): submitTransfer to push KV
 //      bytes to remote Decode KV pool. Decode side never calls
 //      submitTransfer — it's a passive receive endpoint.
@@ -52,14 +52,19 @@ class ExecutorTentWrapper {
   //                       not pick a default — passing 0 lets Mooncake
   //                       use its built-in default which collides
   //                       across multi-rank processes.
-  Status Initialize(const std::string& metadata_addr, const std::string& local_server_name, uint64_t rpc_port);
+  //   executor_rank     - on Kunlun, the logical XPU ID used by the
+  //                       executor's SetDevice call. Written to
+  //                       MC_TENT_CONF.kunlun_device before TENT init.
+  //                       -1 skips that override for tests; CUDA
+  //                       ignores this argument.
+  Status Initialize(const std::string& metadata_addr, const std::string& local_server_name, uint64_t rpc_port,
+                    int executor_rank = -1);
 
   Status Shutdown();
 
-  // Boot-time: register KV pool with mooncake so it's RDMA-accessible
-  // by peer engines. `location` is the mooncake memory-class hint
-  // ("cuda:0" / "cpu:0"); we'll usually pass "cuda:0" since KV pool
-  // lives in device memory.
+  // Boot-time: register the KV pool with Mooncake for peer writes.
+  // `location` identifies the memory class and device, e.g. "cuda:0",
+  // "kunlun:0", or "cpu:0".
   Status RegisterKvPool(void* base, size_t total_bytes, const std::string& location);
 
   // One entry in a coalesced WRITE batch (see SubmitWriteBatchAsync).

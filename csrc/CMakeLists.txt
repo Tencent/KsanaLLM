@@ -37,8 +37,8 @@ include(external/xgrammar)
 # Because pd_v2 is an isolated directory wired in only through a dlopen'd
 # C-ABI connector (libpd_v2_connector_mooncake.so) — nothing links it
 # statically — skipping it costs the rest of the build NOTHING. Default ON
-# only on CUDA + glibc >= 2.35; 昆仑/NPU 与旧 glibc 默认关。显式 ON 但 glibc
-# 不够则 FATAL，避免静默编出不可用插件。
+# for CUDA and Kunlun with glibc >= 2.35. Explicit ON with an older glibc
+# fails at configure time.
 include(CheckCXXSourceCompiles)
 set(_kllm_save_req_quiet "${CMAKE_REQUIRED_QUIET}")
 set(CMAKE_REQUIRED_QUIET ON)
@@ -47,21 +47,20 @@ check_cxx_source_compiles(
   _KLLM_PD_V2_GLIBC_OK)
 set(CMAKE_REQUIRED_QUIET "${_kllm_save_req_quiet}")
 
-if(_KLLM_PD_V2_GLIBC_OK AND WITH_CUDA)
+if(_KLLM_PD_V2_GLIBC_OK AND (WITH_CUDA OR WITH_KUNLUN))
   set(_kllm_pd_v2_default ON)
 else()
   set(_kllm_pd_v2_default OFF)
 endif()
 
 option(ENABLE_PD_V2_MOONCAKE
-       "Build libpd_v2_connector_mooncake.so (CUDA + glibc >= 2.35)."
+       "Build libpd_v2_connector_mooncake.so (CUDA or Kunlun, glibc >= 2.35)."
        ${_kllm_pd_v2_default})
 
-# 非 CUDA 即使缓存/命令行写成 ON 也关掉：tent 数据面只服务 CUDA。
-if(NOT WITH_CUDA)
+if(NOT (WITH_CUDA OR WITH_KUNLUN))
   if(ENABLE_PD_V2_MOONCAKE)
     message(STATUS
-      "ENABLE_PD_V2_MOONCAKE requires WITH_CUDA; disabling pd_v2 Mooncake connector.")
+      "ENABLE_PD_V2_MOONCAKE requires WITH_CUDA or WITH_KUNLUN; disabling pd_v2 Mooncake connector.")
     set(ENABLE_PD_V2_MOONCAKE OFF)
   endif()
 endif()
@@ -174,8 +173,8 @@ add_subdirectory(torch_op)
 if(TARGET torch_serving AND TARGET mooncake_connector)
   add_dependencies(torch_serving mooncake_connector)
 endif()
-# pd_v2 插件无人链接；仅 CUDA 编 libpd_v2_connector_mooncake.so，随 torch_serving 一起编。
-if(WITH_CUDA AND TARGET torch_serving AND TARGET pd_v2_connector_mooncake)
+# Build the dynamically loaded PD v2 connector alongside torch_serving.
+if(TARGET torch_serving AND TARGET pd_v2_connector_mooncake)
   add_dependencies(torch_serving pd_v2_connector_mooncake)
 endif()
 

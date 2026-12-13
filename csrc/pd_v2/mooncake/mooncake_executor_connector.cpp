@@ -3,7 +3,6 @@
 ==============================================================================*/
 #include "pd_v2/mooncake/mooncake_executor_connector.h"
 
-#include <cuda_runtime.h>
 #include <sys/resource.h>
 
 #include <algorithm>
@@ -25,6 +24,14 @@ namespace pd_v2 {
 namespace mooncake_backend {
 
 namespace {
+std::string KvPoolLocation(int rank) {
+#ifdef ENABLE_KUNLUN
+  return "kunlun:" + std::to_string(rank);
+#else
+  return "cuda:" + std::to_string(rank);
+#endif
+}
+
 constexpr const char* kInvalidEngineSide = "method is engine-only; called on executor connector";
 
 // Service-discovery key namespace, scoped by cluster_name so multiple
@@ -122,7 +129,8 @@ Status MooncakeExecutorConnector::Initialize(const PdV2ConnectorConfig& config) 
   // that stale base_va would miss findBuffer().
   const std::string executor_server_name =
       config.inference_addr + ".exec.r" + std::to_string(config.executor.executor_rank);
-  STATUS_CHECK_RETURN(tent_->Initialize(config.metadata_addr, executor_server_name, config.executor.rpc_port));
+  STATUS_CHECK_RETURN(tent_->Initialize(config.metadata_addr, executor_server_name, config.executor.rpc_port,
+                                          config.executor.executor_rank));
   KLLM_LOG_INFO << "MooncakeExecutorConnector initialized inference_addr=" << config.inference_addr
                 << " segment_name=" << executor_server_name << " rpc_port=" << config.executor.rpc_port;
 
@@ -226,9 +234,8 @@ Status MooncakeExecutorConnector::RegisterKvPool(void* kv_pool_base, size_t tota
     return Status(RET_INVALID_ARGUMENT,
                   fmt::format("RegisterKvPool: invalid shape block_size={} num_layers={}", block_size, num_layers));
   }
-  // location 必须匹配 KV pool 所在的真实 CUDA 设备。每个 executor rank 绑定一个 logical device，
-  // Mooncake 接收侧会按该 location 执行 cudaMemcpy。
-  const std::string location = "cuda:" + std::to_string(config_.executor.executor_rank);
+  // The executor registers each pool on its logical device.
+  const std::string location = KvPoolLocation(config_.executor.executor_rank);
   STATUS_CHECK_RETURN(tent_->RegisterKvPool(kv_pool_base, total_bytes, location));
 
   std::lock_guard<std::mutex> lk(kv_state_mu_);
@@ -308,7 +315,7 @@ Status MooncakeExecutorConnector::RegisterSwaPool(void* swa_pool_base, size_t to
   if (swa_pool_base == nullptr || total_bytes == 0) {
     return Status(RET_INVALID_ARGUMENT, "RegisterSwaPool: invalid args");
   }
-  const std::string location = "cuda:" + std::to_string(config_.executor.executor_rank);
+  const std::string location = KvPoolLocation(config_.executor.executor_rank);
   STATUS_CHECK_RETURN(tent_->RegisterKvPool(swa_pool_base, total_bytes, location));
 
   std::lock_guard<std::mutex> lk(kv_state_mu_);
@@ -331,7 +338,7 @@ Status MooncakeExecutorConnector::RegisterC128StatePool(void* c128_state_base, s
   if (c128_state_base == nullptr || total_bytes == 0) {
     return Status(RET_INVALID_ARGUMENT, "RegisterC128StatePool: invalid args");
   }
-  const std::string location = "cuda:" + std::to_string(config_.executor.executor_rank);
+  const std::string location = KvPoolLocation(config_.executor.executor_rank);
   STATUS_CHECK_RETURN(tent_->RegisterKvPool(c128_state_base, total_bytes, location));
 
   std::lock_guard<std::mutex> lk(kv_state_mu_);
@@ -397,7 +404,7 @@ Status MooncakeExecutorConnector::RegisterC4StatePool(void* c4_state_base, size_
                                 new_base_va, total_bytes, slot_stride_bytes, slot_num));
     }
   }
-  const std::string location = "cuda:" + std::to_string(config_.executor.executor_rank);
+  const std::string location = KvPoolLocation(config_.executor.executor_rank);
   STATUS_CHECK_RETURN(tent_->RegisterKvPool(c4_state_base, total_bytes, location));
 
   std::lock_guard<std::mutex> lk(kv_state_mu_);
@@ -431,7 +438,7 @@ Status MooncakeExecutorConnector::RegisterC4IndexerStatePool(void* c4_indexer_st
   if (c4_indexer_state_base == nullptr || total_bytes == 0) {
     return Status(RET_INVALID_ARGUMENT, "RegisterC4IndexerStatePool: invalid args");
   }
-  const std::string location = "cuda:" + std::to_string(config_.executor.executor_rank);
+  const std::string location = KvPoolLocation(config_.executor.executor_rank);
   STATUS_CHECK_RETURN(tent_->RegisterKvPool(c4_indexer_state_base, total_bytes, location));
 
   std::lock_guard<std::mutex> lk(kv_state_mu_);

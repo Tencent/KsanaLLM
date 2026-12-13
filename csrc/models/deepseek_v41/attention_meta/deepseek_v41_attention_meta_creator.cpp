@@ -152,15 +152,6 @@ void DeepSeekV41AttentionMetaCreator::WireInflightResources(InflightResourceMana
   auto* dsv41 = static_cast<DeepSeekV41SharedAttentionMeta*>(shared_meta);
   dsv41->shared_compressor_v41.slot_resource = mgr->GetTypedResource<CompressorSlotResource>("compressor_slot");
 
-#ifdef ENABLE_KUNLUN
-  // pd_v2 has no Kunlun data plane (the Mooncake backend is CUDA-only), so the C2 ring
-  // (kept in CompressorBatchMeta here) is never registered. Refuse rather than run pd_v2 and
-  // silently ship no C2 state: Decode would then continue from an empty ring and produce wrong
-  // tokens for every request whose prompt ends on an unpaired ratio-2 row. Without pd_v2 the
-  // connector is null and this is a no-op, so plain Kunlun serving is unaffected.
-  KLLM_CHECK_WITH_INFO(pd_v2::GetLocalExecutorPdV2Connector() == nullptr,
-                       "pd_v2 DeepSeek-V4.1 is not supported on the Kunlun build");
-#else
   // pd_v2: register the C2 pair-ring state with this process's executor connector so Prefill
   // can hand a request's pending (unpaired) ratio-2 state to Decode. Like the V4 compressor
   // pools, the buffer lives on the shared meta and is not allocated yet at create_block_manager
@@ -170,11 +161,8 @@ void DeepSeekV41AttentionMetaCreator::WireInflightResources(InflightResourceMana
   // pool slot: the pd_v2 path treats each pool as an opaque slot-addressed buffer
   // (base + decode_compressor_slot_id * slot_stride_bytes, whole-slot copy), and both sides
   // derive the stride from the same model config, so the existing wire / dispatcher /
-  // slot-reservation path carries it unchanged. The ring is declared
-  // [slot_pool_capacity, c2_slot_num, block_cache_size] (layers/nvidia/compressor_v41_meta.cpp): the
-  // middle dim is the ratio-2 PAIR slot (c2_slot_num == 2), not the layer — every layer of a
-  // ring row lives inside block_cache_size at the offset layer_c2_state_ptr_tensor gives. One
-  // slot (both pair rows, all layers) is contiguous and copied whole, so
+  // slot-reservation path carries it unchanged. CUDA and Kunlun allocate the ring with the
+  // request slot as the outer dimension. Both pair rows for all layers of a slot are contiguous, so
   // slot_stride_bytes = total_bytes / slot_pool_capacity.
   // Only the main model publishes the ratio-2 ring. The MTP/DSpark draft ModelInput slot
   // allocates a state_ring_buffer of its own, but draft layers have compress_ratio == 0 and
@@ -187,7 +175,9 @@ void DeepSeekV41AttentionMetaCreator::WireInflightResources(InflightResourceMana
     return;
   }
   if (auto* connector = pd_v2::GetLocalExecutorPdV2Connector(); connector != nullptr) {
-    const Tensor& ring = dsv41->shared_compressor_v41.state_ring_buffer_tensor;
+    const auto& compressor = dsv41->shared_compressor_v41;
+    const Tensor& ring = compressor.state_ring_buffer_tensor;
+    const auto c2_layer_num = compressor.c2_layer_num;
     const size_t total_bytes = ring.GetTotalBytes();
     const size_t slot_pool_capacity = ring.shape.empty() ? 0 : ring.shape[0];
     // An unallocated ring here means either that this model has no ratio-2 kv-source layer
@@ -197,10 +187,10 @@ void DeepSeekV41AttentionMetaCreator::WireInflightResources(InflightResourceMana
     // sets: non-zero means Init ran, so a missing ring at that point is a real ordering bug and
     // must fail loudly, exactly like a rejected registration below.
     KLLM_CHECK_WITH_INFO(
-        dsv41->shared_compressor_v41.c2_layer_num == 0 || (total_bytes > 0 && slot_pool_capacity > 0),
+        c2_layer_num == 0 || (total_bytes > 0 && slot_pool_capacity > 0),
         fmt::format("pd_v2 DeepSeek-V4.1 C2 state ring is not allocated while the node holds {} ratio-2 layer(s): "
                     "WireInflightResources ran before CompressorMeta::Init",
-                    dsv41->shared_compressor_v41.c2_layer_num));
+                    c2_layer_num));
     if (total_bytes > 0 && slot_pool_capacity > 0) {
       void* base = ring.GetPtr<void>();
       // The stride is derived, not read from the tensor, so refuse a ring whose size is not a
@@ -221,7 +211,6 @@ void DeepSeekV41AttentionMetaCreator::WireInflightResources(InflightResourceMana
                     << " slot_pool_capacity=" << slot_pool_capacity;
     }
   }
-#endif  // ENABLE_KUNLUN
 }
 
 }  // namespace ksana_llm

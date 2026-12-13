@@ -806,7 +806,7 @@ std::unique_ptr<PdV2SimNode> MultiNodeTopology::BuildNode(NodeRole role, const s
 }
 
 MultiNodeTopology::MultiNodeTopology(MultiNodeTopologyConfig config) : config_(std::move(config)) {
-  Singleton<Environment>::GetInstance()->ParseConfig(GetTestConfigFile());
+  Singleton<Environment>::GetInstance()->ParseConfig(GetTestConfigFile(), PD_V2_SCHEDULER_TEST_MODEL_DIR);
 
   registry_ = std::make_unique<PdV2FakeConnectorRegistry>(config_.registry_worker_num);
 

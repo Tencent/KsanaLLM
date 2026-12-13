@@ -36,7 +36,7 @@ ExecutorTentWrapper::~ExecutorTentWrapper() {
 }
 
 Status ExecutorTentWrapper::Initialize(const std::string& metadata_addr, const std::string& local_server_name,
-                                       uint64_t rpc_port) {
+                                       uint64_t rpc_port, int executor_rank) {
   if (initialized_) {
     return Status(RET_INVALID_ARGUMENT, "ExecutorTentWrapper already initialized");
   }
@@ -73,14 +73,26 @@ Status ExecutorTentWrapper::Initialize(const std::string& metadata_addr, const s
   //
   // Mooncake reads env exactly once at init and then uses its in-memory Config,
   // so the value only needs to be correct across the TransferEngine ctor.
-  if (mc_tent_conf_env != nullptr && *mc_tent_conf_env != '\0') {
+#ifdef ENABLE_KUNLUN
+  const bool bind_kunlun_device = executor_rank >= 0;
+#else
+  const bool bind_kunlun_device = false;
+#endif
+  const bool has_tent_conf = mc_tent_conf_env != nullptr && *mc_tent_conf_env != '\0';
+  if (has_tent_conf || bind_kunlun_device) {
     try {
-      nlohmann::json conf = nlohmann::json::parse(mc_tent_conf_env);
+      nlohmann::json conf = has_tent_conf ? nlohmann::json::parse(mc_tent_conf_env) : nlohmann::json::object();
       conf["rpc_server_port"] = effective_port;
-      setenv("MC_TENT_CONF", conf.dump().c_str(), /*overwrite=*/1);
+      if (bind_kunlun_device) conf["kunlun_device"] = executor_rank;
+      if (setenv("MC_TENT_CONF", conf.dump().c_str(), /*overwrite=*/1) != 0) {
+        return Status(RET_RUNTIME_FAILED, "Unable to set MC_TENT_CONF");
+      }
       KLLM_LOG_INFO << "ExecutorTentWrapper: stamped rpc_server_port=" << effective_port
                     << " into MC_TENT_CONF (tent ignores the init() rpc_port argument).";
     } catch (const std::exception& e) {
+      if (bind_kunlun_device) {
+        return Status(RET_INVALID_ARGUMENT, fmt::format("Unable to configure the Kunlun TENT device: {}", e.what()));
+      }
       KLLM_LOG_WARNING << "ExecutorTentWrapper: failed to stamp rpc_server_port into MC_TENT_CONF (" << e.what()
                        << ") — ranks may collide on one port and fall back to random ports.";
     }

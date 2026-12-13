@@ -138,6 +138,8 @@ set(_mc_local_patches
     # 避免 256GB 级堆分配的碎片/慢路径，也避免 THP 折叠后缺页退化为 direct
     # compaction（会拖住整个进程，含心跳线程）。顺序必须排在 0005 之后。
     "${CMAKE_CURRENT_LIST_DIR}/../patches/0006-mooncake-segment-mmap-nohugepage.patch")
+list(APPEND _mc_local_patches
+    "${CMAKE_CURRENT_LIST_DIR}/../patches/0008-mooncake-kunlun-tent.patch")
 foreach(_mc_patch IN LISTS _mc_local_patches)
   if(NOT EXISTS "${_mc_patch}")
     message(FATAL_ERROR "Mooncake patch not found: ${_mc_patch}")
@@ -171,8 +173,14 @@ foreach(_mc_patch IN LISTS _mc_local_patches)
   endif()
   # --whitespace=nowarn everywhere: a global apply.whitespace=error must not
   # turn an otherwise clean patch into a bogus "does not apply" failure.
+  set(_mc_reverse_context)
+  if(_mc_patch MATCHES "/0003-mooncake-heartbeat-isolation-and-rpc-diag[.]patch$")
+    # Patch 0007 changes context around 0003 in client_service.cpp.
+    # 0003's unique RPC diagnostics identify its applied hunks. Forward check/apply still use full context.
+    set(_mc_reverse_context -C0)
+  endif()
   execute_process(
-    COMMAND git -C ${_mc_vendored_source} apply --reverse --check
+    COMMAND git -C ${_mc_vendored_source} apply --reverse --check ${_mc_reverse_context}
             --whitespace=nowarn "${_mc_patch}"
     RESULT_VARIABLE _mc_patch_applied_rc
     OUTPUT_QUIET ERROR_QUIET)
@@ -588,6 +596,11 @@ set(_mc_monorepo_layout ${_mc_with_store})
     set(_mc_extra_args "")
   endif()
 
+  set(_mc_kunlun_xre "")
+  if(WITH_KUNLUN AND ENABLE_PD_V2_MOONCAKE)
+    set(_mc_kunlun_xre "${XMLIR_DIR}/xre")
+  endif()
+
   set(_mc_binding "")
   set(_mc_python_stamp "${MOONCAKE_BUILD_ROOT}/.encoder_python_stamp")
   set(_mc_python_identity "")
@@ -614,7 +627,12 @@ set(_mc_monorepo_layout ${_mc_with_store})
   endif()
 
   # The source tree was patched this run, so the previous output is stale.
-  if(_mc_src_patched)
+  set(_mc_identity "kunlun_xre=${_mc_kunlun_xre}")
+  set(_mc_old_identity "")
+  if(EXISTS "${_mc_stamp}")
+    file(READ "${_mc_stamp}" _mc_old_identity)
+  endif()
+  if(_mc_src_patched OR NOT _mc_old_identity STREQUAL _mc_identity)
     file(REMOVE "${_mc_stamp}")
   endif()
 
@@ -636,6 +654,7 @@ set(_mc_monorepo_layout ${_mc_with_store})
               -DCMAKE_POSITION_INDEPENDENT_CODE=ON
               -DPython3_EXECUTABLE=${Python3_EXECUTABLE}
               -DUSE_TENT=ON
+              "-DKLLM_KUNLUN_XRE=${_mc_kunlun_xre}"
               -DUSE_CUDA=${_mc_use_cuda}
               -DUSE_RDMA=${_mc_use_rdma}
               -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}
@@ -688,7 +707,7 @@ set(_mc_monorepo_layout ${_mc_with_store})
       file(WRITE "${_mc_python_stamp}" "${_mc_python_identity}")
     endif()
 
-    file(WRITE "${_mc_stamp}" "ok")
+    file(WRITE "${_mc_stamp}" "${_mc_identity}")
   endif()
 
 # 把本次 cmake 树里 master/client 路径写给 setup.py，打进 whl 的 ksana_llm/bin/。
@@ -867,6 +886,12 @@ if(WITH_CUDA)
     endif()
     list(APPEND _mc_system_libs "${_mc_CUFILE_LIB}")
   endif()
+endif()
+
+if(WITH_KUNLUN AND ENABLE_PD_V2_MOONCAKE)
+  list(APPEND _mc_system_libs
+      "${_mc_kunlun_xre}/so/libxpurt.so"
+      "${_mc_kunlun_xre}/so/libcudart.so")
 endif()
 
 # ---- pd_v2's backend: transfer-engine + TENT ----

@@ -75,6 +75,10 @@ class CompressorMeta {
   CompressorBatchMeta batch;
   CompressorSlotResource* slot_resource = nullptr;
 
+  // The main ModelInput publishes this ring as the pd_v2 c4 state pool.
+  Tensor state_ring_buffer_tensor;
+  int c2_layer_num = 0;
+
   void Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config, int layer_num_on_node,
             int layer_start_on_node, BaseModelCacheLayout& cache_layout);
 
@@ -97,7 +101,6 @@ class CompressorMeta {
   Tensor c2_out_loc_tensor_;
   Tensor query_start_loc_tensor_;
   Tensor token_to_req_tensor_;
-  Tensor state_ring_buffer_tensor_;
   Tensor layer_state_ptr_tensor_;
   Tensor pcp_query_start_loc_tensor_;
   Tensor pcp_token_to_req_tensor_;
@@ -107,7 +110,6 @@ class CompressorMeta {
   size_t max_batch_size_ = 0;
 
   int block_token_num_ = 0;
-  int c2_layer_num_ = 0;
 
   uint32_t ring_size_ = 2;
 

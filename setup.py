@@ -308,13 +308,10 @@ class BuildExt(build_ext_orig):
         if "-DUSE_MOONCAKE_REAL_STORE=OFF" in cmake_args:
             cmake_options["USE_MOONCAKE_REAL_STORE"] = "OFF"
 
-        # pd_v2 tent 插件仅 CUDA whl 默认打开；昆仑/NPU 与 CMAKE_ARGS=OFF 关闭。
-        if cmake_options.get("WITH_CUDA") == "ON":
-            cmake_options["ENABLE_PD_V2_MOONCAKE"] = "ON"
-        else:
-            cmake_options["ENABLE_PD_V2_MOONCAKE"] = "OFF"
-        if "-DENABLE_PD_V2_MOONCAKE=OFF" in cmake_args:
-            cmake_options["ENABLE_PD_V2_MOONCAKE"] = "OFF"
+        # CUDA and Kunlun wheels include PD v2 by default.
+        pd_v2_backend = cmake_options.get("WITH_CUDA") == "ON" or cmake_options.get("WITH_KUNLUN") == "ON"
+        with_pd_v2 = pd_v2_backend and "-DENABLE_PD_V2_MOONCAKE=OFF" not in cmake_args
+        cmake_options["ENABLE_PD_V2_MOONCAKE"] = "ON" if with_pd_v2 else "OFF"
 
         cmake_options["Python3_EXECUTABLE"] = sys.executable
 
@@ -330,8 +327,7 @@ class BuildExt(build_ext_orig):
         build_targets = ["torch_serving"]
         if cmake_options.get("USE_MOONCAKE_REAL_STORE") == "ON":
             build_targets.append("mooncake_connector")
-        if (cmake_options.get("ENABLE_PD_V2_MOONCAKE") == "ON"
-                and cmake_options.get("WITH_CUDA") == "ON"):
+        if with_pd_v2:
             build_targets.append("pd_v2_connector_mooncake")
         for endpoint in implemented_endpoints:
             if endpoint_status[endpoint] and endpoint != "triton":
@@ -358,13 +354,13 @@ class BuildExt(build_ext_orig):
 
         # After building, copy the necessary files to the package directory
         self.copy_built_libraries(extdir, build_temp, cwd, implemented_endpoints, endpoint_status,
-                                  with_encoder_tent=with_encoder_tent)
+                                  with_pd_v2=with_pd_v2, with_encoder_tent=with_encoder_tent)
         self.copy_python_files_and_dirs(
             extdir, build_temp, cwd, implemented_endpoints, endpoint_status,
             with_cuda=cmake_options.get("WITH_CUDA") == "ON")
 
     def copy_built_libraries(self, extdir, build_temp, cwd, implemented_endpoints, endpoint_status,
-                             with_encoder_tent=False):
+                             *, with_pd_v2=True, with_encoder_tent=False):
         """
         Copy the built libraries to the appropriate locations in the package.
         """
@@ -388,11 +384,22 @@ class BuildExt(build_ext_orig):
             "libglobal_cache_connector.so.1",
             "libmooncake_store.so",
             "libmooncake_connector.so",
-            "libpd_v2_connector_mooncake.so",
             # etcd HA backend (Go c-shared); DT_NEEDED of libmooncake_store.so
             # and the packaged mooncake_master binary.
             "libetcd_wrapper.so",
         ]
+
+        pd_v2_plugin = "libpd_v2_connector_mooncake.so"
+        if with_pd_v2:
+            target_libs.append(pd_v2_plugin)
+        else:
+            # A reused build or package directory can still contain the previous plugin.
+            output_dirs = (package_lib_dir, deps_lib) if self.inplace else (package_lib_dir,)
+            for output_dir in output_dirs:
+                try:
+                    (output_dir / pd_v2_plugin).unlink()
+                except FileNotFoundError:
+                    pass
 
         # Include endpoint libraries that are enabled
         for endpoint in implemented_endpoints:

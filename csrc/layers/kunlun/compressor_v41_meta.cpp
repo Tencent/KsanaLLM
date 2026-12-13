@@ -33,7 +33,7 @@ void Upload(const std::vector<T>& host, Tensor& tensor, Stream& stream) {
 
 void CompressorMeta::Init(const RuntimeConfig& runtime_config, const BaseModelConfig& model_config,
                           int layer_num_on_node, int layer_start_on_node, BaseModelCacheLayout& cache_layout) {
-  c2_layer_num_ = static_cast<int>(ComputeC2LayerNum(model_config, layer_start_on_node, layer_num_on_node));
+  c2_layer_num = static_cast<int>(ComputeC2LayerNum(model_config, layer_start_on_node, layer_num_on_node));
   max_token_num_ = runtime_config.max_step_token_num;
   max_batch_size_ = runtime_config.max_batch_size;
   block_token_num_ = runtime_config.attn_backend_config.block_token_num;
@@ -50,26 +50,26 @@ void CompressorMeta::Init(const RuntimeConfig& runtime_config, const BaseModelCo
                sizeof(int32_t) * max_token_num_);
 
   ring_size_ = ComputeC2RingSize();
-  if (runtime_config.parallel_basic_config.attn_cp_size > 1 && c2_layer_num_ > 0) {
+  if (runtime_config.parallel_basic_config.attn_cp_size > 1 && c2_layer_num > 0) {
     pcp_query_start_loc_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {2 * (max_batch_size_ + 1)});
     pcp_token_to_req_tensor_ = Tensor(LOCATION_DEVICE, TYPE_INT32, {max_token_num_});
     pcp_state_copies_tensor_ =
         Tensor(LOCATION_DEVICE, TYPE_INT64, {2 * std::min(max_token_num_, max_batch_size_ * ring_size_)});
   }
   const auto state_layout = cache_layout.GetBlockCacheLayout("C2-state");
-  state_blocks_ = static_cast<int64_t>(runtime_config.SlotPoolCapacity()) * c2_layer_num_;
+  state_blocks_ = static_cast<int64_t>(runtime_config.SlotPoolCapacity()) * c2_layer_num;
   layer_state_ptr_tensor_ = Tensor(LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(layer_num_on_node)});
-  if (c2_layer_num_ > 0) {
-    state_ring_buffer_tensor_ =
+  if (c2_layer_num > 0) {
+    state_ring_buffer_tensor =
         Tensor(LOCATION_DEVICE, TYPE_BYTES,
                {runtime_config.SlotPoolCapacity(), ring_size_, state_layout->GetBlockCacheSize()});
   }
   for (int layer = 0; layer < layer_num_on_node; ++layer) {
     // The layer offset is within one ring row; each layer owns ring_size rows.
     layer_state_ptr_tensor_.GetPtr<void*>()[layer] =
-        c2_layer_num_ == 0 ? nullptr
-                           : state_ring_buffer_tensor_.GetPtr<uint8_t>() +
-                                 state_layout->GetKvCacheLayerOffsets(layer, "attention").k_offset * ring_size_;
+        c2_layer_num == 0 ? nullptr
+                          : state_ring_buffer_tensor.GetPtr<uint8_t>() +
+                                state_layout->GetKvCacheLayerOffsets(layer, "attention").k_offset * ring_size_;
   }
   ResetCursor();
 }
@@ -112,7 +112,7 @@ void CompressorMeta::Prepare(CompressorSlotResource* slot_resource, Stream& stre
   if (meta.prepared) {
     return;
   }
-  KLLM_CHECK_WITH_INFO(c2_layer_num_ == 0 || meta.requests.empty() || slot_resource,
+  KLLM_CHECK_WITH_INFO(c2_layer_num == 0 || meta.requests.empty() || slot_resource,
                        "CompressorMeta: compressor_slot resource is not wired");
 
   auto* positions = meta.positions_host.GetPtr<int64_t>();
@@ -129,8 +129,8 @@ void CompressorMeta::Prepare(CompressorSlotResource* slot_resource, Stream& stre
     const int seq_len = static_cast<int>(request.forwarding_tokens->size());
     const int prefix_len = seq_len - static_cast<int>(request.GetInputIdsLength());
     const int64_t flat_slot =
-        c2_layer_num_ == 0 ? 0 : static_cast<int64_t>(slot_resource->Get(request.req_id)) * c2_layer_num_;
-    KLLM_CHECK(c2_layer_num_ == 0 || (flat_slot >= 0 && flat_slot < state_blocks_));
+        c2_layer_num == 0 ? 0 : static_cast<int64_t>(slot_resource->Get(request.req_id)) * c2_layer_num;
+    KLLM_CHECK(c2_layer_num == 0 || (flat_slot >= 0 && flat_slot < state_blocks_));
     for (int pos = prefix_len; pos < seq_len; ++pos) {
       positions[row] = pos;
       positions_minus1[row] = pos - 1;
@@ -154,7 +154,7 @@ void CompressorMeta::Prepare(CompressorSlotResource* slot_resource, Stream& stre
 
 void CompressorMeta::PreparePcp(size_t full_prefill, size_t cp_size, size_t cp_rank, Stream& stream) {
   auto& meta = batch;
-  if (c2_layer_num_ == 0) return;
+  if (c2_layer_num == 0) return;
   KLLM_CHECK(meta.prepared && cp_rank < cp_size && full_prefill > 0 && full_prefill <= meta.token_num);
 
   // Contiguous compressor shards use the gathered projection. Include the preceding even token

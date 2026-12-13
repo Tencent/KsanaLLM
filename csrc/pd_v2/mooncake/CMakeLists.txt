@@ -99,10 +99,13 @@ if(WITH_STANDALONE_TEST)
                 ${CMAKE_CURRENT_SOURCE_DIR}/k8a_cross_device_copy_test.cpp
             DEPS utils
             LIBS cudart)
-        if(TARGET pd_v2_k8a_cross_device_copy_test)
-            target_include_directories(pd_v2_k8a_cross_device_copy_test PRIVATE
-                ${PROJECT_SOURCE_DIR}/csrc)
-        endif()
+    elseif(WITH_KUNLUN)
+        # Kunlun stages device buffers through host memory and binds each TCP worker to its executor's XPU.
+        cpp_test(pd_v2_kunlun_staged_copy_contract_test
+            SRCS
+                ${CMAKE_CURRENT_SOURCE_DIR}/kunlun_staged_copy_contract_test.cpp
+            DEPS utils
+            LIBS xpurt cudart)
     endif()
 
     # HostStagePool unit test. Pure C++/STL + mmap; no Mooncake link, so

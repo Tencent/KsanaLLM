@@ -38,9 +38,9 @@ setting:
 
   # 上下文并行（CP）部署配置
   context_parallel:
-    # Attention 上下文并行（CP）数，>1 时启用 CP：prefill 序列切分到多个 rank，默认 1
+    # Prefill Attention 上下文并行（PCP）数，>1 时启用 PCP：prefill 序列切分到多个 rank，默认 1
     attn_cp_size: 1
-    # 部署模式：0 = squeeze（挤卡，单模型，CP 组做序列分片），1 = add_card（加卡，CP 组是独立副本）
+    # 部署模式：0 = squeeze（挤卡，单模型，PCP 组做序列分片），1 = add_card（加卡，PCP 组是独立副本）
     deployment_mode: 0
     # decode DP 分组：0 = off，1 = on（仅 add_card 模式有效，启用 decode 阶段的 DP 分组 X-1）
     decode_grouping: 0

@@ -71,6 +71,14 @@ cpp_test(pd_v2_multi_scheduler_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/event_driven_scheduler/pd_v2_multi_scheduler_test.cpp
        ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/event_driven_scheduler/pd_v2_multi_scheduler_test_helper.cpp
   DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+if(TARGET pd_v2_multi_scheduler_test)
+  # The fake scheduler only needs model metadata. Use a repo fixture in place of the CI model mount.
+  set(_pd_v2_scheduler_model_dir "${CMAKE_CURRENT_BINARY_DIR}/pd_v2_scheduler_model")
+  configure_file("${PROJECT_SOURCE_DIR}/tests/tiny_model_configs/simple_model_config.json"
+    "${_pd_v2_scheduler_model_dir}/config.json" COPYONLY)
+  target_compile_definitions(pd_v2_multi_scheduler_test PRIVATE
+    PD_V2_SCHEDULER_TEST_MODEL_DIR="${_pd_v2_scheduler_model_dir}")
+endif()
 
 cpp_test(request_finish_checker_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/request_finish_checker_test.cpp

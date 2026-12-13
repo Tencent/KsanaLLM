@@ -9,16 +9,14 @@ target_include_directories(pd_v2_public INTERFACE
 )
 target_link_libraries(pd_v2_public INTERFACE utils)
 
-if(WITH_STANDALONE_TEST)
-  # The checksum probe body only exists under ENABLE_CUDA (the TU itself is
-  # guarded), so register the test only where cudart is available.
+if(WITH_STANDALONE_TEST AND (WITH_CUDA OR WITH_KUNLUN))
+  # The real device checksum uses cudart; Kunlun exercises the fallback contract.
+  set(_pd_v2_checksum_libs "")
   if(WITH_CUDA)
-    cpp_test(pd_v2_device_checksum_test
-        SRCS ${CMAKE_CURRENT_SOURCE_DIR}/pd_v2_device_checksum_test.cpp
-        DEPS pd_v2_public utils
-        LIBS cudart)
-    if(TARGET pd_v2_device_checksum_test)
-      target_include_directories(pd_v2_device_checksum_test PRIVATE ${PROJECT_SOURCE_DIR}/csrc)
-    endif()
+    set(_pd_v2_checksum_libs cudart)
   endif()
+  cpp_test(pd_v2_device_checksum_test
+      SRCS ${CMAKE_CURRENT_SOURCE_DIR}/pd_v2_device_checksum_test.cpp
+      DEPS pd_v2_public utils
+      LIBS ${_pd_v2_checksum_libs})
 endif()
