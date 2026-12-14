@@ -44,9 +44,10 @@ endif()
 #                resetUnlocked() notify_qp_ handling that made SendNotification
 #                deliver an empty payload after a large (~194 KB) stage WRITE
 #   6957e760     upstream strict_local_numa + TENT fixes for H20
-#   v0.3.14-rc1  current
+#   v0.3.14-rc1          upstream baseline
+#   v0.3.14-rc1-ksana.1  current (pcg-mlp/Mooncake with KsanaLLM patches 0003-0008 merged)
 if(NOT DEFINED PD_V2_MOONCAKE_REF)
-  set(PD_V2_MOONCAKE_REF "v0.3.14-rc1")
+  set(PD_V2_MOONCAKE_REF "v0.3.14-rc1-ksana.1")
 endif()
 
 set(MOONCAKE_DEPS_PREFIX ${THIRD_PARTY_PATH}/install/mooncake_pd_v2_deps)
@@ -70,7 +71,7 @@ endif()
 # any local mooncake patches with it. Populate once, verify from here on.
 if(NOT EXISTS "${_mc_vendored_source}/.git")
   FetchContent_Populate(download_mooncake_pd_v2
-      GIT_REPOSITORY https://github.com/kvcache-ai/Mooncake.git
+      GIT_REPOSITORY https://github.com/pcg-mlp/Mooncake.git
       GIT_TAG ${PD_V2_MOONCAKE_REF}
       GIT_SHALLOW TRUE
       UPDATE_DISCONNECTED TRUE
@@ -108,121 +109,6 @@ endif()
 # string, so re-patching would nest the guard and report the tree as freshly
 # patched on every configure.
 set(_mc_src_patched FALSE)
-
-# Local patches from cmake/patches/ are applied to the vendored tree here, at
-# configure time. A one-off `git apply` in somebody's build dir does not travel
-# with the repo: a fresh clone would silently build without the fix, which is
-# exactly what these patches exist to prevent. Idempotence is probed, not
-# marker-file based: `git apply --reverse --check` succeeds only when every
-# hunk is already in the tree, so a second configure skips the patch instead of
-# failing on an already-applied hunk. When a patch is applied we set
-# _mc_src_patched so the build stamp below is dropped and the sub-build
-# recompiles; when it is skipped the stamp stays and the expensive Mooncake
-# rebuild is skipped too.
-set(_mc_local_patches
-    # 心跳隔离 + RPC 埋点 + metadata RPC 的线程本地超时与连接重试预算。
-    # 后两项与心跳改动落在同一个 master_client.cpp 的 invoke_rpc 上下文里，必须并入
-    # 同一个 patch：拆成两个 patch 时，后一个的改动会破坏前一个的 --reverse --check，
-    # 第二次 configure 就会判成「既不是干净树也不是已打全」，直接失败。
-    "${CMAKE_CURRENT_LIST_DIR}/../patches/0003-mooncake-heartbeat-isolation-and-rpc-diag.patch"
-    # get/put 数据面：让 transport 层的 MC_SLICE_TIMEOUT 真正结束 transfer，
-    # 而不是继续轮询到 60s 硬超时。
-    "${CMAKE_CURRENT_LIST_DIR}/../patches/0004-mooncake-transfer-timeout-fail.patch"
-    # get/put 操作级超时：允许调用方按线程设置传输完成预算（替换硬编码 60s）。
-    "${CMAKE_CURRENT_LIST_DIR}/../patches/0005-mooncake-transfer-op-timeout.patch"
-    # KSAN-1285：仅修改 Mooncake Client，给原生 BatchPut 增加可选 ValueVerifySpec 参数分支，
-    # 在 PutEnd 之前从远端 RDMA 回读 32B 摘要校验（失败即 Revoke），并在 PutEnd 之后用独立小超时
-    # 调用既有 BatchGetReplicaList 核对副本元数据与本地一致（仅打 ERROR 告警、不改判成功结果）。
-    "${CMAKE_CURRENT_LIST_DIR}/../patches/0007-mooncake-batch-put-value-verify.patch"
-    # 独立 client 的 segment 改为匿名 mmap 分配并 MADV_NOHUGEPAGE：
-    # 避免 256GB 级堆分配的碎片/慢路径，也避免 THP 折叠后缺页退化为 direct
-    # compaction（会拖住整个进程，含心跳线程）。顺序必须排在 0005 之后。
-    "${CMAKE_CURRENT_LIST_DIR}/../patches/0006-mooncake-segment-mmap-nohugepage.patch")
-list(APPEND _mc_local_patches
-    "${CMAKE_CURRENT_LIST_DIR}/../patches/0008-mooncake-kunlun-tent.patch")
-foreach(_mc_patch IN LISTS _mc_local_patches)
-  if(NOT EXISTS "${_mc_patch}")
-    message(FATAL_ERROR "Mooncake patch not found: ${_mc_patch}")
-  endif()
-  # Files the patch creates show up as untracked after apply, so a plain
-  # `git checkout -- .` in the recovery hint below would leave them behind and
-  # the next run would fail on "already exists". Read them from the patch
-  # instead of hardcoding this one's contents, so the hint stays right when the
-  # patch changes.
-  execute_process(
-    COMMAND git -C ${_mc_vendored_source} apply --summary "${_mc_patch}"
-    RESULT_VARIABLE _mc_patch_summary_rc
-    OUTPUT_VARIABLE _mc_patch_summary
-    ERROR_QUIET)
-  set(_mc_patch_created "")
-  if(_mc_patch_summary_rc EQUAL 0)
-    string(REPLACE "\n" ";" _mc_patch_summary "${_mc_patch_summary}")
-    foreach(_mc_summary_line IN LISTS _mc_patch_summary)
-      if(_mc_summary_line MATCHES "^ ?create mode [0-9]+ (.+)$")
-        list(APPEND _mc_patch_created "${CMAKE_MATCH_1}")
-      endif()
-    endforeach()
-  endif()
-  if(_mc_patch_created)
-    string(REPLACE ";" " " _mc_patch_clean_args "${_mc_patch_created}")
-    set(_mc_patch_restore_hint
-        "  git -C ${_mc_vendored_source} checkout -- .\n  git -C ${_mc_vendored_source} clean -fdq -- ${_mc_patch_clean_args}\n")
-  else()
-    set(_mc_patch_restore_hint
-        "  git -C ${_mc_vendored_source} checkout -- .\n")
-  endif()
-  # --whitespace=nowarn everywhere: a global apply.whitespace=error must not
-  # turn an otherwise clean patch into a bogus "does not apply" failure.
-  set(_mc_reverse_context)
-  if(_mc_patch MATCHES "/0003-mooncake-heartbeat-isolation-and-rpc-diag[.]patch$")
-    # Patch 0007 changes context around 0003 in client_service.cpp.
-    # 0003's unique RPC diagnostics identify its applied hunks. Forward check/apply still use full context.
-    set(_mc_reverse_context -C0)
-  endif()
-  execute_process(
-    COMMAND git -C ${_mc_vendored_source} apply --reverse --check ${_mc_reverse_context}
-            --whitespace=nowarn "${_mc_patch}"
-    RESULT_VARIABLE _mc_patch_applied_rc
-    OUTPUT_QUIET ERROR_QUIET)
-  if(_mc_patch_applied_rc EQUAL 0)
-    message(STATUS "Mooncake patch already applied: ${_mc_patch}")
-    continue()
-  endif()
-  # Check before applying so a broken patch stops configure with one clear
-  # message instead of leaving the tree half-patched for the next run.
-  execute_process(
-    COMMAND git -C ${_mc_vendored_source} apply --check
-            --whitespace=nowarn "${_mc_patch}"
-    RESULT_VARIABLE _mc_patch_check_rc
-    OUTPUT_QUIET
-    ERROR_VARIABLE _mc_patch_check_err)
-  if(NOT _mc_patch_check_rc EQUAL 0)
-    string(STRIP "${_mc_patch_check_err}" _mc_patch_check_err)
-    message(FATAL_ERROR
-      "Mooncake patch does not apply: ${_mc_patch}\n"
-      "git apply --check exited ${_mc_patch_check_rc}:\n${_mc_patch_check_err}\n"
-      "The vendored tree at ${_mc_vendored_source} is neither clean nor fully\n"
-      "patched. Restore it and reconfigure:\n"
-      "${_mc_patch_restore_hint}"
-      "If the tree is already clean and this still fails, the patch no longer\n"
-      "matches PD_V2_MOONCAKE_REF=${PD_V2_MOONCAKE_REF}: rebase the patch, do not\n"
-      "keep reverting the tree.\n"
-      "Or delete that directory and reconfigure to re-clone.")
-  endif()
-  execute_process(
-    COMMAND git -C ${_mc_vendored_source} apply --whitespace=nowarn "${_mc_patch}"
-    RESULT_VARIABLE _mc_patch_apply_rc
-    OUTPUT_QUIET
-    ERROR_VARIABLE _mc_patch_apply_err)
-  if(NOT _mc_patch_apply_rc EQUAL 0)
-    string(STRIP "${_mc_patch_apply_err}" _mc_patch_apply_err)
-    message(FATAL_ERROR
-      "Failed to apply Mooncake patch: ${_mc_patch}\n"
-      "git apply exited ${_mc_patch_apply_rc}:\n${_mc_patch_apply_err}")
-  endif()
-  message(STATUS "Applied Mooncake patch: ${_mc_patch}")
-  set(_mc_src_patched TRUE)
-endforeach()
 
 set(_mc_tent_cmake "${_mc_vendored_source}/mooncake-transfer-engine/tent/CMakeLists.txt")
 file(READ "${_mc_tent_cmake}" _mc_tent_cmake_content)

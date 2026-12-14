@@ -268,7 +268,7 @@ cmake -DSM=90a -DCMAKE_BUILD_TYPE=Release \
 | CMake Variable | Required | Description |
 |---|---|---|
 | `USE_MOONCAKE_REAL_STORE` | Yes | Set `ON` to enable the real Mooncake Store backend (default `OFF`, uses mock backend) |
-| `PD_V2_MOONCAKE_REF` | No | Mooncake git ref to fetch. Defaults to `v0.3.14-rc1`. Shared with the pd_v2 backend |
+| `PD_V2_MOONCAKE_REF` | No | Mooncake git ref to fetch. Defaults to `v0.3.14-rc1-ksana.1`. Shared with the pd_v2 backend |
 | `MOONCAKE_SOURCE_ROOT` | No | Reuse a prebuilt Mooncake checkout instead of fetching. Must be at the pinned ref — on mismatch CMake warns and falls back to the vendored build |
 | `MOONCAKE_BUILD_ROOT` | No | Build directory of that prebuilt checkout. Defaults to `${MOONCAKE_SOURCE_ROOT}/build` |
 
