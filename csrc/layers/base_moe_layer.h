@@ -8,6 +8,10 @@
 #include "distributed/expert_parallel/expert_parallel_manager.h"
 #include "layers/base_layer.h"
 
+#ifdef ENABLE_CUDA
+#  include "layers/nvidia/expert_load_monitor.h"
+#endif
+
 namespace ksana_llm {
 
 class SharedExpertLayer;
@@ -213,6 +217,25 @@ class BaseMoeLayer : public BaseLayer {
   // Split along the token dim into equal zero-padded chunks (ncclAllGather requirement).
   void SplitMoEInputByToken(const Tensor* hidden_states, const Tensor* gating_output, Tensor& local_hidden,
                             Tensor& local_gating);
+
+  // Real (non-padding) tokens this rank owns after SplitMoEInputByToken; returns
+  // num_tokens unchanged when token-parallel MoE is off. Valid only after that split.
+  size_t LocalTokenNum(size_t num_tokens) const;
+
+#ifdef ENABLE_CUDA
+  // Expert load monitor (setting.expert_load_monitor). MoeLayer and Humming
+  // override Init without BaseLayer::Init, so derive the attn-DP fields here.
+  void InitAttentionDataParallelFields(const RuntimeConfig& runtime_config);
+  // Shared wiring: config, reporter choice (DP head) and layer registration; no-op if disabled.
+  void InitExpertLoadMonitor(const RuntimeConfig& runtime_config, size_t expert_num, size_t ep_size);
+  // Once per Forward: rotates the TP-group aggregation before this forward's records.
+  void AggregateExpertLoadMonitor();
+  // Records this rank's logical topk ids; padding rows are excluded here.
+  void RecordExpertLoadMonitor(const int32_t* topk_ids, size_t num_tokens);
+
+  // Non-null on the ranks that record when setting.expert_load_monitor.enable.
+  std::shared_ptr<ExpertLoadMonitor> expert_load_monitor_;
+#endif
 
   Status GatherMoEOutput(Tensor* output, Tensor* workspace);
 

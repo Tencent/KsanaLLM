@@ -1,6 +1,7 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 ==============================================================================*/
 #pragma once
+#include <memory>
 #include <type_traits>
 
 #ifndef ENABLE_DCU

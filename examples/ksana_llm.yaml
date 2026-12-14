@@ -378,6 +378,16 @@ setting:
       instance: "1.1.1.1"
       container_name: "container_name_001"
       version: "1.1"
+  # EP 专家负载监控（仅 NVIDIA，多卡 EP 场景，含 DeepEP）。
+  # 目前只接入 MoeLayer 与 HummingFusedWfp4Afp8MoeLayer；其它 MoE 后端与非 CUDA 构建会忽略该开关。
+  expert_load_monitor:
+    enable: false
+    # 上报间隔，单位 ms，最小 100
+    report_interval_ms: 1000
+    # 负载倾斜指标统计最热的 top_n 个逻辑专家；超过该层专家数时自动截断
+    top_n: 32
+    # 是否额外上报逐层明细（ep_layer_max_rank_share_<layer>）；默认 false 只报全局和单卡指标
+    report_layer_details: false
   # 服务端类型，支持python（默认）或自定义的rpc框架（如trpc/grpc）
   # 自定义的rpc框架需要在src/ksana_llm/endpoints/wrapper 目录下实现服务代码，编译
   # 为共享库f"lib{endpoint_type}_endpoint.so"，由ksana_llm查找和启动

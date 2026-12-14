@@ -165,6 +165,9 @@ Status HummingFusedWfp4Afp8MoeLayer::InitT(const std::vector<std::any>& paramete
     }
   }
 
+  InitExpertLoadMonitor(runtime_config, params_.expert_num_per_node * global_expert_para_size_,
+                        global_expert_para_size_);
+
   // W4A8: FP8 compute dtype (hardcoded — no runtime routing)
   humming_compute_dtype_ = llm_kernels::nvidia::humming::ComputeDtype::FP8;
 
@@ -1432,6 +1435,8 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
     EnsureProfilingEvents();
   }
 
+  AggregateExpertLoadMonitor();
+
   // Assign workspace pointers on first call (or after workspace reallocation)
   EnsureWorkspacePointers();
 
@@ -2046,6 +2051,9 @@ Status HummingFusedWfp4Afp8MoeLayer::ExecuteTopkSoftplusSqrt(const Tensor* hidde
   if (enable_dump_eplb_data_) {
     DumpEplbData(topk_ids_tensor);
   }
+
+  // Count while ids are still global: the EPLB remap / DeepEP dispatch below rewrite them.
+  RecordExpertLoadMonitor(static_cast<const int32_t*>(ws_.gating.topk_ids), num_tokens);
 
   if (enable_load_eplb_config_ && eplb_map->shape[0] > static_cast<size_t>(params_.layer_idx)) {
     size_t num_experts = eplb_map->shape[1];

@@ -3,6 +3,7 @@
 ==============================================================================*/
 #include "layers/moe_layer_factory.h"
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -421,6 +422,22 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::CreateLayer(DataType weight_type,
                   GetQuantModeString(quant_mode), GetMoeComputeBackendString(backend)));
   std::shared_ptr<BaseMoeLayer> layer = (this->*(it->second))();
   STATUS_CHECK_FAILURE(layer->Init(init_params, runtime_config_, context_, rank_));
+
+#ifdef ENABLE_CUDA
+  if (runtime_config_.enable_expert_load_monitor &&
+      dynamic_cast<const MoeLayer*>(layer.get()) == nullptr &&
+      dynamic_cast<const HummingFusedWfp4Afp8MoeLayer*>(layer.get()) == nullptr) {
+    static std::atomic<bool> unsupported_monitor_warned{false};
+    if (!unsupported_monitor_warned.exchange(true)) {
+      KLLM_LOG_WARNING << fmt::format(
+          "ExpertLoadMonitor is enabled, but backend {} is not wired into monitoring "
+          "(only MoeLayer and HummingFusedWfp4Afp8MoeLayer are supported; "
+          "MarlinMoeLayer, MarlinFusedWfp4A16MoeLayer, CutlassGroupWint4Afp8MoeLayer, "
+          "HummingFusedWfp4A16MoeLayer, HummingGroupedWfp4A4MoeLayer and KunlunMoeLayer will report no metrics).",
+          GetMoeComputeBackendString(backend));
+    }
+  }
+#endif
 
   // All BaseMoeLayer subclasses expose SetExpertParallelManager via the virtual interface.
   // Subclasses without EP support (e.g., MarlinMoeLayer) inherit the default no-op from BaseMoeLayer.

@@ -548,6 +548,7 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
 #endif
 
   ParseEplbEnvConfig();
+  ParseExpertLoadMonitorConfig(yaml_reader);
 
   // Parsing w4afp8_moe_backend from env
   const char *w4afp8_moe_backend = std::getenv("W4AFP8_MOE_BACKEND");
@@ -2925,6 +2926,34 @@ void ScheduleConfigParser::ParseEplbEnvConfig() {
                 << ", dump_eplb_path: " << runtime_config_.dump_eplb_path
                 << ", enable_load_eplb_config: " << runtime_config_.enable_load_eplb_config
                 << ", eplb_config_path: " << runtime_config_.eplb_config_path;
+}
+
+void ScheduleConfigParser::ParseExpertLoadMonitorConfig(YamlReader &yaml_reader) {
+  // GetRootNode() returns a copy and GetScalar() takes its node by value, so each lookup is independent.
+  runtime_config_.enable_expert_load_monitor =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.expert_load_monitor.enable", false);
+  runtime_config_.expert_load_monitor_interval_ms =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.expert_load_monitor.report_interval_ms",
+                                    1000);
+  runtime_config_.expert_load_monitor_top_n =
+      yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.expert_load_monitor.top_n", 32);
+  runtime_config_.expert_load_monitor_report_layer_details = yaml_reader.GetScalar<bool>(
+      yaml_reader.GetRootNode(), "setting.expert_load_monitor.report_layer_details", false);
+
+  if (!runtime_config_.enable_expert_load_monitor) return;
+  KLLM_CHECK_WITH_INFO(runtime_config_.expert_load_monitor_interval_ms >= 100,
+                       "setting.expert_load_monitor.report_interval_ms must be >= 100");
+  KLLM_CHECK_WITH_INFO(runtime_config_.expert_load_monitor_top_n >= 1,
+                       "setting.expert_load_monitor.top_n must be >= 1");
+#ifndef ENABLE_CUDA
+  // The implementation is #ifdef ENABLE_CUDA, so this build parses the switch but collects nothing.
+  KLLM_LOG_WARNING << "setting.expert_load_monitor.enable is true, but the expert load monitor is CUDA-only in "
+                      "this build; it will collect no data.";
+#endif
+  KLLM_LOG_INFO << "Expert load monitor enabled, report_interval_ms: "
+                << runtime_config_.expert_load_monitor_interval_ms
+                << ", top_n: " << runtime_config_.expert_load_monitor_top_n
+                << ", report_layer_details: " << runtime_config_.expert_load_monitor_report_layer_details;
 }
 
 void ScheduleConfigParser::ParseKunlunFastBfp16Fc(YamlReader &yaml_reader) {

@@ -2,8 +2,9 @@
 
 ==============================================================================*/
 
-#include "layers/base_moe_layer.h"
+#include <algorithm>
 
+#include "layers/base_moe_layer.h"
 #include "device/device_utils.h"
 #include "utils/logger.h"
 
@@ -52,6 +53,14 @@ void BaseMoeLayer::SplitMoEInputByToken(const Tensor* hidden_states, const Tenso
                   (chunk_size - valid_tokens) * go_cols * go_dtype_size, stream);
     }
   }
+}
+
+size_t BaseMoeLayer::LocalTokenNum(size_t num_tokens) const {
+  if (!IsTokenParallelMoeEnabled()) return num_tokens;
+  const size_t effective_tp = context_->global->GetTensorParallelSize();
+  const size_t token_offset = TokenParallelTokenOffset(rank_, original_num_tokens_, effective_tp);
+  if (token_offset >= original_num_tokens_) return 0;
+  return std::min(num_tokens, original_num_tokens_ - token_offset);
 }
 
 Status BaseMoeLayer::GatherMoEOutput(Tensor* output, Tensor* workspace) {

@@ -147,6 +147,16 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
         global_expert_para_size_, global_expert_para_rank_, params_.expert_num_per_node * global_expert_para_size_);
   }
 
+  InitExpertLoadMonitor(runtime_config, params_.expert_num_per_node * global_expert_para_size_,
+                        global_expert_para_size_);
+  if (runtime_config.enable_expert_load_monitor && !params_.use_vllm_moe) {
+    static std::atomic<bool> non_vllm_monitor_warned{false};
+    if (!non_vllm_monitor_warned.exchange(true)) {
+      KLLM_LOG_WARNING << "ExpertLoadMonitor is enabled, but use_vllm_moe=false uses the fused Cutlass MoE path "
+                          "which does not record topk routes; no metrics will be reported.";
+    }
+  }
+
   KLLM_LOG_INFO << fmt::format("Rank[{}] MoeLayer Init with weight_dtype:{} compute_dtype:{}", rank_, weight_dtype_,
                                compute_dtype_);
 
@@ -404,6 +414,8 @@ Status MoeLayer::ForwardT(const Tensor* hidden_states, const Tensor* gating_outp
                           const Tensor* input_ids) {
   const size_t num_tokens = hidden_states->shape[0];
   KLLM_LOG_DEBUG << "MoeLayer::ForwardT rank=" << rank_ << " entry, num_tokens=" << num_tokens;
+  AggregateExpertLoadMonitor();
+
   const size_t hidden_size = hidden_states->shape[1];
   size_t best_config_index = 0;  // TODO(winminkong): op optimization
   void* e_score_correction_bias_weight_void = nullptr;
@@ -771,6 +783,9 @@ Status MoeLayer::ExecuteGroupedTopk(const Tensor* hidden_states, const Tensor* g
     DumpEplbData(topk_ids_tensor);
   }
 
+  // Count while ids are still global: the EPLB remap / DeepEP dispatch below rewrite them.
+  RecordExpertLoadMonitor(static_cast<const int32_t*>(topk_ids_ptr_), num_tokens);
+
   if (enable_load_eplb_config_ && eplb_map->shape[0] > static_cast<size_t>(params_.layer_idx)) {
     size_t num_experts = eplb_map->shape[1];
     void* layer_expert_ptr =
@@ -867,6 +882,8 @@ Status MoeLayer::ExecuteTopkSoftplusSqrt(const Tensor* hidden_states, const Tens
   if (enable_dump_eplb_data_) {
     DumpEplbData(topk_ids_tensor);
   }
+
+  RecordExpertLoadMonitor(static_cast<const int32_t*>(topk_ids_ptr_), num_tokens);
 
   if (enable_load_eplb_config_ && eplb_map->shape[0] > static_cast<size_t>(params_.layer_idx)) {
     size_t num_experts = eplb_map->shape[1];

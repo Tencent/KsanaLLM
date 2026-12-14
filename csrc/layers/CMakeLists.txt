@@ -192,6 +192,11 @@ if(WITH_CUDA)
       SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/tests/dsv4_attention_workspace_test.cpp
       DEPS ${layers_test_common_DEPS})
   endif()
+
+  # Host-side stats math of the EP expert load monitor; no GPU needed.
+  cpp_test(expert_load_monitor_stats_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/nvidia/expert_load_monitor_stats_test.cpp
+    DEPS ${layers_test_common_DEPS})
 endif()
 
 if(WITH_CUDA)

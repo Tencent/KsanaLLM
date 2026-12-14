@@ -706,6 +706,13 @@ struct RuntimeConfig {
   bool enable_load_eplb_config = false;  // Whether to load EPLB config
   std::string eplb_config_path;          // Path to EPLB json config file
 
+  // EP expert load monitor (yaml setting.expert_load_monitor): per-rank balance
+  // metrics through the profiler. Off by default.
+  bool enable_expert_load_monitor = false;
+  size_t expert_load_monitor_interval_ms = 1000;
+  int expert_load_monitor_top_n = 32;
+  bool expert_load_monitor_report_layer_details = false;
+
   // Backend type of w4afp8 moe
   W4AFP8_MOE_BACKEND w4afp8_moe_backend = W4AFP8_MOE_BACKEND::Default;
 
@@ -1171,6 +1178,7 @@ class ScheduleConfigParser {
   int64_t ipc_write_timeout_ms_ = 30 * 60 * 1000;
 
   void ParseEplbEnvConfig();
+  void ParseExpertLoadMonitorConfig(YamlReader &yaml_reader);
   void ParseKunlunFastBfp16Fc(YamlReader &yaml_reader);
   void InitIpcConfig(YamlReader &yaml_reader);
   void AlignLongTaskAndFetchThreadNum();
