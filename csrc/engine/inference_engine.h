@@ -4,6 +4,8 @@
 #pragma once
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "batch_scheduler/event_driven_scheduler/model_perf/model_perf_backend.h"
 #include "cache_manager/cache_layout/base_cache_layout.h"
@@ -26,6 +28,8 @@ struct BatchSchedulerConfig;
 struct ConnectorConfig;
 struct PdV2RuntimeConfig;
 class LocalEndpoint;
+class EngineDescriptorProvider;
+class CacheEventPublisher;
 
 namespace pd_v2 {
 class PdV2PrefillEndpoint;
@@ -62,7 +66,18 @@ class InferenceEngine {
   // the service layer to the Python /health endpoint.
   bool HasHealthyPrefillPeer() const;
 
+  // EngineDescriptor returned by gRPC GetServerInfo; null unless setting.grpc_endpoint
+  // is enabled (available after Start()).
+  std::shared_ptr<EngineDescriptorProvider> GetEngineDescriptor() const {
+    return std::atomic_load(&engine_descriptor_);
+  }
+  void MarkCacheEventServiceStarted();
+  void SetCacheEventHttpPort(uint32_t port) { cache_event_http_port_ = port; }
+
  private:
+  // Builds engine_descriptor_ when setting.grpc_endpoint.enable is true.
+  Status BuildEngineDescriptorIfNeeded();
+  Status StartCacheEventPublisher();
   // Capture configured startup Graph programs before the endpoint becomes ready.
   // The device adapter owns shape selection and capture-request construction.
   Status DoGraphStartupCapture();
@@ -149,6 +164,7 @@ class InferenceEngine {
   std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator_ = nullptr;
 
   // The cache manager inference used for inference engine.
+  std::unique_ptr<CacheEventPublisher> cache_event_publisher_;
   std::vector<std::shared_ptr<CacheManagerInterface>> cache_managers_;
 
   // Transfer engine for layer progress handling
@@ -178,6 +194,10 @@ class InferenceEngine {
 
   // Whether the handle loop terminated.
   std::atomic<bool> terminated_ = false;
+
+  // EngineDescriptor + instance epoch (gRPC endpoint only).
+  std::shared_ptr<EngineDescriptorProvider> engine_descriptor_ = nullptr;
+  uint32_t cache_event_http_port_ = 0;
 };
 
 }  // namespace ksana_llm

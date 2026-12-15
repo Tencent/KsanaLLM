@@ -246,11 +246,18 @@ class BuildExt(build_ext_orig):
         extdir = pathlib.Path(self.get_ext_fullpath(ext.name))
         extdir.parent.mkdir(parents=True, exist_ok=True)
 
-        # Collect all the implemented endpoints from the 'endpoints/warpper' directory
-        endpoints_dir = cwd / "csrc" / "endpoints" / "wrapper"
-        implemented_endpoints = [
+        # Collect all the implemented endpoints from the 'endpoints/wrapper' directory
+        endpoints_root = cwd / "csrc" / "endpoints"
+        endpoints_dir = endpoints_root / "wrapper"
+        implemented_endpoints = sorted(
             entry.name for entry in endpoints_dir.iterdir() if entry.is_dir()
-        ]
+        )
+        # Endpoint plugins that live directly under csrc/endpoints/ (outside wrapper/)
+        # but are still built as lib<name>_endpoint.so and dlopen'd by EndpointFactory.
+        for standalone_endpoint in ("grpc",):
+            if ((endpoints_root / standalone_endpoint / "CMakeLists.txt").is_file()
+                    and standalone_endpoint not in implemented_endpoints):
+                implemented_endpoints.append(standalone_endpoint)
 
         # Configuration: 'Debug' or 'Release'
         config = "Debug" if self.debug else "Release"
@@ -291,16 +298,11 @@ class BuildExt(build_ext_orig):
         for endpoint in implemented_endpoints:
             # Formulate the option name, e.g., 'WITH_GRPC_ENDPOINT'
             option_name = f"WITH_{endpoint.upper()}_ENDPOINT"
-            # Default to enabling the endpoint
-            endpoint_status[endpoint] = True
-            cmake_options[option_name] = "ON"
-
-            # Check if the endpoint is explicitly turned off via '-D' argument
-            turned_off_option = f"-D{option_name}=OFF"
-            if turned_off_option in cmake_args:
-                # If the option is found in cmake_args, disable the endpoint
-                endpoint_status[endpoint] = False
-                cmake_options[option_name] = "OFF"
+            # Native gRPC requires a separate source tree on offline builders.
+            enabled = endpoint != "grpc" or f"-D{option_name}=ON" in cmake_args
+            enabled = enabled and f"-D{option_name}=OFF" not in cmake_args
+            endpoint_status[endpoint] = enabled
+            cmake_options[option_name] = "ON" if enabled else "OFF"
 
         # cmake/make 默认 OFF；whl 默认打进真实 Mooncake Store。
         # CMAKE_ARGS=-DUSE_MOONCAKE_REAL_STORE=OFF 可关。
@@ -402,9 +404,11 @@ class BuildExt(build_ext_orig):
                     pass
 
         # Include endpoint libraries that are enabled
-        for endpoint in implemented_endpoints:
-            if endpoint_status[endpoint] and endpoint != "triton":
-                target_libs.append(f"lib{endpoint}_endpoint.so")
+        endpoint_libs = [
+            f"lib{endpoint}_endpoint.so" for endpoint in implemented_endpoints
+            if endpoint_status[endpoint] and endpoint != "triton"
+        ]
+        target_libs.extend(endpoint_libs)
 
         # Also copy tbb dynamic library if it exists
         tbb_so = build_temp / "tbb_install" / "lib64" / "libtbb.so.12"
@@ -418,6 +422,11 @@ class BuildExt(build_ext_orig):
             else:
                 src_lib = build_temp_lib / target_lib
             if not src_lib.exists():
+                if target_lib in endpoint_libs and not self.dry_run:
+                    raise FileNotFoundError(
+                        f"Enabled endpoint library {src_lib} was not built; "
+                        f"pass -DWITH_{target_lib[3:-len('_endpoint.so')].upper()}_ENDPOINT=OFF "
+                        "in CMAKE_ARGS to skip it.")
                 continue
 
             if self.inplace:
@@ -552,9 +561,12 @@ class BuildExt(build_ext_orig):
                     shutil.copyfile(src_conf, dst_conf)
                 else:
                     # For other endpoints, copy the 'rpc_config' directory
+                    # gRPC is configured through setting.grpc_endpoint / --grpc_port
+                    # and ships no rpc_config directory.
                     src_dir = cwd / "csrc" / "endpoints" / "wrapper" / endpoint / "rpc_config"
-                    dst_dir = extdir.parent / "ksana_llm" / "rpc_config"
-                    shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+                    if src_dir.is_dir():
+                        dst_dir = extdir.parent / "ksana_llm" / "rpc_config"
+                        shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
 
         # List of required Python files to copy into the package
         server_need_files = [

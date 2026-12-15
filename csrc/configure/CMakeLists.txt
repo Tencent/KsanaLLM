@@ -74,5 +74,8 @@ if(WITH_STANDALONE_TEST)
 
   cpp_test(environment_test SRCS ${PROJECT_SOURCE_DIR}/csrc/configure/environment_test.cpp DEPS configure models runtime executor LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
   cpp_test(global_context_test SRCS ${PROJECT_SOURCE_DIR}/csrc/configure/global_context_test.cpp DEPS configure)
+  cpp_test(grpc_endpoint_config_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/configure/grpc_endpoint_config_test.cpp ${PROJECT_SOURCE_DIR}/tests/test.cpp
+    DEPS configure LIBS yaml-cpp)
   # Other tests can be added here with their specific dependencies
 endif()

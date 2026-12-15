@@ -11,7 +11,10 @@
 #include <chrono>
 #include <functional>
 #include <iostream>
+#include <memory>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "batch_scheduler/batch_scheduler.h"
@@ -26,6 +29,7 @@
 #include "batch_scheduler/global_cache_fetcher.h"
 #include "batch_scheduler/global_cache_put_tracker.h"
 #include "batch_scheduler/schedule_processor.h"
+#include "cache_manager/cache_event_publisher.h"
 #include "cache_manager/cache_layout/cache_layout_factory.h"
 #include "cache_manager/cache_manager_factory.h"
 #include "configure/environment.h"
@@ -55,6 +59,7 @@
 #ifdef ENABLE_DCU
 #  include "device/hygon/graph/dcu_graph_eligibility.h"
 #endif
+#include "engine/engine_descriptor.h"
 #include "runtime/infer_request.h"
 #include "runtime/prompt_score.h"
 #include "transfer/transfer_engine.h"
@@ -90,6 +95,7 @@ void InferenceEngine::SetEmbeddingStore(std::shared_ptr<EmbeddingStore> value) {
 }
 
 InferenceEngine::~InferenceEngine() {
+  if (cache_event_publisher_) cache_event_publisher_->Stop();
   // pd_v2: drop shared_ptr before unloading the .so (vtable lives there).
   if (pd_v2_prefill_endpoint_) {
     pd_v2_prefill_endpoint_.reset();
@@ -1472,6 +1478,8 @@ Status InferenceEngine::Start() {
     }
   }
 
+  STATUS_CHECK_RETURN(StartCacheEventPublisher());
+
   // Start batch manager.
   model_driver_->Start();
 
@@ -1519,6 +1527,90 @@ Status InferenceEngine::Start() {
   }
 #endif
 
+  // Built only when the gRPC request plane is enabled, so a failure here only
+  // affects engines that explicitly asked for gRPC (which then fail fast).
+  STATUS_CHECK_RETURN(BuildEngineDescriptorIfNeeded());
+
+  return Status();
+}
+
+void InferenceEngine::MarkCacheEventServiceStarted() {
+  if (cache_event_publisher_) cache_event_publisher_->SetStarted();
+}
+
+Status InferenceEngine::StartCacheEventPublisher() {
+  const auto &config = env_->GetCacheEventConfig();
+  if (config.directory.empty() || context_->global->IsDistributedWorker()) return Status();
+
+  const auto &grpc = env_->GetGrpcEndpointConfig();
+  std::string host = config.request_host.empty() ? grpc.host : config.request_host;
+  if (!grpc.enable || !grpc.port || host.empty() || host == "0.0.0.0" || host == "::" || host == "[::]") {
+    return Status(RET_INVALID_ARGUMENT, "cache events require a fixed gRPC port and a routable request host");
+  }
+  if (host.find(':') != std::string::npos && host.front() != '[') host = "[" + host + "]";
+  auto scheduler = std::dynamic_pointer_cast<EventDrivenScheduleProcessor>(schedule_processor_);
+  if (!scheduler) {
+    return Status(RET_INVALID_ARGUMENT, "cache events require EVENT_DRIVEN scheduling for a safe idle cache clear");
+  }
+
+  STATUS_CHECK_RETURN(BuildEngineDescriptorIfNeeded());
+  const auto provider = GetEngineDescriptor();
+  const auto &descriptor = provider->StaticDescriptor();
+  const auto block_tokens = descriptor.at("block_token_num").get<size_t>();
+  const auto ranks = cache_managers_.size();
+  nlohmann::json hello = {
+      {"type", "PublisherHello"},
+      {"epoch", provider->InstanceEpoch()},
+      {"engine", "ksanallm"},
+      {"dp_size", ranks},
+      {"groups", nlohmann::json::array({{{"group_idx", 0}, {"kind", "full_attention"}, {"block_size", block_tokens}}})},
+      {"capabilities", {"clear_recovery", "load"}},
+      {"serving_state", "ready"},
+      {"request_endpoint", host + ":" + std::to_string(grpc.port)},
+      {"http_port", cache_event_http_port_},
+      {"model_id", descriptor.at("model_id")},
+      {"tokenizer_dir", descriptor.at("tokenizer_dir")},
+      {"max_token_len", descriptor.at("max_token_len")}};
+  try {
+    cache_event_publisher_ =
+        std::make_unique<CacheEventPublisher>(config.directory, provider->InstanceEpoch(), std::move(hello), ranks,
+                                              block_tokens, [provider, processor = scheduler.get()](bool draining) {
+                                                provider->SetServingState(draining ? "draining" : "ready");
+                                                if (draining) processor->WakeForCacheRecovery();
+                                              });
+    auto &ring = cache_event_publisher_->Ring();
+    for (size_t rank = 0; rank < ranks; ++rank) {
+      const auto &cache = cache_managers_[rank];
+      cache->SetCacheEventRing(&ring, rank);
+      const size_t usable = cache->GetUsableBlockNumber();
+      ring.SetLoad(rank, {usable, usable, 0, 0});
+    }
+    scheduler->SetCacheEventPublisher(cache_event_publisher_.get());
+    const auto error = cache_event_publisher_->Start(std::chrono::milliseconds(config.ready_timeout_ms));
+    if (!error.empty()) return Status(RET_INVALID_ARGUMENT, "cache event publisher: " + error);
+  } catch (const std::exception &error) {
+    return Status(RET_INVALID_ARGUMENT, std::string("cache event publisher: ") + error.what());
+  }
+  KLLM_LOG_INFO << "Cache event publisher listening for " << ranks << " attention DP ranks";
+  return Status();
+}
+
+Status InferenceEngine::BuildEngineDescriptorIfNeeded() {
+  const auto &grpc_config = env_->GetGrpcEndpointConfig();
+  // The descriptor only exists in the serving process (node 0) of a gRPC-enabled engine.
+  if (!grpc_config.enable || context_ == nullptr || context_->global == nullptr ||
+      context_->global->IsDistributedWorker() || GetEngineDescriptor() != nullptr) {
+    return Status();
+  }
+  EngineDescriptorOptions options;
+  options.model_id_override = grpc_config.model_id;
+  options.tokenizer_dir_override = grpc_config.tokenizer_dir;
+  options.tokenizer_skip_special_tokens = grpc_config.tokenizer_skip_special_tokens;
+  nlohmann::json descriptor;
+  STATUS_CHECK_RETURN(BuildEngineDescriptor(*env_, block_cache_layout_.get(), options, &descriptor));
+  const uint64_t epoch = AllocateInstanceEpoch();
+  std::atomic_store(&engine_descriptor_, std::make_shared<EngineDescriptorProvider>(std::move(descriptor), epoch));
+  KLLM_LOG_INFO << "Engine descriptor ready, instance_epoch=" << epoch;
   return Status();
 }
 
@@ -1528,6 +1620,8 @@ Status InferenceEngine::Stop() {
   }
 
   terminated_ = true;
+  if (cache_event_publisher_) cache_event_publisher_->Stop();
+
   request_queue_.Write({Status(RET_REQUEST_TERMINATED), nullptr});
 
   request_queue_.Close();

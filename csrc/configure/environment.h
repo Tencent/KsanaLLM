@@ -55,7 +55,41 @@ struct VocabInfo {
 // The endpoint type.
 enum class EndpointType { LOCAL, RPC };
 
+// The config of the KsanaLLM gRPC request plane (ksana.engine.KsanaEngine), served by the optional
+// libgrpc_endpoint.so plugin next to the Python HTTP service (independent of endpoint_type).
+// yaml: setting.grpc_endpoint.{enable, host, port, max_open_requests, max_message_bytes, ...}
+struct GrpcEndpointConfig {
+  bool enable = false;
+  std::string host = "127.0.0.1";
+  // 0 binds an ephemeral port; the bound port is published in request_plane.grpc_port.
+  uint32_t port = 0;
+  uint32_t max_open_requests = 288;
+  uint64_t max_message_bytes = 32ULL << 20;
+  // Optional served model id advertised in GetServerInfo; empty means the model directory name.
+  std::string model_id;
+  // Tokenizer contract: tokenizer_dir defaults to the engine tokenizer path.
+  std::string tokenizer_dir;
+  bool tokenizer_skip_special_tokens = true;
+  // Threads converting engine output into gRPC messages (event driven, never blocked on the engine).
+  uint32_t output_threads = 2;
+  // Grace period for in-flight streams when the endpoint stops.
+  uint64_t shutdown_grace_ms = 5000;
+  // HTTP (OpenAI) port of the same process, advertised in request_plane.http_port so the
+  // Router can send sampled RequestCheck shadows; filled by InferenceService, not yaml.
+  uint32_t http_port = 0;
+};
+
 // The config of endpoint.
+// Parses setting.grpc_endpoint plus the KLLM_GRPC_ENDPOINT_PORT / _HOST overrides
+// that serving_server.py --grpc_port / --grpc_host export.
+Status ParseGrpcEndpointConfig(YamlReader &yaml_reader, GrpcEndpointConfig &config);
+
+struct CacheEventConfig {
+  std::string directory;
+  std::string request_host;
+  uint32_t ready_timeout_ms = 30000;
+};
+
 struct EndpointConfig {
   // The endpoint service type.
   EndpointType type = EndpointType::LOCAL;
@@ -72,6 +106,9 @@ struct EndpointConfig {
 
   // Whether to enable the endpoint access log.
   bool access_log = true;
+
+  // The gRPC request plane, filled from setting.grpc_endpoint for the gRPC plugin only.
+  GrpcEndpointConfig grpc_endpoint;
 };
 
 // The config of profiler.
@@ -131,6 +168,10 @@ class Environment {
 
   // Get the config of profiler.
   Status GetProfilerConfig(ProfilerConfig &profiler_config);
+
+  // Get the config of the gRPC request plane.
+  const GrpcEndpointConfig &GetGrpcEndpointConfig() const { return grpc_endpoint_config_; }
+  const CacheEventConfig &GetCacheEventConfig() const { return cache_event_config_; }
 
   const std::string &GetYamlGptqBackend() const { return yaml_gptq_backend_; }
 
@@ -277,6 +318,10 @@ class Environment {
 
   // The config of profiler.
   ProfilerConfig profiler_config_;
+
+  // The gRPC request plane config.
+  GrpcEndpointConfig grpc_endpoint_config_;
+  CacheEventConfig cache_event_config_;
 
   bool is_version_report_ = true;
 

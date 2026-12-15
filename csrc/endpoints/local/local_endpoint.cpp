@@ -4,8 +4,15 @@
 
 #include "endpoints/local/local_endpoint.h"
 
+#include <exception>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "profiler/reporter.h"
 #include "utils/logger.h"
+#include "utils/request_check.h"
 #include "utils/search_path.h"
 #include "utils/singleton.h"
 
@@ -26,6 +33,37 @@ Status LocalEndpoint::SubmitAsync(const std::shared_ptr<Request> &request) {
   return Status();
 }
 
+Status LocalEndpoint::SubmitStreamingAsync(const std::shared_ptr<KsanaPythonInput> &ksana_python_input,
+                                           const std::shared_ptr<std::unordered_map<std::string, std::string>> &req_ctx,
+                                           std::function<void()> on_step, std::function<void()> on_abort_done,
+                                           std::shared_ptr<Request> *request) {
+  if (ksana_python_input == nullptr || request == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "SubmitStreamingAsync: null input");
+  }
+  std::shared_ptr<Request> req;
+  try {
+    req = std::make_shared<Request>(ksana_python_input, req_ctx);
+    // Waiter invokes the callback when its count reaches zero; the consumer
+    // Reset()s it before reading output, so no notification is lost.
+    req->step_waiter = std::make_shared<Waiter>(1, std::move(on_step));
+    req->abort_waiter = std::make_shared<Waiter>(1, std::move(on_abort_done));
+    if (!ksana_python_input->sampling_config.stop_strings.empty()) {
+      req->has_stop_strings = true;
+    }
+    RequestCheck::Record(*req);
+    // A closed channel still accepts writes while it has capacity, and nothing
+    // drains it after InferenceEngine::Stop(): check the flag, then the write.
+    if (request_queue_.IsClosed() ||
+        !request_queue_.Write(std::pair<Status, std::shared_ptr<Request>>(Status(), req))) {
+      return Status(RET_SERVICE_TERMINATED, "SubmitStreamingAsync: request queue is closed");
+    }
+  } catch (const std::exception &error) {
+    return Status(RET_INVALID_ARGUMENT, error.what());
+  }
+  *request = std::move(req);
+  return Status();
+}
+
 Status LocalEndpoint::Handle(const std::shared_ptr<KsanaPythonInput> &ksana_python_input,
                              const std::shared_ptr<std::unordered_map<std::string, std::string>> &req_ctx,
                              ksana_llm::KsanaPythonOutput &ksana_python_output) {
@@ -34,6 +72,7 @@ Status LocalEndpoint::Handle(const std::shared_ptr<KsanaPythonInput> &ksana_pyth
   if (!ksana_python_input->sampling_config.stop_strings.empty()) {
     req->has_stop_strings = true;
   }
+  RequestCheck::Record(*req);
   std::shared_ptr<Waiter> waiter = req->waiter;
   STATUS_CHECK_RETURN(SubmitAsync(req));
 
@@ -55,6 +94,7 @@ Status LocalEndpoint::HandleStreaming(const std::shared_ptr<KsanaPythonInput> &k
   if (!ksana_python_input->sampling_config.stop_strings.empty()) {
     req->has_stop_strings = true;
   }
+  RequestCheck::Record(*req);
   streaming_iterator = std::make_shared<StreamingIterator>(req, ksana_python_input);
 
   Status status = Status();
@@ -86,6 +126,7 @@ Status LocalEndpoint::HandleForward(const std::string &request_bytes,
     auto req = std::make_shared<Request>(ksana_python_inputs[i], req_ctx);
     req->waiter = waiter;
     req->last_in_batch = (i == batch_size - 1);
+    RequestCheck::Record(*req);
     reqs.emplace_back(Status(), std::move(req));
   }
   // Write the batch of forward requests once

@@ -253,7 +253,7 @@ if __name__ == '__main__':
     print("[engine] all executors spawned, starting service...", flush=True)
     try:
         service.start()
-    except Exception:
+    except (Exception, SystemExit):
         # A failed model/Graph startup must not leave Python's exit handler
         # waiting for executor children that are still serving their IPC loop.
         for ctx in processes_list:

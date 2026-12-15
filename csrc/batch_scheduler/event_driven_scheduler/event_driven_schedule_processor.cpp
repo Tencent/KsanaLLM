@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "batch_scheduler/event_driven_scheduler/continuous_batching_backend.h"
+#include "cache_manager/cache_event_publisher.h"
 #include "configure/environment.h"
 #include "profiler/profile_event.h"
 #include "profiler/reporter.h"
@@ -687,7 +688,17 @@ Status EventDrivenScheduleProcessor::AddInferRequest(std::vector<std::shared_ptr
   // acts as the representative for length validation.
   std::shared_ptr<InferRequest>& infer_request = infer_request_group[0];
 
-  const Status finish_status = backend_->CheckRequestAdmission(infer_request);
+  Status finish_status = backend_->CheckRequestAdmission(infer_request);
+  if (finish_status.OK()) {
+    std::lock_guard<std::mutex> guard(infer_request_mutex_);
+    if (cache_event_publisher_ && cache_event_publisher_->State() != CacheEventPublisher::Recovery::Serving) {
+      finish_status = Status(RET_SERVICE_TERMINATED, "prefix cache is recovering");
+    } else {
+      for (const auto& req : infer_request_group) {
+        if (req) schedule_state_.req_id_to_req_ptr[req->req_id] = req;
+      }
+    }
+  }
   if (!finish_status.OK()) {
     KLLM_LOG_ERROR << "req_id: " << infer_request->req_id
                    << " request admission failed: " << finish_status.GetMessage();
@@ -723,15 +734,6 @@ Status EventDrivenScheduleProcessor::AddInferRequest(std::vector<std::shared_ptr
     return finish_status;
   }
 
-  {
-    std::lock_guard<std::mutex> guard(infer_request_mutex_);
-    for (const auto& req : infer_request_group) {
-      if (req == nullptr) {
-        continue;
-      }
-      schedule_state_.req_id_to_req_ptr[req->req_id] = req;
-    }
-  }
   KLLM_LOG_SCHEDULER << infer_request_group.size() << " requests, req_ids=" << RequestVector2Str(infer_request_group);
 
   auto info = std::make_shared<EventAddRequestInfo>();
@@ -941,7 +943,11 @@ void EventDrivenScheduleProcessor::AsyncSchedulerLoop() {
           RunScheduleForBatches();
         }
       }
-      continue;  // 空事件仅用于 Stop() 时唤醒 Get() 或轮询超时
+      if (cache_event_publisher_) {
+        std::lock_guard<std::mutex> guard(infer_request_mutex_);
+        ProcessCacheEvents();
+      }
+      continue;
     }
     PROFILE_EVENT_SCOPE(sched_loop_iter, "Engine.AsyncSchedulerLoop.iter");
     {
@@ -963,6 +969,7 @@ void EventDrivenScheduleProcessor::AsyncSchedulerLoop() {
       }
 
       RunScheduleForBatches();
+      ProcessCacheEvents();
     }
     if (pending_get_schedule_result_) {
       PROFILE_EVENT_SCOPE(sched_pending_retry, "Engine.AsyncSchedulerLoop.PendingRetry");
@@ -1199,6 +1206,39 @@ void EventDrivenScheduleProcessor::OnEventAsyncTaskFinished(const std::shared_pt
     return;
   }
   UpdateAfterAsyncTaskFinished(*info);
+}
+
+void EventDrivenScheduleProcessor::ProcessCacheEvents() {
+  if (!cache_event_publisher_) return;
+
+  auto& ring = cache_event_publisher_->Ring();
+  for (size_t rank = 0; rank < dp_cache_managers_.size(); ++rank) {
+    size_t running = 0;
+    size_t waiting = 0;
+    for (const auto& batch : schedule_state_.schedule_states) {
+      const auto& state = batch[rank];
+      running += state.decoding_reqs.size();
+      waiting += state.preprocessing_reqs.size() + state.prefilling_reqs.size();
+    }
+    const auto& cache = dp_cache_managers_[rank];
+    const size_t usable = cache->GetUsableBlockNumber();
+    ring.SetLoad(rank, {usable + cache->GetUsedBlockNumber(), usable, running, waiting});
+  }
+
+  // The table includes admitted requests that have yet to be queued, as well
+  // as stopped requests whose async tasks still hold cache blocks.
+  if (cache_event_publisher_->State() != CacheEventPublisher::Recovery::Drain ||
+      !schedule_state_.req_id_to_req_ptr.empty())
+    return;
+
+  bool empty = true;
+  for (size_t rank = 0; rank < dp_cache_managers_.size(); ++rank) {
+    if (!dp_cache_managers_[rank]->ClearCacheForEventRecovery()) {
+      KLLM_LOG_ERROR << "Cache event recovery did not clear all blocks on rank " << rank;
+      empty = false;
+    }
+  }
+  cache_event_publisher_->FinishClear(empty);
 }
 
 void EventDrivenScheduleProcessor::ReportEventDrivenState() const {

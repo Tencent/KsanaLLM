@@ -414,6 +414,30 @@ forward推理测试（单轮推理，无采样）
 python serving_forward_client.py --port 8080
 ```
 
+##### 同时启动 HTTP 和 gRPC
+
+编译时启用 `-DWITH_GRPC_ENDPOINT=ON`。HTTP 使用 `--port`，原生 `ksana.engine.KsanaEngine` gRPC 服务使用 `--grpc-port`（也可写作 `--grpc_port`）。
+
+构建包含 gRPC 的 wheel 时，在 `CMAKE_ARGS` 中设置 `-DWITH_GRPC_ENDPOINT=ON`。离线构建还需用
+`-DKSANA_GRPC_SOURCE_DIR=/path/to/grpc` 指向包含子模块的 gRPC 源码。使用 `-DWITH_GRPC_ENDPOINT=ON -DWITH_TESTING=ON`
+配置 CMake 后，可通过 `cmake --build <build> --target grpc_server_test` 和
+`ctest --test-dir <build> -R '^grpc_server_test$' --output-on-failure` 运行 gRPC 服务测试。
+
+```bash
+python python/serving_server.py --config_file /path/to/ksana_llm.yaml --port 8080 --grpc-port 21064
+```
+
+gRPC 默认监听 `127.0.0.1`，使用明文且没有客户端认证。远程 Router 需要通过 `--grpc-host` 或
+`setting.grpc_endpoint.host` 显式指定监听地址，并通过网络策略只允许受信任的 Router 或 sidecar 访问。
+
+##### 上报 KV 缓存事件与负载
+
+使用 `--cache-event-dir /dev/shm/ksana-events/<worker>` 开启本机 ZeroMQ IPC 上报，每个 Worker 使用独立目录，Agent 的 `--state-dir` 与其一致。需要启用事件驱动调度以及固定的 gRPC 端口。gRPC 监听通配地址时，通过 `--cache-event-request-host` 指定路由可访问的地址。这些选项也可在 YAML 的 `setting.cache_events` 中配置，字段为 `directory`、`request_host` 和 `ready_timeout_ms`（默认 30000）。
+
+Worker 绑定 IPC 后继续 Warmup 和启动服务。Agent 可以稍后接入，从每个 Attention DP rank 的 PUB 收到探测后通过控制通道确认。`ready_timeout_ms` 内握手未完成时，Worker 记录告警并继续服务。有界队列保留握手前的增量，发生溢出时进入缓存恢复流程。Warmup 和请求期使用同一条增量链路。Engine 上报全注意力前缀的块关系与 token ID，并上报每个 rank 的请求数和缓存用量。包含 SWA 或线性注意力的混合布局只上报负载，启动日志会提示该模式。
+
+消费端需支持 `clear_recovery`。发现序号缺口、队列溢出或 Agent 重连时，先向 Router 确认已屏蔽此 Worker，再请求 Worker 排空并清理前缀缓存。收到每个 rank 的 `AllBlocksCleared` 后，Agent 才能接续增量并重新注册。失败后 Worker 以非零状态退出，由进程管理器拉起。
+
 #### 4.2 分布式执行
 
 分布式执行依赖以下环境变量：

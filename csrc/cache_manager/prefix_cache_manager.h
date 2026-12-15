@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "cache_manager/base_cache_manager.h"
+#include "cache_manager/cache_event_ring.h"
 #include "cache_manager/cache_manager_interface.h"
 #include "cache_manager/swa_cache_manager.h"
 #include "configure/environment.h"
@@ -43,6 +44,7 @@ struct PrefixCachedBlock {
 
   // Last FA prefix access; zero means this block has not entered the tree.
   uint64_t last_access_seq = 0;
+  int64_t event_id = CacheEventRing::kNoEventId;
 
   // Whether it is the root node.
   bool is_root = false;
@@ -191,6 +193,8 @@ class PrefixCacheManager : public CacheManagerInterface,
 
   // Initialize all the memory blocks.
   void InitializeCachedBlocks() override;
+  void SetCacheEventRing(CacheEventRing* ring, size_t rank) override;
+  bool ClearCacheForEventRecovery() override;
 
   std::shared_ptr<BlockAllocatorGroupInterface> GetBlockAllocatorGroup() const override;
 
@@ -454,6 +458,8 @@ class PrefixCacheManager : public CacheManagerInterface,
 
   // GDN（linear attn）：SWA 块是 state 快照槽、不是注意力窗口（滑出算式按此分支）。
   bool use_linear_attn_ = false;
+  CacheEventRing* cache_events_ = nullptr;
+  size_t cache_event_rank_ = 0;
 
   // Read once at construction. MTP prefix hits copy the last shared block so the
   // shifted NextN row can be rewritten without touching the tree page.

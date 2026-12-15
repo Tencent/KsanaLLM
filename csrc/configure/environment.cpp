@@ -4,9 +4,15 @@
 
 #include "configure/environment.h"
 
-#include <filesystem>
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+
+#include <filesystem>  // NOLINT(build/c++17)
 #include <fstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "fmt/core.h"
 #include "gflags/gflags.h"
@@ -33,6 +39,65 @@ DEFINE_string(config_file, "examples/ksana_llm.yaml", "The config file path");
 DEFINE_string(host, "localhost", "HTTP service hostname, default is localhost");
 DEFINE_int32(port, 8080, "HTTP service port, default is 8080");
 namespace ksana_llm {
+
+// setting.grpc_endpoint: gRPC request plane (see GrpcEndpointConfig).
+Status ParseGrpcEndpointConfig(YamlReader &yaml_reader, GrpcEndpointConfig &config) {
+  // A fresh root handle per lookup: GetNodeFromDomain re-binds the node it walks.
+  const auto root = [&yaml_reader]() { return yaml_reader.GetRootNode(); };
+  const std::string prefix = "setting.grpc_endpoint.";
+  const GrpcEndpointConfig defaults;
+  config.enable = yaml_reader.GetScalar<bool>(root(), prefix + "enable", defaults.enable);
+  config.host = yaml_reader.GetScalar<std::string>(root(), prefix + "host", defaults.host);
+  config.port = yaml_reader.GetScalar<uint32_t>(root(), prefix + "port", defaults.port);
+  config.max_open_requests =
+      yaml_reader.GetScalar<uint32_t>(root(), prefix + "max_open_requests", defaults.max_open_requests);
+  config.max_message_bytes =
+      yaml_reader.GetScalar<uint64_t>(root(), prefix + "max_message_bytes", defaults.max_message_bytes);
+  config.model_id = yaml_reader.GetScalar<std::string>(root(), prefix + "model_id", defaults.model_id);
+  config.tokenizer_dir = yaml_reader.GetScalar<std::string>(root(), prefix + "tokenizer_dir", defaults.tokenizer_dir);
+  config.tokenizer_skip_special_tokens = yaml_reader.GetScalar<bool>(root(), prefix + "tokenizer_skip_special_tokens",
+                                                                     defaults.tokenizer_skip_special_tokens);
+  config.output_threads = yaml_reader.GetScalar<uint32_t>(root(), prefix + "output_threads", defaults.output_threads);
+  config.shutdown_grace_ms =
+      yaml_reader.GetScalar<uint64_t>(root(), prefix + "shutdown_grace_ms", defaults.shutdown_grace_ms);
+  // serving_server.py --grpc_port / --grpc_host export these. A port enables the
+  // gRPC request plane on its own (serve gRPC next to the HTTP port in this
+  // process); a host only overrides the bind address and never enables it.
+  const char *port = std::getenv("KLLM_GRPC_ENDPOINT_PORT");
+  const bool enabled_by_env = !config.enable && port != nullptr && port[0] != '\0';
+  if (port != nullptr && port[0] != '\0') {
+    char *end = nullptr;
+    errno = 0;
+    const uint64_t value = std::strtoull(port, &end, 10);
+    if (end == port || *end != '\0' || errno == ERANGE || value > 65535) {
+      return Status(RET_INVALID_ARGUMENT,
+                    std::string("invalid KLLM_GRPC_ENDPOINT_PORT (--grpc_port): ") + port);
+    }
+    config.enable = true;
+    config.port = static_cast<uint32_t>(value);
+  }
+  if (const char *host = std::getenv("KLLM_GRPC_ENDPOINT_HOST"); host != nullptr && host[0] != '\0') {
+    config.host = host;
+  }
+  if (!config.enable) return Status();
+  const auto invalid = [enabled_by_env](const std::string &message) {
+    return Status(RET_INVALID_ARGUMENT, enabled_by_env ? message + " (enabled by KLLM_GRPC_ENDPOINT_PORT)" : message);
+  };
+  if (config.port > 65535) return invalid("setting.grpc_endpoint.port must be in [0, 65535]");
+  if (config.max_open_requests == 0) {
+    return invalid("setting.grpc_endpoint.max_open_requests must be positive");
+  }
+  if (config.max_message_bytes < 1024 || config.max_message_bytes > (1ULL << 31) - 1) {
+    return invalid("setting.grpc_endpoint.max_message_bytes must be in [1024, 2^31)");
+  }
+  // Output threads only poll engine streams and hand responses to gRPC.
+  constexpr uint32_t kMaxOutputThreads = 64;
+  if (config.output_threads > kMaxOutputThreads) {
+    return invalid("setting.grpc_endpoint.output_threads must be in [1, 64]");
+  }
+  config.output_threads = std::max<uint32_t>(1, config.output_threads);
+  return Status();
+}
 
 namespace {
 
@@ -238,6 +303,7 @@ void Environment::Reset() {
   yaml_weight_quant_method_ = "";
   is_version_report_ = true;
   profiler_config_ = {};
+  grpc_endpoint_config_ = {};
   schedule_config_parser_.Reset();
 }
 
@@ -264,6 +330,20 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
     const std::string &key = it->first.as<std::string>();
     const std::string &value = it->second.as<std::string>();
     profiler_config_.resource_attributes[key] = value;
+  }
+
+  // Read the gRPC request plane config.
+  STATUS_CHECK_RETURN(ParseGrpcEndpointConfig(yaml_reader, grpc_endpoint_config_));
+  cache_event_config_.directory =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.cache_events.directory", "");
+  cache_event_config_.request_host =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.cache_events.request_host", "");
+  cache_event_config_.ready_timeout_ms =
+      yaml_reader.GetScalar<uint32_t>(yaml_reader.GetRootNode(), "setting.cache_events.ready_timeout_ms", 30000);
+  if (const char *dir = std::getenv("KLLM_CACHE_EVENT_DIR")) cache_event_config_.directory = dir;
+  if (const char *host = std::getenv("KLLM_CACHE_EVENT_REQUEST_HOST")) cache_event_config_.request_host = host;
+  if (!cache_event_config_.directory.empty() && cache_event_config_.ready_timeout_ms == 0) {
+    return Status(RET_INVALID_ARGUMENT, "setting.cache_events.ready_timeout_ms must be positive");
   }
 
   // Read log config.

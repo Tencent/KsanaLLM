@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <memory>
 #include <string>
 
 #include "configure/context.h"
@@ -63,6 +64,10 @@ class InferenceService {
 
   // The optional rpc endpoint of this service.
   std::shared_ptr<RpcEndpoint> rpc_endpoint_;
+
+  // The optional gRPC endpoint (setting.grpc_endpoint.enable), served next to
+  // the Python HTTP service or rpc_endpoint_ (endpoint_type is not affected).
+  std::shared_ptr<RpcEndpoint> grpc_endpoint_;
 
   // The channel between endpoint and inference engine.
   Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue_;

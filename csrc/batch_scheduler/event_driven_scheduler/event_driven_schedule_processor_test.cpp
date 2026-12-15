@@ -24,6 +24,7 @@
 #include "batch_scheduler/event_driven_scheduler/schedule_hook_manager_interface.h"
 #include "batch_scheduler/event_driven_scheduler/workload_balance/pp_batch_distributor.h"
 #include "batch_scheduler/global_cache_put_tracker.h"
+#include "cache_manager/cache_event_publisher.h"
 #include "cache_manager/cache_manager_interface.h"
 #include "profiler/timer.h"
 #include "runtime/fast_path_controller.h"
@@ -91,9 +92,15 @@ class NoopCacheManager : public CacheManagerInterface {
   void AddBatchShared(int64_t, const std::vector<int>&, const size_t, const size_t, const size_t,
                       std::vector<int64_t>&) override {}
   void ClearBatchShared() override {}
+  bool ClearCacheForEventRecovery() override {
+    ++clear_calls;
+    return can_clear_cache;
+  }
 
   std::vector<int64_t> destroyed;
   size_t update_calls = 0;
+  size_t clear_calls = 0;
+  bool can_clear_cache = true;
 };
 
 // ----- Controllable hook manager -----
@@ -359,6 +366,11 @@ class EventDrivenScheduleProcessorWhiteBox : public testing::Test {
   }
   void RecordLatency() { proc_->RecordStepLatency(); }
   bool IsBuildAheadEnabled() const { return proc_->IsBuildAheadEnabled(); }
+  void BeginCacheRecovery(CacheEventPublisher& publisher) {
+    proc_->SetCacheEventPublisher(&publisher);
+    publisher.recovery_.store(CacheEventPublisher::Recovery::Drain);
+  }
+  void ProcessCacheEvents() { proc_->ProcessCacheEvents(); }
 
   // ---- private member accessors ----
   std::vector<ScheduleBackendEvent>& Delayed() { return proc_->delayed_backend_events_; }
@@ -2239,6 +2251,47 @@ TEST_F(EventDrivenScheduleProcessorWhiteBox, AddInferRequestAcceptsInputAtMaxLen
   EXPECT_TRUE(status.OK());
   EXPECT_FALSE(req->finished);
   EXPECT_EQ(proc_->GetScheduleState()->req_id_to_req_ptr.count(req->req_id), 1u);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, CacheRecoveryRejectsNewRequestsAndWaitsForAdmittedRequests) {
+  CacheEventPublisher publisher("/tmp", 1, {}, 1, 16, [](bool) {});
+  auto admitted = MakeReq(1);
+  RegisterReq(admitted);
+  BeginCacheRecovery(publisher);
+
+  auto rejected = MakeReq(2);
+  rejected->waiter = std::make_shared<Waiter>(1);
+  std::vector<std::shared_ptr<InferRequest>> group{rejected};
+  rejected->SetReqGroup(group);
+  const Status status = proc_->AddInferRequest(group);
+  EXPECT_EQ(status.GetCode(), RET_SERVICE_TERMINATED);
+  EXPECT_TRUE(rejected->finished);
+  EXPECT_EQ(rejected->waiter->Cnt(), 0);
+  auto& requests = proc_->GetScheduleState()->req_id_to_req_ptr;
+  EXPECT_EQ(requests.count(rejected->req_id), 0u);
+
+  ProcessCacheEvents();
+  EXPECT_EQ(cache_->clear_calls, 0u);
+  EXPECT_EQ(publisher.State(), CacheEventPublisher::Recovery::Drain);
+
+  requests.erase(admitted->req_id);
+  ProcessCacheEvents();
+  EXPECT_EQ(cache_->clear_calls, 1u);
+  EXPECT_EQ(publisher.State(), CacheEventPublisher::Recovery::Cleared);
+  ProcessCacheEvents();
+  EXPECT_EQ(cache_->clear_calls, 1u);
+  proc_->SetCacheEventPublisher(nullptr);
+}
+
+TEST_F(EventDrivenScheduleProcessorWhiteBox, CacheRecoveryMarksAnUnclearedCacheFailed) {
+  CacheEventPublisher publisher("/tmp", 1, {}, 1, 16, [](bool) {});
+  cache_->can_clear_cache = false;
+  BeginCacheRecovery(publisher);
+
+  ProcessCacheEvents();
+  EXPECT_EQ(cache_->clear_calls, 1u);
+  EXPECT_EQ(publisher.State(), CacheEventPublisher::Recovery::Failed);
+  proc_->SetCacheEventPublisher(nullptr);
 }
 
 TEST_F(EventDrivenScheduleProcessorWhiteBox, AddInferRequestRejectNotifiesEachIndependentRequest) {

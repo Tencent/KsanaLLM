@@ -1,0 +1,9 @@
+/* libgrpc_endpoint.so exports the plugin factory and ABI version; gRPC, protobuf, abseil,
+   re2, c-ares and the endpoint internals stay local. */
+{
+  global:
+    CreateGrpcEndpoint;
+    GrpcEndpointAbiVersion;
+  local:
+    *;
+};

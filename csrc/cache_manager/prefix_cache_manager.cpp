@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "cache_manager/base_cache_manager.h"
+#include "cache_manager/cache_event_ring.h"
 #include "configure/environment.h"
 #include "runtime/request_state.h"
 #include "utils/memory_utils.h"
@@ -132,6 +133,24 @@ void PrefixCacheManager::InitializeCachedBlocks() {
   KLLM_LOG_DEBUG << "PrefixCacheManager initialized, device num:" << block_device_num_
                  << ", device block num:" << free_cached_blocks_.size()
                  << ", host block num:" << block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber();
+}
+
+void PrefixCacheManager::SetCacheEventRing(CacheEventRing* ring, size_t rank) {
+  // The full-attention prefix metric does not account for hybrid state.
+  if (swa_cache_manager_ || use_linear_attn_) {
+    if (rank == 0) KLLM_LOG_WARNING << "Cache event reporting uses load only for SWA or linear attention";
+    return;
+  }
+  cache_events_ = ring;
+  cache_event_rank_ = rank;
+}
+
+bool PrefixCacheManager::ClearCacheForEventRecovery() {
+  size_t freed_fa = 0;
+  size_t freed_swa = 0;
+  size_t skipped_swa = 0;
+  ClearAllCachedBlocks(freed_fa, freed_swa, skipped_swa);
+  return root_cached_block_->children.empty() && skipped_swa == 0;
 }
 
 std::shared_ptr<BlockAllocatorGroupInterface> PrefixCacheManager::GetBlockAllocatorGroup() const {
@@ -562,6 +581,10 @@ void PrefixCacheManager::ResetCachedBlock(PrefixCachedBlock* cached_block) {
   // A tree block must leave evictable_cached_leaves_ before its sequence is reset.
   // FreeCachedBlocks removes the candidate first and calls ForgetCachedBlock after reset.
 
+  if (cached_block->event_id != CacheEventRing::kNoEventId) {
+    cache_events_->Remove(cache_event_rank_, cached_block->event_id);
+    cached_block->event_id = CacheEventRing::kNoEventId;
+  }
   cached_block->last_access_seq = 0;
   cached_block->is_shareable = false;
   cached_block->has_linear_attn_snapshot = false;
@@ -2179,6 +2202,13 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
   // add to tree block.
   cached_block->parent = shadow_parent;
   cached_block->parent->children[cached_block->token_ids] = cached_block;
+  // A block without an event ID cannot be the parent of a published event.
+  if (cache_events_ && (shadow_parent->is_root || shadow_parent->event_id != CacheEventRing::kNoEventId)) {
+    const auto event_id = cache_events_->Store(cache_event_rank_, shadow_parent->event_id, cached_block->token_ids);
+    if (event_id != CacheEventRing::kNoEventId) {
+      cached_block->event_id = event_id;
+    }
+  }
   // The parent has a child now, so it must leave the candidate set.
   RefreshEvictableLeaf(shadow_parent);
   InsertFlexibleCacheMap(cached_block);

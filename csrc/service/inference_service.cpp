@@ -5,10 +5,14 @@
 #include "service/inference_service.h"
 
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "endpoints/endpoint_factory.h"
+#include "engine/engine_descriptor.h"
+#include "engine/engine_rpc_endpoint_host.h"
 #include "multimodal/embedding_store.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
@@ -41,6 +45,29 @@ InferenceService::InferenceService(const EndpointConfig &endpoint_config, std::s
   // Init rpc endpoint if specified.
   if (endpoint_config.type == EndpointType::RPC) {
     rpc_endpoint_ = EndpointFactory::CreateRpcEndpoint(endpoint_config, local_endpoint_);
+  }
+
+  inference_engine_->SetCacheEventHttpPort(endpoint_config.port);
+
+  // Init the gRPC endpoint (libgrpc_endpoint.so) in addition to the endpoint above.
+  const auto &grpc_config = env->GetGrpcEndpointConfig();
+  if (grpc_config.enable && !context->global->IsDistributedWorker()) {
+    local_endpoint_->SetRpcEndpointHost(std::make_shared<EngineRpcEndpointHost>(
+        [engine = std::weak_ptr<InferenceEngine>(inference_engine_)]() -> std::shared_ptr<EngineDescriptorProvider> {
+          const auto locked = engine.lock();
+          return locked ? locked->GetEngineDescriptor() : nullptr;
+        }));
+    EndpointConfig grpc_endpoint_config = endpoint_config;
+    grpc_endpoint_config.type = EndpointType::RPC;
+    grpc_endpoint_config.rpc_plugin_name = "grpc";
+    grpc_endpoint_config.host = grpc_config.host;
+    grpc_endpoint_config.port = grpc_config.port;
+    grpc_endpoint_config.grpc_endpoint = grpc_config;
+    grpc_endpoint_config.grpc_endpoint.http_port = endpoint_config.port;
+    grpc_endpoint_ = EndpointFactory::CreateRpcEndpoint(grpc_endpoint_config, local_endpoint_);
+  } else if (grpc_config.enable) {
+    KLLM_LOG_WARNING << "setting.grpc_endpoint.enable is ignored on distributed worker nodes: "
+                        "only the master node serves the gRPC request plane.";
   }
 
   KLLM_LOG_INFO << "Inference service is initialized.";
@@ -112,7 +139,17 @@ Status InferenceService::Start() {
     const Status rpc_status = rpc_endpoint_->Start();
     if (!rpc_status.OK()) return fail_start(rpc_status);
   }
+  if (grpc_endpoint_) {
+    // An explicitly requested gRPC port that cannot be served fails the start
+    // (fail fast, like the HTTP port) instead of running without it.
+    const Status grpc_status = grpc_endpoint_->Start();
+    if (!grpc_status.OK()) {
+      if (rpc_endpoint_) rpc_endpoint_->Stop();
+      return fail_start(grpc_status);
+    }
+  }
 
+  inference_engine_->MarkCacheEventServiceStarted();
   return Status();
 }
 
@@ -137,10 +174,15 @@ Status InferenceService::Stop() {
   // Stop accepting RPCs and finish their handlers while the engine can still
   // produce responses. Stopping the engine first strands in-flight HTTP waits
   // and prevents the RPC runtime from joining its worker threads.
+  if (grpc_endpoint_) {
+    stop([this]() { return grpc_endpoint_->Stop(); });
+  }
   if (rpc_endpoint_) {
     stop([this]() { return rpc_endpoint_->Stop(); });
   }
-  if (inference_engine_) stop([this]() { return inference_engine_->Stop(); });
+  if (inference_engine_) {
+    stop([this]() { return inference_engine_->Stop(); });
+  }
 
   // Force exit here.
   KLLM_LOG_INFO << "Inference service exit.";

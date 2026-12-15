@@ -17,14 +17,17 @@ endif()
 message(STATUS "cache_manager_SRCS: ${cache_manager_SRCS}")
 
 add_library(cache_manager STATIC ${cache_manager_SRCS})
-target_link_libraries(cache_manager PUBLIC utils)
+target_link_libraries(cache_manager PUBLIC utils PRIVATE cppzmq)
 
 # cache_manager_test
 file(GLOB cache_manager_test_SRCS CONFIGURE_DEPENDS
   ${PROJECT_SOURCE_DIR}/csrc/cache_manager/*test.cpp)
 
 message(STATUS "cache_manager_test_SRCS: ${cache_manager_test_SRCS}")
-cpp_test(cache_manager_test SRCS ${cache_manager_test_SRCS} DEPS cache_manager runtime)
+cpp_test(cache_manager_test
+  SRCS ${cache_manager_test_SRCS} tests/cache_event_publisher_test.cpp
+  DEPS cache_manager runtime
+  LIBS cppzmq)
 
 # cache_block_allocator_test
 file(GLOB_RECURSE cache_block_allocator_test_SRCS CONFIGURE_DEPENDS

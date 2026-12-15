@@ -71,6 +71,8 @@ class EngineArgs:
     model_perf_output_dir: Optional[str] = None
     model_perf_profile_tool: str = "none"
     model_perf_capture_stat_range: bool = False
+    grpc_port: Optional[int] = None
+    grpc_host: Optional[str] = None
 
     @classmethod
     def from_config_file(cls, config_file: str) -> "EngineArgs":
@@ -274,6 +276,14 @@ class EngineArgs:
         )
         parser.add_argument("--port", type=int, default=None, help="Server port.")
         parser.add_argument(
+            "--grpc-port", "--grpc_port", type=int, help="Native gRPC port (0 selects an ephemeral port)."
+        )
+        parser.add_argument("--grpc-host", "--grpc_host", dest="grpc_host", help="Native gRPC bind address.")
+        parser.add_argument("--cache-event-dir", help="Local IPC directory for KV events and load.")
+        parser.add_argument(
+            "--cache-event-request-host", help="Reachable gRPC host announced to the cache event Agent."
+        )
+        parser.add_argument(
             "--endpoint",
             type=str,
             default=None,
@@ -417,6 +427,21 @@ class EngineArgs:
             engine_args.port = args.port
         if args.endpoint is not None:
             engine_args.endpoint = args.endpoint.lower()
+        engine_args.grpc_port = args.grpc_port
+        engine_args.grpc_host = args.grpc_host
+        if args.grpc_port is not None and (
+            not 0 <= args.grpc_port <= 65535
+            or (args.grpc_port != 0 and args.grpc_port == engine_args.port)
+        ):
+            parser.error("--grpc-port must be between 0 and 65535 and use a different port from --port")
+        if args.grpc_port is not None:
+            os.environ["KLLM_GRPC_ENDPOINT_PORT"] = str(args.grpc_port)
+        if args.grpc_host is not None:
+            os.environ["KLLM_GRPC_ENDPOINT_HOST"] = args.grpc_host
+        if args.cache_event_dir is not None:
+            os.environ["KLLM_CACHE_EVENT_DIR"] = args.cache_event_dir
+        if args.cache_event_request_host is not None:
+            os.environ["KLLM_CACHE_EVENT_REQUEST_HOST"] = args.cache_event_request_host
         if args.access_log is not None:
             engine_args.access_log = args.access_log
         if args.ssl_keyfile is not None:

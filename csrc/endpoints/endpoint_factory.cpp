@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <cctype>
 
+#include "endpoints/grpc/abi_version.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -23,6 +24,14 @@ std::shared_ptr<RpcEndpoint> EndpointFactory::CreateRpcEndpoint(const EndpointCo
   const std::string endpoint_lib = fmt::format("lib{}_endpoint.so", endpoint_config.rpc_plugin_name);
   handle = dlopen(endpoint_lib.c_str(), RTLD_LAZY);
   if (handle) {
+    if (endpoint_config.rpc_plugin_name == "grpc") {
+      using get_abi_version_t = unsigned();
+      auto get_abi_version = reinterpret_cast<get_abi_version_t *>(dlsym(handle, "GrpcEndpointAbiVersion"));
+      if (!get_abi_version || get_abi_version() != grpc_endpoint::kAbiVersion) {
+        dlclose(handle);
+        KLLM_THROW("Incompatible gRPC endpoint plugin ABI. Install the engine and plugin from the same build.");
+      }
+    }
     using create_rpc_endpoint_t =
         std::shared_ptr<RpcEndpoint>(const EndpointConfig &, const std::shared_ptr<LocalEndpoint> &);
     // Get the create rpc function name: trpc/grpc -> CreateTrpcEndpoint/CreateGrpcEndpoint.

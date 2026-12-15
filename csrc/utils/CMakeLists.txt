@@ -65,3 +65,6 @@ cpp_test(request_test
 cpp_test(tensor_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/utils/tensor_test.cpp ${PROJECT_SOURCE_DIR}/tests/test.cpp
   DEPS utils)
+cpp_test(request_check_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/utils/request_check_test.cpp ${PROJECT_SOURCE_DIR}/tests/test.cpp
+  DEPS utils runtime)

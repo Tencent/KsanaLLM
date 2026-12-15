@@ -63,9 +63,10 @@ logger = logging.getLogger(__name__)
 # Must match ``ksana_llm::IdGenerator::kSubIdBits`` in csrc/utils/id_generator.h.
 SUB_ID_BITS: int = 8
 
-# Mask the counter to 63 - SUB_ID_BITS bits so the resulting int64 stays
-# non-negative (sign bit kept at 0), matching the C++ IdGenerator behaviour.
-_MAX_BASE_COUNTER: int = (1 << (63 - SUB_ID_BITS)) - 1
+# Keep the int64 sign bit and the gRPC namespace bit clear. The latter must
+# match ksana_llm::IdGenerator::kGrpcRequestIdBit.
+_GRPC_REQUEST_ID_BIT: int = 62
+_MAX_BASE_COUNTER: int = (1 << (_GRPC_REQUEST_ID_BIT - SUB_ID_BITS)) - 1
 
 # Counter wraps at int32 positive max (matches comm_id_allocator behaviour).
 # Values stay well within _MAX_BASE_COUNTER.

@@ -28,6 +28,8 @@
 
 namespace ksana_llm {
 
+class CacheEventPublisher;
+
 // Read-only snapshot of this engine's scheduler load, sourced from the
 // EVENT_DRIVEN scheduler state. Used by the pd_v2 snapshot provider (Prefill
 // side) to populate the load fields of PeerHealth. Kept in this header (no
@@ -65,6 +67,8 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface,
   // Set all dp cache managers explicitly.
   // After this is set, EventDrivenScheduleProcessor will no longer fetch cache managers from batch_scheduler_.
   void SetCacheManagers(std::vector<std::shared_ptr<CacheManagerInterface>> dp_cache_managers);
+  void SetCacheEventPublisher(CacheEventPublisher* publisher) { cache_event_publisher_ = publisher; }
+  void WakeForCacheRecovery() { event_queue_.Put(SchedEvent{}); }
 
   Status AddInferRequest(std::vector<std::shared_ptr<InferRequest>>& infer_request_group) override;
 
@@ -180,6 +184,7 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface,
   // Mapping today is transitional; will later switch to event-driven-native
   // counters (see implementation comment for running/decoding overlap).
   void ReportEventDrivenState() const;
+  void ProcessCacheEvents();
 
   void RunScheduleForBatches();
   bool InjectMockRequest(size_t execution_slot);
@@ -207,6 +212,7 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface,
   BlockingQueue<std::shared_ptr<ScheduleResult>> result_queue_;
 
   ScheduleState schedule_state_;
+  CacheEventPublisher* cache_event_publisher_ = nullptr;
   std::vector<std::shared_ptr<PlanningBatch>> planning_batches_;
 
   // Reused schedule context to avoid per-event construction.

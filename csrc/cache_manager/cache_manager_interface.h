@@ -16,8 +16,14 @@
 
 namespace ksana_llm {
 
+class CacheEventRing;
+
 class CacheManagerInterface {
  public:
+  virtual void SetCacheEventRing(CacheEventRing* /*ring*/, size_t /*rank*/) {}
+  // Called by the scheduler after requests have drained.
+  virtual bool ClearCacheForEventRecovery() { return true; }
+
   // Initialize all the memory blocks.
   virtual void InitializeCachedBlocks() = 0;
 
