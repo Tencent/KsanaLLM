@@ -23,8 +23,6 @@ namespace ksana_llm {
 ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfig& runtime_config,
                                      std::shared_ptr<Context> context)
     : rank_(rank), context_(context), input_(input) {
-  EventCreateWithFlags(&comm_finish_event_, EVENT_DISABLE_TIMING);
-
 #ifdef ENABLE_CUDA
   // TODO(rockcao): set SELECT_ALL_REDUCE_BY_SIZE as true by default
   if (std::getenv("SELECT_ALL_REDUCE_BY_SIZE") != nullptr) {
@@ -41,6 +39,12 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
   is_full_nvlink_ = context_->device->ext->IsFullNvLink();
 
   tp_size_ = context_->global->GetTensorParallelSize();
+
+  const auto base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
+  const bool use_dsv4_attn = base_cfg != nullptr && base_cfg->dsv4_attn != nullptr;
+  use_custom_allreduce_v2_ = use_dsv4_attn && tp_size_ == 4 && is_full_nvlink_ &&
+                             context_->device->ext->GetComputeCapacity() / 10 == 9 &&
+                             !context_->device->ext->IsMulticastSupported();
 
 #  if defined(HAS_SM120) || defined(HAS_SM120A)
   // Explicit threshold=0 also covers Engram's BF16 dequantization SUM.
@@ -78,10 +82,8 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
     }
 
     // TODO(yfnjin): Temporarily disable trt reduce for mla-based models due to precision issues
-    auto base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
-    bool use_dsv4_attn = (base_cfg->dsv4_attn != nullptr);
     bool use_mla = (base_cfg->mla != nullptr);
-    if ((tp_size_ == 2 || tp_size_ == 4) && (use_dsv4_attn || !use_mla)) {
+    if (!use_custom_allreduce_v2_ && (tp_size_ == 2 || tp_size_ == 4) && (use_dsv4_attn || !use_mla)) {
       // Set threshold based on GPU count
       kTrtReduceThreshold = (tp_size_ <= 2) ? kTrtReduceThreshold2GPU : kTrtReduceThreshold4GPU;
       // When nvlink is not available, lower the threshold for using trt allreduce
@@ -143,10 +145,13 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
 #ifdef ENABLE_CUDA
 
 void ModelCommunicator::InitTensorParaCustomAllReduceSumLayer(Tensor* input, const RuntimeConfig& runtime_config) {
-  const size_t max_size = std::min(input->GetTotalBytes(), GetCustomAllReduceMessageLimit(select_all_reduce_by_size_));
-  const size_t signal_sz = CustomAllReduceSumLayer::GetSignalBufferBytes(max_size, tp_size_);
-  KLLM_LOG_INFO << fmt::format("Custom AllReduce capacity: message_bytes={}, signal_bytes={}, tp={}",
-                               max_size, signal_sz, tp_size_);
+  const size_t push_limit = use_custom_allreduce_v2_ ? kCustomAllReduceV2Threshold4GPU : 0;
+  const size_t max_size =
+      std::min(input->GetTotalBytes(),
+               use_custom_allreduce_v2_ ? push_limit : GetCustomAllReduceMessageLimit(select_all_reduce_by_size_));
+  const size_t signal_sz = CustomAllReduceSumLayer::GetSignalBufferBytes(max_size, tp_size_, push_limit);
+  KLLM_LOG_INFO << fmt::format("Custom AllReduce capacity: message_bytes={}, signal_bytes={}, tp={}", max_size,
+                               signal_sz, tp_size_);
   Stream* stream = &(context_->device->GetMemoryManageStream());
 
   // Use fixed size now, change to dynamic size later.
@@ -163,10 +168,10 @@ void ModelCommunicator::InitTensorParaCustomAllReduceSumLayer(Tensor* input, con
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {rank_data_sz}, nullptr, stream);
   StreamSynchronize(*stream);
 
-  tp_custom_all_reduce_sum_layer_->Init(
-      {input->GetPtr<void>(false), tp_signal_tensor_.GetPtr<void>(false), signal_sz,
-       tp_custom_all_reduce_rank_tensor_.GetPtr<void>(), rank_data_sz, /*is_group_custom_all_reduce*/ false, max_size},
-      runtime_config, context_, rank_);
+  tp_custom_all_reduce_sum_layer_->Init({input->GetPtr<void>(false), tp_signal_tensor_.GetPtr<void>(false), signal_sz,
+                                         tp_custom_all_reduce_rank_tensor_.GetPtr<void>(), rank_data_sz,
+                                         /*is_group_custom_all_reduce*/ false, max_size, push_limit},
+                                        runtime_config, context_, rank_);
   // Remember the pointer we just exported, so ReduceSum can tell whether a later forward still
   // passes that same buffer (see the field comment in the header).
   custom_reduce_base_ptr_ = input->GetPtr<void>(false);
@@ -175,7 +180,6 @@ void ModelCommunicator::InitTensorParaCustomAllReduceSumLayer(Tensor* input, con
 #endif
 
 ModelCommunicator::~ModelCommunicator() {
-  EventDestroy(comm_finish_event_);
 #ifdef ENABLE_CUDA
   if (tp_custom_all_reduce_sum_layer_) {
     tp_custom_all_reduce_sum_layer_->Clear();
@@ -206,25 +210,13 @@ Status ModelCommunicator::AllGather(const std::vector<Tensor>& input_tensors, st
 #ifdef ENABLE_CUDA
   const Tensor* permute_buf = input_tensors.size() > 1 ? &input_tensors[1] : nullptr;
   STATUS_CHECK_RETURN(nccl_all_gather_layer_->Forward(&input_tensors[0], &output_tensors[0], permute_buf));
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(comm_finish_event_, context_->device->GetCommStream());
-    StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
-  }
 #elif defined(ENABLE_DCU)
   STATUS_CHECK_RETURN(rccl_all_gather_layer_->Forward(input_tensors, output_tensors));
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(comm_finish_event_, context_->device->GetCommStream());
-    StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
-  }
 #endif
 
 #ifdef ENABLE_ACL
   if (context_->global->GetTensorParallelSize() > 1) {
     STATUS_CHECK_RETURN(hccl_all_gather_layer_->Forward(&input_tensors[0], &input_tensors[1], &output_tensors[0]));
-    if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
-      EventRecord(comm_finish_event_, context_->device->GetCommStream());
-      StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
-    }
   } else {
     MemcpyAsync(output_tensors[0].GetPtr<void>(), input_tensors[0].GetPtr<void>(), input_tensors[0].GetTotalBytes(),
                 MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
@@ -234,10 +226,6 @@ Status ModelCommunicator::AllGather(const std::vector<Tensor>& input_tensors, st
 #ifdef ENABLE_KUNLUN
   if (context_->global->GetTensorParallelSize() > 1) {
     STATUS_CHECK_RETURN(bkcl_all_gather_layer_->Forward(input_tensors, output_tensors));
-    if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
-      EventRecord(comm_finish_event_, context_->device->GetCommStream());
-      StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
-    }
   } else {
     MemcpyAsync(output_tensors[0].GetPtr<void>(), input_tensors[0].GetPtr<void>(), input_tensors[0].GetTotalBytes(),
                 MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
@@ -262,15 +250,13 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
   // (they bind to this ModelCommunicator's own node-wide IPC/signal buffers at construction) --
   // route straight to plain NCCL allreduce whenever one is given, regardless of use_custom/size.
   //
-  // custom_buffer_match: CustomAllReduceSumLayer only updates its OWN peer-entry on every forward,
-  // so its kernel reads peers' startup-exported base pointer for every other rank. It is therefore
-  // only correct when the current reduce input IS that base pointer on every rank. Attention-DP
-  // (dp_reduce_buffer) and enable_full_shared_expert (hidden_buffer_1) both pass non-exported
-  // buffers; the decision is identical on all ranks (all of them select the same buffer kind), so
-  // falling back to NCCL here cannot desynchronize the collective.
+  // Custom validates its selected kernel's input and initialized capacity.
   const bool custom_buffer_match =
       custom_reduce_base_ptr_ != nullptr && input_tensors[0].GetPtr<void>() == custom_reduce_base_ptr_;
-  if (sub_comm == nullptr && use_custom && tp_custom_all_reduce_sum_layer_ != nullptr && !custom_buffer_match) {
+  const bool can_use_custom = tp_custom_all_reduce_sum_layer_ != nullptr &&
+                              tp_custom_all_reduce_sum_layer_->CanUse(input_tensors[0], &output_tensors[0]);
+  if (sub_comm == nullptr && use_custom && tp_custom_all_reduce_sum_layer_ != nullptr && !custom_buffer_match &&
+      !can_use_custom && !tp_custom_all_reduce_sum_layer_->SupportsPrivateBuffers()) {
     if (++custom_reduce_fallback_count_ == 1 || custom_reduce_fallback_count_ % 10000 == 0) {
       KLLM_LOG_INFO << fmt::format(
           "ReduceSum: custom all-reduce disabled (input {} != exported base {}, count={}); falling back to "
@@ -295,36 +281,19 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
     // TRT all-reduce reads only this rank's own input pointer (tree reduce through its own
     // workspace/flags), so it does not care which buffer is handed in.
     STATUS_CHECK_RETURN(tp_trt_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0]));
-  } else if (sub_comm == nullptr && use_custom && custom_buffer_match &&
-             tp_custom_all_reduce_sum_layer_ != nullptr &&
-             data_size <= GetCustomAllReduceMessageLimit(select_all_reduce_by_size_) &&
-             tp_custom_all_reduce_sum_layer_->CanUse(input_tensors[0])) {
-    // custom all reduce may hang in dynamic buffer mode, disable it temporarily. Reopen it after this bug fixed.
+  } else if (sub_comm == nullptr && use_custom && can_use_custom) {
     STATUS_CHECK_RETURN(tp_custom_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0]));
   } else {
     STATUS_CHECK_RETURN(nccl_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0], {}, sub_comm));
   }
-
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(comm_finish_event_, context_->device->GetCommStream());
-    StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
-  }
 #elif defined(ENABLE_DCU)
   STATUS_CHECK_RETURN(
       rccl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors, is_multi_token_forward, use_custom));
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(comm_finish_event_, context_->device->GetCommStream());
-    StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
-  }
 #endif
 
 #ifdef ENABLE_ACL
   if (context_->global->GetTensorParallelSize() > 1) {
     STATUS_CHECK_RETURN(hccl_all_reduce_sum_layer_->Forward(&input_tensors[0], &output_tensors[0]));
-    if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
-      EventRecord(comm_finish_event_, context_->device->GetCommStream());
-      StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
-    }
   } else {
     MemcpyAsync(output_tensors[0].GetPtr<void>(), input_tensors[0].GetPtr<void>(), input_tensors[0].GetTotalBytes(),
                 MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
@@ -342,10 +311,6 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
   // in the CUDA branch above), so this file never dereferences it directly.
   if (sub_comm != nullptr || context_->global->GetTensorParallelSize() > 1) {
     STATUS_CHECK_RETURN(bkcl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors, {}, sub_comm));
-    if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
-      EventRecord(comm_finish_event_, context_->device->GetCommStream());
-      StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
-    }
   } else {
     MemcpyAsync(output_tensors[0].GetPtr<void>(), input_tensors[0].GetPtr<void>(), input_tensors[0].GetTotalBytes(),
                 MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
@@ -358,37 +323,16 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
 }
 
 #ifdef ENABLE_CUDA
-bool ModelCommunicator::ShouldReuseTrtReduceForCpSum(bool has_trt_layer, bool trt_need_sync, bool trt_peers_ready,
-                                                     bool trt_supports_tensor, int cp_world_size, int cp_rank,
-                                                     size_t tp_size, int rank, size_t bytes,
-                                                     size_t trt_threshold_bytes) {
-  // 1) There must be a TRT reduction to borrow, and a real collective to run: a single-rank group
-  //    already holds the full sum, so there is nothing to accelerate.
-  if (!has_trt_layer || cp_world_size <= 1) return false;
-  // 2) The TRT layer binds the node-wide TP topology (its workspaces are indexed by TP rank), while
-  //    cp_comm is ncclCommSplit(cp_color, cp_key). The two coincide only when the attention weight
-  //    shard is 1 (attn_tp == 1), where ComputeCpGroupTopology yields cp_rank == node rank for every
-  //    member. Under add-card CP (8 devices, two CP groups of 4) cp_comm is narrower than the TP group
-  //    and reusing the TP reduce would mix two unrelated request groups -- never take this route.
-  if (cp_world_size != static_cast<int>(tp_size) || cp_rank != rank) return false;
-  // 3) The TRT workspace is sized for the layer-wise TP reduce threshold.
-  if (bytes == 0 || bytes > trt_threshold_bytes) return false;
-  // 4) The layer must actually reach its peers (the engine's IPC bootstrap ran) and must not
-  //    cudaStreamSynchronize after each call: this collective runs once per layer inside a step, so
-  //    inheriting the cudaMallocAsync workaround's sync would serialize the whole step 40+ times.
-  if (!trt_peers_ready || trt_need_sync) return false;
-  // 5) Its own dtype/shape contract.
-  return trt_supports_tensor;
+bool ModelCommunicator::ShouldReuseCustomForCpSum(bool enabled, bool supports_tensor, int cp_world_size, int cp_rank,
+                                                  size_t tp_size, int rank) {
+  return enabled && supports_tensor && cp_world_size > 1 && cp_world_size == static_cast<int>(tp_size) &&
+         cp_rank == rank;
 }
 
-bool ModelCommunicator::CanReuseTrtReduceForCpSum(const NCCLSubComm& cp_comm, const Tensor& tensor) const {
-  const bool has_trt_layer = tp_trt_all_reduce_sum_layer_ != nullptr;
-  const bool trt_need_sync = has_trt_layer && tp_trt_all_reduce_sum_layer_->NeedSync();
-  const bool trt_peers_ready = has_trt_layer && tp_trt_all_reduce_sum_layer_->PeersReady();
-  const bool trt_supports_tensor = has_trt_layer && tp_trt_all_reduce_sum_layer_->CanReduceOnStream(tensor);
-  return ShouldReuseTrtReduceForCpSum(has_trt_layer, trt_need_sync, trt_peers_ready, trt_supports_tensor,
-                                      cp_comm.world_size, cp_comm.rank, tp_size_, rank_, tensor.GetTotalBytes(),
-                                      kTrtReduceThreshold);
+bool ModelCommunicator::CanReuseCustomForCpSum(const NCCLSubComm& cp_comm, const Tensor& tensor) const {
+  const auto& layer = tp_custom_all_reduce_sum_layer_;
+  return ShouldReuseCustomForCpSum(layer != nullptr, layer != nullptr && layer->CanUse(tensor, &tensor),
+                                   cp_comm.world_size, cp_comm.rank, tp_size_, rank_);
 }
 
 Status ModelCommunicator::ReduceCpSum(Tensor& tensor, const NCCLSubComm& cp_comm, Stream& stream) {
@@ -397,8 +341,10 @@ Status ModelCommunicator::ReduceCpSum(Tensor& tensor, const NCCLSubComm& cp_comm
   if (cp_comm.comm == nullptr || cp_comm.world_size <= 1) {
     return Status();
   }
-  if (CanReuseTrtReduceForCpSum(cp_comm, tensor)) {
-    return tp_trt_all_reduce_sum_layer_->ForwardOnStream(&tensor, &tensor, stream.Get());
+  // Custom executes on the primary compute stream. Other streams use NCCL inline.
+  const bool use_primary_stream = stream.Get() == context_->device->GetPrimaryComputeStream().Get();
+  if (use_primary_stream && CanReuseCustomForCpSum(cp_comm, tensor)) {
+    return tp_custom_all_reduce_sum_layer_->Forward(&tensor, &tensor);
   }
   NCCL_CHECK(ncclAllReduce(tensor.GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetElementNumber(),
                            GetNcclDataType(tensor.dtype), ncclSum, cp_comm.comm, stream.Get()));

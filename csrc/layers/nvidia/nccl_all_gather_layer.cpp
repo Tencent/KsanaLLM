@@ -27,14 +27,7 @@ Status NcclAllGatherLayer::ForwardT(const Tensor& local, Tensor& output, const T
   size_t h = local.shape[0];
   size_t w_per = local.shape[1];
 
-  // NOTE(karlluo): multiple event in nccl will cause preformance regression
-  // nccl stream just enable when IsRunContextDecodeAndDecodeSerially == false
-  cudaStream_t* stream;
-  if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    stream = &(context_->device->GetPrimaryComputeStream().Get());
-  } else {
-    stream = &(context_->device->GetCommStream().Get());
-  }
+  cudaStream_t* stream = &(context_->device->GetPrimaryComputeStream().Get());
 
   {
     PROFILE_EVENT_SCOPE(nccl_allgather_, "nccl_allgather_{}", rank_);

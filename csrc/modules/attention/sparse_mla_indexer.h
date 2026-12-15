@@ -52,8 +52,9 @@ class SparseMlaIndexer {
   //   - projected_input: optional precomputed FP32 weights_proj output. When non-null, x is only
   //     used for shape[0]; its storage may already hold workspace intermediates. Requires
   //     context_use_dsa, index_kpool <= 1, dedicated q_indexer_out, and latent on KV-source layers.
-  // When query_workspace_mgr is supplied, qr contains pre-quantized INT8 rows in that workspace,
-  // with per-token FP32 scales at the Q projection's fixed offset. Requires context_use_dsa.
+  // query_workspace_mgr supplies shared quantized Q rows/scales. Kunlun passes
+  // INT8 qr; CUDA retains the BF16 view and its logical row count for GEMM
+  // dispatch, while both Q projections consume the shared FP8 workspace.
   //
   // pcp_local: PCP (cp_size > 1) rank-local run. x/qr and the produced top-k rows then cover only
   // this rank's own prefill rows followed by its decode rows, instead of the CP group's gathered

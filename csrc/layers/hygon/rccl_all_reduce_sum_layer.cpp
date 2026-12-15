@@ -1,9 +1,8 @@
 /* Copyright 2026 Tencent Inc.  All rights reserved.
 
 DCU port of csrc/layers/nvidia/nccl_all_reduce_sum_layer.cpp. RCCL is NCCL
-API-compatible (same symbol names). This implementation chooses the compute or
-communication stream from the runtime mode; it does not use the NVIDIA-specific
-need_sync_ workaround.
+API-compatible (same symbol names). This implementation uses the primary compute
+stream; it does not use the NVIDIA-specific need_sync_ workaround.
 ==============================================================================*/
 
 #include "layers/rccl_all_reduce_sum_layer.h"
@@ -36,12 +35,7 @@ Status RcclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, 
       custom_collectives_->EnsureReady()) {
     return custom_collectives_->Reduce(input_tensors[0], output_tensors[0]);
   }
-  hipStream_t* stream;
-  if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    stream = &(context_->device->GetPrimaryComputeStream().Get());
-  } else {
-    stream = &(context_->device->GetCommStream().Get());
-  }
+  hipStream_t* stream = &(context_->device->GetPrimaryComputeStream().Get());
 
   if (context_->global->GetTensorParallelSize() > 1) {
     ncclResult_t ncclError =

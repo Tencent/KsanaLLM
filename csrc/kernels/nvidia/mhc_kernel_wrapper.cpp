@@ -4,8 +4,10 @@
 
 #include "kernels/nvidia/mhc_kernel_wrapper.h"
 
+#include "csrc/kernels/nvidia/mhc/mhc_kernel.h"
 #include "kernels/nvidia/triton_args.h"
 #include "kernels/nvidia/triton_wrapper.h"
+#include "utils/logger.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {
@@ -67,19 +69,12 @@ void InvokeMhcReduceSinkhorn(void* gemm_out_mul, void* gemm_out_sqrsum, void* mh
                              void* post_mix, void* comb_mix, int num_tokens, int hidden_size, float rms_eps,
                              float mhc_pre_eps, float mhc_sinkhorn_eps, float mhc_post_mult_value, int sinkhorn_repeat,
                              int n_splits, int mhc_mult, cudaStream_t stream) {
-  // TileLang lowers `T.prim_func` params in alphabetical order; mirror that.
-  auto args =
-      TritonArgs(&comb_mix, &gemm_out_mul, &gemm_out_sqrsum, &mhc_base, &mhc_scale, &post_mix, &pre_mix, &num_tokens);
-  std::unordered_map<std::string, std::string> map = {{"hidden_size", ConvertToString(hidden_size)},
-                                                      {"rms_eps", ConvertToString(rms_eps)},
-                                                      {"mhc_pre_eps", ConvertToString(mhc_pre_eps)},
-                                                      {"mhc_sinkhorn_eps", ConvertToString(mhc_sinkhorn_eps)},
-                                                      {"mhc_post_mult_value", ConvertToString(mhc_post_mult_value)},
-                                                      {"sinkhorn_repeat", ConvertToString(sinkhorn_repeat)},
-                                                      {"n_splits", ConvertToString(n_splits)},
-                                                      {"mhc_mult", ConvertToString(mhc_mult)}};
-  Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("mhc_reduce_sinkhorn_kernel", args.data(), map,
-                                                              num_tokens, 1, 1, stream, /*allow_pdl=*/true, 32, 1, 1);
+  KLLM_CHECK_WITH_INFO(mhc_mult == 4, "InvokeMhcReduceSinkhorn requires mhc_mult == 4");
+  llm_kernels::nvidia::mhc_reduce_sinkhorn(
+      static_cast<const float*>(gemm_out_mul), static_cast<const float*>(gemm_out_sqrsum),
+      static_cast<const float*>(mhc_scale), static_cast<const float*>(mhc_base), static_cast<float*>(pre_mix),
+      static_cast<float*>(post_mix), static_cast<float*>(comb_mix), num_tokens, hidden_size, rms_eps, mhc_pre_eps,
+      mhc_sinkhorn_eps, mhc_post_mult_value, sinkhorn_repeat, n_splits, stream);
 }
 
 void InvokeMhcApplyPre(void* pre_mix, void* residual, void* layer_input, int num_tokens, int hidden_size, int mhc_mult,

@@ -20,15 +20,7 @@ Status TpCommunicator::AllReduce(std::vector<Tensor>& reduce_buffer_tensors,
                                  std::vector<Tensor>& hidden_buffer_tensors_0, const bool is_multi_token_forward,
                                  ForwardingContext& forwarding_context, bool use_attn_tp_scope,
                                  const bool use_custom_allreduce) {
-  // NOTE(karlluo): multiple event in nccl will cause preformance regression
-  // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
   PROFILE_EVENT_SCOPE(AllReduce, fmt::format("TpCommunicator_AllReduce_seq{}", reduce_buffer_tensors[0].shape[0]));
-  if (!forwarding_context.GetContext()->global->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(forwarding_context.GetModelOutput()->compute_ready_event,
-                forwarding_context.GetContext()->device->GetPrimaryComputeStream());
-    StreamWaitEvent(forwarding_context.GetContext()->device->GetCommStream(),
-                    forwarding_context.GetModelOutput()->compute_ready_event);
-  }
 
   // AllReduceSum
   if (forwarding_context.GetModelCommunicator()) {

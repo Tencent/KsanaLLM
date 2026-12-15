@@ -624,16 +624,9 @@ struct RuntimeConfig {
   // 同时支持环境变量 KSANA_ENABLE_DECODE_SHARED_ABSORPTION（0/1/false/true/off/on，优先级高于 YAML）。
   // 同时控制权重加载期量化分配与 Decode 前向吸收（需开启 decode_fast_moe）；关闭后回退至未吸收 FP8 shared_expert 路径。
   bool enable_decode_shared_expert_absorption = false;
-  // Decode MoE 残差累加融合开关（对应 YAML setting.moe.enable_decode_moe_residual_fusion，默认 false）。
-  // 同时控制 DeepSeekV41DecoderLayer::CommonMlp 中 shared_expert 前置调度与 Decode MoE MulSum 残差融合，
-  // 关闭时严格维持 routed -> shared -> add_ 原序，支持环境变量 KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION 覆盖。
-  bool enable_decode_moe_residual_fusion = false;
   // Derived execution requirement; keeps target hidden rows in one batch layout.
   bool requires_unified_forward = false;
   bool enable_cuda_graph = false;
-  // CUDA BF16 small-N MMA GEMM fast path (and coupled SM90 cuBLASLt workspace):
-  // yaml setting.global.enable_small_n_bf16_gemm (default false).
-  bool enable_small_n_bf16_gemm = false;
   std::vector<int> cuda_graph_bs;
   // Kunlun yaml setting.global.use_fast_bfp16_fc (default on). False unsets XSGL_INTERTYPE_BFP16.
 #ifdef ENABLE_KUNLUN
@@ -925,33 +918,6 @@ inline bool ResolveDecodeSharedExpertAbsorption(const RuntimeConfig &runtime_con
   }
   bool enabled = runtime_config.enable_decode_shared_expert_absorption;
   if (ParseDecodeSharedExpertAbsorptionEnv(enabled)) {
-    // env overrides YAML/RuntimeConfig
-  }
-  if (!enabled) {
-    return false;
-  }
-  if (ResolveDecodeFastMoeMaxTokens(runtime_config) == 0) {
-    if (out_blocked_by_fast_moe != nullptr) {
-      *out_blocked_by_fast_moe = true;
-    }
-    return false;
-  }
-  return true;
-}
-
-// 解析 Decode MoE 残差累加融合环境变量开关 KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION。
-inline bool ParseDecodeMoeResidualFusionEnv(bool &out_enabled) {
-  return detail::ParseBoolEnvSwitch("KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION", out_enabled);
-}
-
-// 统一解析 Decode MoE 残差累加融合开关：收敛依赖 decode_fast_moe != off；环境变量优先级高于 YAML。
-inline bool ResolveDecodeMoeResidualFusion(const RuntimeConfig &runtime_config,
-                                           bool *out_blocked_by_fast_moe = nullptr) {
-  if (out_blocked_by_fast_moe != nullptr) {
-    *out_blocked_by_fast_moe = false;
-  }
-  bool enabled = runtime_config.enable_decode_moe_residual_fusion;
-  if (ParseDecodeMoeResidualFusionEnv(enabled)) {
     // env overrides YAML/RuntimeConfig
   }
   if (!enabled) {

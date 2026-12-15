@@ -18,7 +18,8 @@ add_library(llm_kernels_nvidia_kernel_triton STATIC ${TRITON_SRCS})
 # and resolve symbols via libtorch_serving.so; production links these sources via kernels.a.
 target_link_libraries(llm_kernels_nvidia_kernel_triton PUBLIC utils ${TORCH_LIBRARIES} -lcuda -lcudart
     llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_moe_utils
-    ${CUDA_LIBRARIES} llm_kernels_nvidia_kernel_vision llm_kernels_nvidia_kernel_gemm_wrapper)
+    ${CUDA_LIBRARIES} llm_kernels_nvidia_kernel_vision llm_kernels_nvidia_kernel_gemm_wrapper
+    llm_kernels_nvidia_kernel_mhc)
 # Bake cmake's absolute TRITON_KERNEL_PATH so InitKernelsDir does not depend on cwd
 # (ctest WORKING_DIRECTORY is CMAKE_CURRENT_BINARY_DIR, not CMAKE_BINARY_DIR).
 if(NOT TRITON_KERNEL_PATH)

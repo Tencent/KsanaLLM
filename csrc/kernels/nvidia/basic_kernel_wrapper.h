@@ -212,7 +212,7 @@ void InvokeQKRmsNorm(void* qkv_ptr, const void* q_gamma, const void* k_gamma, co
                      const int32_t head_size, const int64_t* mask, cudaStream_t stream);
 
 void CustomAllReduceInit(void** ptr, void* rank_data, size_t rank_data_sz, int cur_rank, int total_ranks,
-                         bool is_full_nvlink, uint32_t root_rank);
+                         bool is_full_nvlink, uint32_t root_rank, size_t max_push_message_bytes = 0);
 
 void CustomAllReduceRegisterSignalBuffer(void* ptr, void** signals);
 

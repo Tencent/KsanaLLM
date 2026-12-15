@@ -3,7 +3,6 @@
 ==============================================================================*/
 
 #include <cstdlib>
-#include <mutex>
 #include <string>
 
 #include "layers/matmul_layer.h"
@@ -19,67 +18,13 @@ Status MatMulLayer::Init(const std::vector<std::any>& parameters, const RuntimeC
   rank_ = rank;
   cublas_workspace_ptr_ = nullptr;
   cublaslt_algo_ptr_ = nullptr;
-  small_n_gemm_semaphores_.reset();
   inter_data_type_ = runtime_config.inter_data_type;
-  enable_small_n_bf16_gemm_ = runtime_config.enable_small_n_bf16_gemm;
-  compute_capacity_ =
-      (context_ != nullptr && context_->device != nullptr && context_->device->ext != nullptr)
-          ? context_->device->ext->GetComputeCapacity()
-          : 0;
   // The factory appends a trailing bool for weights the loader kept in their loaded [n, k] layout.
   if (parameters.size() > 2 && parameters[2].type() == typeid(bool)) {
     untransposed_weight_ = std::any_cast<bool>(parameters[2]);
   }
 
-  if (enable_small_n_bf16_gemm_ && inter_data_type_ == TYPE_BF16 && !untransposed_weight_ &&
-      compute_capacity_ >= 80) {
-    const char* ws_env = std::getenv("MATMUL_LAYER_USE_WORKSPACE");
-    const bool ws_env_on = (ws_env != nullptr && std::string(ws_env) != "0" &&
-                            std::string(ws_env) != "false" && std::string(ws_env) != "off");
-    const bool sm_has_default_ws = (compute_capacity_ == 89 || compute_capacity_ == 90);
-    if (sm_has_default_ws || ws_env_on) {
-      EnsureSmallNGemmSemaphores(nullptr, /*async_memset=*/false);
-    } else if (ws_env == nullptr) {
-      static std::once_flag warn_once;
-      std::call_once(warn_once, [sm = compute_capacity_]() {
-        KLLM_LOG_WARNING << fmt::format(
-            "setting.global.enable_small_n_bf16_gemm=true requires cuBLASLt workspace, which remains disabled on SM {} "
-            "unless MATMUL_LAYER_USE_WORKSPACE=1; small-N BF16 MMA fast path will stay inactive.",
-            sm);
-      });
-    }
-  }
-
   return Status();
-}
-
-void MatMulLayer::EnsureSmallNGemmSemaphores(cudaStream_t stream, bool async_memset) {
-  if (small_n_gemm_semaphores_) {
-    return;
-  }
-  constexpr size_t kSemCount = 64;
-  const int target_dev =
-      (context_ != nullptr && context_->device != nullptr) ? context_->device->GetDeviceId() : -1;
-  int prev_dev = -1;
-  const bool switch_dev = (target_dev >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != target_dev);
-  if (switch_dev) {
-    CUDA_CHECK(cudaSetDevice(target_dev));
-  }
-  int* raw_sem = nullptr;
-  CUDA_CHECK(cudaMalloc(&raw_sem, kSemCount * sizeof(int)));
-  small_n_gemm_semaphores_ = std::shared_ptr<int>(raw_sem, [](int* p) {
-    if (p != nullptr) {
-      cudaFree(p);
-    }
-  });
-  if (async_memset) {
-    CUDA_CHECK(cudaMemsetAsync(raw_sem, 0, kSemCount * sizeof(int), stream));
-  } else {
-    CUDA_CHECK(cudaMemset(raw_sem, 0, kSemCount * sizeof(int)));
-  }
-  if (switch_dev) {
-    CUDA_CHECK(cudaSetDevice(prev_dev));
-  }
 }
 
 size_t MatMulLayer::GetWorkspaceSize() {
@@ -96,11 +41,8 @@ size_t MatMulLayer::GetWorkspaceSize() {
   const char* env = std::getenv("MATMUL_LAYER_USE_WORKSPACE");
   bool enabled;
   if (env == nullptr) {
-    const uint32_t sm = compute_capacity_ != 0
-                            ? compute_capacity_
-                            : (context_ != nullptr ? context_->device->ext->GetComputeCapacity() : 0);
-    // Keep SM90 workspace gated behind enable_small_n_bf16_gemm_ (the validated pair) or tuned/env overrides.
-    enabled = (sm == 89) || (sm == 90 && enable_small_n_bf16_gemm_) || tuned;
+    const uint32_t sm = context_ != nullptr ? context_->device->ext->GetComputeCapacity() : 0;
+    enabled = sm == 89 || tuned;
   } else {
     const std::string value(env);
     enabled = value != "0" && value != "false" && value != "off";
@@ -120,7 +62,6 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
   const bool fp32_out = output.dtype == DataType::TYPE_FP32;
   // untransposed weight: it stays [n, k], so n is dim 0 and it is read with CUBLAS_OP_T.
   // Otherwise the historical [k, n] layout applies and n is dim 1.
-  const int m = static_cast<int>(input.shape[0]);
   const int n = static_cast<int>(untransposed_weight_ ? weight.shape[0] : weight.shape[1]);
   const int k = static_cast<int>(input.shape[1]);
   const cublasOperation_t weight_op = untransposed_weight_ ? CUBLAS_OP_T : CUBLAS_OP_N;
@@ -149,47 +90,18 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
   }
 
   cudaStream_t compute_stream = GetComputeStream(exec_ctx);
-  if constexpr (std::is_same<T, __nv_bfloat16>::value) {
-    if (enable_small_n_bf16_gemm_ && !fp32_out && !untransposed_weight_ && cublaslt_algo_ptr_ == nullptr &&
-        cublas_workspace_ptr_ != nullptr && m >= 1 && m <= 32 && n >= 64 && n <= 512 && k >= 2048 &&
-        (n % 64 == 0) && (k % 64 == 0)) {
-      if (!small_n_gemm_semaphores_) {
-        cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(compute_stream, &capture_status) == cudaSuccess &&
-            capture_status == cudaStreamCaptureStatusNone) {
-          EnsureSmallNGemmSemaphores(compute_stream, /*async_memset=*/true);
-        }
-      }
-      if (small_n_gemm_semaphores_ &&
-          llm_kernels::nvidia::InvokeSmallNMmaBf16Gemm(
-              compute_stream, m, n, k, input.GetPtr<void>(), weight.GetPtr<void>(), output.GetPtr<void>(),
-              cublas_workspace_ptr_, cublas_workspace_size_, small_n_gemm_semaphores_.get())) {
-        output.shape = {input.shape[0], static_cast<size_t>(n)};
-        output.dtype = input.dtype;
-        return Status();
-      }
-    }
-  }
-
-  // On Hopper (SM90), large-N decode GEMMs (such as lm_head) with small M <= 16 are faster with
-  // workspace_size = 0 when no tuned cublasLt algo is provided.
-  const bool suppress_large_n_decode_ws =
-      (compute_capacity_ == 90 && n > 8192 && m <= 16 && cublaslt_algo_ptr_ == nullptr);
-  void* active_ws_ptr = suppress_large_n_decode_ws ? nullptr : cublas_workspace_ptr_;
-  const size_t active_ws_size = suppress_large_n_decode_ws ? 0ul : cublas_workspace_size_;
-
   if (fp32_out) {
-    InvokeMatMulFp32Out<T>(context_->device->ext->GetCublasHandle(), context_->device->ext->GetCublasLtHandle(), m, n,
-                           k, reinterpret_cast<const void*>(input.GetPtr<void>()),
+    InvokeMatMulFp32Out<T>(context_->device->ext->GetCublasHandle(), context_->device->ext->GetCublasLtHandle(),
+                           static_cast<int>(input.shape[0]), n, k, reinterpret_cast<const void*>(input.GetPtr<void>()),
                            reinterpret_cast<const void*>(weight.GetPtr<void>()), output.GetPtr<void>(), compute_stream,
-                           active_ws_ptr, cublaslt_algo_ptr_, active_ws_size, untransposed_weight_);
+                           cublas_workspace_ptr_, cublaslt_algo_ptr_, cublas_workspace_size_, untransposed_weight_);
     output.shape = {input.shape[0], static_cast<size_t>(n)};
     // output.dtype already FP32 — preserve it.
   } else {
-    InvokeMatMul<T>(context_->device->ext->GetCublasHandle(), context_->device->ext->GetCublasLtHandle(), m, n, k,
-                    reinterpret_cast<const void*>(input.GetPtr<void>()),
+    InvokeMatMul<T>(context_->device->ext->GetCublasHandle(), context_->device->ext->GetCublasLtHandle(),
+                    static_cast<int>(input.shape[0]), n, k, reinterpret_cast<const void*>(input.GetPtr<void>()),
                     reinterpret_cast<const void*>(weight.GetPtr<void>()), output.GetPtr<void>(), compute_stream,
-                    active_ws_ptr, cublaslt_algo_ptr_, active_ws_size, untransposed_weight_);
+                    cublas_workspace_ptr_, cublaslt_algo_ptr_, cublas_workspace_size_, untransposed_weight_);
     output.shape = {input.shape[0], static_cast<size_t>(n)};
     output.dtype = input.dtype;
   }

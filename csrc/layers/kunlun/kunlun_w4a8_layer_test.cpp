@@ -3469,7 +3469,7 @@ TEST_F(KunlunW4A8LayerTest, MoeW4A8LayerForwardEp8) {
                 context_->device->GetMemoryManageStream());
     StreamSynchronize(context_->device->GetMemoryManageStream());
   }
-  // The reused eplb_map slot is null without shared fusion. Workspace is unused;
+  // EPLB is unused on Kunlun. Workspace is unused;
   // scratch comes from SetWorkspaceBuffer above. The correction bias is consumed.
   Tensor dummy_ws(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {1});
   std::vector<Tensor> outputs = {output_tensor};

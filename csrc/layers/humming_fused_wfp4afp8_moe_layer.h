@@ -50,6 +50,10 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
 
   bool SupportsVlRouting() const override { return true; }
 
+  bool SupportsSharedOutputFusion() const override {
+    return !using_deepep_ && inter_data_type_ == TYPE_BF16 && params_.expert_topk > 0 && params_.expert_topk <= 16;
+  }
+
   bool SupportsAbsorbSharedExpert(const Tensor* hidden_states, const Tensor* w1, const Tensor* w2) const override;
 
   // eplb_map/e_score_bias/input_ids are nullptr when unused.
@@ -104,16 +108,16 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
     int32_t block_m = 0;
     int32_t required_block_m = 0;  // >0 when meta is null → block_m-based fallback search
   };
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
+#  if (defined(HAS_SM120) || defined(HAS_SM120A))
   // size_m: profiled-schedule lookup key (token units for GEMM1, pair units for
   // GEMM2 — matches the profiling buckets; do NOT multiply by topk here).
   // heuristic_size_m: key for the heuristic fallback (get_kernel_block_m), aligned
   // with upstream humming's valid_shape_m (launcher.cpp: shape_m * top_k for
   // INDEXED): tokens*topk for GEMM1, rows for GEMM2.
   GemmMetaSelection SelectGemmMeta(int64_t size_n, int64_t size_k, int64_t size_m, int64_t heuristic_size_m) const;
-#else
+#  else
   GemmMetaSelection SelectGemmMeta(int64_t size_n, int64_t size_k, int64_t size_m) const;
-#endif
+#  endif
 
   // --- Profiling event infrastructure ---
   // 18 markers covering the full Forward pipeline with no gaps:
@@ -362,7 +366,6 @@ class HummingFusedWfp4Afp8MoeLayer : public BaseMoeLayer {
   int32_t decode_max_m_ = 0;
   bool decode_max_m_overridden_ = true;
   bool enable_decode_shared_absorption_ = false;
-  bool enable_decode_moe_residual_fusion_ = false;
   int32_t sm_count_ = 78;
   int32_t local_expert_start_ = 0;
 };

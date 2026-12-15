@@ -12,9 +12,12 @@
 
 namespace ksana_llm {
 
-size_t CustomAllReduceSumLayer::GetSignalBufferBytes(size_t max_message_bytes, uint32_t world_size) {
+size_t CustomAllReduceSumLayer::GetSignalBufferBytes(size_t max_message_bytes, uint32_t world_size,
+                                                     size_t max_push_message_bytes) {
   KLLM_CHECK_WITH_INFO(world_size > 0 && world_size <= 8, "Invalid Custom AllReduce world size");
-  const size_t overhead = sizeof(llm_kernels::nvidia::Signal) + 16 * world_size;
+  const size_t push_bytes =
+      llm_kernels::nvidia::CustomAllreduce::GetPushWorkspaceBytes(world_size, max_push_message_bytes);
+  const size_t overhead = push_bytes + sizeof(llm_kernels::nvidia::Signal) + 16 * world_size;
   const size_t quotient = max_message_bytes / world_size;
   const size_t remainder = max_message_bytes % world_size;
   KLLM_CHECK_WITH_INFO(quotient <= std::numeric_limits<size_t>::max() - overhead - remainder,
@@ -22,16 +25,34 @@ size_t CustomAllReduceSumLayer::GetSignalBufferBytes(size_t max_message_bytes, u
   return overhead + quotient + remainder;
 }
 
-bool CustomAllReduceSumLayer::CanUse(const Tensor& input) const {
+bool CustomAllReduceSumLayer::IsValidInput(const Tensor& input) const {
   if (input.dtype != inter_data_type_ ||
       (input.dtype != TYPE_FP16 && input.dtype != TYPE_BF16 && input.dtype != TYPE_FP32)) {
     return false;
   }
   const size_t elements = input.GetElementNumber();
   const size_t element_bytes = input.GetDTypeSize();
-  return input.GetPtr<void>(false) != nullptr && elements > 0 &&
-         elements <= static_cast<size_t>(std::numeric_limits<int>::max()) && elements % (16 / element_bytes) == 0 &&
-         elements <= max_message_bytes_ / element_bytes;
+  return input.GetPtr<void>(false) != nullptr && reinterpret_cast<uintptr_t>(input.GetPtr<void>(false)) % 16 == 0 &&
+         elements > 0 && elements <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+         elements % (16 / element_bytes) == 0;
+}
+
+bool CustomAllReduceSumLayer::SupportsPrivateBuffers() const {
+  return max_message_bytes_ > 0 &&
+         llm_kernels::nvidia::CustomAllreduce::CanUsePush(world_size_, is_full_nvlink_, 16, max_push_message_bytes_);
+}
+
+bool CustomAllReduceSumLayer::CanUse(const Tensor& input, const Tensor* output) const {
+  // Legacy pull may overwrite an input before its peers read it. Push supports in-place output.
+  return CanUseV2(input) || (IsValidInput(input) && input.GetTotalBytes() <= max_message_bytes_ &&
+                             input.GetPtr<void>(false) == exported_input_ &&
+                             (output == nullptr || output->GetPtr<void>(false) != input.GetPtr<void>(false)));
+}
+
+bool CustomAllReduceSumLayer::CanUseV2(const Tensor& input) const {
+  return max_message_bytes_ > 0 && IsValidInput(input) &&
+         llm_kernels::nvidia::CustomAllreduce::CanUsePush(world_size_, is_full_nvlink_, input.GetTotalBytes(),
+                                                          max_push_message_bytes_);
 }
 
 Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -47,12 +68,14 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
 
   int parameter_index = 0;
   void* input = std::any_cast<void*>(parameters[parameter_index++]);
+  exported_input_ = input;
   void* signal = std::any_cast<void*>(parameters[parameter_index++]);
   size_t signal_sz = std::any_cast<size_t>(parameters[parameter_index++]);
   rank_data_ = std::any_cast<void*>(parameters[parameter_index++]);
   rank_data_sz_ = std::any_cast<size_t>(parameters[parameter_index++]);
   is_group_custom_all_reduce_ = std::any_cast<bool>(parameters[parameter_index++]);
   max_message_bytes_ = std::any_cast<size_t>(parameters[parameter_index++]);
+  max_push_message_bytes_ = std::any_cast<size_t>(parameters[parameter_index++]);
   owned_signal_ = signal;
   signal_bytes_ = signal_sz;
 
@@ -103,6 +126,9 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
 }
 
 Status CustomAllReduceSumLayer::CheckSignalBuffers(size_t required_bytes) const {
+  if (context_ == nullptr || signals_ == nullptr || signal_bytes_ == 0) {
+    return Status(RET_INVALID_ARGUMENT, "Custom AllReduce signals are not initialized");
+  }
   const auto& sizes = context_->device->ext->GetCustomAllReduceSignalSizes();
   if (signals_[rank_] != owned_signal_ || sizes[rank_] != signal_bytes_) {
     return Status(RET_INVALID_ARGUMENT, "Custom AllReduce local Signal binding was replaced");
@@ -120,6 +146,7 @@ Status CustomAllReduceSumLayer::CheckSignalBuffers(size_t required_bytes) const 
 
 void CustomAllReduceSumLayer::Clear() {
   max_message_bytes_ = 0;
+  max_push_message_bytes_ = 0;
   if (reduce_op_ != nullptr) {
     delete static_cast<llm_kernels::nvidia::CustomAllreduce*>(reduce_op_);
     reduce_op_ = nullptr;
@@ -141,21 +168,16 @@ void CustomAllReduceSumLayer::Clear() {
 
 template <typename T>
 Status CustomAllReduceSumLayer::ForwardT(const Tensor& input, Tensor& output) {
-  cudaStream_t* stream;
-  if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    stream = &(context_->device->GetPrimaryComputeStream().Get());
-  } else {
-    stream = &(context_->device->GetCommStream().Get());
-  }
+  cudaStream_t* stream = &context_->device->GetPrimaryComputeStream().Get();
   if (context_->global->GetTensorParallelSize() > 1) {
-    const size_t elements = input.GetElementNumber();
-    constexpr size_t pack_elements = 16 / sizeof(T);
-    if (!CanUse(input)) {
+    const size_t bytes = input.GetTotalBytes();
+    if (max_message_bytes_ == 0 || !IsValidInput(input) ||
+        bytes > std::max(max_message_bytes_, max_push_message_bytes_)) {
       return Status(RET_INVALID_ARGUMENT, "Custom AllReduce message exceeds its initialized capacity or pack contract");
     }
-    const size_t packs = elements / pack_elements;
-    const size_t scratch_bytes = 16 * (packs / world_size_ + packs % world_size_);
-    STATUS_CHECK_RETURN(CheckSignalBuffers(sizeof(llm_kernels::nvidia::Signal) + scratch_bytes));
+    const bool use_push = CanUseV2(input);
+    STATUS_CHECK_RETURN(
+        CheckSignalBuffers(GetSignalBufferBytes(use_push ? 0 : bytes, world_size_, max_push_message_bytes_)));
     void* inp = input.GetPtr<void>();
     void* result = output.GetPtr<void>();
     int data_size = input.GetElementNumber();
@@ -168,7 +190,8 @@ Status CustomAllReduceSumLayer::ForwardT(const Tensor& input, Tensor& output) {
         bound_signal_bytes_[rank] = sizes[rank];
         bound_ipc_inputs_[rank] = ipc_backup[rank] != nullptr ? ipc_backup[rank] : input_handles_[rank];
       }
-      CustomAllReduceInit(&reduce_op_, rank_data_, rank_data_sz_, rank_, world_size_, is_full_nvlink_, root_rank_);
+      CustomAllReduceInit(&reduce_op_, rank_data_, rank_data_sz_, rank_, world_size_, is_full_nvlink_, root_rank_,
+                          max_push_message_bytes_);
       CustomAllReduceRegisterSignalBuffer(reduce_op_, signals_);
       is_init_ = true;
     }
@@ -184,13 +207,11 @@ Status CustomAllReduceSumLayer::ForwardT(const Tensor& input, Tensor& output) {
         input_handles_[i] = ipc_backup[i];
       }
     }
-    // Register the current input buffer on every forward: the input tensor address varies
-    // across requests (different seq_len, different buffer slots), so we must re-register
-    // each time to keep the buffers_ map in sync with the actual pointer passed to the kernel.
+    // Only legacy pull kernels need the peer input table; push reads the local input directly.
     input_handles_[rank_] = inp;
-    CustomAllReduceRegisterBuffer(reduce_op_, input_handles_, *stream);
-    // RegisterBuffer issues a cudaMemcpyAsync on the same stream; the kernel launch below
-    // is also enqueued on the same stream, so ordering is guaranteed without an explicit sync.
+    if (!use_push) {
+      CustomAllReduceRegisterBuffer(reduce_op_, input_handles_, *stream);
+    }
     CustomAllReduceRun<T>(reduce_op_, inp, result, data_size, *stream);
     // To avoid getting stuck during CustomAllReduce.
     if (need_sync_) {

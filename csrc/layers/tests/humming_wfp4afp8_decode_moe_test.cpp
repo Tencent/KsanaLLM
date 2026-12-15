@@ -58,9 +58,8 @@ float ComputeCosineSimF32(const torch::Tensor& a, const torch::Tensor& b) {
 
 // Standalone reference via baseline Humming W4A8 kernels vs Decode launcher for arbitrary routing
 void RunDirectKernelComparison(std::shared_ptr<Context> context, RuntimeConfig runtime_config,
-                                 const Fp4MoeTestConfig& cfg, int32_t m, const std::vector<int32_t>& host_topk_ids,
-                                 const std::vector<float>& host_topk_weights, float swiglu_limit,
-                                 bool expect_all_zero) {
+                               const Fp4MoeTestConfig& cfg, int32_t m, const std::vector<int32_t>& host_topk_ids,
+                               const std::vector<float>& host_topk_weights, float swiglu_limit, bool expect_all_zero) {
   if (context->device->ext->GetComputeCapacity() < 89) {
     GTEST_SKIP() << "Requires SM89+ FP8 tensor cores";
   }
@@ -254,6 +253,105 @@ TEST_F(LayerTest, DirectDecodeKernelUniformPartialZeroHitAndHotspot) {
   }
 }
 
+TEST_F(LayerTest, DirectDecodeSharedInitializationAndAliasing) {
+  if (context_->device->ext->GetComputeCapacity() != 90) GTEST_SKIP() << "Requires SM90 to force pair-output finalize";
+  const auto stream = GetStream(context_);
+  constexpr int hidden = 128, inter = 128;
+  struct Case {
+    int tokens;
+    int experts;
+    int topk;
+    int force_mulsum;  // 0: seed shared in prep, 1: add shared in final pair reduction
+    bool gating;
+    int alias;  // 0: separate, 1: hidden, 2: gating, 3: shared
+    bool zero_hit;
+  };
+  const auto cases = [] {
+    std::vector<Case> result;
+    // topk=3 uses the compile-time finalize specialization; topk=8 uses kTopk=0.
+    for (int topk : {3, 8}) {
+      for (int force_mulsum : {0, 1}) {
+        result.insert(result.end(), {{1, 16, topk, force_mulsum, true, 0, false},
+                                     {1, 16, topk, force_mulsum, true, 2, false},
+                                     {17, 16, topk, force_mulsum, true, 1, false},
+                                     {17, 16, topk, force_mulsum, true, 2, false},
+                                     {65, 16, topk, force_mulsum, false, 0, false},
+                                     {512, 16, topk, force_mulsum, false, 3, false},
+                                     {3, 768, topk, force_mulsum, false, 0, false},
+                                     {17, 16, topk, force_mulsum, false, 0, true}});
+      }
+    }
+    return result;
+  }();
+  for (const auto dtype : {torch::kBFloat16, torch::kFloat16}) {
+    for (const auto& c : cases) {
+      SCOPED_TRACE(testing::Message() << "M=" << c.tokens << " E=" << c.experts << " gating=" << c.gating
+                                      << " alias=" << c.alias << " zero_hit=" << c.zero_hit << " dtype=" << dtype
+                                      << " topk=" << c.topk << " force_mulsum=" << c.force_mulsum);
+      const auto options = torch::TensorOptions().device(torch::kCUDA);
+      auto hidden_states = torch::randn({c.tokens, hidden}, options.dtype(dtype));
+      auto shared = torch::randn_like(hidden_states);
+      auto expected = shared.clone();
+      auto output = c.alias == 1 ? hidden_states : c.alias == 3 ? shared : torch::full_like(hidden_states, -77.0f);
+      auto gating = torch::zeros({c.tokens, c.experts}, options.dtype(torch::kFloat32));
+      if (c.alias == 2) output.zero_();
+      auto ids = c.zero_hit ? torch::full({c.tokens, c.topk}, -1, options.dtype(torch::kInt32))
+                            : torch::arange(c.tokens * c.topk, options.dtype(torch::kInt32)).remainder(c.experts);
+      auto weights = torch::full({c.tokens, c.topk}, 1.0f / c.topk, options.dtype(torch::kFloat32));
+      // Zero FP4 experts leave only shared output, including ranks with no routed hits.
+      auto w1 = torch::zeros({c.experts * 2 * inter * hidden / 2}, options.dtype(torch::kUInt8));
+      auto w2 = torch::zeros({c.experts * hidden * inter / 2}, options.dtype(torch::kUInt8));
+      auto scales1 = torch::full({c.experts * 2 * inter * hidden / 32}, 127, options.dtype(torch::kUInt8));
+      auto scales2 = torch::full({c.experts * hidden * inter / 32}, 127, options.dtype(torch::kUInt8));
+      auto global_scale = torch::ones({c.experts}, options.dtype(torch::kFloat32));
+      // Reserve pair output too, so force_mulsum=1 selects the requested branch on SM90.
+      const auto scratch_bytes =
+          GetDecodeMoeRequiredScratchBytes(c.tokens, inter, c.topk, 2, c.force_mulsum == 1, hidden);
+      auto scratch = torch::empty({static_cast<int64_t>(scratch_bytes)}, options.dtype(torch::kUInt8));
+      auto fp8 = torch::empty({c.tokens * c.topk * hidden}, options.dtype(torch::kUInt8));
+      auto fp8_scales = torch::empty({c.tokens * c.topk}, options.dtype(torch::kFloat32));
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      auto launch = [&](auto scalar) {
+        using T = decltype(scalar);
+        DecodeMoeLaunchParams<T> p;
+        p.hidden_states = static_cast<const T*>(hidden_states.data_ptr());
+        p.output = static_cast<T*>(output.data_ptr());
+        p.shared_output = static_cast<const T*>(shared.data_ptr());
+        p.topk_ids = ids.data_ptr<int32_t>();
+        p.topk_weights = weights.data_ptr<float>();
+        p.gating_output = c.gating ? (c.alias == 2 ? output.data_ptr() : gating.data_ptr()) : nullptr;
+        p.gating_is_fp32 = true;
+        p.w1 = w1.data_ptr();
+        p.w2 = w2.data_ptr();
+        p.w1_scales = scales1.data_ptr();
+        p.w2_scales = scales2.data_ptr();
+        p.w1_global_scale = global_scale.data_ptr<float>();
+        p.w2_global_scale = global_scale.data_ptr<float>();
+        p.total_tokens = c.tokens;
+        p.hidden_size = hidden;
+        p.inter_size = inter;
+        p.num_experts = c.experts;
+        p.topk = c.topk;
+        p.ep_size = c.zero_hit ? 4 : 1;
+        p.sm_count = context_->device->ext->GetSmCount();
+        p.scratch_base = scratch.data_ptr();
+        p.scratch_bytes = scratch_bytes;
+        p.fp8_activation = fp8.data_ptr();
+        p.fp8_scales = fp8_scales.data_ptr<float>();
+        p.force_mulsum = c.force_mulsum;
+        ASSERT_TRUE(LaunchHummingWfp4Afp8DecodeMoe(p, stream));
+      };
+      if (dtype == torch::kBFloat16)
+        launch(__nv_bfloat16{});
+      else
+        launch(__half{});
+      ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      EXPECT_TRUE(torch::equal(output, expected)) << "Zero routed output must preserve exactly one copy of shared";
+    }
+  }
+}
+
 TEST_F(LayerTest, LayerDecodeVsBaselineAndCrossoverBoundary) {
   if (context_->device->ext->GetComputeCapacity() < 89) GTEST_SKIP() << "Requires SM89+";
 
@@ -335,14 +433,16 @@ TEST_F(LayerTest, LayerDecodeVsBaselineAndCrossoverBoundary) {
       // Force Decode for <= 256 vs Humming Baseline (0)
       layer->decode_max_m_ = 256;
       layer->decode_max_m_overridden_ = true;
-      ASSERT_TRUE(layer->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &out_dec, &ws,
-                                 e_bias.defined() ? &e_bias_t : nullptr)
+      ASSERT_TRUE(layer
+                      ->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &out_dec, &ws,
+                                e_bias.defined() ? &e_bias_t : nullptr)
                       .OK());
 
       layer->decode_max_m_ = 0;
       layer->decode_max_m_overridden_ = true;
-      ASSERT_TRUE(layer->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &out_hum, &ws,
-                                 e_bias.defined() ? &e_bias_t : nullptr)
+      ASSERT_TRUE(layer
+                      ->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &out_hum, &ws,
+                                e_bias.defined() ? &e_bias_t : nullptr)
                       .OK());
 
       ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
@@ -369,9 +469,9 @@ TEST_F(LayerTest, LayerDecodeVsBaselineAndCrossoverBoundary) {
       Tensor g1(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1, E}, gate.data_ptr());
       Tensor out1(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1, K});
       Tensor eplb, ws;
-      ASSERT_TRUE(layer->Forward(&h1, &g1, &inputs[2], &inputs[3], &eplb, &out1, &ws,
-                                 e_bias.defined() ? &e_bias_t : nullptr)
-                      .OK());
+      ASSERT_TRUE(
+          layer->Forward(&h1, &g1, &inputs[2], &inputs[3], &eplb, &out1, &ws, e_bias.defined() ? &e_bias_t : nullptr)
+              .OK());
       EXPECT_EQ(stats.last_gemm1_meta, nullptr);
       EXPECT_EQ(stats.last_gemm2_meta, nullptr);
       layer->SetPerfStats(nullptr);
@@ -379,177 +479,15 @@ TEST_F(LayerTest, LayerDecodeVsBaselineAndCrossoverBoundary) {
   }
 }
 
-TEST_F(LayerTest, FusedGateLargeTokenRangeAndMulSumResidualFusion) {
-  if (context_->device->ext->GetComputeCapacity() != 90) GTEST_SKIP() << "Requires SM90 for MulSum fusion";
-
+TEST_F(LayerTest, FusedGateOutputAliasing) {
+  if (context_->device->ext->GetComputeCapacity() != 90) GTEST_SKIP() << "Requires SM90";
   setenv("FP4_COMPILE_EXTEND", "0", 0);
   setenv("QUANT_PROFILE", "6", 0);
-
-  const Fp4MoeTestConfig& cfg = kV41TP4;
-  constexpr size_t kMaxTok = 160;
-  auto params = BuildMoeParams(cfg, kMaxTok);
-
-  RuntimeConfig rc = runtime_config;
-  rc.inter_data_type = TYPE_BF16;
-  rc.parallel_basic_config.expert_parallel_size = 1;
-  rc.moe_all_to_all_mode = MoeAllToAllMode::DISABLED;
-  rc.decode_fast_moe_max_tokens = kDecodeMoeMaxTokens;
-  rc.enable_decode_moe_residual_fusion = true;
-
-  auto layer_base = CreateLayer(Fp4Backend::kHummingW4A8, params, rc, context_, 0);
-  auto* layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(layer_base.get());
-  layer->decode_max_m_ = kDecodeMoeMaxTokens;
-  layer->decode_max_m_overridden_ = true;
-
   cudaStream_t stream = GetStream(context_);
-  torch::manual_seed(909);
-  torch::cuda::manual_seed(909);
-  auto base = GenerateBaseWeights(cfg, 119, 123);
-  auto pw = ProcessWeightsHummingW4A8(base, cfg, stream);
-  auto inputs = SetupPersistentInputs(pw, Fp4Backend::kHummingW4A8, stream);
-
-  const size_t K = cfg.hidden_size();
-  const size_t E = cfg.num_experts();
   auto bf16 = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBFloat16);
   auto f32 = bf16.dtype(torch::kFloat32);
 
-  torch::Tensor hs = torch::randn({static_cast<int64_t>(kMaxTok), static_cast<int64_t>(K)}, bf16);
-  torch::Tensor gate_bf16 = torch::randn({static_cast<int64_t>(kMaxTok), static_cast<int64_t>(E)}, bf16);
-  torch::Tensor gate_fp32 = gate_bf16.to(torch::kFloat32);
-  torch::Tensor e_bias = torch::randn({static_cast<int64_t>(E)}, f32) * 0.04f;
-  Tensor e_bias_t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {E}, e_bias.data_ptr());
-  torch::Tensor shared_res = torch::randn({static_cast<int64_t>(kMaxTok), static_cast<int64_t>(K)}, bf16);
-
-  // 1. Layer::Forward residual fusion (both out-of-place and in-place target == residual_input) across M > 64.
-  for (size_t m : {6, 24, 72, 128}) {
-    SCOPED_TRACE(fmt::format("LayerResidualFusion M={}", m));
-    Tensor h_t(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, K}, hs.data_ptr());
-    Tensor g_t_bf16(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, E}, gate_bf16.data_ptr());
-    Tensor g_t_fp32(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {m, E}, gate_fp32.data_ptr());
-    Tensor res_src(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, K}, shared_res.data_ptr());
-    Tensor out_moe(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, K});
-    Tensor out_fused_oop(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, K});
-    torch::Tensor inplace_buf = shared_res.slice(0, 0, static_cast<int64_t>(m)).clone();
-    Tensor out_fused_inp(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, K}, inplace_buf.data_ptr());
-    Tensor eplb, ws;
-
-    // Pure decode MoE (with M=72/128 exercising expanded fused gate >64 & FP32 gating logits)
-    Tensor& g_t = (m == 72) ? g_t_fp32 : g_t_bf16;
-    ASSERT_TRUE(layer->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &out_moe, &ws, &e_bias_t).OK());
-    Tensor dummy_out(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, K});
-
-    // Verify residual fusion remains disabled when enable_decode_moe_residual_fusion is false.
-    if (m == 6) {
-      RuntimeConfig rc_res_off = rc;
-      rc_res_off.enable_decode_moe_residual_fusion = false;
-      auto res_off_base = CreateLayer(Fp4Backend::kHummingW4A8, params, rc_res_off, context_, 0);
-      auto* res_off_layer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(res_off_base.get());
-      bool fused_off = true;
-      LayerExecContext ctx_off;
-      ctx_off.residual_input = &res_src;
-      ctx_off.fused_output_target = &out_fused_oop;
-      ctx_off.residual_fused_out = &fused_off;
-      ASSERT_TRUE(
-          res_off_layer->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &dummy_out, &ws, &e_bias_t, nullptr,
-                                 ctx_off)
-              .OK());
-      EXPECT_FALSE(fused_off);
-    }
-
-    // Out-of-place residual fusion
-    bool fused_oop = false;
-    LayerExecContext ctx_oop;
-    ctx_oop.residual_input = &res_src;
-    ctx_oop.fused_output_target = &out_fused_oop;
-    ctx_oop.residual_fused_out = &fused_oop;
-    ASSERT_TRUE(
-        layer->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &dummy_out, &ws, &e_bias_t, nullptr, ctx_oop).OK());
-    EXPECT_TRUE(fused_oop);
-
-    // In-place residual fusion (fused_output_target == residual_input)
-    bool fused_inp = false;
-    LayerExecContext ctx_inp;
-    ctx_inp.residual_input = &out_fused_inp;
-    ctx_inp.fused_output_target = &out_fused_inp;
-    ctx_inp.residual_fused_out = &fused_inp;
-    ASSERT_TRUE(
-        layer->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &dummy_out, &ws, &e_bias_t, nullptr, ctx_inp).OK());
-    EXPECT_TRUE(fused_inp);
-
-    // In-place residual fusion with LOCATION_DEVICE_IPC (e.g. custom AllReduce multicast/IPC output buffer)
-    bool fused_ipc = false;
-    torch::Tensor ipc_buf = shared_res.slice(0, 0, static_cast<int64_t>(m)).clone();
-    Tensor out_fused_ipc(MemoryLocation::LOCATION_DEVICE_IPC, TYPE_BF16, {m, K}, ipc_buf.data_ptr());
-    LayerExecContext ctx_ipc;
-    ctx_ipc.residual_input = &out_fused_ipc;
-    ctx_ipc.fused_output_target = &out_fused_ipc;
-    ctx_ipc.residual_fused_out = &fused_ipc;
-    ASSERT_TRUE(
-        layer->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &dummy_out, &ws, &e_bias_t, nullptr, ctx_ipc).OK());
-    EXPECT_TRUE(fused_ipc);
-
-    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
-    auto moe_f32 =
-        torch::from_blob(out_moe.GetPtr<void>(), {static_cast<int64_t>(m), static_cast<int64_t>(K)}, bf16).to(f32);
-    auto res_f32 = shared_res.slice(0, 0, static_cast<int64_t>(m)).to(f32);
-    auto expected_f32 = (moe_f32 + res_f32).to(bf16).to(f32);
-    auto oop_f32 =
-        torch::from_blob(out_fused_oop.GetPtr<void>(), {static_cast<int64_t>(m), static_cast<int64_t>(K)}, bf16)
-            .to(f32);
-    auto inp_f32 = inplace_buf.to(f32);
-    auto ipc_f32 = ipc_buf.to(f32);
-
-    EXPECT_GT(ComputeCosineSimF32(oop_f32, expected_f32), 0.9999f);
-    EXPECT_GT(ComputeCosineSimF32(inp_f32, expected_f32), 0.9999f);
-    EXPECT_GT(ComputeCosineSimF32(ipc_f32, expected_f32), 0.9999f);
-  }
-
-  // 2. Direct launcher: all -1 (zero routed hits) with residual preserves residual unchanged.
-  {
-    const int32_t m = 8;
-    const size_t N = ComputeInterPerRank(cfg);
-    const size_t topk = cfg.topk();
-    auto i32 = bf16.dtype(torch::kInt32);
-    auto u8 = bf16.dtype(torch::kUInt8);
-    torch::Tensor ids = torch::full({static_cast<int64_t>(m * topk)}, -1, i32);
-    torch::Tensor wts = torch::ones({static_cast<int64_t>(m * topk)}, f32);
-    torch::Tensor out_inp = shared_res.slice(0, 0, m).clone();
-    const size_t scratch_bytes = std::max<size_t>(GetDecodeMoeMinScratchBytes(N, topk), 64ULL * 1024 * 1024);
-    torch::Tensor scratch = torch::empty({static_cast<int64_t>(scratch_bytes)}, u8);
-    torch::Tensor fp8_act = torch::empty({static_cast<int64_t>(m * topk * std::max(K, N))}, u8);
-    torch::Tensor fp8_scale = torch::empty({static_cast<int64_t>(m * topk)}, f32);
-
-    DecodeMoeLaunchParams<__nv_bfloat16> dp;
-    dp.hidden_states = reinterpret_cast<const __nv_bfloat16*>(hs.data_ptr());
-    dp.output = reinterpret_cast<__nv_bfloat16*>(out_inp.data_ptr());
-    dp.residual = reinterpret_cast<const __nv_bfloat16*>(out_inp.data_ptr());
-    dp.topk_ids = ids.data_ptr<int32_t>();
-    dp.topk_weights = wts.data_ptr<float>();
-    dp.w1 = pw.w1.GetPtr<void>();
-    dp.w2 = pw.w2.GetPtr<void>();
-    dp.w1_scales = pw.w1_scales.GetPtr<void>();
-    dp.w2_scales = pw.w2_scales.GetPtr<void>();
-    dp.w1_global_scale = pw.w1_global_scale.GetPtr<float>();
-    dp.w2_global_scale = pw.w2_global_scale.GetPtr<float>();
-    dp.total_tokens = m;
-    dp.hidden_size = static_cast<int32_t>(K);
-    dp.inter_size = static_cast<int32_t>(N);
-    dp.num_experts = static_cast<int32_t>(E);
-    dp.topk = static_cast<int32_t>(topk);
-    dp.sm_count = context_->device->ext->GetSmCount();
-    dp.swiglu_limit = cfg.spec().swiglu_limit;
-    dp.scratch_base = scratch.data_ptr();
-    dp.scratch_bytes = scratch_bytes;
-    dp.fp8_activation = fp8_act.data_ptr();
-    dp.fp8_scales = fp8_scale.data_ptr<float>();
-
-    ASSERT_TRUE(CanDecodeMoeFuseResidual(dp));
-    LaunchHummingWfp4Afp8DecodeMoe<__nv_bfloat16>(dp, stream);
-    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
-    EXPECT_TRUE(out_inp.equal(shared_res.slice(0, 0, m)));
-  }
-
-  // 3. Gating logits aliased with output buffer when !gemm2_use_mulsum (e.g. DSpark M=1, topk=3)
+  // Gating logits aliased with output buffer when !gemm2_use_mulsum (e.g. DSpark M=1, topk=3)
   // must match non-aliased reference output with no Prep/Zero vs Gate data race.
   {
     const Fp4MoeTestConfig dspark_tp4 = {"v41_dspark_tp4", ModelType::kV41Dspark, 4, 1};
@@ -561,6 +499,7 @@ TEST_F(LayerTest, FusedGateLargeTokenRangeAndMulSumResidualFusion) {
     auto dparams = BuildMoeParams(dspark_tp4, 32);
     auto dlayer_base = CreateLayer(Fp4Backend::kHummingW4A8, dparams, drc, context_, 0);
     auto* dlayer = static_cast<HummingFusedWfp4Afp8MoeLayer*>(dlayer_base.get());
+    ASSERT_TRUE(dlayer->SupportsSharedOutputFusion());
     dlayer->decode_max_m_ = kDecodeMoeMaxTokens;
     dlayer->decode_max_m_overridden_ = true;
 
@@ -610,6 +549,40 @@ TEST_F(LayerTest, FusedGateLargeTokenRangeAndMulSumResidualFusion) {
       // Split-K RedGlobalAddU32 in !gemm2_use_mulsum (M=1) introduces ~3e-4 BF16 non-associative variance;
       // broken aliasing drops cos_sim to ~0.04-0.30.
       EXPECT_GT(alias_vs_ref, 0.999f) << "M=" << m << " ref_vs_ref2=" << ref_vs_ref2;
+
+      auto shared_expert =
+          (torch::randn_like(d_hs).to(f32) * ref_f32.square().mean().sqrt().clamp_min(1e-5)).to(torch::kBFloat16);
+      Tensor shared_t(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, dK}, shared_expert.data_ptr());
+      LayerExecContext shared_ctx;
+      shared_ctx.shared_expert_output = &shared_t;
+      d_shared_buf.reshape({-1}).slice(0, 0, static_cast<int64_t>(m * dE)).copy_(d_gate.reshape({-1}));
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_TRUE(
+          dlayer
+              ->Forward(&h_dt, &g_ref_t, &dinputs[2], &dinputs[3], &eplb, &out_ref2, &ws, &dbias_t, nullptr, shared_ctx)
+              .OK());
+      ASSERT_TRUE(dlayer
+                      ->Forward(&h_dt, &g_alias_t, &dinputs[2], &dinputs[3], &eplb, &out_alias, &ws, &dbias_t, nullptr,
+                                shared_ctx)
+                      .OK());
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      ref2_f32 =
+          torch::from_blob(out_ref2.GetPtr<void>(), {static_cast<int64_t>(m), static_cast<int64_t>(dK)}, bf16).to(f32);
+      EXPECT_GT(ComputeCosineSimF32(d_shared_buf.to(f32), ref2_f32), 0.999f) << "SharedAlias M=" << m;
+
+      // Invalid tensors remain input errors; fusion capability is not queried per Forward.
+      for (int invalid_case = 0; invalid_case < 4; ++invalid_case) {
+        SCOPED_TRACE(fmt::format("InvalidSharedTensor M={} case={}", m, invalid_case));
+        Tensor invalid_shared = shared_t;
+        if (invalid_case == 0) invalid_shared.shape[1] += 1;
+        if (invalid_case == 1) invalid_shared.dtype = TYPE_FP16;
+        if (invalid_case == 2) invalid_shared.location = MemoryLocation::LOCATION_HOST;
+        if (invalid_case == 3) invalid_shared.data_ptr = nullptr;
+        shared_ctx.shared_expert_output = &invalid_shared;
+        const Status status = dlayer->Forward(&h_dt, &g_ref_t, &dinputs[2], &dinputs[3], &eplb, &out_ref2, &ws,
+                                              &dbias_t, nullptr, shared_ctx);
+        EXPECT_EQ(status.GetCode(), RET_INVALID_ARGUMENT) << status.GetMessage();
+      }
     }
   }
 }
@@ -654,9 +627,9 @@ TEST_F(LayerTest, DISABLED_DecodeVsHummingPhaseBreakdown) {
 
     printf("\n=== Phase Breakdown %s (E=%zu, N_inter=%zu, K=%zu, topk=%zu, std=0.04, L2-cold 128MB flush) ===\n",
            cfg.name.c_str(), E, ComputeInterPerRank(cfg), K, cfg.topk());
-    printf("%4s | %6s | %6s | %6s | %6s | %6s | %6s | %6s | %6s | %7s || %6s | %6s | %6s | %6s | %6s | %7s | %s\n",
-           "M", "H_Tot", "H_Gate", "H_Algn", "H_Qnt", "H_G1", "H_SiLU", "H_G2", "H_MulS", "H_Key",
-           "D_Tot", "D_Prep", "D_G1", "D_SiLU", "D_G2", "SpdUp", "D_tm1/2");
+    printf("%4s | %6s | %6s | %6s | %6s | %6s | %6s | %6s | %6s | %7s || %6s | %6s | %6s | %6s | %6s | %7s | %s\n", "M",
+           "H_Tot", "H_Gate", "H_Algn", "H_Qnt", "H_G1", "H_SiLU", "H_G2", "H_MulS", "H_Key", "D_Tot", "D_Prep", "D_G1",
+           "D_SiLU", "D_G2", "SpdUp", "D_tm1/2");
 
     for (size_t m : test_ms) {
       Tensor h_t(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, K}, hs.data_ptr());
@@ -714,10 +687,9 @@ TEST_F(LayerTest, DISABLED_DecodeVsHummingPhaseBreakdown) {
       printf(
           "%4zu | %6.1f | %6.1f | %6.1f | %6.1f | %6.1f | %6.1f | %6.1f | %6.1f | %-20s || %6.1f | %6.1f | "
           "%6.1f | %6.1f | %6.1f | %6.3fx | %d/%d\n",
-             m, h_tot, h_gate, h_algn, h_qnt, h_g1, h_silu, h_g2, h_mul,
-             (trim_key(k1) + "|" + trim_key(k2)).c_str(),
-             d_tot, d_prep, d_g1, d_silu, d_g2, h_tot / d_tot,
-             ds_stats.last_moe_block_size_1, ds_stats.last_moe_block_size_2);
+          m, h_tot, h_gate, h_algn, h_qnt, h_g1, h_silu, h_g2, h_mul, (trim_key(k1) + "|" + trim_key(k2)).c_str(),
+          d_tot, d_prep, d_g1, d_silu, d_g2, h_tot / d_tot, ds_stats.last_moe_block_size_1,
+          ds_stats.last_moe_block_size_2);
     }
     fflush(stdout);
   }
@@ -776,24 +748,23 @@ TEST_F(LayerTest, DISABLED_DecodeOpt3Ablation) {
     const float* w1g_ptr = pw.w1_global_scale.GetPtr<float>();
     const float* w2g_ptr = pw.w2_global_scale.GetPtr<float>();
 
-    printf("\n=== Opt3 Ablation %s [%s] (E=%zu, N=%zu, K=%zu, topk=%zu) ===\n",
-           cfg.name.c_str(), label, E, N, K, topk);
+    printf("\n=== Opt3 Ablation %s [%s] (E=%zu, N=%zu, K=%zu, topk=%zu) ===\n", cfg.name.c_str(), label, E, N, K, topk);
 
     struct Cand {
       const char* name;
       int32_t tm1, tm2, k1, k2, sk1, sk2, spm;
     };
     const std::vector<Cand> cands = {
-        {"tm8_128S4C4_512S4C3_spm96",      8,  8,  0, 12, 5, 3, 96},
-        {"tm8_128S4C4_512S3C3_spm96",      8,  8,  0, 13, 5, 3, 96},
-        {"tm8_128S3C6_512S3C3_spm96",      8,  8, 15, 13, 5, 3, 96},
-        {"tm8_384S3C2_512S4C3_spm96",      8,  8, 16, 12, 5, 3, 96},
-        {"tm8_384S3C2_512S3C3_spm96",      8,  8, 16, 13, 5, 3, 96},
-        {"tm8_384S3C2_512S3C3_spm16",      8,  8, 16, 13, 5, 3, 16},
-        {"tm8_384S3C2_512S3C3_spm24",      8,  8, 16, 13, 5, 3, 24},
-        {"tm8_384S3C2_512S3C3_sk1_3_s16",  8,  8, 16, 13, 3, 3, 16},
-        {"tm8_384S3C2_512S3C3_sk1_1_s16",  8,  8, 16, 13, 1, 3, 16},
-        {"tm8_384S3C2_512S3C3_sk2_5_s16",  8,  8, 16, 13, 5, 5, 16},
+        {"tm8_128S4C4_512S4C3_spm96", 8, 8, 0, 12, 5, 3, 96},
+        {"tm8_128S4C4_512S3C3_spm96", 8, 8, 0, 13, 5, 3, 96},
+        {"tm8_128S3C6_512S3C3_spm96", 8, 8, 15, 13, 5, 3, 96},
+        {"tm8_384S3C2_512S4C3_spm96", 8, 8, 16, 12, 5, 3, 96},
+        {"tm8_384S3C2_512S3C3_spm96", 8, 8, 16, 13, 5, 3, 96},
+        {"tm8_384S3C2_512S3C3_spm16", 8, 8, 16, 13, 5, 3, 16},
+        {"tm8_384S3C2_512S3C3_spm24", 8, 8, 16, 13, 5, 3, 24},
+        {"tm8_384S3C2_512S3C3_sk1_3_s16", 8, 8, 16, 13, 3, 3, 16},
+        {"tm8_384S3C2_512S3C3_sk1_1_s16", 8, 8, 16, 13, 1, 3, 16},
+        {"tm8_384S3C2_512S3C3_sk2_5_s16", 8, 8, 16, 13, 5, 5, 16},
     };
 
     const char* env_cand = std::getenv("ABLATION_CAND");
@@ -833,8 +804,8 @@ TEST_F(LayerTest, DISABLED_DecodeOpt3Ablation) {
       double h_g2 = hstats.gemm2_time_ms * 1000.0 / 16.0;
       double h_muls = hstats.mulsum_time_ms * 1000.0 / 16.0;
       double h_tot = h_prep + h_g1 + h_silu + h_g2 + h_muls;
-      printf("M=%3zu | Humming Total=%6.1f | Prep=%5.1f G1=%6.1f SiLU=%4.1f G2=%6.1f MulS=%4.1f\n",
-             m, h_tot, h_prep, h_g1, h_silu, h_g2, h_muls);
+      printf("M=%3zu | Humming Total=%6.1f | Prep=%5.1f G1=%6.1f SiLU=%4.1f G2=%6.1f MulS=%4.1f\n", m, h_tot, h_prep,
+             h_g1, h_silu, h_g2, h_muls);
       auto ref_f32 =
           torch::from_blob(out_hum.GetPtr<void>(), {static_cast<int64_t>(m), static_cast<int64_t>(K)}, bf16).to(f32);
 
@@ -867,14 +838,22 @@ TEST_F(LayerTest, DISABLED_DecodeOpt3Ablation) {
         dp.scratch_bytes = scratch_bytes;
         dp.fp8_activation = fp8_act.data_ptr();
         dp.fp8_scales = fp8_scale.data_ptr<float>();
-        dp.evt_prep_start = ev[0]; dp.evt_prep_end = ev[1];
-        dp.evt_gemm1_start = ev[2]; dp.evt_gemm1_end = ev[3];
-        dp.evt_silu_start = ev[4]; dp.evt_silu_end = ev[5];
-        dp.evt_gemm2_start = ev[6]; dp.evt_gemm2_end = ev[7];
-        dp.evt_mulsum_start = ev[8]; dp.evt_mulsum_end = ev[9];
-        dp.force_tile_m = c.tm1; dp.force_tile_m2 = c.tm2;
-        dp.force_kind1 = c.k1; dp.force_kind2 = c.k2;
-        dp.force_sk_mode1 = c.sk1; dp.force_sk_mode2 = c.sk2;
+        dp.evt_prep_start = ev[0];
+        dp.evt_prep_end = ev[1];
+        dp.evt_gemm1_start = ev[2];
+        dp.evt_gemm1_end = ev[3];
+        dp.evt_silu_start = ev[4];
+        dp.evt_silu_end = ev[5];
+        dp.evt_gemm2_start = ev[6];
+        dp.evt_gemm2_end = ev[7];
+        dp.evt_mulsum_start = ev[8];
+        dp.evt_mulsum_end = ev[9];
+        dp.force_tile_m = c.tm1;
+        dp.force_tile_m2 = c.tm2;
+        dp.force_kind1 = c.k1;
+        dp.force_kind2 = c.k2;
+        dp.force_sk_mode1 = c.sk1;
+        dp.force_sk_mode2 = c.sk2;
         dp.force_single_prep_max_m = c.spm;
 
         for (int i = 0; i < 4; ++i) {
@@ -892,15 +871,20 @@ TEST_F(LayerTest, DISABLED_DecodeOpt3Ablation) {
           LaunchHummingWfp4Afp8DecodeMoe<__nv_bfloat16>(dp, stream);
           cudaStreamSynchronize(stream);
           float ms = 0;
-          cudaEventElapsedTime(&ms, ev[0], ev[1]); sp += ms * 1000.0;
-          cudaEventElapsedTime(&ms, ev[2], ev[3]); s1 += ms * 1000.0;
-          cudaEventElapsedTime(&ms, ev[4], ev[5]); ss += ms * 1000.0;
-          cudaEventElapsedTime(&ms, ev[6], ev[8]); s2 += ms * 1000.0;
-          cudaEventElapsedTime(&ms, ev[8], ev[9]); sm += ms * 1000.0;
+          cudaEventElapsedTime(&ms, ev[0], ev[1]);
+          sp += ms * 1000.0;
+          cudaEventElapsedTime(&ms, ev[2], ev[3]);
+          s1 += ms * 1000.0;
+          cudaEventElapsedTime(&ms, ev[4], ev[5]);
+          ss += ms * 1000.0;
+          cudaEventElapsedTime(&ms, ev[6], ev[8]);
+          s2 += ms * 1000.0;
+          cudaEventElapsedTime(&ms, ev[8], ev[9]);
+          sm += ms * 1000.0;
         }
         double tot = (sp + s1 + ss + s2 + sm) / kI;
-        printf("  %-30s | Tot=%6.1f (%5.3fx) | Prep=%5.1f G1=%6.1f SiLU=%4.1f G2=%6.1f MulS=%4.1f | cos=%.5f\n",
-               c.name, tot, h_tot / tot, sp / kI, s1 / kI, ss / kI, s2 / kI, sm / kI, cos);
+        printf("  %-30s | Tot=%6.1f (%5.3fx) | Prep=%5.1f G1=%6.1f SiLU=%4.1f G2=%6.1f MulS=%4.1f | cos=%.5f\n", c.name,
+               tot, h_tot / tot, sp / kI, s1 / kI, ss / kI, s2 / kI, sm / kI, cos);
       }
       fflush(stdout);
     }
@@ -941,8 +925,7 @@ TEST_F(LayerTest, AbsorbSharedExpertQuantKernelLayerAndFallback) {
   auto make_fp8_blockwise = [&](int64_t rows, int64_t cols) {
     torch::Tensor w_f32 = torch::randn({rows, cols}, f32) * 0.5f;
     torch::Tensor w_blk = w_f32.view({rows / bn, bn, cols / bk, bk});
-    torch::Tensor blk_max =
-        std::get<0>(std::get<0>(w_blk.abs().max(1)).max(2)).clamp_min(1e-6f);  // [rows/bn, cols/bk]
+    torch::Tensor blk_max = std::get<0>(std::get<0>(w_blk.abs().max(1)).max(2)).clamp_min(1e-6f);  // [rows/bn, cols/bk]
     torch::Tensor s_fp32 = (blk_max / 448.0f).contiguous();
     torch::Tensor w_scaled = (w_blk / s_fp32.unsqueeze(1).unsqueeze(3)).reshape({rows, cols});
     torch::Tensor w_fp8 = w_scaled.to(torch::kFloat8_e4m3fn).contiguous();
@@ -969,10 +952,9 @@ TEST_F(LayerTest, AbsorbSharedExpertQuantKernelLayerAndFallback) {
                                               q_gu_w.GetPtr<uint8_t>(), q_gu_s.GetPtr<uint8_t>(),
                                               static_cast<int64_t>(N), static_cast<int64_t>(K), bn, bk),
             cudaSuccess);
-  ASSERT_EQ(LaunchQuantizeFp8BlockwiseToMxfp4(stream, sh_up_fp8.data_ptr(), sh_up_s.data_ptr<float>(),
-                                              q_gu_w.GetPtr<uint8_t>() + gu_half_w_bytes,
-                                              q_gu_s.GetPtr<uint8_t>() + gu_half_s_bytes,
-                                              static_cast<int64_t>(N), static_cast<int64_t>(K), bn, bk),
+  ASSERT_EQ(LaunchQuantizeFp8BlockwiseToMxfp4(
+                stream, sh_up_fp8.data_ptr(), sh_up_s.data_ptr<float>(), q_gu_w.GetPtr<uint8_t>() + gu_half_w_bytes,
+                q_gu_s.GetPtr<uint8_t>() + gu_half_s_bytes, static_cast<int64_t>(N), static_cast<int64_t>(K), bn, bk),
             cudaSuccess);
   ASSERT_EQ(LaunchQuantizeFp8BlockwiseToMxfp4(stream, sh_dn_fp8.data_ptr(), sh_dn_s.data_ptr<float>(),
                                               q_dn_w.GetPtr<uint8_t>(), q_dn_s.GetPtr<uint8_t>(),
@@ -996,8 +978,7 @@ TEST_F(LayerTest, AbsorbSharedExpertQuantKernelLayerAndFallback) {
   Tensor abs_s2_raw(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {E_abs, K, N / 32});
 
   ASSERT_EQ(cudaMemcpyAsync(abs_w1_raw.GetPtr<uint8_t>(), base_routed.w1.GetPtr<uint8_t>(),
-                            base_routed.w1.GetTotalBytes(),
-                            cudaMemcpyDeviceToDevice, stream),
+                            base_routed.w1.GetTotalBytes(), cudaMemcpyDeviceToDevice, stream),
             cudaSuccess);
   ASSERT_EQ(cudaMemcpyAsync(abs_w1_raw.GetPtr<uint8_t>() + base_routed.w1.GetTotalBytes(), q_gu_w.GetPtr<uint8_t>(),
                             q_gu_w.GetTotalBytes(), cudaMemcpyDeviceToDevice, stream),
@@ -1010,8 +991,7 @@ TEST_F(LayerTest, AbsorbSharedExpertQuantKernelLayerAndFallback) {
             cudaSuccess);
 
   ASSERT_EQ(cudaMemcpyAsync(abs_w2_raw.GetPtr<uint8_t>(), base_routed.w2.GetPtr<uint8_t>(),
-                            base_routed.w2.GetTotalBytes(),
-                            cudaMemcpyDeviceToDevice, stream),
+                            base_routed.w2.GetTotalBytes(), cudaMemcpyDeviceToDevice, stream),
             cudaSuccess);
   ASSERT_EQ(cudaMemcpyAsync(abs_w2_raw.GetPtr<uint8_t>() + base_routed.w2.GetTotalBytes(), q_dn_w.GetPtr<uint8_t>(),
                             q_dn_w.GetTotalBytes(), cudaMemcpyDeviceToDevice, stream),
@@ -1164,8 +1144,7 @@ TEST_F(LayerTest, AbsorbSharedExpertQuantKernelLayerAndFallback) {
     Tensor out_abs(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, K});
     Tensor eplb, ws;
 
-    ASSERT_TRUE(
-        layer->Forward(&h_t, &g_t, &pw_routed.w1, &pw_routed.w2, &eplb, &out_routed, &ws, &e_bias_t).OK());
+    ASSERT_TRUE(layer->Forward(&h_t, &g_t, &pw_routed.w1, &pw_routed.w2, &eplb, &out_routed, &ws, &e_bias_t).OK());
 
     LayerExecContext ctx_abs;
     ctx_abs.absorb_shared_expert = true;
@@ -1194,8 +1173,7 @@ TEST_F(LayerTest, AbsorbSharedExpertQuantKernelLayerAndFallback) {
         ids[tok * topk + k] = static_cast<int32_t>((tok * 13 + k * 29) % E);
       }
     }
-    const size_t scratch_bytes =
-        std::max<size_t>(GetDecodeMoeMinScratchBytes(N, topk + 1), 64ULL * 1024 * 1024);
+    const size_t scratch_bytes = std::max<size_t>(GetDecodeMoeMinScratchBytes(N, topk + 1), 64ULL * 1024 * 1024);
     torch::Tensor scratch = torch::empty({static_cast<int64_t>(scratch_bytes)}, u8);
     torch::Tensor fp8_act = torch::empty({static_cast<int64_t>(m * (topk + 1) * std::max(K, N))}, u8);
     torch::Tensor fp8_scale = torch::empty({static_cast<int64_t>(m * (topk + 1))}, f32);
@@ -1284,8 +1262,7 @@ TEST_F(LayerTest, AbsorbSharedExpertQuantKernelLayerAndFallback) {
     EXPECT_FALSE(
         off_layer->Forward(&h_dec, &g_dec, &pw_abs.w1, &pw_abs.w2, &eplb, &out_dec, &ws, &e_bias_t, nullptr, ctx_abs)
             .OK());
-    EXPECT_TRUE(
-        off_layer->Forward(&h_dec, &g_dec, &pw_routed.w1, &pw_routed.w2, &eplb, &out_dec, &ws, &e_bias_t).OK());
+    EXPECT_TRUE(off_layer->Forward(&h_dec, &g_dec, &pw_routed.w1, &pw_routed.w2, &eplb, &out_dec, &ws, &e_bias_t).OK());
 
     // 4b. Disabled via env KSANA_ENABLE_DECODE_SHARED_ABSORPTION=0 even when RuntimeConfig is true.
     setenv("KSANA_ENABLE_DECODE_SHARED_ABSORPTION", "0", 1);
@@ -1322,8 +1299,6 @@ TEST_F(LayerTest, FusedGateFloatInputQuantizeRow224) {
   torch::Tensor hs_f32 = hs_bf16.to(torch::kFloat32).contiguous();
   torch::Tensor gate_f32 = torch::randn({m, static_cast<int64_t>(E)}, f32);
   torch::Tensor e_bias = torch::randn({static_cast<int64_t>(E)}, f32) * 0.04f;
-  torch::Tensor res_bf16 = torch::randn({m, static_cast<int64_t>(K)}, bf16);
-  torch::Tensor res_f32 = res_bf16.to(torch::kFloat32).contiguous();
 
   const size_t scratch_bytes = std::max<size_t>(GetDecodeMoeMinScratchBytes(N, topk), 32ULL * 1024 * 1024);
   torch::Tensor scratch = torch::empty({static_cast<int64_t>(scratch_bytes)}, u8);
@@ -1358,7 +1333,7 @@ TEST_F(LayerTest, FusedGateFloatInputQuantizeRow224) {
   dp_bf16.fp8_scales = fp8_scale.data_ptr<float>();
   LaunchHummingWfp4Afp8DecodeMoe<__nv_bfloat16>(dp_bf16, stream);
 
-  // Without residual: verifies QuantizeTokenRow224<float> zero-init + FP8 quantize.
+  // Verify QuantizeTokenRow224<float> zero-init and FP8 quantization.
   torch::Tensor out_f32 = torch::full({m, static_cast<int64_t>(K)}, -77.0f, f32);
   DecodeMoeLaunchParams<float> dp_f32;
   dp_f32.hidden_states = hs_f32.data_ptr<float>();
@@ -1387,16 +1362,10 @@ TEST_F(LayerTest, FusedGateFloatInputQuantizeRow224) {
   dp_f32.fp8_scales = fp8_scale.data_ptr<float>();
   LaunchHummingWfp4Afp8DecodeMoe<float>(dp_f32, stream);
 
-  // With residual: verifies QuantizeTokenRow224<float> residual pre-copy path.
-  torch::Tensor out_f32_res = torch::full({m, static_cast<int64_t>(K)}, -77.0f, f32);
-  dp_f32.output = out_f32_res.data_ptr<float>();
-  dp_f32.residual = res_f32.data_ptr<float>();
-  LaunchHummingWfp4Afp8DecodeMoe<float>(dp_f32, stream);
   ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
 
   EXPECT_GT(out_f32.abs().max().item<float>(), 1e-4f);
   EXPECT_GT(ComputeCosineSimF32(out_f32, out_bf16.to(torch::kFloat32)), 0.99f);
-  EXPECT_GT(ComputeCosineSimF32(out_f32_res, out_bf16.to(torch::kFloat32) + res_f32), 0.99f);
 }
 
 TEST_F(LayerTest, DecodeScratchBoundsAndEplbGuardTest) {
@@ -1504,10 +1473,10 @@ TEST_F(LayerTest, DecodeScratchBoundsAndEplbGuardTest) {
     torch::Tensor scale_one = torch::ones({1, 1}, f32_opts);
     torch::Tensor out_w = torch::empty({1, 16}, u8_opts);
     torch::Tensor out_s = torch::empty({1, 1}, u8_opts);
-    ASSERT_EQ(LaunchQuantizeFp8BlockwiseToMxfp4(stream, fp8_tie.data_ptr(), scale_one.data_ptr<float>(),
-                                                out_w.data_ptr(), out_s.data_ptr<uint8_t>(), 1, 32, 32, 32, -1, -1,
-                                                &q_err),
-              cudaSuccess);
+    ASSERT_EQ(
+        LaunchQuantizeFp8BlockwiseToMxfp4(stream, fp8_tie.data_ptr(), scale_one.data_ptr<float>(), out_w.data_ptr(),
+                                          out_s.data_ptr<uint8_t>(), 1, 32, 32, 32, -1, -1, &q_err),
+        cudaSuccess);
     ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
     torch::Tensor out_w_cpu = out_w.cpu();
     torch::Tensor out_s_cpu = out_s.cpu();
@@ -1593,14 +1562,12 @@ TEST_F(LayerTest, DirectDecodeKernelEpNonZeroLocalExpertStart) {
     }
   }
 
-  torch::Tensor ids_dev =
-      torch::from_blob(host_global_ids.data(), {static_cast<int64_t>(host_global_ids.size())},
-                       torch::TensorOptions().dtype(torch::kInt32))
-          .to(i32);
-  torch::Tensor wts_dev =
-      torch::from_blob(host_weights.data(), {static_cast<int64_t>(host_weights.size())},
-                       torch::TensorOptions().dtype(torch::kFloat32))
-          .to(f32);
+  torch::Tensor ids_dev = torch::from_blob(host_global_ids.data(), {static_cast<int64_t>(host_global_ids.size())},
+                                           torch::TensorOptions().dtype(torch::kInt32))
+                              .to(i32);
+  torch::Tensor wts_dev = torch::from_blob(host_weights.data(), {static_cast<int64_t>(host_weights.size())},
+                                           torch::TensorOptions().dtype(torch::kFloat32))
+                              .to(f32);
 
   torch::Tensor out_decode = torch::full({m, static_cast<int64_t>(K)}, -77.0f, bf16);
   const size_t scratch_bytes = std::max<size_t>(GetDecodeMoeMinScratchBytes(N, topk), 32ULL * 1024 * 1024);
@@ -1692,8 +1659,7 @@ TEST_F(LayerTest, DecodeCrossoverCalibrationAndGuardEdges) {
   setenv("QUANT_PROFILE", "3", 1);
 
   const std::filesystem::path tmp_cache =
-      std::filesystem::temp_directory_path() /
-      fmt::format("kllm_decode_calib_test_{}", static_cast<int64_t>(getpid()));
+      std::filesystem::temp_directory_path() / fmt::format("kllm_decode_calib_test_{}", static_cast<int64_t>(getpid()));
   std::error_code ec;
   std::filesystem::remove_all(tmp_cache, ec);
   std::filesystem::create_directories(tmp_cache, ec);
@@ -1727,7 +1693,7 @@ TEST_F(LayerTest, DecodeCrossoverCalibrationAndGuardEdges) {
     const int32_t cached_mem = layer->CalibrateDecodeMaxM();
     EXPECT_EQ(cached_mem, calibrated_bf16);
 
-    // Null workspace guard + PreprocessWeights global-scale binding + incompatible residual location guard.
+    // Null workspace guard and PreprocessWeights global-scale binding.
     auto saved_ws = std::make_shared<LayerWorkspaceManager>(0)->GetWorkspace(layer->GetWorkspaceSize());
     ASSERT_TRUE(layer->SetWorkspaceBuffer(nullptr).OK());
     EXPECT_FALSE(layer->CanUseDecodePath(1, kV41TP4.hidden_size(), false, false));
@@ -1739,27 +1705,6 @@ TEST_F(LayerTest, DecodeCrossoverCalibrationAndGuardEdges) {
     auto inputs = SetupPersistentInputs(pw, Fp4Backend::kHummingW4A8, stream);
     ASSERT_TRUE(layer->PreprocessWeights(&inputs[2], &inputs[3]).OK());
     EXPECT_TRUE(layer->CanUseDecodePath(1, kV41TP4.hidden_size(), false, true));
-
-    // Host residual tensor triggers !is_compatible_location (residual_fused must stay false).
-    auto bf16 = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBFloat16);
-    auto f32 = bf16.dtype(torch::kFloat32);
-    torch::Tensor hs = torch::randn({1, static_cast<int64_t>(kV41TP4.hidden_size())}, bf16);
-    torch::Tensor gate = torch::randn({1, static_cast<int64_t>(kV41TP4.num_experts())}, bf16);
-    torch::Tensor e_bias = torch::randn({static_cast<int64_t>(kV41TP4.num_experts())}, f32);
-    Tensor h_t(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1, kV41TP4.hidden_size()}, hs.data_ptr());
-    Tensor g_t(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1, kV41TP4.num_experts()}, gate.data_ptr());
-    Tensor e_bias_t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kV41TP4.num_experts()}, e_bias.data_ptr());
-    Tensor out_t(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1, kV41TP4.hidden_size()});
-    Tensor host_res(MemoryLocation::LOCATION_HOST, TYPE_BF16, {1, kV41TP4.hidden_size()});
-    Tensor eplb, ws;
-    bool fused = true;
-    LayerExecContext ctx;
-    ctx.residual_input = &host_res;
-    ctx.residual_fused_out = &fused;
-    layer->decode_max_m_ = 128;
-    layer->decode_max_m_overridden_ = true;
-    ASSERT_TRUE(layer->Forward(&h_t, &g_t, &inputs[2], &inputs[3], &eplb, &out_t, &ws, &e_bias_t, nullptr, ctx).OK());
-    EXPECT_FALSE(fused);
   }
 
   // 2. CalibrateDecodeMaxMT with EP>1 (use_ep=true, !can_use_fused_gate, InvokeHummingFusedSiluAndMulFp8QuantEp).

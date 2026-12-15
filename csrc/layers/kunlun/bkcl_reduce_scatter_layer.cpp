@@ -22,12 +22,7 @@ Status BkclReduceScatterLayer::Forward(const Tensor* input, Tensor* output, cons
   const size_t chunk_rows = input->shape[0] / group_size;
   const size_t w = input->shape[1];
 
-  XPUStream stream;
-  if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    stream = context_->device->GetPrimaryComputeStream().Get();
-  } else {
-    stream = context_->device->GetCommStream().Get();
-  }
+  XPUStream stream = context_->device->GetPrimaryComputeStream().Get();
 
   BKCLDataType dtype = GetBkclDataType(inter_data_type_);
   // bkcl_reduce_scatter's recvcnt is the per-rank chunk size on the OUTPUT side, unlike

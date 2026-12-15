@@ -127,12 +127,5 @@ cudaError_t InvokeCustomGemm(cudaStream_t stream, cublasOperation_t transa, cubl
                              void const* B, const int32_t ldb, cudaDataType_t BType, void* C, const int32_t ldc,
                              cudaDataType_t CType, cudaDataType_t compute_type, const float alpha);
 
-// Single-pass Split-K BF16 Tensor Core GEMM (C[M,N] = A[M,K] * B[K,N], row-major, FP32 accumulate)
-// optimized for decode small-M / small-N projections (e.g. MoE gate N=384, K=5120).
-// Returns true if launched, or false when shape/alignment/arch requires falling back to cuBLASLt.
-bool InvokeSmallNMmaBf16Gemm(cudaStream_t stream, int32_t m, int32_t n, int32_t k, const void* a_ptr,
-                             const void* b_ptr, void* c_ptr, void* workspace_ptr, size_t workspace_size,
-                             int* semaphores_ptr);
-
 }  // namespace nvidia
 }  // namespace llm_kernels

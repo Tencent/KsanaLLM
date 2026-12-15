@@ -45,10 +45,10 @@
 
 namespace ksana_llm {
 
-using llm_kernels::nvidia::moe::CanDecodeMoeFuseResidual;
 using llm_kernels::nvidia::moe::DecodeMoeLaunchParams;
 using llm_kernels::nvidia::moe::GetDecodeMoeMinScratchBytes;
 using llm_kernels::nvidia::moe::GetDecodeMoeRequiredScratchBytes;
+using llm_kernels::nvidia::moe::InvokeHummingMoeFinalize;
 using llm_kernels::nvidia::moe::kDecodeMoeMaxExperts;
 using llm_kernels::nvidia::moe::kDecodeMoeMaxPairs;
 using llm_kernels::nvidia::moe::kDecodeMoeMaxTokens;
@@ -80,11 +80,10 @@ int32_t AnalyticDecodeMaxM(int64_t inter_size, int64_t hidden_size, int64_t num_
 
 std::string DecodeCrossoverCacheDir() {
   const char* env_dir = std::getenv("KSANA_HUMMING_KERNEL_PATH");
-  std::filesystem::path base =
-      (env_dir && env_dir[0] != '\0')
-          ? std::filesystem::path(env_dir)
-          : (std::filesystem::path(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") / ".cache" / "KsanaLLM" /
-             "humming_kernel_files");
+  std::filesystem::path base = (env_dir && env_dir[0] != '\0')
+                                   ? std::filesystem::path(env_dir)
+                                   : (std::filesystem::path(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") /
+                                      ".cache" / "KsanaLLM" / "humming_kernel_files");
   return (base / "humming_search_cache").string();
 }
 
@@ -202,7 +201,6 @@ Status HummingFusedWfp4Afp8MoeLayer::InitT(const std::vector<std::any>& paramete
                                gemm_type, compile_extend);
 
   enable_decode_shared_absorption_ = ResolveDecodeSharedExpertAbsorption(runtime_config);
-  enable_decode_moe_residual_fusion_ = ResolveDecodeMoeResidualFusion(runtime_config);
   sm_count_ = std::max(1, llm_kernels::utils::GetSMCount());
   const int32_t resolved_decode_max_tokens = ResolveDecodeFastMoeMaxTokens(runtime_config);
   if (resolved_decode_max_tokens == 0) {
@@ -218,10 +216,8 @@ Status HummingFusedWfp4Afp8MoeLayer::InitT(const std::vector<std::any>& paramete
   }
 
   KLLM_LOG_INFO << fmt::format(
-      "Rank[{}] HummingFusedWfp4Afp8MoeLayer Init (decode_max_m={} overridden={} decode_shared_absorption={} "
-      "decode_residual_fusion={})",
-      rank_, decode_max_m_, decode_max_m_overridden_, enable_decode_shared_absorption_,
-      enable_decode_moe_residual_fusion_);
+      "Rank[{}] HummingFusedWfp4Afp8MoeLayer Init (decode_max_m={} overridden={} decode_shared_absorption={})", rank_,
+      decode_max_m_, decode_max_m_overridden_, enable_decode_shared_absorption_);
   return Status();
 }
 
@@ -260,9 +256,10 @@ size_t HummingFusedWfp4Afp8MoeLayer::GetWorkspaceSizeT() {
         IsTokenParallelMoeEnabled() ? ((params_.max_token_num + comm_tp - 1) / comm_tp) : params_.max_token_num;
     const size_t worst_recv_tokens = global_expert_para_size_ * send_tokens;
     m = std::max(m, worst_recv_tokens);
-    KLLM_LOG_DEBUG << fmt::format("DeepEP normal: m = {} (worst_recv_tokens={}, params_.max_token_num={}, "
-                                  "global_ep_size={}, tp={})",
-                                  m, worst_recv_tokens, params_.max_token_num, global_expert_para_size_, comm_tp);
+    KLLM_LOG_DEBUG << fmt::format(
+        "DeepEP normal: m = {} (worst_recv_tokens={}, params_.max_token_num={}, "
+        "global_ep_size={}, tp={})",
+        m, worst_recv_tokens, params_.max_token_num, global_expert_para_size_, comm_tp);
   }
 
   // DeepEP dispatch recv buffer at workspace offset 0: up to m * expert_topk (token, expert) rows.
@@ -324,10 +321,10 @@ size_t HummingFusedWfp4Afp8MoeLayer::GetWorkspaceSizeT() {
   size_t max_num_m_blocks = (max_num_tokens_padded + block_m_for_ids - 1) / block_m_for_ids;
   // fill_info(4) + sorted_ids(max_num_tokens_padded) + expert_ids(max_num_m_blocks) + num_tokens_post_pad(1) +
   // cumsum(effective_experts+1)
-  ws_.align_gemm1.total_size = RoundUp(
-      (SGL_MOE_ALIGN_BLOCK_VEC_SIZE + max_num_tokens_padded + max_num_m_blocks + 1 + effective_experts + 1) *
-          sizeof(int32_t),
-      256);
+  ws_.align_gemm1.total_size =
+      RoundUp((SGL_MOE_ALIGN_BLOCK_VEC_SIZE + max_num_tokens_padded + max_num_m_blocks + 1 + effective_experts + 1) *
+                  sizeof(int32_t),
+              256);
 
   // GEMM2 fused_id_buffer: same sizing as GEMM1 (max_block_m covers both GEMMs)
   ws_.align_gemm2.total_size = ws_.align_gemm1.total_size;
@@ -345,10 +342,10 @@ size_t HummingFusedWfp4Afp8MoeLayer::GetWorkspaceSizeT() {
   // Humming workspace: sized for the larger of the two GEMMs
   int64_t max_n = std::max(params_.expert_inter_size * 2, params_.expert_hidden_size);
   int64_t max_k = std::max(params_.expert_hidden_size, params_.expert_inter_size);
-  ws_.kernel.locks_size = RoundUp(llm_kernels::nvidia::humming::get_locks_size(effective_numel, max_n, max_k,
-                                                                               humming_compute_dtype_) *
-                                      sizeof(int32_t),
-                                  256);
+  ws_.kernel.locks_size =
+      RoundUp(llm_kernels::nvidia::humming::get_locks_size(effective_numel, max_n, max_k, humming_compute_dtype_) *
+                  sizeof(int32_t),
+              256);
 
   // Compute workspace size based on actual max num_ctas_per_sm from compiled kernels.
   // The humming heuristic may produce kernels with num_ctas_per_sm > 3 (e.g. 4 for
@@ -369,11 +366,10 @@ size_t HummingFusedWfp4Afp8MoeLayer::GetWorkspaceSizeT() {
   ws_.kernel.tma_size = RoundUp(total_ctas * 128, 256);
 
   // FP8 activation buffers (W4A8)
-  ws_.fp8.activation_size =
-      RoundUp(std::max(static_cast<int64_t>(m * params_.expert_hidden_size),
-                       static_cast<int64_t>(effective_numel * params_.expert_inter_size)) *
-                  sizeof(uint8_t),
-              256);
+  ws_.fp8.activation_size = RoundUp(std::max(static_cast<int64_t>(m * params_.expert_hidden_size),
+                                             static_cast<int64_t>(effective_numel * params_.expert_inter_size)) *
+                                        sizeof(uint8_t),
+                                    256);
   ws_.fp8.scale_size = RoundUp(static_cast<int64_t>(effective_numel) * sizeof(float), 256);
 
   ws_.softplus_sqrt_size = RoundUp(softplus_sqrt_workspace_size_, 256);
@@ -383,15 +379,17 @@ size_t HummingFusedWfp4Afp8MoeLayer::GetWorkspaceSizeT() {
   size_t cache13_size = std::max(ws_.cache.gemm1_size, ws_.cache.gemm2_size);
   size_t shared_exec_size = ws_.align_gemm1.total_size + ws_.align_gemm2.total_size + cache13_size +
                             ws_.cache.silu_size + ws_.kernel.locks_size + ws_.kernel.tma_size;
-  const size_t min_decode_scratch =
+  const size_t min_decode_scratch = std::max(
       GetDecodeMoeMinScratchBytes(params_.expert_inter_size, params_.expert_topk + extra_shared_slot,
-                                  GetTypeSize(inter_data_type_));
+                                 GetTypeSize(inter_data_type_)),
+      GetDecodeMoeRequiredScratchBytes(std::min<size_t>(params_.max_token_num, kDecodeMoeMaxTokens),
+                                       params_.expert_inter_size, params_.expert_topk + extra_shared_slot,
+                                       GetTypeSize(inter_data_type_), true, params_.expert_hidden_size));
   ws_.decode_shared_exec_size = std::max(shared_exec_size, min_decode_scratch);
   ws_.decode.size = ws_.decode_shared_exec_size;
 
   ws_.total_size = ws_.dispatch.size + ws_.gating.topk_weights_size + ws_.gating.topk_ids_size +
-                   ws_.decode_shared_exec_size + ws_.softplus_sqrt_size + ws_.fp8.activation_size +
-                   ws_.fp8.scale_size;
+                   ws_.decode_shared_exec_size + ws_.softplus_sqrt_size + ws_.fp8.activation_size + ws_.fp8.scale_size;
 
   KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for HummingFusedWfp4Afp8MoeLayer", rank_, ws_.total_size);
   return ws_.total_size;
@@ -508,9 +506,9 @@ bool HummingFusedWfp4Afp8MoeLayer::EnsureWorkspacePointers() const {
 
   if (ws_.softplus_sqrt_size > 0 && topk_softplus_sqrt_layer_ != nullptr) {
     const size_t slice_offset = ws_.total_size - ws_.softplus_sqrt_size;
-    auto slice = std::make_shared<Tensor>(workspace_buffer_->location, TYPE_UINT8,
-                                          std::vector<size_t>{ws_.softplus_sqrt_size},
-                                          reinterpret_cast<int8_t*>(raw_ptr) + slice_offset);
+    auto slice =
+        std::make_shared<Tensor>(workspace_buffer_->location, TYPE_UINT8, std::vector<size_t>{ws_.softplus_sqrt_size},
+                                 reinterpret_cast<int8_t*>(raw_ptr) + slice_offset);
     topk_softplus_sqrt_layer_->SetWorkspaceBuffer(slice);
   }
   cached_ws_ptr_ = raw_ptr;
@@ -529,8 +527,8 @@ Status HummingFusedWfp4Afp8MoeLayer::PreprocessWeights(Tensor* w1, Tensor* w2) {
   return Status();
 }
 
-bool HummingFusedWfp4Afp8MoeLayer::CanUseDecodePath(size_t total_tokens, size_t hidden_size,
-                                                     bool absorb_shared_expert, bool check_global_scales) const {
+bool HummingFusedWfp4Afp8MoeLayer::CanUseDecodePath(size_t total_tokens, size_t hidden_size, bool absorb_shared_expert,
+                                                    bool check_global_scales) const {
   if (!EnsureWorkspacePointers()) return false;
   if (decode_max_m_ <= 0 || total_tokens == 0) return false;
   if (total_tokens > static_cast<size_t>(decode_max_m_) || total_tokens > static_cast<size_t>(kDecodeMoeMaxTokens)) {
@@ -565,15 +563,15 @@ bool HummingFusedWfp4Afp8MoeLayer::CanUseDecodePath(size_t total_tokens, size_t 
 }
 
 bool HummingFusedWfp4Afp8MoeLayer::SupportsAbsorbSharedExpert(const Tensor* hidden_states, const Tensor* w1,
-                                                                const Tensor* w2) const {
+                                                              const Tensor* w2) const {
   if (!enable_decode_shared_absorption_) return false;
   if (hidden_states == nullptr || w1 == nullptr || w2 == nullptr) return false;
   if (hidden_states->shape.size() < 2) return false;
   if (hidden_states->shape[1] != params_.expert_hidden_size) return false;
   if (global_expert_para_size_ > 1 || local_expert_start_ != 0) return false;
   if (using_deepep_ || enable_dump_eplb_data_ || enable_load_eplb_config_) return false;
-  if ((params_.activation_function != "swiglu" && params_.activation_function != "silu") ||
-      params_.situ_beta != 0.0f || params_.situ_linear_beta != 0.0f) {
+  if ((params_.activation_function != "swiglu" && params_.activation_function != "silu") || params_.situ_beta != 0.0f ||
+      params_.situ_linear_beta != 0.0f) {
     return false;
   }
   // Above M=192, dense DeepGEMM CommonShareMlp (~50-60us) outperforms absorbing an extra
@@ -659,9 +657,8 @@ int32_t HummingFusedWfp4Afp8MoeLayer::CalibrateDecodeMaxMT(cudaStream_t stream) 
   auto opt_u8 = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kUInt8);
   auto opt_f32 = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32);
   auto opt_i32 = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32);
-  auto torch_scalar_t = std::is_same_v<T, float>
-                            ? torch::kFloat32
-                            : (std::is_same_v<T, float16> ? torch::kFloat16 : torch::kBFloat16);
+  auto torch_scalar_t =
+      std::is_same_v<T, float> ? torch::kFloat32 : (std::is_same_v<T, float16> ? torch::kFloat16 : torch::kBFloat16);
 
   torch::Tensor hs_buf = torch::randn({max_m, hidden_size}, opt_f32).to(torch_scalar_t);
   torch::Tensor out_buf = torch::empty({max_m, hidden_size}, opt_f32).to(torch_scalar_t);
@@ -702,8 +699,8 @@ int32_t HummingFusedWfp4Afp8MoeLayer::CalibrateDecodeMaxMT(cudaStream_t stream) 
   }
 
   const size_t min_scratch = GetDecodeMoeMinScratchBytes(inter_size, top_k, sizeof(T));
-  const size_t mulsum_calib_scratch = GetDecodeMoeRequiredScratchBytes(
-      max_m, inter_size, top_k, sizeof(T), /*include_mulsum=*/true, hidden_size);
+  const size_t mulsum_calib_scratch =
+      GetDecodeMoeRequiredScratchBytes(max_m, inter_size, top_k, sizeof(T), /*include_mulsum=*/true, hidden_size);
   int64_t max_block_m = 64;
   if (const auto* table = GetJitKernelTable(); table != nullptr) {
     for (const auto& meta : *table) {
@@ -718,8 +715,8 @@ int32_t HummingFusedWfp4Afp8MoeLayer::CalibrateDecodeMaxMT(cudaStream_t stream) 
   const size_t align_bytes =
       RoundUp((SGL_MOE_ALIGN_BLOCK_VEC_SIZE + padded_cap + blocks_cap + 1 + E + 1) * sizeof(int32_t), 256);
   const size_t cache13_bytes = RoundUp(max_pairs * std::max(n1, n2) * sizeof(T), 256);
-  const size_t locks_count = llm_kernels::nvidia::humming::get_locks_size(
-      max_pairs, std::max(n1, n2), std::max(k1, k2), humming_compute_dtype_);
+  const size_t locks_count = llm_kernels::nvidia::humming::get_locks_size(max_pairs, std::max(n1, n2), std::max(k1, k2),
+                                                                          humming_compute_dtype_);
   const size_t tma_bytes = RoundUp(static_cast<size_t>(sm_count_) * 6 * 128, 256);
 
   torch::Tensor align1_buf = torch::empty({static_cast<int64_t>(align_bytes)}, opt_u8);
@@ -731,8 +728,8 @@ int32_t HummingFusedWfp4Afp8MoeLayer::CalibrateDecodeMaxMT(cudaStream_t stream) 
   torch::Tensor fp8_act_buf = torch::empty({std::max(max_m * hidden_size, max_pairs * inter_size)}, opt_u8);
   torch::Tensor fp8_scale_buf = torch::empty({max_pairs}, opt_f32);
 
-  static constexpr std::array<int32_t, 18> kCalibBuckets = {
-      1, 2, 4, 6, 8, 12, 16, 24, 32, 42, 48, 64, 96, 128, 192, 256, 384, 512};
+  static constexpr std::array<int32_t, 18> kCalibBuckets = {1,  2,  4,  6,  8,   12,  16,  24,  32,
+                                                            42, 48, 64, 96, 128, 192, 256, 384, 512};
   const int warmup = 3;
   const int iters = 10;
 
@@ -785,9 +782,9 @@ int32_t HummingFusedWfp4Afp8MoeLayer::CalibrateDecodeMaxMT(cudaStream_t stream) 
       topk_ids_buf = MakeDummyTopkIds(m, top_k, E, use_ep ? global_expert_para_size_ : 1);
     }
 
-    const bool can_use_fused_gate =
-        use_bias_calib && !using_deepep_ && !use_ep && !enable_dump_eplb_data_ && !enable_load_eplb_config_ &&
-        topk_softplus_sqrt_layer_ != nullptr && m <= kDecodeMoeMaxTokens && num_global_experts <= 512 && top_k <= 16;
+    const bool can_use_fused_gate = use_bias_calib && !using_deepep_ && !use_ep && !enable_dump_eplb_data_ &&
+                                    !enable_load_eplb_config_ && topk_softplus_sqrt_layer_ != nullptr &&
+                                    m <= kDecodeMoeMaxTokens && num_global_experts <= 512 && top_k <= 16;
 
     auto sel1 = SelectGemmMeta(n1, k1, m);
     auto sel2 = SelectGemmMeta(n2, k2, numel);
@@ -814,10 +811,10 @@ int32_t HummingFusedWfp4Afp8MoeLayer::CalibrateDecodeMaxMT(cudaStream_t stream) 
       if (can_use_fused_gate) {
         Tensor gate_t(MemoryLocation::LOCATION_DEVICE, inter_data_type_,
                       {static_cast<size_t>(m), static_cast<size_t>(num_global_experts)}, gate_m_ptr);
-        Tensor tw_t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
-                    {static_cast<size_t>(m), static_cast<size_t>(top_k)}, wts_m_buf.data_ptr());
-        Tensor ti_t(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                    {static_cast<size_t>(m), static_cast<size_t>(top_k)}, topk_ids_buf.data_ptr());
+        Tensor tw_t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(m), static_cast<size_t>(top_k)},
+                    wts_m_buf.data_ptr());
+        Tensor ti_t(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(m), static_cast<size_t>(top_k)},
+                    topk_ids_buf.data_ptr());
         Tensor bias_t(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(num_global_experts)},
                       bias_buf.data_ptr());
         topk_softplus_sqrt_layer_->Forward(&gate_t, &tw_t, &ti_t, &bias_t, nullptr, LayerExecContext{});
@@ -861,8 +858,8 @@ int32_t HummingFusedWfp4Afp8MoeLayer::CalibrateDecodeMaxMT(cudaStream_t stream) 
           llm_kernels::nvidia::humming::GemmType::INDEXED, humming_compute_dtype_, numel, n2, k2, E, 1, 32, stream,
           sel2.required_block_m, sel2.meta);
       Singleton<TritonWrapper>::GetInstance()->InvokeHummingMoeFusedMulSum<T>(
-          cache13_buf.data_ptr(), wts_m_buf.data_ptr<float>(), topk_ids_buf.data_ptr<int32_t>(), out_buf.data_ptr(),
-          m, static_cast<int>(top_k), static_cast<int>(hidden_size), use_ep, stream);
+          cache13_buf.data_ptr(), wts_m_buf.data_ptr<float>(), topk_ids_buf.data_ptr<int32_t>(), out_buf.data_ptr(), m,
+          static_cast<int>(top_k), static_cast<int>(hidden_size), use_ep, stream);
     };
 
     DecodeMoeLaunchParams<CudaT> dp;
@@ -1213,8 +1210,8 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4Afp8MoeLayer::Pr
   // EP -1 modeling: mirror Forward's EP routing behavior so the profile's
   // num_tokens_post_pad matches the real workload (see MakeDummyTopkIds docs).
   const bool use_ep = (global_expert_para_size_ > 1);
-  torch::Tensor topk_ids_buf = MakeDummyTopkIds(
-      size_m, top_k, num_experts, use_ep ? static_cast<int64_t>(global_expert_para_size_) : 1);
+  torch::Tensor topk_ids_buf =
+      MakeDummyTopkIds(size_m, top_k, num_experts, use_ep ? static_cast<int64_t>(global_expert_para_size_) : 1);
 
   std::map<int, std::unique_ptr<ProfAlignBuffers>> align_map;
   for (int block_m : distinct_block_ms) {
@@ -1450,6 +1447,16 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
 
   const size_t num_tokens = hidden_states->shape[0];
   const size_t hidden_size = hidden_states->shape[1];
+  auto is_compatible_location = [&](MemoryLocation loc) {
+    return loc == hidden_states->location || loc == MemoryLocation::LOCATION_DEVICE ||
+           loc == MemoryLocation::LOCATION_DEVICE_IPC || loc == MemoryLocation::LOCATION_MULTICAST;
+  };
+  const Tensor* shared_output = exec_ctx.shared_expert_output;
+  if (shared_output != nullptr &&
+      (shared_output->shape != hidden_states->shape || shared_output->dtype != hidden_states->dtype ||
+       !is_compatible_location(shared_output->location) || shared_output->GetPtr<void>() == nullptr)) {
+    return Status(RET_INVALID_ARGUMENT, "Humming MoE shared finalize requires a compatible device tensor");
+  }
   const bool absorb_shared = exec_ctx.absorb_shared_expert && SupportsAbsorbSharedExpert(hidden_states, w1, w2);
   if (exec_ctx.absorb_shared_expert && !absorb_shared) {
     return Status(RET_INVALID_ARGUMENT,
@@ -1462,13 +1469,8 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
       CanUseDecodePath(num_tokens, hidden_size, absorb_shared) && !use_hash_ && !using_deepep_ &&
       exec_ctx.vl_correction_bias == nullptr && !enable_dump_eplb_data_ && !enable_load_eplb_config_ &&
       num_tokens <= kDecodeMoeMaxTokens && total_global_experts <= 512 && params_.expert_topk <= 16 &&
-      gating_output != nullptr &&
-      (gating_output->dtype == inter_data_type_ || gating_output->dtype == TYPE_FP32) &&
+      gating_output != nullptr && (gating_output->dtype == inter_data_type_ || gating_output->dtype == TYPE_FP32) &&
       (!params_.use_e_score_correction_bias || e_score_bias != nullptr);
-
-  if (exec_ctx.residual_fused_out != nullptr) {
-    *exec_ctx.residual_fused_out = false;
-  }
 
   // Execute TopK gating (sqrtsoftplus only; fused directly into DecodePrepAndQuant1Kernel when eligible)
   if (do_profile) {
@@ -1512,8 +1514,6 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
   }
 
   auto RunLocalTokens = [&](void* hidden_states_ptr, void* output_ptr, size_t total_tokens,
-                            const void* residual_ptr = nullptr, Tensor* fused_target = nullptr,
-                            bool* residual_fused_flag = nullptr,
                             const llm_kernels::nvidia::humming::KernelMeta* forced1 = nullptr,
                             const llm_kernels::nvidia::humming::KernelMeta* forced2 = nullptr) -> Status {
     if (total_tokens == 0) {
@@ -1535,14 +1535,12 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
       if (do_profile) {
         perf_stats_->last_gemm1_meta = nullptr;
         perf_stats_->last_gemm2_meta = nullptr;
-        const int32_t tile_m = SelectDecodeTileM(static_cast<int32_t>(total_tokens),
-                                                 static_cast<int32_t>(eff_topk),
+        const int32_t tile_m = SelectDecodeTileM(static_cast<int32_t>(total_tokens), static_cast<int32_t>(eff_topk),
                                                  static_cast<int32_t>(eff_experts),
                                                  static_cast<int32_t>(global_expert_para_size_), has_expert_bias);
         const int32_t tile_m2 = SelectDecodeTileMForGemm2(
-            static_cast<int32_t>(total_tokens), static_cast<int32_t>(eff_topk),
-            static_cast<int32_t>(eff_experts), static_cast<int32_t>(global_expert_para_size_),
-            has_expert_bias);
+            static_cast<int32_t>(total_tokens), static_cast<int32_t>(eff_topk), static_cast<int32_t>(eff_experts),
+            static_cast<int32_t>(global_expert_para_size_), has_expert_bias);
         perf_stats_->last_moe_block_size_1 = tile_m;
         perf_stats_->last_moe_block_size_2 = tile_m2;
       }
@@ -1580,15 +1578,8 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
       dp.scratch_bytes = ws_.decode.size;
       dp.fp8_activation = ws_.fp8.activation;
       dp.fp8_scales = ws_.fp8.scales;
-      bool will_fuse_residual = false;
-      if (residual_ptr != nullptr && fused_target != nullptr) {
-        DecodeMoeLaunchParams<CudaT> probe_dp = dp;
-        probe_dp.output = reinterpret_cast<CudaT*>(fused_target->GetPtr<void>());
-        probe_dp.residual = reinterpret_cast<const CudaT*>(residual_ptr);
-        if (CanDecodeMoeFuseResidual<CudaT>(probe_dp)) {
-          dp = probe_dp;
-          will_fuse_residual = true;
-        }
+      if (shared_output != nullptr) {
+        dp.shared_output = reinterpret_cast<const CudaT*>(shared_output->GetPtr<void>());
       }
       if (do_profile) {
         dp.evt_prep_start = events_[static_cast<int>(Evt::Quant1Start)];
@@ -1599,11 +1590,12 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
         dp.evt_silu_end = events_[static_cast<int>(Evt::SiluEnd)];
         dp.evt_gemm2_start = events_[static_cast<int>(Evt::Gemm2Start)];
         dp.evt_gemm2_end = events_[static_cast<int>(Evt::Gemm2End)];
+        if (shared_output != nullptr) {
+          dp.evt_mulsum_start = events_[static_cast<int>(Evt::MulSumStart)];
+          dp.evt_mulsum_end = events_[static_cast<int>(Evt::MulSumEnd)];
+        }
       }
       if (LaunchHummingWfp4Afp8DecodeMoe<CudaT>(dp, stream)) {
-        if (will_fuse_residual && residual_fused_flag != nullptr) {
-          *residual_fused_flag = true;
-        }
         // Record zero-duration unused phase markers AFTER launch; FlushPerfStats syncs on MulSumEnd.
         if (do_profile) {
           RecordEvent(Evt::Align1Start, stream);
@@ -1612,8 +1604,10 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
           RecordEvent(Evt::Align2End, stream);
           RecordEvent(Evt::Quant2Start, stream);
           RecordEvent(Evt::Quant2End, stream);
-          RecordEvent(Evt::MulSumStart, stream);
-          RecordEvent(Evt::MulSumEnd, stream);
+          if (shared_output == nullptr) {
+            RecordEvent(Evt::MulSumStart, stream);
+            RecordEvent(Evt::MulSumEnd, stream);
+          }
         }
 
         if (do_profile && !defer_perf_flush_) {
@@ -1624,19 +1618,19 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
           perf_stats_->gemm1_time_ms += ElapsedMs(Evt::Gemm1Start, Evt::Gemm1End);
           perf_stats_->silu_time_ms += ElapsedMs(Evt::SiluStart, Evt::SiluEnd);
           perf_stats_->gemm2_time_ms += ElapsedMs(Evt::Gemm2Start, Evt::Gemm2End);
-          perf_stats_->mulsum_time_ms += 0.0f;
+          perf_stats_->mulsum_time_ms += shared_output != nullptr ? ElapsedMs(Evt::MulSumStart, Evt::MulSumEnd) : 0.0f;
         }
         return Status();
       }
       KLLM_LOG_WARNING << fmt::format(
-          "Rank[{}] Decode MoE launch rejected (tokens={}, scratch={}); falling back to baseline W4A8 path",
-          rank_, total_tokens, dp.scratch_bytes);
+          "Rank[{}] Decode MoE launch rejected (tokens={}, scratch={}); falling back to baseline W4A8 path", rank_,
+          total_tokens, dp.scratch_bytes);
       if (absorb_shared) {
         return Status(RET_RUNTIME_FAILED, "Decode MoE launch failed with absorb_shared_expert=true");
       }
       if (use_fused_decode_gate) {
-        STATUS_CHECK_RETURN(ExecuteTopkSoftplusSqrt<T>(hidden_states, gating_output, eplb_map, workspace,
-                                                       e_score_bias, input_ids, exec_ctx));
+        STATUS_CHECK_RETURN(ExecuteTopkSoftplusSqrt<T>(hidden_states, gating_output, eplb_map, workspace, e_score_bias,
+                                                       input_ids, exec_ctx));
       } else if (!using_deepep_ && global_expert_para_size_ > 1 && expert_map_ != nullptr) {
         expert_map_->InvokeExpertMapInplace(static_cast<int32_t*>(ws_.gating.topk_ids),
                                             total_tokens * params_.expert_topk, stream);
@@ -1652,7 +1646,7 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
     // Profiled key stays in token units (self-consistent with the GEMM1 buckets); the
     // heuristic fallback key is tokens*topk (upstream valid_shape_m for INDEXED).
     auto sel1 = SelectGemmMeta(size_n_w1, size_k_w1, static_cast<int64_t>(total_tokens),
-                                static_cast<int64_t>(total_tokens) * params_.expert_topk);
+                               static_cast<int64_t>(total_tokens) * params_.expert_topk);
 #else
     auto sel1 = SelectGemmMeta(size_n_w1, size_k_w1, static_cast<int64_t>(total_tokens));
 #endif
@@ -1932,10 +1926,20 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
 
     // ----- Fused MulTopkWeight + Sum: intermediate_cache3 → output [tokens, hidden_size] -----
     if (do_profile) RecordEvent(Evt::MulSumStart, stream);
-    Singleton<TritonWrapper>::GetInstance()->InvokeHummingMoeFusedMulSum<T>(
-        ws_.cache.gemm2_output, reinterpret_cast<const float*>(curr_topk_weights), curr_topk_ids, output_ptr,
-        static_cast<int>(total_tokens), static_cast<int>(params_.expert_topk), static_cast<int>(hidden_size),
-        use_expert_parallel, stream);
+    if (shared_output != nullptr) {
+      using CudaT = typename DecodeCudaScalar<T>::type;
+      InvokeHummingMoeFinalize(
+          reinterpret_cast<const CudaT*>(ws_.cache.gemm2_output), reinterpret_cast<const float*>(curr_topk_weights),
+          reinterpret_cast<const int32_t*>(curr_topk_ids), nullptr,
+          reinterpret_cast<const CudaT*>(shared_output->GetPtr<void>()), reinterpret_cast<CudaT*>(output_ptr),
+          static_cast<int>(total_tokens), static_cast<int>(hidden_size), static_cast<int>(params_.expert_topk),
+          use_expert_parallel, stream);
+    } else {
+      Singleton<TritonWrapper>::GetInstance()->InvokeHummingMoeFusedMulSum<T>(
+          ws_.cache.gemm2_output, reinterpret_cast<const float*>(curr_topk_weights), curr_topk_ids, output_ptr,
+          static_cast<int>(total_tokens), static_cast<int>(params_.expert_topk), static_cast<int>(hidden_size),
+          use_expert_parallel, stream);
+    }
     if (do_profile) RecordEvent(Evt::MulSumEnd, stream);
 
     // Per-Forward flush: sync + read elapsed times. When defer_perf_flush_ is true
@@ -1956,35 +1960,12 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
     return Status();
   };
 
-  bool residual_fused = false;
-  auto is_compatible_location = [&](MemoryLocation loc) {
-    return loc == hidden_states->location || loc == MemoryLocation::LOCATION_DEVICE ||
-           loc == MemoryLocation::LOCATION_DEVICE_IPC || loc == MemoryLocation::LOCATION_MULTICAST;
-  };
-  const bool residual_eligible =
-      enable_decode_moe_residual_fusion_ && decode_max_m_ > 0 && !using_deepep_ &&
-      exec_ctx.residual_input != nullptr && exec_ctx.residual_fused_out != nullptr &&
-      is_compatible_location(exec_ctx.residual_input->location) &&
-      exec_ctx.residual_input->dtype == hidden_states->dtype &&
-      exec_ctx.residual_input->shape == hidden_states->shape &&
-      exec_ctx.residual_input->GetPtr<void>() != nullptr &&
-      (exec_ctx.fused_output_target == nullptr ||
-       (is_compatible_location(exec_ctx.fused_output_target->location) &&
-        exec_ctx.fused_output_target->GetPtr<void>() != nullptr));
-  Tensor* fused_target =
-      residual_eligible ? (exec_ctx.fused_output_target != nullptr ? exec_ctx.fused_output_target : output) : nullptr;
-  const void* residual_ptr = residual_eligible ? exec_ctx.residual_input->GetPtr<void>() : nullptr;
-
-  auto ProcessTokens = [&](void* hidden_states_ptr, void* output_ptr, size_t total_tokens) -> Status {
-    return RunLocalTokens(hidden_states_ptr, output_ptr, total_tokens, residual_ptr, fused_target, &residual_fused);
-  };
-
   if (using_deepep_) {
     // LCOV_EXCL_START
     const size_t dispatch_num_tokens = workspace->shape[0];
     if (dispatch_num_tokens > 0) {
       // Recv output is already local expert ids; process the ws_.dispatch buffer, not workspace.
-      STATUS_CHECK_RETURN(ProcessTokens(ws_.dispatch.base, workspace->GetPtr<void>(), dispatch_num_tokens));
+      STATUS_CHECK_RETURN(RunLocalTokens(ws_.dispatch.base, workspace->GetPtr<void>(), dispatch_num_tokens));
     }
     std::vector<Tensor> combine_outputs = {*output};
     Combine({*workspace}, combine_outputs);
@@ -1996,22 +1977,14 @@ Status HummingFusedWfp4Afp8MoeLayer::ForwardT(const Tensor* hidden_states, const
       expert_map_->InvokeExpertMapInplace(static_cast<int32_t*>(ws_.gating.topk_ids), num_tokens * params_.expert_topk,
                                           context_->device->GetPrimaryComputeStream().Get());
     }
-    STATUS_CHECK_RETURN(ProcessTokens(hidden_states->GetPtr<void>(), output->GetPtr<void>(), num_tokens));
+    STATUS_CHECK_RETURN(RunLocalTokens(hidden_states->GetPtr<void>(), output->GetPtr<void>(), num_tokens));
   } else {
     // Single-node, no EP
-    STATUS_CHECK_RETURN(ProcessTokens(hidden_states->GetPtr<void>(), output->GetPtr<void>(), num_tokens));
+    STATUS_CHECK_RETURN(RunLocalTokens(hidden_states->GetPtr<void>(), output->GetPtr<void>(), num_tokens));
   }
 
-  if (residual_fused && fused_target != nullptr) {
-    fused_target->shape = hidden_states->shape;
-    fused_target->dtype = hidden_states->dtype;
-    if (exec_ctx.residual_fused_out != nullptr) {
-      *exec_ctx.residual_fused_out = true;
-    }
-  } else {
-    output->shape = hidden_states->shape;
-    output->dtype = hidden_states->dtype;
-  }
+  output->shape = hidden_states->shape;
+  output->dtype = hidden_states->dtype;
   return Status();
 }
 
@@ -2042,7 +2015,7 @@ Status HummingFusedWfp4Afp8MoeLayer::ExecuteTopkSoftplusSqrt(const Tensor* hidde
   Tensor topk_ids_tensor(gating_output->location, TYPE_INT32, {num_tokens, static_cast<size_t>(params_.expert_topk)},
                          ws_.gating.topk_ids);
   Status status = topk_softplus_sqrt_layer_->Forward(gating_output, &topk_weights_tensor, &topk_ids_tensor, aux1_ptr,
-                                                      aux2_ptr, exec_ctx);
+                                                     aux2_ptr, exec_ctx);
   if (!status.OK()) {
     KLLM_LOG_ERROR << "HummingFusedWfp4Afp8MoeLayer::ExecuteTopkSoftplusSqrt ERROR: forward failed";
     return status;
@@ -2068,9 +2041,9 @@ Status HummingFusedWfp4Afp8MoeLayer::ExecuteTopkSoftplusSqrt(const Tensor* hidde
     // LCOV_EXCL_START
     std::vector<Tensor> deepep_input_tensors = {*hidden_states, topk_ids_tensor, topk_weights_tensor};
     // Dispatch writes recv output to output_tensors[1]; pass two so the slot exists.
-    Tensor dispatch_tensor(
-        workspace_buffer_->location, inter_data_type_,
-        {ws_.dispatch.size / (params_.expert_hidden_size * sizeof(T)), params_.expert_hidden_size}, ws_.dispatch.base);
+    Tensor dispatch_tensor(workspace_buffer_->location, inter_data_type_,
+                           {ws_.dispatch.size / (params_.expert_hidden_size * sizeof(T)), params_.expert_hidden_size},
+                           ws_.dispatch.base);
     std::vector<Tensor> deepep_output_tensors = {dispatch_tensor, dispatch_tensor};
     Dispatch(deepep_input_tensors, deepep_output_tensors);
     STATUS_CHECK_RETURN(CheckDispatchRecvRows(deepep_output_tensors[1].shape[0], params_.layer_idx));
@@ -2101,9 +2074,9 @@ Status HummingFusedWfp4Afp8MoeLayer::DumpEplbData(Tensor& topk_ids) {
 }
 
 Status HummingFusedWfp4Afp8MoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1,
-                                          const Tensor* w2, const Tensor* eplb_map, Tensor* output, Tensor* workspace,
-                                          const Tensor* e_score_bias, const Tensor* input_ids,
-                                          const LayerExecContext& exec_ctx) {
+                                             const Tensor* w2, const Tensor* eplb_map, Tensor* output,
+                                             Tensor* workspace, const Tensor* e_score_bias, const Tensor* input_ids,
+                                             const LayerExecContext& exec_ctx) {
   if (hidden_states->shape[0] == 0 && !using_deepep_) {
     output->shape = hidden_states->shape;
     output->dtype = hidden_states->dtype;

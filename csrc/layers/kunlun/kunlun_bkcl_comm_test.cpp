@@ -300,9 +300,7 @@ static bool InitTestEnvironment(int rank, int world_size, SharedRegion* shared, 
                                  shared->cp_size);
   printf("[Rank %d] BKCL initialized\n", rank);
 
-  // Create GlobalContext with env=nullptr (safe for Get*() methods we use:
-  //   GetTensorParallelSize() returns tensor_parallel_size_ from ctor,
-  //   IsRunContextDecodeAndDecodeSerially() returns default true)
+  // Create GlobalContext with env=nullptr: GetTensorParallelSize() only uses the constructor value.
   auto global_ctx = std::make_shared<GlobalContext>(static_cast<size_t>(world_size),  // tensor_parallel_size
                                                     1,                                // attn_data_parallel_size
                                                     1,                                // max_multi_batch_size

@@ -619,13 +619,6 @@ Status CommonModel::LmHeadPost(ForwardingContext& forwarding_context,
   STATUS_CHECK_RETURN(lm_head_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]));
   std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 
-  // NOTE(karlluo): multiple event in nccl will cause preformance regression
-  // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially() && !forwarding_context.IsGraphCapturing()) {
-    EventRecord(forwarding_context.GetModelOutput()->compute_ready_event, context_->device->GetPrimaryComputeStream());
-    StreamWaitEvent(context_->device->GetCommStream(), forwarding_context.GetModelOutput()->compute_ready_event);
-  }
-
   bool response_handled = false;
   STATUS_CHECK_RETURN(ExportLogits(forwarding_context, forward_reqs, hidden_buffer_tensors_0, hidden_buffer_tensors_1,
                                    RunMode::kNextN, true, response_handled));
@@ -695,13 +688,6 @@ Status CommonModel::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContex
         &forwarding_context.GetModelInput()->input_ids, &forwarding_context.GetModelInput()->input_offset_uint64_tensor,
         &forwarding_context.GetModelInput()->input_prefix_uint64_tensor, &embedding_weight, &emb_output));
     KLLM_LOG_DEBUG << "CommonModel::EmbedTokensUseGpu after emb emb_output.shape:" << Vector2Str(emb_output.shape);
-  }
-
-  // NOTE(karlluo): multiple event in nccl will cause preformance regression
-  // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially() && !forwarding_context.IsGraphCapturing()) {
-    EventRecord(forwarding_context.GetModelOutput()->compute_ready_event, context_->device->GetPrimaryComputeStream());
-    StreamWaitEvent(context_->device->GetCommStream(), forwarding_context.GetModelOutput()->compute_ready_event);
   }
 
   if (forwarding_context.GetModelCommunicator()) {
@@ -1274,12 +1260,6 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     STATUS_CHECK_RETURN(lm_head_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]));
   }
   std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
-  // NOTE(karlluo): multiple event in nccl will cause preformance regression
-  // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially() && !forwarding_context.IsGraphCapturing()) {
-    EventRecord(forwarding_context.GetModelOutput()->compute_ready_event, context_->device->GetPrimaryComputeStream());
-    StreamWaitEvent(context_->device->GetCommStream(), forwarding_context.GetModelOutput()->compute_ready_event);
-  }
 
   bool response_handled = false;
   STATUS_CHECK_RETURN(ExportLogits(forwarding_context, forward_reqs, hidden_buffer_tensors_0, hidden_buffer_tensors_1,

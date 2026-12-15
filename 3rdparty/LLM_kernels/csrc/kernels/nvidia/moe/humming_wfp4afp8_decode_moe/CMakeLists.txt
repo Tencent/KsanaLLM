@@ -1,6 +1,7 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 
-add_library(llm_kernels_nvidia_kernel_humming_wfp4afp8_decode_moe STATIC humming_wfp4afp8_decode_moe.cu)
+add_library(llm_kernels_nvidia_kernel_humming_wfp4afp8_decode_moe STATIC
+  humming_wfp4afp8_decode_moe.cu humming_moe_finalize.cu)
 set_target_properties(llm_kernels_nvidia_kernel_humming_wfp4afp8_decode_moe PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   CUDA_STANDARD 17
@@ -30,3 +31,7 @@ if(_decode_moe_archs)
 endif()
 
 target_link_libraries(llm_kernels_nvidia_kernel_humming_wfp4afp8_decode_moe PUBLIC -lcudart)
+
+cc_test(llm_kernels_nvidia_kernel_humming_wfp4afp8_decode_moe_test
+  SRCS humming_moe_finalize_test.cu
+  DEPS llm_kernels_nvidia_kernel_humming_wfp4afp8_decode_moe)

@@ -169,7 +169,7 @@ class Dsv41MqaTestWeight : public BaseWeight {
       CreateDecodeWeights();
       return;
     }
-#else  // ENABLE_KUNLUN
+#else   // ENABLE_KUNLUN
     if (decode_tp > 1) {
       const size_t local_heads = heads / tp_size;
       const size_t rank = static_cast<size_t>(context_->device->GetDeviceId());
@@ -186,8 +186,7 @@ class Dsv41MqaTestWeight : public BaseWeight {
                         [](size_t k, size_t n) { return k == n % 128 ? 1.0f : 0.0f; });
       Tensor decode_sink(LOCATION_DEVICE, TYPE_FP32, {local_heads / decode_tp});
       const std::vector<float> decode_sink_host(local_heads / decode_tp, 0.0f);
-      Memcpy(decode_sink.GetPtr<void>(), decode_sink_host.data(), decode_sink.GetTotalBytes(),
-             MEMCPY_HOST_TO_DEVICE);
+      Memcpy(decode_sink.GetPtr<void>(), decode_sink_host.data(), decode_sink.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
       weights_map_[p + ".attn_sink.decode_tp"] = decode_sink;
     }
 
@@ -381,11 +380,11 @@ class Dsv41MqaTestModel : public CommonModel {
       // including empty SP/CP ranks and replicated mixed decode tails.
       const size_t full_rows = sp->Rows();
       const size_t local_pref = input.GetFlashMeta().local_abs_positions.size();
-      Tensor full_result(LOCATION_DEVICE, TYPE_BF16, {RoundUp(full_rows, size_t{4}), size_t { 512 }});
+      Tensor full_result(LOCATION_DEVICE, TYPE_BF16, {RoundUp(full_rows, size_t{4}), size_t{512}});
       full_result.shape[0] = full_rows;
       STATUS_CHECK_RETURN(cp->AllGatherKvWithLocalTail(reduce[0], full_result, input.GetFlashMeta().token_reverse_index,
                                                        input.GetFlashMeta().cp_max_rank_tokens, local_pref));
-      Tensor expected_sp(LOCATION_DEVICE, TYPE_BF16, {sp->ShardRows(), size_t { 512 }});
+      Tensor expected_sp(LOCATION_DEVICE, TYPE_BF16, {sp->ShardRows(), size_t{512}});
       STATUS_CHECK_RETURN(sp->ScatterToLocal(full_result, expected_sp));
       Tensor actual_sp = sp->OutputBuffer(512);
       STATUS_CHECK_RETURN(cp->AllGatherKvToTokenShard(reduce[0], actual_sp, input.GetFlashMeta().token_reverse_index,
@@ -402,7 +401,7 @@ class Dsv41MqaTestModel : public CommonModel {
       EXPECT_EQ(candidate, reference);
     } else if (cp_scratch && cp_collective_active) {
       // Keep only hidden-width capacity for input; attention output is wider.
-      local_owner = Tensor(LOCATION_DEVICE, TYPE_BF16, {std::max(size_t{1}, output_rows), size_t { 512 }});
+      local_owner = Tensor(LOCATION_DEVICE, TYPE_BF16, {std::max(size_t{1}, output_rows), size_t{512}});
       std::vector<Tensor> local{local_owner.GetView({output_rows, 512})};
       if (!host.empty()) Memcpy(local[0].GetPtr<void>(), host.data(), local[0].GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
       STATUS_CHECK_RETURN(mqa_->ForwardWithPcpScratch(local, reduce, *forwarding_context_, cp, hidden[0]));
@@ -425,10 +424,10 @@ class Dsv41MqaTestModel : public CommonModel {
     // With a communicator Forward normally stages its output in the reduce buffer and the decoder's
     // all-reduce copies it into hidden_buffer_0; the single-rank ATTN_TP bypass writes hidden_buffer_0
     // directly (see Dsv41Mqa::CanBypassSingleRankAttnTpAllReduce).
-    const Tensor& result = forwarding_context_->GetModelCommunicator() &&
-                                   !mqa_->CanBypassSingleRankAttnTpAllReduce(*forwarding_context_)
-                               ? reduce[0]
-                               : hidden[0];
+    const Tensor& result =
+        forwarding_context_->GetModelCommunicator() && !mqa_->CanBypassSingleRankAttnTpAllReduce(*forwarding_context_)
+            ? reduce[0]
+            : hidden[0];
     EXPECT_EQ(result.shape, (std::vector<size_t>{output_rows, 512}));
     host.resize(result.GetElementNumber());
     if (!host.empty()) Memcpy(host.data(), result.GetPtr<void>(), result.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
@@ -1615,27 +1614,27 @@ TEST_F(Dsv41MqaTest, ForwardDecodeTpMixedStepMatchesCpuReference) {
   ASSERT_GE(rank, 0);
   ASSERT_LT(rank, 2);
   SetDevice(rank);
-#ifndef ENABLE_KUNLUN
+#  ifndef ENABLE_KUNLUN
   // Serving's allocator configuration (see run_pcp4_qps.sh): without it both all-reduce layers
   // synchronize their stream after every call, which would also disable the TRT route checked below.
   setenv("PYTORCH_CUDA_ALLOC_CONF", "backend:cudaMallocAsync", 1);
-#endif
+#  endif
   InitWithRatio(0, kCompressorStateType, /*cp_size=*/2);
   ASSERT_FALSE(HasFatalFailure());
   const char* uid_path = std::getenv("KLLM_DSV41_TEST_CP_UIDS");
   ASSERT_NE(uid_path, nullptr);
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
   std::array<BKCLUniqueId, 4> ids;
-#else
+#  else
   std::array<ncclUniqueId, 1> ids;
-#endif
+#  endif
   std::ifstream file(uid_path, std::ios::binary);
   ASSERT_TRUE(file.read(reinterpret_cast<char*>(&ids), sizeof(ids)));
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
   context->device->ext->InitBkclParam(ids[0], {ids[1]}, {ids[2], ids[3]}, /*attn_tp_size=*/1, /*cp_size=*/2);
-#else
+#  else
   context->device->ext->InitNcclParam(ids[0], /*attn_tp_size=*/1, /*cp_size=*/2);
-#endif
+#  endif
   auto cp = std::make_shared<CpCommunicator>(runtime_config, context);
   cp->Reserve(2, runtime_config.max_step_token_num, 8 * 512);
   auto weight = std::make_shared<Dsv41MqaTestWeight>(runtime_config, context);
@@ -1646,16 +1645,14 @@ TEST_F(Dsv41MqaTest, ForwardDecodeTpMixedStepMatchesCpuReference) {
   slots->Init(runtime_config);
   inflight->RegisterResource("compressor_slot", slots);
   model->SetInflightResourceManager(inflight.get());
-#ifndef ENABLE_KUNLUN
+#  ifndef ENABLE_KUNLUN
   ASSERT_TRUE(model->forwarding_context_->GetModelInput()
                   ->shared_attention_meta->GetMqaV41()
                   ->ResolveSwaBasePointers(swa_pool_.GetPtr<void>(), 4)
                   .OK());
   // P0-1b: tp == cp == 2 with attn_tp == 1, so cp_comm and the TP group are the same two ranks in the
-  // same order -- the topology the TRT reduction may serve. This fixture never runs the engine's IPC
-  // bootstrap (InitCustomCommunication), so the TRT workspaces have no peer pointers: the guard has to
-  // refuse them, and the in-place NCCL fallback still has to be numerically exact. The TRT route
-  // itself is exercised by the serving runs (temperature=0 consistency + PCP4 QPS gate).
+  // same order -- the topology the Custom reduction may serve. This fixture configures legacy Custom
+  // without push support, so the private input below must use NCCL and remain numerically exact.
   {
     auto communicator = model->forwarding_context_->GetModelCommunicator();
     ASSERT_NE(communicator, nullptr);
@@ -1671,8 +1668,8 @@ TEST_F(Dsv41MqaTest, ForwardDecodeTpMixedStepMatchesCpuReference) {
     Memcpy(values.GetPtr<void>(), per_rank.data(), values.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
     Stream& stream = context->device->GetPrimaryComputeStream();
     StreamSynchronize(stream);
-    EXPECT_FALSE(communicator->CanReuseTrtReduceForCpSum(decode_cp_comm, values))
-        << "rank " << rank << ": the TRT reduction needs IPC-exchanged peer workspaces";
+    EXPECT_FALSE(communicator->CanReuseCustomForCpSum(decode_cp_comm, values))
+        << "rank " << rank << ": legacy Custom cannot reduce this private buffer";
     ASSERT_TRUE(communicator->ReduceCpSum(values, decode_cp_comm, stream).OK());
     StreamSynchronize(stream);
     std::vector<c10::BFloat16> summed(kRows * kWidth);
@@ -1683,7 +1680,7 @@ TEST_F(Dsv41MqaTest, ForwardDecodeTpMixedStepMatchesCpuReference) {
           << "rank " << rank << " element " << i;
     }
   }
-#endif
+#  endif
   // Uniform attention over the cached KV (Q=0, sink=0), so the expected value of a row at position p is
   // the sum of the normalized KV values of positions [0, p] divided by (p + 2).
   auto check_output = [&](const std::vector<float>& output, const std::vector<int>& positions) {

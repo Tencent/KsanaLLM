@@ -50,11 +50,11 @@ Status BlockwiseMatMulLayer::Init(const std::vector<std::any>& parameters, const
   if (bridge_deepgemm_enabled_) {
     bridge_deepgemm_wrapper_ = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
   }
-#if (defined(HAS_SM120) || defined(HAS_SM120A))
+#  if (defined(HAS_SM120) || defined(HAS_SM120A))
   // SM120 consumes UE8M0 scales. Round before quantizing the activations;
   // rounding only in the bridge would change their dequantized values.
   scale_ue8m0_ = block_size_ == 32 && context_->device->ext->GetComputeCapacity() == 120;
-#endif
+#  endif
 
   if (block_size_ == 128) {
     // No DeepGEMM at block 128: fix the Cutlass fallback.
@@ -449,6 +449,39 @@ Status BlockwiseMatMulLayer::ForwardT(const Tensor& input, const Tensor& weight,
 
   output.shape = {m, n_};
   output.dtype = input.dtype;
+  return Status();
+}
+
+Status BlockwiseMatMulLayer::GetQuantizedInput(size_t rows, Tensor& quantized, Tensor& scales) {
+  const size_t padded_rows = RoundUp(rows, kAlignSize_);
+  KLLM_CHECK_WITH_INFO(
+      padded_rows <= max_m_ && workspace_buffer_ != nullptr && workspace_buffer_->GetTotalBytes() >= input_buffer_size_,
+      "Blockwise quantization workspace capacity exceeded");
+  auto* base = workspace_buffer_->GetPtr<uint8_t>();
+  quantized = Tensor(LOCATION_DEVICE, TYPE_FP8_E4M3, {padded_rows, k_}, base);
+  scales = Tensor(LOCATION_DEVICE, TYPE_FP32, {k_ / block_size_, padded_rows}, base + padded_rows * k_);
+  return Status();
+}
+
+Status BlockwiseMatMulLayer::QuantizeInput(const Tensor& input, Tensor& quantized, Tensor& scales,
+                                           const LayerExecContext& exec_ctx) {
+  KLLM_CHECK_WITH_INFO(input.shape.size() == 2 && input.shape[1] == k_ && input.dtype == inter_data_type_,
+                       "Blockwise shared quantization input must match the GEMM K and dtype");
+  STATUS_CHECK_RETURN(GetQuantizedInput(input.shape[0], quantized, scales));
+  if (input.shape[0] == 0) return Status();
+  auto stream = GetComputeStream(exec_ctx);
+#  define QUANTIZE_SHARED(T)                                                                                  \
+    InvokePerTokenGroupQuantFp8E4m3<T>(input.GetPtr<void>(), quantized.GetPtr<void>(), scales.GetPtr<void>(), \
+                                       quantized.shape[0], k_, true, stream, block_size_,                     \
+                                       PerTokenGroupQuantFusionParams{.scale_ue8m0 = scale_ue8m0_})
+  if (input.dtype == TYPE_BF16) {
+    QUANTIZE_SHARED(__nv_bfloat16);
+  } else if (input.dtype == TYPE_FP16) {
+    QUANTIZE_SHARED(__half);
+  } else {
+    return Status(RET_INVALID_ARGUMENT, "Shared FP8 quantization requires BF16 or FP16");
+  }
+#  undef QUANTIZE_SHARED
   return Status();
 }
 

@@ -219,9 +219,7 @@ Status LowPrecisionAllReduceSumLayer::SetWorkspaceBuffer(const std::shared_ptr<T
   if (collective_ && (!workspace_buffer_ || workspace_buffer_->GetTotalBytes() < GetWorkspaceSize())) {
     return Status(RetCode::RET_INVALID_ARGUMENT, "LPAR requires the shared layer workspace");
   }
-  const auto stream = context_->global->IsRunContextDecodeAndDecodeSerially()
-                          ? context_->device->GetPrimaryComputeStream().Get()
-                          : context_->device->GetCommStream().Get();
+  const auto stream = context_->device->GetPrimaryComputeStream().Get();
   if (collective_) {
     STATUS_CHECK_RETURN(collective_->Init(context_->device->ext->GetNCCLParam().nccl_comm, capacity_, mode_, stream,
                                           workspace_buffer_->GetPtr<void>(), workspace_buffer_->GetTotalBytes()));
@@ -265,9 +263,7 @@ Status LowPrecisionAllReduceSumLayer::Forward(const Tensor* input, Tensor* outpu
   if (!collective_ || !workspace_buffer_) {
     return Status(RetCode::RET_INVALID_ARGUMENT, "LPAR shared workspace is not initialized");
   }
-  const auto stream = context_->global->IsRunContextDecodeAndDecodeSerially()
-                          ? context_->device->GetPrimaryComputeStream().Get()
-                          : context_->device->GetCommStream().Get();
+  const auto stream = context_->device->GetPrimaryComputeStream().Get();
   STATUS_CHECK_RETURN(collective_->Forward(input->GetPtr<__nv_bfloat16>(), output->GetPtr<__nv_bfloat16>(),
                                            input->GetElementNumber(), stream, {}, workspace_buffer_->GetPtr<void>(),
                                            workspace_buffer_->GetTotalBytes()));

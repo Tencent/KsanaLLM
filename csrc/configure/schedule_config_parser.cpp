@@ -399,34 +399,11 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
           raw_env, runtime_config_.enable_decode_shared_expert_absorption);
     }
   }
-  runtime_config_.enable_decode_moe_residual_fusion =
-      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.moe.enable_decode_moe_residual_fusion", false);
-  {
-    bool env_enabled = runtime_config_.enable_decode_moe_residual_fusion;
-    const char *raw_env = std::getenv("KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION");
-    if (ParseDecodeMoeResidualFusionEnv(env_enabled)) {
-      runtime_config_.enable_decode_moe_residual_fusion = env_enabled;
-      KLLM_LOG_INFO << fmt::format(
-          "KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION={} overrides enable_decode_moe_residual_fusion -> {}", raw_env,
-          runtime_config_.enable_decode_moe_residual_fusion);
-    } else if (raw_env != nullptr && raw_env[0] != '\0') {
-      KLLM_LOG_WARNING << fmt::format(
-          "Ignoring invalid KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION='{}', "
-          "keeping enable_decode_moe_residual_fusion={}",
-          raw_env, runtime_config_.enable_decode_moe_residual_fusion);
-    }
-  }
   {
     bool absorb_blocked = false;
-    bool residual_blocked = false;
     (void)ResolveDecodeSharedExpertAbsorption(runtime_config_, &absorb_blocked);
-    (void)ResolveDecodeMoeResidualFusion(runtime_config_, &residual_blocked);
     if (absorb_blocked) {
       KLLM_LOG_WARNING << "setting.moe.enable_decode_shared_expert_absorption is requested, "
-                          "but stays inactive because decode_fast_moe=off (KSANA_HUMMING_DECODE_MAX_M=0)";
-    }
-    if (residual_blocked) {
-      KLLM_LOG_WARNING << "setting.moe.enable_decode_moe_residual_fusion is requested, "
                           "but stays inactive because decode_fast_moe=off (KSANA_HUMMING_DECODE_MAX_M=0)";
     }
   }
@@ -434,8 +411,6 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Bas
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_fast_xbfp16_attn", true);
   runtime_config_.enable_cuda_graph =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_cuda_graph", false);
-  runtime_config_.enable_small_n_bf16_gemm =
-      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_small_n_bf16_gemm", false);
   // Kunlun gpt_moe INT8 (W8A8) experts. Registered as a yaml field (setting.global.enable_moe_int8)
   // rather than an environment variable, so it stays discoverable and is applied consistently to both
   // the load-time expert quantization and the forward path.

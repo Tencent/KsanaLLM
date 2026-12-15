@@ -37,6 +37,11 @@ class BlockwiseMatMulLayer : public MatMulBaseLayer {
   void SetGemmType(BlockwiseMatMulLayer::Fp8GemmType gemm_type);
   BlockwiseMatMulLayer::Fp8GemmType PickGemmType(size_t m);
 
+#  ifdef ENABLE_CUDA
+  Status GetQuantizedInput(size_t rows, Tensor& quantized, Tensor& scales);
+  Status QuantizeInput(const Tensor& input, Tensor& quantized, Tensor& scales, const LayerExecContext& exec_ctx = {});
+#  endif
+
   // Profiling search results: Phase 1 thresholds + Phase 2 point-based lookup
   struct GemmTuningResult {
     size_t deepgemm_max_m_threshold = 0;

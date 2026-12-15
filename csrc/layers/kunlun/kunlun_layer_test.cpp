@@ -2180,8 +2180,9 @@ void RunMoeW8A8GatedScenario(const std::shared_ptr<Context>& context, DataType d
     MemcpyAsync(shared_tensor.GetPtr<void>(), shared_bits.data(), shared_bits.size() * sizeof(uint16_t),
                 MEMCPY_HOST_TO_DEVICE, shared_stream);
     EventRecord(context->device->GetComputeSyncEvent(), shared_stream);
-    const LayerExecContext exec_ctx(routed_stream);
-    const Status status = layer.Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, &shared_tensor,
+    LayerExecContext exec_ctx(routed_stream);
+    exec_ctx.shared_expert_output = &shared_tensor;
+    const Status status = layer.Forward(&hidden_tensor, &gating_tensor, &w1_tensor, &w2_tensor, /*eplb_map=*/nullptr,
                                         &out_tensor, /*workspace=*/nullptr, /*e_score_bias=*/nullptr,
                                         /*input_ids=*/nullptr, exec_ctx);
     StreamSynchronize(routed_stream);

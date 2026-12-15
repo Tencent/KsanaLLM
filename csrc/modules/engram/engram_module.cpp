@@ -209,9 +209,6 @@ struct EngramModule::Impl {
       if (layer.h2d_recorded) EventSynchronize(layer.h2d_ready);
       EventDestroy(layer.h2d_ready);
     }
-    if (tp_size_ > 1) {
-      EventDestroy(ar_ready_event_);
-    }
   }
 
   // TEST-ONLY: see EngramModule::SetSkipComputeForTest.
@@ -234,18 +231,7 @@ struct EngramModule::Impl {
   // before the wkv projection.
   int tp_size_ = 1;
 
-  // compute → comm stream hand-off event used for the embedding all-reduce
-  // inside ApplyLayer.  The pattern matches
-  // TpCommunicator::AllReduce: record on the compute stream, wait on the comm
-  // stream, then ModelCommunicator::ReduceSum records the finish event and
-  // waits the compute stream back.
-  Event ar_ready_event_;
-
-  // All-reduce a device tensor in-place, enforcing the NCCL path.  custom /
-  // TRT all-reduce backends register their IPC buffers against model-owned
-  // workspace tensors, which may not alias this buffer — passing
-  // use_custom=false forces the ordinary ncclAllReduce path regardless of
-  // size thresholds.
+  // All-reduce a private device tensor in-place through ModelCommunicator.
   Status AllReduceInPlace(Tensor& tensor, ForwardingContext& forwarding_context);
 
   // All-gather the column-parallel wkv output slices back into dev_kv.
@@ -339,27 +325,9 @@ Status EngramModule::Impl::PrefetchAllLayers(Stream& h2d_stream) {
   return Status();
 }
 
-// All-reduce a device tensor in-place.  The tensor must already be on the primary compute
-// stream (the caller has issued compute work into it).  This follows the same protocol as
-// TpCommunicator::AllReduce:
-//   1. record an event on the compute stream
-//   2. wait on the comm stream, so the all-reduce starts after all compute work
-//   3. call ModelCommunicator::ReduceSum with use_custom=false, forcing the plain
-//      ncclAllReduce path — custom / TRT all-reduce backends register IPC buffers
-//      against model workspace tensors that may not alias this buffer
-//   4. ReduceSum internally records and waits back to the compute stream
-//
-// When tp_size_ == 1 this is a no-op (ReduceSum does a device-to-device copy internally).
+// All-reduce a device tensor in-place on the primary compute stream. Allow V2 push for this
+// private buffer when supported; retain the default collective otherwise.
 Status EngramModule::Impl::AllReduceInPlace(Tensor& tensor, ForwardingContext& forwarding_context) {
-  auto& device = forwarding_context.GetContext()->device;
-  auto& compute_stream = device->GetPrimaryComputeStream();
-  auto& comm_stream = device->GetCommStream();
-
-  if (!forwarding_context.GetContext()->global->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(ar_ready_event_, compute_stream);
-    StreamWaitEvent(comm_stream, ar_ready_event_);
-  }
-
   auto model_comm = forwarding_context.GetModelCommunicator();
   if (!model_comm) {
     return Status(RET_RUNTIME_FAILED,
@@ -368,16 +336,13 @@ Status EngramModule::Impl::AllReduceInPlace(Tensor& tensor, ForwardingContext& f
   }
   std::vector<Tensor> inputs = {tensor};
   std::vector<Tensor> outputs = {tensor};
-  STATUS_CHECK_RETURN(model_comm->ReduceSum(inputs, outputs, /*is_multi_token_forward*/ false, /*use_custom*/ false));
+  STATUS_CHECK_RETURN(model_comm->ReduceSum(inputs, outputs, /*is_multi_token_forward*/ false,
+                                            /*use_custom*/ model_comm->SupportsPrivateBufferReduce()));
   return Status();
 }
 
 // All-gather the column-parallel wkv output slices back into dev_kv.
 Status EngramModule::Impl::AllGatherKvSlice(Tensor& local, ForwardingContext& forwarding_context) {
-  auto& device = forwarding_context.GetContext()->device;
-  auto& compute_stream = device->GetPrimaryComputeStream();
-  auto& comm_stream = device->GetCommStream();
-
   auto model_comm = forwarding_context.GetModelCommunicator();
   if (!model_comm) {
     return Status(RET_RUNTIME_FAILED,
@@ -399,14 +364,6 @@ Status EngramModule::Impl::AllGatherKvSlice(Tensor& local, ForwardingContext& fo
   const size_t destination_bytes = step_tokens * kv_width * GetTypeSize(TYPE_BF16);
   if (destination >= source ? destination - source < source_bytes : source - destination < destination_bytes) {
     return Status(RET_INVALID_ARGUMENT, "Engram WKV slice overlaps the all-gather output");
-  }
-
-  // The wkv GEMM wrote `local` on the compute stream; fence it before the comm stream reads.
-  // The ar_ready_event_ is free here: the embedding all-reduce already consumed it, and NCCL
-  // ops on the comm stream serialize the two collectives anyway.
-  if (!forwarding_context.GetContext()->global->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(ar_ready_event_, compute_stream);
-    StreamWaitEvent(comm_stream, ar_ready_event_);
   }
 
   kv_gather_inputs[0] = local;
@@ -510,9 +467,6 @@ Status EngramModule::Init(const EngramModuleConfig& config, LayerCreationContext
     impl_->gather_pool->Start();
   }
   impl_->tp_size_ = static_cast<int>(creation_context.context->global->GetTensorParallelSize());
-  if (impl_->tp_size_ > 1) {
-    EventCreateWithFlags(&impl_->ar_ready_event_, EVENT_DISABLE_TIMING);
-  }
 
   impl_->compute_layer = std::make_shared<EngramLayer>();
 #ifdef ENABLE_KUNLUN

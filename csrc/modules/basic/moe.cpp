@@ -63,9 +63,6 @@ Status MoE::Forward(Tensor hidden_states, Tensor gating_output, Tensor workspace
                     LayerExecContext exec_ctx) {
   const Tensor* e_score_bias_ptr = use_e_score_correction_bias_ ? &e_score_correction_bias_weight_ : nullptr;
   Tensor output = output_tensors[0];
-  if (exec_ctx.residual_fused_out != nullptr) {
-    *exec_ctx.residual_fused_out = false;
-  }
   if (use_vl_correction_bias_ && !exec_ctx.skip_vl_correction_bias) {
     KLLM_CHECK_WITH_INFO(moe_layer_->SupportsVlRouting(),
                          "DeepSeek-V4.1 VL routing requires a MoE backend with VL correction-bias support");
@@ -74,17 +71,11 @@ Status MoE::Forward(Tensor hidden_states, Tensor gating_output, Tensor workspace
     exec_ctx.vl_correction_bias = &e_score_correction_bias_vl_weight_;
     exec_ctx.image_token_id = image_token_id_;
   }
-#ifdef ENABLE_KUNLUN
-  // Kunlun does not use EPLB; reuse that input slot for the shared finalize input.
-  const Tensor* eplb_map = shared_output;
-#else
   const Tensor* eplb_map = &eplb_expert_map_;
-#endif
+  exec_ctx.shared_expert_output = shared_output;
   STATUS_CHECK_RETURN(moe_layer_->Forward(&hidden_states, &gating_output, &up_gate_proj_weight_, &down_proj_weight_,
                                           eplb_map, &output, &workspace_tensor, e_score_bias_ptr, input_ids, exec_ctx));
-  if (exec_ctx.residual_fused_out == nullptr || !(*exec_ctx.residual_fused_out)) {
-    output_tensors[0].shape = output.shape;
-  }
+  output_tensors[0].shape = output.shape;
   return Status();
 }
 

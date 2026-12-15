@@ -19,9 +19,6 @@ class ModelOutput {
   ~ModelOutput();
 
  public:
-  // Whether the compute is ready for output.
-  Event compute_ready_event;
-
   // Store logist result, shape: [max_logits_num, vocab_size], dtype: float
   Tensor logits_tensor;
 

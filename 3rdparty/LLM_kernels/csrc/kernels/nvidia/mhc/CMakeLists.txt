@@ -103,3 +103,6 @@ add_library(llm_kernels_nvidia_kernel_mhc STATIC ${MHC_CU_SRCS})
 set_property(TARGET llm_kernels_nvidia_kernel_mhc PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_property(TARGET llm_kernels_nvidia_kernel_mhc PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
 target_link_libraries(llm_kernels_nvidia_kernel_mhc PUBLIC -lcudart llm_kernels_nvidia_utils)
+
+cc_test(llm_kernels_nvidia_kernel_mhc_test SRCS mhc_reduce_sinkhorn_test.cu DEPS
+    llm_kernels_nvidia_kernel_mhc llm_kernels_nvidia_utils)

@@ -1,8 +1,8 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
-"""Generate six MHC operator families, with at most one process per visible GPU.
+"""Generate MHC operator families, with at most one process per visible GPU.
 
 The outer Triton scheduler owns artifact validation, stamps and promotion. This
-launcher succeeds only after all six children succeed, and keeps their logs and
+launcher succeeds only after all children succeed, and keeps their logs and
 private TileLang caches outside the artifact directory.
 """
 
@@ -21,7 +21,6 @@ OPERATORS = (
     "pre_big_fuse",
     "pre_big_fuse_with_norm",
     "head_big_fuse",
-    "reduce_sinkhorn",
     "apply_pre",
     "apply_pre_with_norm",
 )

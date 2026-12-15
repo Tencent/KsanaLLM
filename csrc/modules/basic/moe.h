@@ -57,6 +57,8 @@ class MoE {
            moe_layer_->SupportsAbsorbSharedExpert(&hidden_states, &up_gate_proj_weight_, &down_proj_weight_);
   }
 
+  bool CanFuseSharedOutput() const { return moe_layer_ && moe_layer_->SupportsSharedOutputFusion(); }
+
  private:
   void Init(const std::string& up_gate_proj_weight_name, const std::string& down_proj_weight_name,
             const LayerCreationContext& creation_context, MoeScaleNormMode moe_scale_norm_mode);

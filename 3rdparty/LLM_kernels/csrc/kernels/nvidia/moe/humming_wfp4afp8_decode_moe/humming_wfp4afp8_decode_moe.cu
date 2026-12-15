@@ -15,6 +15,8 @@
 #include <limits>
 #include <type_traits>
 
+#include "csrc/utils/nvidia/cuda_utils.h"
+
 namespace llm_kernels::nvidia::moe {
 namespace {
 
@@ -123,10 +125,7 @@ __device__ __forceinline__ uint32_t Float4ToFp8x4(float a, float b, float c, flo
 __device__ __forceinline__ void CpAsyncCg16(void* smem_ptr, const void* gmem_ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n"
-               :
-               : "r"(smem_addr), "l"(gmem_ptr)
-               : "memory");
+  asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" : : "r"(smem_addr), "l"(gmem_ptr) : "memory");
 #endif
 }
 
@@ -276,8 +275,8 @@ __device__ __forceinline__ void WgmmaWait() {
 
 template <int kTileM>
 __device__ __forceinline__ void WgmmaM64K32Fp8x2(float* acc0, float* acc1, uint32_t b00, uint32_t b01, uint32_t b02,
-                                                  uint32_t b03, uint32_t b10, uint32_t b11, uint32_t b12,
-                                                  uint32_t b13, uint64_t desc) {
+                                                 uint32_t b03, uint32_t b10, uint32_t b11, uint32_t b12, uint32_t b13,
+                                                 uint64_t desc) {
   if constexpr (kTileM == 8) {
     asm volatile(
         "wgmma.fence.sync.aligned;\n"
@@ -286,10 +285,9 @@ __device__ __forceinline__ void WgmmaM64K32Fp8x2(float* acc0, float* acc1, uint3
         "wgmma.mma_async.sync.aligned.m64n8k32.f32.e4m3.e4m3 "
         "{%4, %5, %6, %7}, {%12, %13, %14, %15}, %16, 1, 1, 1;\n"
         "wgmma.commit_group.sync.aligned;\n"
-        : "+f"(acc0[0]), "+f"(acc0[1]), "+f"(acc0[2]), "+f"(acc0[3]),
-          "+f"(acc1[0]), "+f"(acc1[1]), "+f"(acc1[2]), "+f"(acc1[3])
-        : "r"(b00), "r"(b01), "r"(b02), "r"(b03),
-          "r"(b10), "r"(b11), "r"(b12), "r"(b13), "l"(desc)
+        : "+f"(acc0[0]), "+f"(acc0[1]), "+f"(acc0[2]), "+f"(acc0[3]), "+f"(acc1[0]), "+f"(acc1[1]), "+f"(acc1[2]),
+          "+f"(acc1[3])
+        : "r"(b00), "r"(b01), "r"(b02), "r"(b03), "r"(b10), "r"(b11), "r"(b12), "r"(b13), "l"(desc)
         : "memory");
   } else if constexpr (kTileM == 16) {
     asm volatile(
@@ -299,12 +297,10 @@ __device__ __forceinline__ void WgmmaM64K32Fp8x2(float* acc0, float* acc1, uint3
         "wgmma.mma_async.sync.aligned.m64n16k32.f32.e4m3.e4m3 "
         "{%8, %9, %10, %11, %12, %13, %14, %15}, {%20, %21, %22, %23}, %24, 1, 1, 1;\n"
         "wgmma.commit_group.sync.aligned;\n"
-        : "+f"(acc0[0]), "+f"(acc0[1]), "+f"(acc0[2]), "+f"(acc0[3]),
-          "+f"(acc0[4]), "+f"(acc0[5]), "+f"(acc0[6]), "+f"(acc0[7]),
-          "+f"(acc1[0]), "+f"(acc1[1]), "+f"(acc1[2]), "+f"(acc1[3]),
-          "+f"(acc1[4]), "+f"(acc1[5]), "+f"(acc1[6]), "+f"(acc1[7])
-        : "r"(b00), "r"(b01), "r"(b02), "r"(b03),
-          "r"(b10), "r"(b11), "r"(b12), "r"(b13), "l"(desc)
+        : "+f"(acc0[0]), "+f"(acc0[1]), "+f"(acc0[2]), "+f"(acc0[3]), "+f"(acc0[4]), "+f"(acc0[5]), "+f"(acc0[6]),
+          "+f"(acc0[7]), "+f"(acc1[0]), "+f"(acc1[1]), "+f"(acc1[2]), "+f"(acc1[3]), "+f"(acc1[4]), "+f"(acc1[5]),
+          "+f"(acc1[6]), "+f"(acc1[7])
+        : "r"(b00), "r"(b01), "r"(b02), "r"(b03), "r"(b10), "r"(b11), "r"(b12), "r"(b13), "l"(desc)
         : "memory");
   } else {
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
@@ -350,8 +346,8 @@ __device__ __forceinline__ void DequantB128ForWgmma(const uint4& qb, uint32_t bs
 #else
 
 __device__ __forceinline__ void MmaM16N8K32Fp8(float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1,
-                                                uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1, float c0, float c1,
-                                                float c2, float c3) {
+                                               uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1, float c0, float c1,
+                                               float c2, float c3) {
 #  if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
@@ -465,9 +461,10 @@ __device__ __forceinline__ void UnrollStages(Fn&& fn) {
   }
 }
 
-__device__ __forceinline__ void ComputeDecodeStreamKSchedule(
-    int32_t mn_blocks, int32_t k_chunks, int32_t p_blocks, int32_t& out_dp_mn, int32_t& out_sk_mn,
-    int32_t& out_sk_iters, int32_t& out_split_k, int32_t sk_mode = 0) {
+__device__ __forceinline__ void ComputeDecodeStreamKSchedule(int32_t mn_blocks, int32_t k_chunks, int32_t p_blocks,
+                                                             int32_t& out_dp_mn, int32_t& out_sk_mn,
+                                                             int32_t& out_sk_iters, int32_t& out_split_k,
+                                                             int32_t sk_mode = 0) {
   out_dp_mn = 0;
   out_sk_mn = 0;
   out_sk_iters = 0;
@@ -496,8 +493,7 @@ __device__ __forceinline__ void ComputeDecodeStreamKSchedule(
   }
   if (sk_mode == 5) {
     const int32_t rem = mn_blocks % p_blocks;
-    if (mn_blocks >= p_blocks * 16 ||
-        (mn_blocks > p_blocks && (rem == 0 || rem * 100 >= p_blocks * 88))) {
+    if (mn_blocks >= p_blocks * 16 || (mn_blocks > p_blocks && (rem == 0 || rem * 100 >= p_blocks * 88))) {
       out_dp_mn = mn_blocks;
       return;
     }
@@ -524,10 +520,11 @@ __device__ __forceinline__ void ComputeDecodeStreamKSchedule(
 }
 
 template <typename T>
-__device__ __forceinline__ void FusedGateWarp384Vec(
-    const void* __restrict__ gating_output, const float* __restrict__ e_score_bias, bool renormalize,
-    float routed_scaling_factor, int32_t m, int32_t topk, int32_t* __restrict__ out_ids,
-    float* __restrict__ out_weights, int lane) {
+__device__ __forceinline__ void FusedGateWarp384Vec(const void* __restrict__ gating_output,
+                                                    const float* __restrict__ e_score_bias, bool renormalize,
+                                                    float routed_scaling_factor, int32_t m, int32_t topk,
+                                                    int32_t* __restrict__ out_ids, float* __restrict__ out_weights,
+                                                    int lane) {
   const T* row = reinterpret_cast<const T*>(gating_output) + static_cast<size_t>(m) * 384;
   float reg_s[12];
   auto eval_softplus_sqrt = [](float val) -> float {
@@ -647,10 +644,11 @@ __device__ __forceinline__ void FusedGateWarp384Vec(
 }
 
 template <typename T, int kExpertGroups = 16>
-__device__ __forceinline__ void FusedGateWarp(
-    const void* __restrict__ gating_output, bool gating_is_fp32, const float* __restrict__ e_score_bias,
-    bool renormalize, float routed_scaling_factor, int32_t m, int32_t num_global_experts, int32_t topk,
-    int32_t* __restrict__ out_ids, float* __restrict__ out_weights, int lane) {
+__device__ __forceinline__ void FusedGateWarp(const void* __restrict__ gating_output, bool gating_is_fp32,
+                                              const float* __restrict__ e_score_bias, bool renormalize,
+                                              float routed_scaling_factor, int32_t m, int32_t num_global_experts,
+                                              int32_t topk, int32_t* __restrict__ out_ids,
+                                              float* __restrict__ out_weights, int lane) {
   float reg_s[kExpertGroups];
   if (gating_is_fp32) {
     const float* row = reinterpret_cast<const float*>(gating_output) + static_cast<size_t>(m) * num_global_experts;
@@ -743,11 +741,12 @@ struct GateCtaSmem {
 };
 
 template <typename T>
-__device__ __forceinline__ void FusedGateCta256(
-    const void* __restrict__ gating_output, bool gating_is_fp32, const float* __restrict__ e_score_bias,
-    bool renormalize, float routed_scaling_factor, int32_t m, int32_t num_global_experts, int32_t topk,
-    int32_t* __restrict__ out_ids, float* __restrict__ out_weights, GateCtaSmem& smem, int tid, int warp_id,
-    int lane) {
+__device__ __forceinline__ void FusedGateCta256(const void* __restrict__ gating_output, bool gating_is_fp32,
+                                                const float* __restrict__ e_score_bias, bool renormalize,
+                                                float routed_scaling_factor, int32_t m, int32_t num_global_experts,
+                                                int32_t topk, int32_t* __restrict__ out_ids,
+                                                float* __restrict__ out_weights, GateCtaSmem& smem, int tid,
+                                                int warp_id, int lane) {
   const int e0 = tid;
   const int e1 = tid + 256;
   float s0 = -3.4e38f;
@@ -834,10 +833,10 @@ __device__ __forceinline__ void FusedGateCta256(
 }
 
 template <typename T>
-__device__ __forceinline__ void QuantizeAndZeroTokenRow256(
-    const T* __restrict__ src_row, T* __restrict__ out_row, uint8_t* __restrict__ dst_row,
-    float* __restrict__ act1_scale_m, int32_t hidden_size, float* __restrict__ s_warp_max, int tid, int warp_id,
-    int lane, bool skip_output_zero = false, const T* __restrict__ residual_row = nullptr) {
+__device__ __forceinline__ void QuantizeTokenRow256(const T* __restrict__ src_row, T* __restrict__ out_row,
+                                                    uint8_t* __restrict__ dst_row, float* __restrict__ act1_scale_m,
+                                                    int32_t hidden_size, float* __restrict__ s_warp_max, int tid,
+                                                    int warp_id, int lane, bool skip_output_init, const T* shared_row) {
   const int32_t vec_elems = hidden_size / 8;
   uint4 c0 = make_uint4(0, 0, 0, 0);
   uint4 c1 = make_uint4(0, 0, 0, 0);
@@ -847,32 +846,32 @@ __device__ __forceinline__ void QuantizeAndZeroTokenRow256(
 
   if constexpr (sizeof(T) == 2) {
     const uint4* src_u4 = reinterpret_cast<const uint4*>(src_row);
-    const uint4* res_u4 = reinterpret_cast<const uint4*>(residual_row);
     uint4* out_u4 = reinterpret_cast<uint4*>(out_row);
+    const uint4* shared_u4 = reinterpret_cast<const uint4*>(shared_row);
     const uint4 z = make_uint4(0, 0, 0, 0);
     if (tid < vec_elems) {
       c0 = __ldg(&src_u4[tid]);
-      if (!skip_output_zero) out_u4[tid] = (res_u4 != nullptr) ? __ldg(&res_u4[tid]) : z;
+      if (!skip_output_init) out_u4[tid] = shared_u4 != nullptr ? __ldg(&shared_u4[tid]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(c0));
     }
     if (tid + 256 < vec_elems) {
       c1 = __ldg(&src_u4[tid + 256]);
-      if (!skip_output_zero) out_u4[tid + 256] = (res_u4 != nullptr) ? __ldg(&res_u4[tid + 256]) : z;
+      if (!skip_output_init) out_u4[tid + 256] = shared_u4 != nullptr ? __ldg(&shared_u4[tid + 256]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(c1));
     }
     if (tid + 512 < vec_elems) {
       c2 = __ldg(&src_u4[tid + 512]);
-      if (!skip_output_zero) out_u4[tid + 512] = (res_u4 != nullptr) ? __ldg(&res_u4[tid + 512]) : z;
+      if (!skip_output_init) out_u4[tid + 512] = shared_u4 != nullptr ? __ldg(&shared_u4[tid + 512]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(c2));
     }
     if (tid + 768 < vec_elems) {
       c3 = __ldg(&src_u4[tid + 768]);
-      if (!skip_output_zero) out_u4[tid + 768] = (res_u4 != nullptr) ? __ldg(&res_u4[tid + 768]) : z;
+      if (!skip_output_init) out_u4[tid + 768] = shared_u4 != nullptr ? __ldg(&shared_u4[tid + 768]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(c3));
     }
     for (int vi = tid + 1024; vi < vec_elems; vi += 256) {
       uint4 v = __ldg(&src_u4[vi]);
-      if (!skip_output_zero) out_u4[vi] = (res_u4 != nullptr) ? __ldg(&res_u4[vi]) : z;
+      if (!skip_output_init) out_u4[vi] = shared_u4 != nullptr ? __ldg(&shared_u4[vi]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(v));
     }
   } else {
@@ -880,7 +879,7 @@ __device__ __forceinline__ void QuantizeAndZeroTokenRow256(
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
         float fv = ToFloat(src_row[col + k]);
-        if (!skip_output_zero) out_row[col + k] = (residual_row != nullptr) ? residual_row[col + k] : T(0);
+        if (!skip_output_init) out_row[col + k] = shared_row != nullptr ? shared_row[col + k] : T(0);
         local_max = fmaxf(local_max, fabsf(fv));
       }
     }
@@ -918,17 +917,16 @@ __device__ __forceinline__ void QuantizeAndZeroTokenRow256(
     for (int32_t col = tid * 4; col < hidden_size; col += 256 * 4) {
       uint16_t h0 = Float2ToFp8x2(ToFloat(src_row[col + 0]) * inv_scale, ToFloat(src_row[col + 1]) * inv_scale);
       uint16_t h1 = Float2ToFp8x2(ToFloat(src_row[col + 2]) * inv_scale, ToFloat(src_row[col + 3]) * inv_scale);
-      *reinterpret_cast<uint32_t*>(dst_row + col) =
-          static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+      *reinterpret_cast<uint32_t*>(dst_row + col) = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
     }
   }
 }
 
 template <typename T>
-__device__ __forceinline__ void QuantizeTokenRow224(
-    const T* __restrict__ src_row, T* __restrict__ out_row, uint8_t* __restrict__ dst_row,
-    float* __restrict__ act1_scale_m, int32_t hidden_size, float* __restrict__ s_warp_max, int qtid, int qw,
-    int lane, bool skip_output_zero, const T* __restrict__ residual_row = nullptr) {
+__device__ __forceinline__ void QuantizeTokenRow224(const T* __restrict__ src_row, T* __restrict__ out_row,
+                                                    uint8_t* __restrict__ dst_row, float* __restrict__ act1_scale_m,
+                                                    int32_t hidden_size, float* __restrict__ s_warp_max, int qtid,
+                                                    int qw, int lane, bool skip_output_init, const T* shared_row) {
   const int32_t vec_elems = hidden_size / 8;
   uint4 c0 = make_uint4(0, 0, 0, 0);
   uint4 c1 = make_uint4(0, 0, 0, 0);
@@ -938,32 +936,32 @@ __device__ __forceinline__ void QuantizeTokenRow224(
 
   if constexpr (sizeof(T) == 2) {
     const uint4* src_u4 = reinterpret_cast<const uint4*>(src_row);
-    const uint4* res_u4 = reinterpret_cast<const uint4*>(residual_row);
     uint4* out_u4 = reinterpret_cast<uint4*>(out_row);
+    const uint4* shared_u4 = reinterpret_cast<const uint4*>(shared_row);
     const uint4 z = make_uint4(0, 0, 0, 0);
     if (qtid < vec_elems) {
       c0 = __ldg(&src_u4[qtid]);
-      if (!skip_output_zero) out_u4[qtid] = (res_u4 != nullptr) ? __ldg(&res_u4[qtid]) : z;
+      if (!skip_output_init) out_u4[qtid] = shared_u4 != nullptr ? __ldg(&shared_u4[qtid]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(c0));
     }
     if (qtid + 224 < vec_elems) {
       c1 = __ldg(&src_u4[qtid + 224]);
-      if (!skip_output_zero) out_u4[qtid + 224] = (res_u4 != nullptr) ? __ldg(&res_u4[qtid + 224]) : z;
+      if (!skip_output_init) out_u4[qtid + 224] = shared_u4 != nullptr ? __ldg(&shared_u4[qtid + 224]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(c1));
     }
     if (qtid + 448 < vec_elems) {
       c2 = __ldg(&src_u4[qtid + 448]);
-      if (!skip_output_zero) out_u4[qtid + 448] = (res_u4 != nullptr) ? __ldg(&res_u4[qtid + 448]) : z;
+      if (!skip_output_init) out_u4[qtid + 448] = shared_u4 != nullptr ? __ldg(&shared_u4[qtid + 448]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(c2));
     }
     if (qtid + 672 < vec_elems) {
       c3 = __ldg(&src_u4[qtid + 672]);
-      if (!skip_output_zero) out_u4[qtid + 672] = (res_u4 != nullptr) ? __ldg(&res_u4[qtid + 672]) : z;
+      if (!skip_output_init) out_u4[qtid + 672] = shared_u4 != nullptr ? __ldg(&shared_u4[qtid + 672]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(c3));
     }
     for (int vi = qtid + 896; vi < vec_elems; vi += 224) {
       uint4 v = __ldg(&src_u4[vi]);
-      if (!skip_output_zero) out_u4[vi] = (res_u4 != nullptr) ? __ldg(&res_u4[vi]) : z;
+      if (!skip_output_init) out_u4[vi] = shared_u4 != nullptr ? __ldg(&shared_u4[vi]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(v));
     }
   } else {
@@ -971,7 +969,7 @@ __device__ __forceinline__ void QuantizeTokenRow224(
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
         float fv = ToFloat(src_row[col + k]);
-        if (!skip_output_zero) out_row[col + k] = (residual_row != nullptr) ? residual_row[col + k] : T(0);
+        if (!skip_output_init) out_row[col + k] = shared_row != nullptr ? shared_row[col + k] : T(0);
         local_max = fmaxf(local_max, fabsf(fv));
       }
     }
@@ -1012,23 +1010,20 @@ __device__ __forceinline__ void QuantizeTokenRow224(
     for (int32_t col = qtid * 4; col < hidden_size; col += 224 * 4) {
       uint16_t h0 = Float2ToFp8x2(ToFloat(src_row[col + 0]) * inv_scale, ToFloat(src_row[col + 1]) * inv_scale);
       uint16_t h1 = Float2ToFp8x2(ToFloat(src_row[col + 2]) * inv_scale, ToFloat(src_row[col + 3]) * inv_scale);
-      *reinterpret_cast<uint32_t*>(dst_row + col) =
-          static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+      *reinterpret_cast<uint32_t*>(dst_row + col) = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
     }
   }
 }
 
-template <bool kCompact512>
+template <bool kCompact512, bool kWaitForDependencies>
 __device__ __forceinline__ void BuildDecodePlan256(
     const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_weights, bool use_gate_smem,
     const int32_t* __restrict__ gate_e, const float* __restrict__ gate_w, DecodeMoePlan* __restrict__ plan,
     int32_t* __restrict__ active_pair_tok_id, int32_t* __restrict__ active_pair_expert_id,
-    float* __restrict__ active_pair_weight, int32_t* __restrict__ tile_expert,
-    int32_t* __restrict__ tile_pair_start, int32_t* __restrict__ tile_pair_len,
-    int32_t* __restrict__ tile_expert2, int32_t* __restrict__ tile_pair_start2, int32_t* __restrict__ tile_pair_len2,
-    int32_t* __restrict__ tok_pair_idx, int32_t total_tokens,
-    int32_t hidden_size, int32_t inter_size, int32_t num_experts, int32_t topk, bool absorb_shared,
-    int32_t local_expert_start,
+    float* __restrict__ active_pair_weight, int32_t* __restrict__ tile_expert, int32_t* __restrict__ tile_pair_start,
+    int32_t* __restrict__ tile_pair_len, int32_t* __restrict__ tile_expert2, int32_t* __restrict__ tile_pair_start2,
+    int32_t* __restrict__ tile_pair_len2, int32_t* __restrict__ tok_pair_idx, int32_t total_tokens, int32_t hidden_size,
+    int32_t inter_size, int32_t num_experts, int32_t topk, bool absorb_shared, int32_t local_expert_start,
     int32_t tile_m, int32_t tile_m2, int32_t bn1, int32_t bk1, int32_t pblocks1, int32_t bn2, int32_t bk2,
     int32_t pblocks2, int32_t sk_mode1, int32_t sk_mode2, int tid, int warp_id, int lane) {
   constexpr int kSmemExperts = kCompact512 ? 512 : kDecodeMoeMaxExperts;
@@ -1049,6 +1044,10 @@ __device__ __forceinline__ void BuildDecodePlan256(
 
   const int32_t eff_topk = absorb_shared ? (topk + 1) : topk;
   const int32_t numel = total_tokens * eff_topk;
+  // Initialize CTA-local state before waiting for externally produced routing.
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  if constexpr (kWaitForDependencies) cudaGridDependencySynchronize();
+#endif
   if constexpr (!kCompact512) {
     __shared__ int16_t s_pos[kDecodeMoeMaxPairs];
     for (int32_t i = tid; i < numel; i += 256) {
@@ -1496,10 +1495,10 @@ __device__ __forceinline__ void BuildDecodePlan256(
 }
 
 template <typename T>
-__device__ __forceinline__ void QuantizeAndZeroTokenRow512(
-    const T* __restrict__ src_row, T* __restrict__ out_row, uint8_t* __restrict__ dst_row,
-    float* __restrict__ act1_scale_m, int32_t hidden_size, float* __restrict__ s_warp_max, int tid, int warp_id,
-    int lane, bool skip_output_zero, const T* __restrict__ residual_row = nullptr) {
+__device__ __forceinline__ void QuantizeTokenRow512(const T* __restrict__ src_row, T* __restrict__ out_row,
+                                                    uint8_t* __restrict__ dst_row, float* __restrict__ act1_scale_m,
+                                                    int32_t hidden_size, float* __restrict__ s_warp_max, int tid,
+                                                    int warp_id, int lane, bool skip_output_init, const T* shared_row) {
   const int32_t vec_elems = hidden_size / 8;
   uint4 c0 = make_uint4(0, 0, 0, 0);
   uint4 c1 = make_uint4(0, 0, 0, 0);
@@ -1507,22 +1506,22 @@ __device__ __forceinline__ void QuantizeAndZeroTokenRow512(
 
   if constexpr (sizeof(T) == 2) {
     const uint4* src_u4 = reinterpret_cast<const uint4*>(src_row);
-    const uint4* res_u4 = reinterpret_cast<const uint4*>(residual_row);
     uint4* out_u4 = reinterpret_cast<uint4*>(out_row);
+    const uint4* shared_u4 = reinterpret_cast<const uint4*>(shared_row);
     const uint4 z = make_uint4(0, 0, 0, 0);
     if (tid < vec_elems) {
       c0 = __ldg(&src_u4[tid]);
-      if (!skip_output_zero) out_u4[tid] = (res_u4 != nullptr) ? __ldg(&res_u4[tid]) : z;
+      if (!skip_output_init) out_u4[tid] = shared_u4 != nullptr ? __ldg(&shared_u4[tid]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(c0));
     }
     if (tid + 512 < vec_elems) {
       c1 = __ldg(&src_u4[tid + 512]);
-      if (!skip_output_zero) out_u4[tid + 512] = (res_u4 != nullptr) ? __ldg(&res_u4[tid + 512]) : z;
+      if (!skip_output_init) out_u4[tid + 512] = shared_u4 != nullptr ? __ldg(&shared_u4[tid + 512]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(c1));
     }
     for (int vi = tid + 1024; vi < vec_elems; vi += 512) {
       uint4 v = __ldg(&src_u4[vi]);
-      if (!skip_output_zero) out_u4[vi] = (res_u4 != nullptr) ? __ldg(&res_u4[vi]) : z;
+      if (!skip_output_init) out_u4[vi] = shared_u4 != nullptr ? __ldg(&shared_u4[vi]) : z;
       local_max = fmaxf(local_max, LocalMaxU4<T>(v));
     }
   } else {
@@ -1530,7 +1529,7 @@ __device__ __forceinline__ void QuantizeAndZeroTokenRow512(
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
         float fv = ToFloat(src_row[col + k]);
-        if (!skip_output_zero) out_row[col + k] = (residual_row != nullptr) ? residual_row[col + k] : T(0);
+        if (!skip_output_init) out_row[col + k] = shared_row != nullptr ? shared_row[col + k] : T(0);
         local_max = fmaxf(local_max, fabsf(fv));
       }
     }
@@ -1563,8 +1562,7 @@ __device__ __forceinline__ void QuantizeAndZeroTokenRow512(
     for (int32_t col = tid * 4; col < hidden_size; col += 512 * 4) {
       uint16_t h0 = Float2ToFp8x2(ToFloat(src_row[col + 0]) * inv_scale, ToFloat(src_row[col + 1]) * inv_scale);
       uint16_t h1 = Float2ToFp8x2(ToFloat(src_row[col + 2]) * inv_scale, ToFloat(src_row[col + 3]) * inv_scale);
-      *reinterpret_cast<uint32_t*>(dst_row + col) =
-          static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+      *reinterpret_cast<uint32_t*>(dst_row + col) = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
     }
   }
 }
@@ -1572,14 +1570,15 @@ __device__ __forceinline__ void QuantizeAndZeroTokenRow512(
 // ===========================================================================
 // Kernel 1a: Concurrent Warp-0 Vectorized Gate + Warps-1..7 Quant1 (+ extra CTAs zero workspace).
 // ===========================================================================
-template <typename T, bool kSkipOutputZero>
-__global__ void __launch_bounds__(256) DecodeFastGateQuantZeroKernel(
-    const T* __restrict__ hidden_states, T* __restrict__ output, const T* __restrict__ residual,
-    const void* __restrict__ gating_output,
-    bool gating_is_fp32, const float* __restrict__ e_score_bias, bool renormalize, float routed_scaling_factor,
-    uint8_t* __restrict__ act1_fp8, float* __restrict__ act1_scale, void* __restrict__ partials_base,
-    int32_t* __restrict__ scratch_topk_ids, float* __restrict__ scratch_topk_weights, int32_t total_tokens,
-    int32_t hidden_size, int32_t num_global_experts, int32_t topk, size_t zero_vec4) {
+template <typename T, bool kSkipOutputInit>
+__global__ void __launch_bounds__(256)
+    DecodeFastGateQuantZeroKernel(const T* __restrict__ hidden_states, T* __restrict__ output, const T* shared_output,
+                                  const void* __restrict__ gating_output, bool gating_is_fp32,
+                                  const float* __restrict__ e_score_bias, bool renormalize, float routed_scaling_factor,
+                                  uint8_t* __restrict__ act1_fp8, float* __restrict__ act1_scale,
+                                  void* __restrict__ partials_base, int32_t* __restrict__ scratch_topk_ids,
+                                  float* __restrict__ scratch_topk_weights, int32_t total_tokens, int32_t hidden_size,
+                                  int32_t num_global_experts, int32_t topk, size_t zero_vec4) {
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp_id = tid >> 5;
@@ -1587,6 +1586,9 @@ __global__ void __launch_bounds__(256) DecodeFastGateQuantZeroKernel(
 
   if (static_cast<int32_t>(blockIdx.x) < total_tokens) {
     const int32_t m = static_cast<int32_t>(blockIdx.x);
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaGridDependencySynchronize();
+#endif
     if (warp_id == 0) {
       if (num_global_experts == 384 && !gating_is_fp32 && sizeof(T) == 2 &&
           ((reinterpret_cast<uintptr_t>(gating_output) & 15u) == 0)) {
@@ -1599,13 +1601,22 @@ __global__ void __launch_bounds__(256) DecodeFastGateQuantZeroKernel(
         FusedGateWarp<T, 16>(gating_output, gating_is_fp32, e_score_bias, renormalize, routed_scaling_factor, m,
                              num_global_experts, topk, scratch_topk_ids, scratch_topk_weights, lane);
       }
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+      // PDL only permits the next grid to start independent work. Its dependency
+      // wait still blocks until this entire grid completes, including the stores
+      // by quantization warps 1..7 below; the trigger is not a memory publication.
+      cudaTriggerProgrammaticLaunchCompletion();
+#endif
       return;
     }
-    const T* res_row = (residual != nullptr) ? (residual + static_cast<size_t>(m) * hidden_size) : nullptr;
     QuantizeTokenRow224<T>(hidden_states + static_cast<size_t>(m) * hidden_size,
-                            output + static_cast<size_t>(m) * hidden_size,
-                            act1_fp8 + static_cast<size_t>(m) * hidden_size, &act1_scale[m], hidden_size, s_warp_max,
-                            tid - 32, warp_id - 1, lane, kSkipOutputZero, res_row);
+                           output + static_cast<size_t>(m) * hidden_size,
+                           act1_fp8 + static_cast<size_t>(m) * hidden_size, &act1_scale[m], hidden_size, s_warp_max,
+                           tid - 32, warp_id - 1, lane, kSkipOutputInit,
+                           shared_output != nullptr ? shared_output + static_cast<size_t>(m) * hidden_size : nullptr);
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
     return;
   }
 
@@ -1614,30 +1625,39 @@ __global__ void __launch_bounds__(256) DecodeFastGateQuantZeroKernel(
   float4* partials_v4 = reinterpret_cast<float4*>(partials_base);
   const float4 fzero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   const size_t stride = static_cast<size_t>(num_workers) * 256;
+  // Workspace may still be in use by the preceding grid.
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
   for (size_t idx = static_cast<size_t>(worker_idx) * 256 + tid; idx < zero_vec4; idx += stride) {
     partials_v4[idx] = fzero4;
   }
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // ===========================================================================
 // Kernel 1b (single-launch 512T: CTA 0 runs optional FusedGate into SMEM + BuildPlan512;
 //            CTAs 1..grid-1 concurrently run Quantize512 + workspace zeroing)
 // ===========================================================================
-template <typename T, bool kHasGate, bool kSkipOutputZero>
-__global__ void __launch_bounds__(512) DecodeSinglePrep512Kernel(
-    const T* __restrict__ hidden_states, T* __restrict__ output, const T* __restrict__ residual,
-    const int32_t* __restrict__ topk_ids,
-    const float* __restrict__ topk_weights, const void* __restrict__ gating_output, bool gating_is_fp32,
-    const float* __restrict__ e_score_bias, bool renormalize, float routed_scaling_factor,
-    uint8_t* __restrict__ act1_fp8, float* __restrict__ act1_scale, void* __restrict__ partials_base,
-    DecodeMoePlan* __restrict__ plan, int32_t* __restrict__ active_pair_tok_id,
-    int32_t* __restrict__ active_pair_expert_id, float* __restrict__ active_pair_weight,
-    int32_t* __restrict__ tile_expert, int32_t* __restrict__ tile_pair_start, int32_t* __restrict__ tile_pair_len,
-    int32_t* __restrict__ tile_expert2, int32_t* __restrict__ tile_pair_start2, int32_t* __restrict__ tile_pair_len2,
-    int32_t* __restrict__ tok_pair_idx, int32_t total_tokens, int32_t hidden_size, int32_t inter_size,
-    int32_t num_experts, int32_t topk, bool absorb_shared, int32_t ep_size, int32_t local_expert_start,
-    int32_t tile_m, int32_t tile_m2, int32_t bn1, int32_t bk1, int32_t pblocks1, int32_t bn2, int32_t bk2,
-    int32_t pblocks2, int32_t sk_mode1, int32_t sk_mode2, size_t zero_vec4) {
+template <typename T, bool kHasGate, bool kSkipOutputInit>
+__global__ void __launch_bounds__(512)
+    DecodeSinglePrep512Kernel(const T* __restrict__ hidden_states, T* __restrict__ output, const T* shared_output,
+                              const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_weights,
+                              const void* __restrict__ gating_output, bool gating_is_fp32,
+                              const float* __restrict__ e_score_bias, bool renormalize, float routed_scaling_factor,
+                              uint8_t* __restrict__ act1_fp8, float* __restrict__ act1_scale,
+                              void* __restrict__ partials_base, DecodeMoePlan* __restrict__ plan,
+                              int32_t* __restrict__ active_pair_tok_id, int32_t* __restrict__ active_pair_expert_id,
+                              float* __restrict__ active_pair_weight, int32_t* __restrict__ tile_expert,
+                              int32_t* __restrict__ tile_pair_start, int32_t* __restrict__ tile_pair_len,
+                              int32_t* __restrict__ tile_expert2, int32_t* __restrict__ tile_pair_start2,
+                              int32_t* __restrict__ tile_pair_len2, int32_t* __restrict__ tok_pair_idx,
+                              int32_t total_tokens, int32_t hidden_size, int32_t inter_size, int32_t num_experts,
+                              int32_t topk, bool absorb_shared, int32_t ep_size, int32_t local_expert_start,
+                              int32_t tile_m, int32_t tile_m2, int32_t bn1, int32_t bk1, int32_t pblocks1, int32_t bn2,
+                              int32_t bk2, int32_t pblocks2, int32_t sk_mode1, int32_t sk_mode2, size_t zero_vec4) {
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
@@ -1659,6 +1679,9 @@ __global__ void __launch_bounds__(512) DecodeSinglePrep512Kernel(
       __shared__ int32_t s_gate_e[1024];
       __shared__ float s_gate_w[1024];
       const int32_t num_global_experts = routed_experts * max(1, ep_size);
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+      cudaGridDependencySynchronize();
+#endif
       if (num_global_experts == 384 && !gating_is_fp32 && sizeof(T) == 2 &&
           ((reinterpret_cast<uintptr_t>(gating_output) & 15u) == 0)) {
         for (int32_t m = warp_id; m < total_tokens; m += 16) {
@@ -1685,6 +1708,9 @@ __global__ void __launch_bounds__(512) DecodeSinglePrep512Kernel(
     const int32_t numel = total_tokens * eff_topk;
     int32_t my_e[2];
     int16_t my_pos[2];
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    if constexpr (!kHasGate) cudaGridDependencySynchronize();
+#endif
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
       const int32_t i = tid + k * 512;
@@ -1693,9 +1719,9 @@ __global__ void __launch_bounds__(512) DecodeSinglePrep512Kernel(
         const int32_t slot = i - tok * eff_topk;
         const bool is_shared = absorb_shared && (slot == topk);
         const int32_t routed_idx = tok * topk + slot;
-        const int32_t e = is_shared ? routed_experts
-                                    : ((kHasGate ? gate_e_ptr[routed_idx] : __ldg(&topk_ids[routed_idx])) -
-                                       local_expert_start);
+        const int32_t e =
+            is_shared ? routed_experts
+                      : ((kHasGate ? gate_e_ptr[routed_idx] : __ldg(&topk_ids[routed_idx])) - local_expert_start);
         if (e >= 0 && e < num_experts) {
           my_e[k] = e;
           my_pos[k] = static_cast<int16_t>(atomicAdd(&s_counts[e], 1));
@@ -1854,59 +1880,75 @@ __global__ void __launch_bounds__(512) DecodeSinglePrep512Kernel(
         if (tok_pair_idx != nullptr) tok_pair_idx[i] = -1;
       }
     }
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    // The next kernel's dependency wait covers the whole prep grid, including
+    // other threads' metadata stores and the other CTAs' quantization/zeroing.
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
     return;
   }
 
   __shared__ float s_warp_max[16];
   const int32_t worker_idx = static_cast<int32_t>(blockIdx.x) - 1;
   const int32_t num_workers = static_cast<int32_t>(gridDim.x) - 1;
-  for (int32_t m = worker_idx; m < total_tokens; m += num_workers) {
-    const T* res_row = (residual != nullptr) ? (residual + static_cast<size_t>(m) * hidden_size) : nullptr;
-    QuantizeAndZeroTokenRow512<T>(hidden_states + static_cast<size_t>(m) * hidden_size,
-                                  output + static_cast<size_t>(m) * hidden_size,
-                                  act1_fp8 + static_cast<size_t>(m) * hidden_size, &act1_scale[m], hidden_size,
-                                  s_warp_max, tid, warp_id, lane, kSkipOutputZero, res_row);
-  }
-
   float4* partials_v4 = reinterpret_cast<float4*>(partials_base);
   const float4 fzero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   const size_t stride = static_cast<size_t>(num_workers) * 512;
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+  for (int32_t m = worker_idx; m < total_tokens; m += num_workers) {
+    QuantizeTokenRow512<T>(
+        hidden_states + static_cast<size_t>(m) * hidden_size, output + static_cast<size_t>(m) * hidden_size,
+        act1_fp8 + static_cast<size_t>(m) * hidden_size, &act1_scale[m], hidden_size, s_warp_max, tid, warp_id, lane,
+        kSkipOutputInit, shared_output != nullptr ? shared_output + static_cast<size_t>(m) * hidden_size : nullptr);
+  }
+
   for (size_t idx = static_cast<size_t>(worker_idx) * 512 + tid; idx < zero_vec4; idx += stride) {
     partials_v4[idx] = fzero4;
   }
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 template <bool kCompact512>
-__global__ void __launch_bounds__(256) DecodeFastPrepKernel(
-    const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_weights, DecodeMoePlan* __restrict__ plan,
-    int32_t* __restrict__ active_pair_tok_id, int32_t* __restrict__ active_pair_expert_id,
-    float* __restrict__ active_pair_weight, int32_t* __restrict__ tile_expert,
-    int32_t* __restrict__ tile_pair_start, int32_t* __restrict__ tile_pair_len,
-    int32_t* __restrict__ tile_expert2, int32_t* __restrict__ tile_pair_start2, int32_t* __restrict__ tile_pair_len2,
-    int32_t* __restrict__ tok_pair_idx, int32_t total_tokens,
-    int32_t hidden_size, int32_t inter_size, int32_t num_experts, int32_t topk, bool absorb_shared,
-    int32_t local_expert_start, int32_t tile_m, int32_t tile_m2, int32_t bn1, int32_t bk1, int32_t pblocks1,
-    int32_t bn2, int32_t bk2, int32_t pblocks2, int32_t sk_mode1, int32_t sk_mode2) {
+__global__ void __launch_bounds__(256)
+    DecodeFastPrepKernel(const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_weights,
+                         DecodeMoePlan* __restrict__ plan, int32_t* __restrict__ active_pair_tok_id,
+                         int32_t* __restrict__ active_pair_expert_id, float* __restrict__ active_pair_weight,
+                         int32_t* __restrict__ tile_expert, int32_t* __restrict__ tile_pair_start,
+                         int32_t* __restrict__ tile_pair_len, int32_t* __restrict__ tile_expert2,
+                         int32_t* __restrict__ tile_pair_start2, int32_t* __restrict__ tile_pair_len2,
+                         int32_t* __restrict__ tok_pair_idx, int32_t total_tokens, int32_t hidden_size,
+                         int32_t inter_size, int32_t num_experts, int32_t topk, bool absorb_shared,
+                         int32_t local_expert_start, int32_t tile_m, int32_t tile_m2, int32_t bn1, int32_t bk1,
+                         int32_t pblocks1, int32_t bn2, int32_t bk2, int32_t pblocks2, int32_t sk_mode1,
+                         int32_t sk_mode2) {
   const int tid = threadIdx.x;
-  BuildDecodePlan256<kCompact512>(topk_ids, topk_weights, false, nullptr, nullptr, plan, active_pair_tok_id,
-                                   active_pair_expert_id, active_pair_weight, tile_expert, tile_pair_start,
-                                   tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2, tok_pair_idx,
-                                   total_tokens, hidden_size, inter_size, num_experts, topk, absorb_shared,
-                                   local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2,
-                                   sk_mode1, sk_mode2, tid, tid >> 5, tid & 31);
+  BuildDecodePlan256<kCompact512, true>(
+      topk_ids, topk_weights, false, nullptr, nullptr, plan, active_pair_tok_id, active_pair_expert_id,
+      active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2,
+      tok_pair_idx, total_tokens, hidden_size, inter_size, num_experts, topk, absorb_shared, local_expert_start, tile_m,
+      tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2, tid, tid >> 5, tid & 31);
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 template <int kChunks>
-__global__ void __launch_bounds__(512) DecodeFastPrep512Kernel(
-    const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_weights, DecodeMoePlan* __restrict__ plan,
-    int32_t* __restrict__ active_pair_tok_id, int32_t* __restrict__ active_pair_expert_id,
-    float* __restrict__ active_pair_weight, int32_t* __restrict__ tile_expert,
-    int32_t* __restrict__ tile_pair_start, int32_t* __restrict__ tile_pair_len,
-    int32_t* __restrict__ tile_expert2, int32_t* __restrict__ tile_pair_start2, int32_t* __restrict__ tile_pair_len2,
-    int32_t* __restrict__ tok_pair_idx, int32_t total_tokens,
-    int32_t hidden_size, int32_t inter_size, int32_t num_experts, int32_t topk, bool absorb_shared,
-    int32_t local_expert_start, int32_t tile_m, int32_t tile_m2, int32_t bn1, int32_t bk1, int32_t pblocks1,
-    int32_t bn2, int32_t bk2, int32_t pblocks2, int32_t sk_mode1, int32_t sk_mode2) {
+__global__ void __launch_bounds__(512)
+    DecodeFastPrep512Kernel(const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_weights,
+                            DecodeMoePlan* __restrict__ plan, int32_t* __restrict__ active_pair_tok_id,
+                            int32_t* __restrict__ active_pair_expert_id, float* __restrict__ active_pair_weight,
+                            int32_t* __restrict__ tile_expert, int32_t* __restrict__ tile_pair_start,
+                            int32_t* __restrict__ tile_pair_len, int32_t* __restrict__ tile_expert2,
+                            int32_t* __restrict__ tile_pair_start2, int32_t* __restrict__ tile_pair_len2,
+                            int32_t* __restrict__ tok_pair_idx, int32_t total_tokens, int32_t hidden_size,
+                            int32_t inter_size, int32_t num_experts, int32_t topk, bool absorb_shared,
+                            int32_t local_expert_start, int32_t tile_m, int32_t tile_m2, int32_t bn1, int32_t bk1,
+                            int32_t pblocks1, int32_t bn2, int32_t bk2, int32_t pblocks2, int32_t sk_mode1,
+                            int32_t sk_mode2) {
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
@@ -1925,6 +1967,9 @@ __global__ void __launch_bounds__(512) DecodeFastPrep512Kernel(
   const int32_t numel = total_tokens * eff_topk;
   int32_t my_e[kChunks];
   int16_t my_pos[kChunks];
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
 #pragma unroll
   for (int k = 0; k < kChunks; ++k) {
     const int32_t i = tid + k * 512;
@@ -2089,6 +2134,9 @@ __global__ void __launch_bounds__(512) DecodeFastPrep512Kernel(
       if (tok_pair_idx != nullptr) tok_pair_idx[i] = -1;
     }
   }
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // ===========================================================================
@@ -2096,20 +2144,18 @@ __global__ void __launch_bounds__(512) DecodeFastPrep512Kernel(
 // ===========================================================================
 template <typename T, bool kHasGate, bool kCompact512>
 __global__ void __launch_bounds__(256) DecodePrepQuant1Kernel(
-    const T* __restrict__ hidden_states, T* __restrict__ output, const T* __restrict__ residual,
-    const int32_t* __restrict__ topk_ids,
-    const float* __restrict__ topk_weights, const void* __restrict__ gating_output, bool gating_is_fp32,
-    const float* __restrict__ e_score_bias, bool renormalize, float routed_scaling_factor,
-    uint8_t* __restrict__ act1_fp8, float* __restrict__ act1_scale, void* __restrict__ partials_base,
-    DecodeMoePlan* __restrict__ plan, int32_t* __restrict__ active_pair_tok_id,
+    const T* __restrict__ hidden_states, T* __restrict__ output, const T* shared_output,
+    const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_weights,
+    const void* __restrict__ gating_output, bool gating_is_fp32, const float* __restrict__ e_score_bias,
+    bool renormalize, float routed_scaling_factor, uint8_t* __restrict__ act1_fp8, float* __restrict__ act1_scale,
+    void* __restrict__ partials_base, DecodeMoePlan* __restrict__ plan, int32_t* __restrict__ active_pair_tok_id,
     int32_t* __restrict__ active_pair_expert_id, float* __restrict__ active_pair_weight,
     int32_t* __restrict__ tile_expert, int32_t* __restrict__ tile_pair_start, int32_t* __restrict__ tile_pair_len,
     int32_t* __restrict__ tile_expert2, int32_t* __restrict__ tile_pair_start2, int32_t* __restrict__ tile_pair_len2,
     int32_t* __restrict__ tok_pair_idx, int32_t total_tokens, int32_t hidden_size, int32_t inter_size,
-    int32_t num_experts, int32_t topk, bool absorb_shared, int32_t ep_size, int32_t local_expert_start,
-    int32_t tile_m,
+    int32_t num_experts, int32_t topk, bool absorb_shared, int32_t ep_size, int32_t local_expert_start, int32_t tile_m,
     int32_t tile_m2, int32_t bn1, int32_t bk1, int32_t pblocks1, int32_t bn2, int32_t bk2, int32_t pblocks2,
-    int32_t sk_mode1, int32_t sk_mode2, size_t zero_vec4, bool skip_output_zero) {
+    int32_t sk_mode1, int32_t sk_mode2, size_t zero_vec4, bool skip_output_init) {
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp_id = tid >> 5;
@@ -2123,6 +2169,9 @@ __global__ void __launch_bounds__(256) DecodePrepQuant1Kernel(
       __shared__ GateCtaSmem s_gate_cta;
       const int32_t routed_experts = absorb_shared ? (num_experts - 1) : num_experts;
       const int32_t num_global_experts = routed_experts * max(1, ep_size);
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+      cudaGridDependencySynchronize();
+#endif
       if (total_tokens == 1) {
         FusedGateCta256<T>(gating_output, gating_is_fp32, e_score_bias, renormalize, routed_scaling_factor, 0,
                            num_global_experts, topk, s_gate_e, s_gate_w, s_gate_cta, tid, warp_id, lane);
@@ -2150,33 +2199,39 @@ __global__ void __launch_bounds__(256) DecodePrepQuant1Kernel(
       gate_w_ptr = s_gate_w;
     }
 
-    BuildDecodePlan256<kCompact512>(topk_ids, topk_weights, kHasGate, gate_e_ptr, gate_w_ptr, plan,
-                                     active_pair_tok_id, active_pair_expert_id, active_pair_weight, tile_expert,
-                                     tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2,
-                                     tok_pair_idx, total_tokens, hidden_size, inter_size, num_experts, topk,
-                                     absorb_shared, local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2,
-                                     bk2, pblocks2, sk_mode1, sk_mode2, tid, warp_id, lane);
+    BuildDecodePlan256<kCompact512, !kHasGate>(
+        topk_ids, topk_weights, kHasGate, gate_e_ptr, gate_w_ptr, plan, active_pair_tok_id, active_pair_expert_id,
+        active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2,
+        tok_pair_idx, total_tokens, hidden_size, inter_size, num_experts, topk, absorb_shared, local_expert_start,
+        tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2, tid, warp_id, lane);
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
     return;
   }
 
   __shared__ float s_warp_max[8];
   const int32_t worker_idx = blockIdx.x - 1;
   const int32_t num_workers = gridDim.x - 1;
-
-  for (int32_t m = worker_idx; m < total_tokens; m += num_workers) {
-    const T* res_row = (residual != nullptr) ? (residual + static_cast<size_t>(m) * hidden_size) : nullptr;
-    QuantizeAndZeroTokenRow256<T>(hidden_states + static_cast<size_t>(m) * hidden_size,
-                                  output + static_cast<size_t>(m) * hidden_size,
-                                  act1_fp8 + static_cast<size_t>(m) * hidden_size, &act1_scale[m], hidden_size,
-                                  s_warp_max, tid, warp_id, lane, skip_output_zero, res_row);
-  }
-
   float4* partials_v4 = reinterpret_cast<float4*>(partials_base);
   const float4 fzero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   const size_t stride = static_cast<size_t>(num_workers) * 256;
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+  for (int32_t m = worker_idx; m < total_tokens; m += num_workers) {
+    QuantizeTokenRow256<T>(
+        hidden_states + static_cast<size_t>(m) * hidden_size, output + static_cast<size_t>(m) * hidden_size,
+        act1_fp8 + static_cast<size_t>(m) * hidden_size, &act1_scale[m], hidden_size, s_warp_max, tid, warp_id, lane,
+        skip_output_init, shared_output != nullptr ? shared_output + static_cast<size_t>(m) * hidden_size : nullptr);
+  }
+
   for (size_t idx = static_cast<size_t>(worker_idx) * 256 + tid; idx < zero_vec4; idx += stride) {
     partials_v4[idx] = fzero4;
   }
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 template <int kTileM, int kBlockN, int kBlockK>
@@ -2199,13 +2254,14 @@ struct DecodeSmemStage {
 // ===========================================================================
 template <int kTileM, int kBlockN, int kBlockK, int kStages, int kMinBlocksPerSm, int kNumWarpgroups, bool kIsGemm1,
           bool kWritePairOut, typename OutT>
-__global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeWfp4Afp8GemmKernel(
-    const uint8_t* __restrict__ A_fp8, const float* __restrict__ A_scale, const uint4* __restrict__ W_u4,
-    const uint8_t* __restrict__ W_scale, const float* __restrict__ global_scale,
-    const DecodeMoePlan* __restrict__ plan, const int32_t* __restrict__ active_pair_tok_id,
-    const float* __restrict__ active_pair_weight, const int32_t* __restrict__ tile_expert,
-    const int32_t* __restrict__ tile_pair_start, const int32_t* __restrict__ tile_pair_len,
-    OutT* __restrict__ out_ptr, int32_t N, int32_t K) {
+__global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm)
+    DecodeWfp4Afp8GemmKernel(const uint8_t* __restrict__ A_fp8, const float* __restrict__ A_scale,
+                             const uint4* __restrict__ W_u4, const uint8_t* __restrict__ W_scale,
+                             const float* __restrict__ global_scale, const DecodeMoePlan* __restrict__ plan,
+                             const int32_t* __restrict__ active_pair_tok_id,
+                             const float* __restrict__ active_pair_weight, const int32_t* __restrict__ tile_expert,
+                             const int32_t* __restrict__ tile_pair_start, const int32_t* __restrict__ tile_pair_len,
+                             OutT* __restrict__ out_ptr, int32_t N, int32_t K) {
   static_assert(kTileM == 8 || kTileM == 16 || kTileM == 32);
   static_assert(kBlockN == 128 || kBlockN == 256 || kBlockN == 384 || kBlockN == 512);
   static_assert(kBlockK == 64 || kBlockK == 128);
@@ -2216,26 +2272,15 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
   static_assert(kWarpN % 128 == 0);
   static_assert(kBlockN % kThreads == 0);
 
-  const int32_t num_tiles = kIsGemm1 ? plan->num_tiles : plan->num_tiles2;
-  if (num_tiles <= 0) return;
-
   const int32_t n_blocks = N / kBlockN;
   const int32_t k_slabs32 = K >> 5;
-  [[maybe_unused]] constexpr int kKSubs = kBlockK / 32;      // 2 or 4
-  constexpr int kWgNPairs = kWarpN / 128;   // 1 or 2
+  [[maybe_unused]] constexpr int kKSubs = kBlockK / 32;  // 2 or 4
+  constexpr int kWgNPairs = kWarpN / 128;                // 1 or 2
   const int32_t k_chunks = K / kBlockK;
-  const int32_t mn_blocks = num_tiles * n_blocks;
-  if (mn_blocks <= 0 || k_chunks <= 0) return;
-
-  const int32_t dp_mn = kIsGemm1 ? plan->dp_mn1 : plan->dp_mn2;
-  const int32_t sk_iters_per_cta = kIsGemm1 ? plan->sk_iters_per_cta1 : plan->sk_iters_per_cta2;
-  const int32_t split_k = kIsGemm1 ? plan->split_k1 : plan->split_k2;
-  const bool kPureDp = (!kIsGemm1 && kWritePairOut && sk_iters_per_cta == 0 && split_k == 0);
-
   const int tid = threadIdx.x;
   const int wg = (kNumWarpgroups == 1) ? 0 : (tid >> 7);
   const int wg_tid = tid & 127;
-  const int nw = wg_tid >> 5;       // 0..3 within warpgroup
+  const int nw = wg_tid >> 5;  // 0..3 within warpgroup
   const int lane = tid & 31;
   const int mma_group = lane >> 2;  // 0..7
   const int wg_col_off = wg * kWarpN;
@@ -2277,7 +2322,37 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
   const int bs_sl = tid / kBsChunksPerSl;
   const int bs_boff = FastMod<kBsChunksPerSl>(tid) << 4;
   const int bs_smem_off = bs_sl * kBlockN + bs_boff;
+#endif
 
+  // Thread mappings and SMEM descriptors do not depend on the preceding grid.
+  // Wait before reading the plan or any activation/workspace data. This waits
+  // for full prerequisite-grid completion and visibility of all its stores,
+  // including stores performed after cudaTriggerProgrammaticLaunchCompletion.
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+  const int32_t num_tiles = kIsGemm1 ? plan->num_tiles : plan->num_tiles2;
+  if (num_tiles <= 0) {
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    return;
+  }
+
+  const int32_t mn_blocks = num_tiles * n_blocks;
+  if (mn_blocks <= 0 || k_chunks <= 0) {
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    return;
+  }
+
+  const int32_t dp_mn = kIsGemm1 ? plan->dp_mn1 : plan->dp_mn2;
+  const int32_t sk_iters_per_cta = kIsGemm1 ? plan->sk_iters_per_cta1 : plan->sk_iters_per_cta2;
+  const int32_t split_k = kIsGemm1 ? plan->split_k1 : plan->split_k2;
+  const bool kPureDp = (!kIsGemm1 && kWritePairOut && sk_iters_per_cta == 0 && split_k == 0);
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900) && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   int32_t dp_idx = blockIdx.x;
   const int32_t sk_total_mnk = kPureDp ? 0 : (mn_blocks * k_chunks);
   int32_t sk_cur = kPureDp ? 0 : (dp_mn * k_chunks + blockIdx.x * sk_iters_per_cta);
@@ -2380,9 +2455,8 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
       }
     }
 
-    const int64_t w_chunk_base =
-        static_cast<int64_t>(e) * k_slabs32 * N + static_cast<int64_t>(nb) * kBlockN +
-        static_cast<int64_t>(k_chunk_start) * kKSubs * N;
+    const int64_t w_chunk_base = static_cast<int64_t>(e) * k_slabs32 * N + static_cast<int64_t>(nb) * kBlockN +
+                                 static_cast<int64_t>(k_chunk_start) * kKSubs * N;
     const uint4* w_cur = W_u4 + w_chunk_base + tid;
     const uint8_t* bs_cur = bs_valid ? (W_scale + w_chunk_base + static_cast<int64_t>(bs_sl) * N + bs_boff) : W_scale;
     constexpr int kBNChunks = kBlockN / kThreads;
@@ -2400,12 +2474,11 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
         CpAsyncCa16Pred(&stg.a[a_swiz_idx1], a_cur1, a_valid1);
         a_cur1 += kBlockK;
       }
-#pragma unroll
+#  pragma unroll
       for (int sl = 0; sl < kKSubs; ++sl) {
-#pragma unroll
+#  pragma unroll
         for (int c = 0; c < kBNChunks; ++c) {
-          CpAsyncCg16(&stg.b[sl * kBlockN + c * kThreads + tid],
-                      w_cur + static_cast<int64_t>(sl) * N + c * kThreads);
+          CpAsyncCg16(&stg.b[sl * kBlockN + c * kThreads + tid], w_cur + static_cast<int64_t>(sl) * N + c * kThreads);
         }
       }
       w_cur += w_step_u4;
@@ -2418,9 +2491,9 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
     constexpr int kNm = kTileM / 8;
     constexpr int kAccRegs = kNm * 4;
     float acc[kWgNPairs * 2][kAccRegs];
-#pragma unroll
+#  pragma unroll
     for (int g = 0; g < kWgNPairs * 2; ++g) {
-#pragma unroll
+#  pragma unroll
       for (int r = 0; r < kAccRegs; ++r) {
         acc[g][r] = 0.0f;
       }
@@ -2475,8 +2548,8 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
           constexpr int nxt_k_sub = (step + 1) / kWgNPairs;
           constexpr int nxt_jp = (step + 1) % kWgNPairs;
           const uint4 qb_nxt = stg.b[nxt_k_sub * kBlockN + b_smem_col + nxt_jp * 128];
-          const uint32_t bs_nxt = *reinterpret_cast<const uint32_t*>(
-              &stg.bs[nxt_k_sub * kBlockN + bs_smem_byte_off + nxt_jp * 128]);
+          const uint32_t bs_nxt =
+              *reinterpret_cast<const uint32_t*>(&stg.bs[nxt_k_sub * kBlockN + bs_smem_byte_off + nxt_jp * 128]);
           WgmmaWait<1>();
           if constexpr (step == 0) {
             if (do_emit) {
@@ -2519,7 +2592,7 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
     const int idx = (lane >> 2) & 1;
     const float gs = 64.0f * __ldg(&global_scale[e]);
     float row_scales[kNm];
-#pragma unroll
+#  pragma unroll
     for (int n_m = 0; n_m < kNm; ++n_m) {
       const int row = n_m * 8 + (lane & 3) * 2 + idx;
       if (row < tile_len) {
@@ -2543,26 +2616,26 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
       constexpr int kU32PerRow = kBlockN >> 1;
       constexpr int kEpiU32Stride = kU32PerRow + 4;
       uint32_t* s_out_u32 = reinterpret_cast<uint32_t*>(dyn_smem);
-      int32_t* s_tok = (!kIsGemm1 && !kWritePairOut) ? reinterpret_cast<int32_t*>(s_out_u32 + kTileM * kEpiU32Stride)
-                                                     : nullptr;
+      int32_t* s_tok =
+          (!kIsGemm1 && !kWritePairOut) ? reinterpret_cast<int32_t*>(s_out_u32 + kTileM * kEpiU32Stride) : nullptr;
       if constexpr (!kIsGemm1 && !kWritePairOut) {
         if (tid < tile_len) {
           s_tok[tid] = __ldg(&active_pair_tok_id[pair_start + tid]);
         }
       }
       const int epi_u32_base = epi_col_base >> 1;
-#pragma unroll
+#  pragma unroll
       for (int n_m = 0; n_m < kNm; ++n_m) {
         const int row = n_m * 8 + (lane & 3) * 2 + idx;
         const bool valid = (row < tile_len);
         const float row_scale = row_scales[n_m];
         uint32_t* s_row = valid ? (s_out_u32 + row * kEpiU32Stride + epi_u32_base) : nullptr;
-#pragma unroll
+#  pragma unroll
         for (int jp = 0; jp < kWgNPairs; ++jp) {
-#pragma unroll
+#  pragma unroll
           for (int j = 0; j < 2; ++j) {
             const float* src_acc = acc[jp * 2 + j];
-#pragma unroll
+#  pragma unroll
             for (int m = 0; m < 2; ++m) {
               float v0 = src_acc[n_m * 4 + m * 2 + 0];
               float v1 = src_acc[n_m * 4 + m * 2 + 1];
@@ -2593,11 +2666,10 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
           const int r0 = tid / kU4PerRow;
           const int c4 = FastMod<kU4PerRow>(tid);
           const int64_t n_u4 = N >> 3;
-          uint4* dst_u4 =
-              reinterpret_cast<uint4*>(out_ptr) + static_cast<int64_t>(pair_start + r0) * n_u4 +
-              static_cast<int64_t>(nb) * kU4PerRow + c4;
+          uint4* dst_u4 = reinterpret_cast<uint4*>(out_ptr) + static_cast<int64_t>(pair_start + r0) * n_u4 +
+                          static_cast<int64_t>(nb) * kU4PerRow + c4;
           const uint4* src_u4 = reinterpret_cast<const uint4*>(s_out_u32) + r0 * kEpiU4Stride + c4;
-#pragma unroll
+#  pragma unroll
           for (int it = 0; it < kItersU4; ++it) {
             if (r0 + it * kRowsPerIterU4 < tile_len) {
               *dst_u4 = *src_u4;
@@ -2613,7 +2685,7 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
           const int cu32 = FastMod<kU32PerRow>(tid);
           const uint32_t* s_src = &s_out_u32[r0 * kEpiU32Stride + cu32];
           OutT* g_dst = &out_ptr[static_cast<int64_t>(pair_start + r0) * N + nb * kBlockN + (cu32 << 1)];
-#pragma unroll
+#  pragma unroll
           for (int it = 0; it < kItersU32; ++it) {
             if (r0 + it * kRowsPerIterU32 < tile_len) {
               RedGlobalAddU32(g_dst, *s_src);
@@ -2630,7 +2702,7 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
         const int cu32 = FastMod<kU32PerRow>(tid);
         const uint32_t* s_src = &s_out_u32[r0 * kEpiU32Stride + cu32];
         const int64_t col_off = static_cast<int64_t>(nb) * kBlockN + (cu32 << 1);
-#pragma unroll
+#  pragma unroll
         for (int it = 0; it < kItersU32; ++it) {
           const int r = r0 + it * kRowsPerIterU32;
           if (r < tile_len) {
@@ -2641,18 +2713,18 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
       }
     } else if constexpr (kIsGemm1) {
       float* s_out = reinterpret_cast<float*>(dyn_smem);
-#pragma unroll
+#  pragma unroll
       for (int n_m = 0; n_m < kNm; ++n_m) {
         const int row = n_m * 8 + (lane & 3) * 2 + idx;
         const bool valid = (row < tile_len);
         const float row_scale = row_scales[n_m];
         float* s_row = valid ? (s_out + row * kEpiStride + epi_col_base) : nullptr;
-#pragma unroll
+#  pragma unroll
         for (int jp = 0; jp < kWgNPairs; ++jp) {
-#pragma unroll
+#  pragma unroll
           for (int j = 0; j < 2; ++j) {
             const float* src_acc = acc[jp * 2 + j];
-#pragma unroll
+#  pragma unroll
             for (int m = 0; m < 2; ++m) {
               float v0 = src_acc[n_m * 4 + m * 2 + 0];
               float v1 = src_acc[n_m * 4 + m * 2 + 1];
@@ -2698,18 +2770,18 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
       if (tid < tile_len) {
         s_tok[tid] = __ldg(&active_pair_tok_id[pair_start + tid]);
       }
-#pragma unroll
+#  pragma unroll
       for (int n_m = 0; n_m < kNm; ++n_m) {
         const int row = n_m * 8 + (lane & 3) * 2 + idx;
         const bool valid = (row < tile_len);
         const float row_scale = row_scales[n_m];
         float* s_row = valid ? (s_out + row * kEpiStride + epi_col_base) : nullptr;
-#pragma unroll
+#  pragma unroll
         for (int jp = 0; jp < kWgNPairs; ++jp) {
-#pragma unroll
+#  pragma unroll
           for (int j = 0; j < 2; ++j) {
             const float* src_acc = acc[jp * 2 + j];
-#pragma unroll
+#  pragma unroll
             for (int m = 0; m < 2; ++m) {
               float v0 = src_acc[n_m * 4 + m * 2 + 0];
               float v1 = src_acc[n_m * 4 + m * 2 + 1];
@@ -2823,8 +2895,8 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
         const int64_t a_kc_off = static_cast<int64_t>(k_chunk_idx - k_chunk_start) * 128;
         if constexpr (kTileM == 8) {
           if (tid < 64) {
-            CpAsyncCg16Zfill(smem_a_buf[stage] + a_load_row * kSmemAStrideBytes + a_load_col16 * 16,
-                             a_ptr0 + a_kc_off, row_idx0 >= 0);
+            CpAsyncCg16Zfill(smem_a_buf[stage] + a_load_row * kSmemAStrideBytes + a_load_col16 * 16, a_ptr0 + a_kc_off,
+                             row_idx0 >= 0);
           }
         } else {
           CpAsyncCg16Zfill(smem_a_buf[stage] + a_load_row * kSmemAStrideBytes + a_load_col16 * 16, a_ptr0 + a_kc_off,
@@ -2837,7 +2909,7 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
           }
         }
         const int64_t w_slab_base = w_expert_base + static_cast<int64_t>(k_chunk_idx) * 4 * N + tid;
-#pragma unroll
+#  pragma unroll
         for (int sl = 0; sl < 4; ++sl) {
           CpAsyncCg16(&smem_b_buf[stage][sl][tid], &W_u4[w_slab_base + static_cast<int64_t>(sl) * N]);
         }
@@ -2849,11 +2921,11 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
       };
 
       float acc[kMSub][4][kTileM == 8 ? 2 : 4];
-#pragma unroll
+#  pragma unroll
       for (int ms = 0; ms < kMSub; ++ms)
-#pragma unroll
+#  pragma unroll
         for (int ni = 0; ni < 4; ++ni)
-#pragma unroll
+#  pragma unroll
           for (int r = 0; r < (kTileM == 8 ? 2 : 4); ++r) acc[ms][ni][r] = 0.0f;
 
       const int32_t pre_stages = min(kFbStages - 1, k_chunk_count);
@@ -2874,7 +2946,7 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
           ++in_flight;
         }
         const uint32_t* s_a_u32 = reinterpret_cast<const uint32_t*>(smem_a_buf[cur_stage]);
-#pragma unroll
+#  pragma unroll
         for (int k_sub = 0; k_sub < 4; ++k_sub) {
           const uint4 qb = smem_b_buf[cur_stage][k_sub][b_smem_col];
           const uint32_t bs_word = *reinterpret_cast<const uint32_t*>(&smem_bs_buf[cur_stage][k_sub][bs_smem_byte_off]);
@@ -2892,17 +2964,15 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
           b_regs[6] = d3.x;
           b_regs[7] = d3.y;
           const int a_k_u32 = k_sub * 8 + mma_t_in_g;
-#pragma unroll
+#  pragma unroll
           for (int ms = 0; ms < kMSub; ++ms) {
             const int r_lo = ms * 16 + mma_group;
             const int r_hi = ms * 16 + mma_group + 8;
             const uint32_t a0 = s_a_u32[r_lo * kSmemAStrideU32 + a_k_u32];
             const uint32_t a2 = s_a_u32[r_lo * kSmemAStrideU32 + a_k_u32 + 4];
-            [[maybe_unused]] const uint32_t a1 =
-                (kTileM >= 16) ? s_a_u32[r_hi * kSmemAStrideU32 + a_k_u32] : 0u;
-            [[maybe_unused]] const uint32_t a3 =
-                (kTileM >= 16) ? s_a_u32[r_hi * kSmemAStrideU32 + a_k_u32 + 4] : 0u;
-#pragma unroll
+            [[maybe_unused]] const uint32_t a1 = (kTileM >= 16) ? s_a_u32[r_hi * kSmemAStrideU32 + a_k_u32] : 0u;
+            [[maybe_unused]] const uint32_t a3 = (kTileM >= 16) ? s_a_u32[r_hi * kSmemAStrideU32 + a_k_u32 + 4] : 0u;
+#  pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
               if constexpr (kTileM == 8) {
                 float tmp0 = 0.0f, tmp1 = 0.0f;
@@ -2919,7 +2989,7 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
       }
       if constexpr (kIsGemm1) {
         const float gs = 64.0f * __ldg(&global_scale[e]);
-#pragma unroll
+#  pragma unroll
         for (int ms = 0; ms < kMSub; ++ms) {
           const int row0 = ms * 16 + mma_group;
           const int row1 = row0 + 8;
@@ -2931,7 +3001,7 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
           const float s1 = v1 ? (gs * __ldg(&A_scale[__ldg(&active_pair_tok_id[p1])])) : 0.0f;
           const int64_t r0_base = static_cast<int64_t>(p0) * N + nb * 128 + nw * 32 + mma_t_in_g * 2;
           const int64_t r1_base = static_cast<int64_t>(p1) * N + nb * 128 + nw * 32 + mma_t_in_g * 2;
-#pragma unroll
+#  pragma unroll
           for (int ni = 0; ni < 4; ++ni) {
             if (v0) {
               const int64_t dst = r0_base + ni * 8;
@@ -2977,7 +3047,7 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
         }
       } else {
         const float gs = 64.0f * __ldg(&global_scale[e]);
-#pragma unroll
+#  pragma unroll
         for (int ms = 0; ms < kMSub; ++ms) {
           const int row0 = ms * 16 + mma_group;
           const int row1 = row0 + 8;
@@ -2988,12 +3058,10 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
           const float s0 = v0 ? (gs * __ldg(&A_scale[p0]) * __ldg(&active_pair_weight[p0])) : 0.0f;
           const float s1 = v1 ? (gs * __ldg(&A_scale[p1]) * __ldg(&active_pair_weight[p1])) : 0.0f;
           const int64_t r0_base =
-              v0 ? (static_cast<int64_t>(__ldg(&active_pair_tok_id[p0])) * N + nb * 128 + nw * 32 + mma_t_in_g * 2)
-                 : 0;
+              v0 ? (static_cast<int64_t>(__ldg(&active_pair_tok_id[p0])) * N + nb * 128 + nw * 32 + mma_t_in_g * 2) : 0;
           const int64_t r1_base =
-              v1 ? (static_cast<int64_t>(__ldg(&active_pair_tok_id[p1])) * N + nb * 128 + nw * 32 + mma_t_in_g * 2)
-                 : 0;
-#pragma unroll
+              v1 ? (static_cast<int64_t>(__ldg(&active_pair_tok_id[p1])) * N + nb * 128 + nw * 32 + mma_t_in_g * 2) : 0;
+#  pragma unroll
           for (int ni = 0; ni < 4; ++ni) {
             if (v0) AtomicAdd2(&out_ptr[r0_base + ni * 8], acc[ms][ni][0] * s0, acc[ms][ni][1] * s0);
             if constexpr (kTileM >= 16) {
@@ -3005,6 +3073,9 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
     }
   }
 #endif
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // ===========================================================================
@@ -3013,17 +3084,21 @@ __global__ void __launch_bounds__(128 * kNumWarpgroups, kMinBlocksPerSm) DecodeW
 //   kElemsPerThread == 4 uses 64-bit uint2 loads & uint32 FP8x4 stores (halves SFU ops/thread).
 // ===========================================================================
 template <int kThreads, bool kSinglePass, int kElemsPerThread, typename T>
-__global__ void __launch_bounds__(kThreads) DecodeReduceSiluQuantKernel(
-    const T* __restrict__ cache1, const DecodeMoePlan* __restrict__ plan,
-    uint8_t* __restrict__ act2_fp8, float* __restrict__ act2_scale, int32_t inter_size, float swiglu_limit,
-    int32_t known_num_active) {
-  const int32_t num_active = (known_num_active >= 0) ? known_num_active : plan->num_active_pairs;
+__global__ void __launch_bounds__(kThreads)
+    DecodeReduceSiluQuantKernel(const T* __restrict__ cache1, const DecodeMoePlan* __restrict__ plan,
+                                uint8_t* __restrict__ act2_fp8, float* __restrict__ act2_scale, int32_t inter_size,
+                                float swiglu_limit, int32_t known_num_active) {
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp_id = tid >> 5;
   constexpr int kWarps = kThreads / 32;
   const int32_t n1 = inter_size * 2;
   const bool apply_limit = (swiglu_limit > 0.0f);
+  // Dynamic routing needs the plan; otherwise defer the wait to the first row load.
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  if (known_num_active < 0) cudaGridDependencySynchronize();
+#endif
+  const int32_t num_active = (known_num_active >= 0) ? known_num_active : plan->num_active_pairs;
   const bool need_end_sync = (static_cast<int32_t>(gridDim.x) < num_active);
 
   for (int32_t p = blockIdx.x; p < num_active; p += gridDim.x) {
@@ -3031,6 +3106,9 @@ __global__ void __launch_bounds__(kThreads) DecodeReduceSiluQuantKernel(
     float local_max = 0.0f;
     __shared__ float s_warp_max[kWarps];
 
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    if (known_num_active >= 0 && p == static_cast<int32_t>(blockIdx.x)) cudaGridDependencySynchronize();
+#endif
     if constexpr (sizeof(T) == 2 && kElemsPerThread == 4 && kSinglePass) {
       const uint2* gate_u2 = reinterpret_cast<const uint2*>(p_row);
       const uint2* up_u2 = reinterpret_cast<const uint2*>(p_row + inter_size);
@@ -3047,8 +3125,10 @@ __global__ void __launch_bounds__(kThreads) DecodeReduceSiluQuantKernel(
         float gx0 = g0.x, gy0 = g0.y, gx1 = g1.x, gy1 = g1.y;
         float ux0 = u0.x, uy0 = u0.y, ux1 = u1.x, uy1 = u1.y;
         if (apply_limit) {
-          gx0 = fminf(gx0, swiglu_limit); gy0 = fminf(gy0, swiglu_limit);
-          gx1 = fminf(gx1, swiglu_limit); gy1 = fminf(gy1, swiglu_limit);
+          gx0 = fminf(gx0, swiglu_limit);
+          gy0 = fminf(gy0, swiglu_limit);
+          gx1 = fminf(gx1, swiglu_limit);
+          gy1 = fminf(gy1, swiglu_limit);
           ux0 = fmaxf(fminf(ux0, swiglu_limit), -swiglu_limit);
           uy0 = fmaxf(fminf(uy0, swiglu_limit), -swiglu_limit);
           ux1 = fmaxf(fminf(ux1, swiglu_limit), -swiglu_limit);
@@ -3107,10 +3187,14 @@ __global__ void __launch_bounds__(kThreads) DecodeReduceSiluQuantKernel(
         float ux0 = u0.x, uy0 = u0.y, ux1 = u1.x, uy1 = u1.y;
         float ux2 = u2.x, uy2 = u2.y, ux3 = u3.x, uy3 = u3.y;
         if (apply_limit) {
-          gx0 = fminf(gx0, swiglu_limit); gy0 = fminf(gy0, swiglu_limit);
-          gx1 = fminf(gx1, swiglu_limit); gy1 = fminf(gy1, swiglu_limit);
-          gx2 = fminf(gx2, swiglu_limit); gy2 = fminf(gy2, swiglu_limit);
-          gx3 = fminf(gx3, swiglu_limit); gy3 = fminf(gy3, swiglu_limit);
+          gx0 = fminf(gx0, swiglu_limit);
+          gy0 = fminf(gy0, swiglu_limit);
+          gx1 = fminf(gx1, swiglu_limit);
+          gy1 = fminf(gy1, swiglu_limit);
+          gx2 = fminf(gx2, swiglu_limit);
+          gy2 = fminf(gy2, swiglu_limit);
+          gx3 = fminf(gx3, swiglu_limit);
+          gy3 = fminf(gy3, swiglu_limit);
           ux0 = fmaxf(fminf(ux0, swiglu_limit), -swiglu_limit);
           uy0 = fmaxf(fminf(uy0, swiglu_limit), -swiglu_limit);
           ux1 = fmaxf(fminf(ux1, swiglu_limit), -swiglu_limit);
@@ -3158,22 +3242,22 @@ __global__ void __launch_bounds__(kThreads) DecodeReduceSiluQuantKernel(
 
       uint2* dst_u2 = reinterpret_cast<uint2*>(act2_fp8 + static_cast<size_t>(p) * inter_size);
       if (tid < vec8_elems) {
-        dst_u2[tid] = make_uint2(
-            Float4ToFp8x4(v0a.x * inv_scale, v0a.y * inv_scale, v0a.z * inv_scale, v0a.w * inv_scale),
-            Float4ToFp8x4(v0b.x * inv_scale, v0b.y * inv_scale, v0b.z * inv_scale, v0b.w * inv_scale));
+        dst_u2[tid] =
+            make_uint2(Float4ToFp8x4(v0a.x * inv_scale, v0a.y * inv_scale, v0a.z * inv_scale, v0a.w * inv_scale),
+                       Float4ToFp8x4(v0b.x * inv_scale, v0b.y * inv_scale, v0b.z * inv_scale, v0b.w * inv_scale));
       }
       if constexpr (!kSinglePass) {
         if (tid + kThreads < vec8_elems) {
-          dst_u2[tid + kThreads] = make_uint2(
-              Float4ToFp8x4(v1a.x * inv_scale, v1a.y * inv_scale, v1a.z * inv_scale, v1a.w * inv_scale),
-              Float4ToFp8x4(v1b.x * inv_scale, v1b.y * inv_scale, v1b.z * inv_scale, v1b.w * inv_scale));
+          dst_u2[tid + kThreads] =
+              make_uint2(Float4ToFp8x4(v1a.x * inv_scale, v1a.y * inv_scale, v1a.z * inv_scale, v1a.w * inv_scale),
+                         Float4ToFp8x4(v1b.x * inv_scale, v1b.y * inv_scale, v1b.z * inv_scale, v1b.w * inv_scale));
         }
         for (int vi = tid + kThreads * 2; vi < vec8_elems; vi += kThreads) {
           float4 ta, tb;
           calc_swiglu8(vi, ta, tb);
-          dst_u2[vi] = make_uint2(
-              Float4ToFp8x4(ta.x * inv_scale, ta.y * inv_scale, ta.z * inv_scale, ta.w * inv_scale),
-              Float4ToFp8x4(tb.x * inv_scale, tb.y * inv_scale, tb.z * inv_scale, tb.w * inv_scale));
+          dst_u2[vi] =
+              make_uint2(Float4ToFp8x4(ta.x * inv_scale, ta.y * inv_scale, ta.z * inv_scale, ta.w * inv_scale),
+                         Float4ToFp8x4(tb.x * inv_scale, tb.y * inv_scale, tb.z * inv_scale, tb.w * inv_scale));
         }
       }
     } else {
@@ -3187,8 +3271,10 @@ __global__ void __launch_bounds__(kThreads) DecodeReduceSiluQuantKernel(
         const float4 u4 = __ldg(up_v4 + vi);
         float gx = g4.x, ux = u4.x, gy = g4.y, uy = u4.y, gz = g4.z, uz = u4.z, gw = g4.w, uw = u4.w;
         if (apply_limit) {
-          gx = fminf(gx, swiglu_limit); gy = fminf(gy, swiglu_limit);
-          gz = fminf(gz, swiglu_limit); gw = fminf(gw, swiglu_limit);
+          gx = fminf(gx, swiglu_limit);
+          gy = fminf(gy, swiglu_limit);
+          gz = fminf(gz, swiglu_limit);
+          gw = fminf(gw, swiglu_limit);
           ux = fmaxf(fminf(ux, swiglu_limit), -swiglu_limit);
           uy = fmaxf(fminf(uy, swiglu_limit), -swiglu_limit);
           uz = fmaxf(fminf(uz, swiglu_limit), -swiglu_limit);
@@ -3230,26 +3316,37 @@ __global__ void __launch_bounds__(kThreads) DecodeReduceSiluQuantKernel(
       __syncthreads();
     }
   }
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // ===========================================================================
 // Kernel 5: DecodeMulSumKernel (64 threads per 512-elem output slice of 1 token)
 //   Batches all kTopk pair indices and pair_out uint4 loads in parallel before unpack/sum.
 // ===========================================================================
-template <typename OutT, int kStaticTopk, bool kHasResidual>
-__global__ void __launch_bounds__(64) DecodeMulSumKernel(
-    OutT* output, const OutT* residual, const OutT* __restrict__ pair_out, const int32_t* __restrict__ tok_pair_idx,
-    int32_t N, int32_t topk) {
+template <typename OutT, int kStaticTopk>
+__global__ void __launch_bounds__(64)
+    DecodeMulSumKernel(OutT* output, const OutT* __restrict__ pair_out, const int32_t* __restrict__ tok_pair_idx,
+                       int32_t N, int32_t topk) {
   if constexpr (sizeof(OutT) == 2) {
     const int32_t vec8_n = N >> 3;
     const int32_t tok = static_cast<int32_t>(blockIdx.y);
     const int32_t c8 = static_cast<int32_t>(blockIdx.x) * 64 + static_cast<int32_t>(threadIdx.x);
-    if (c8 >= vec8_n) return;
+    if (c8 >= vec8_n) {
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+      cudaTriggerProgrammaticLaunchCompletion();
+#endif
+      return;
+    }
 
     const int32_t* tok_pairs = tok_pair_idx + static_cast<size_t>(tok) * topk;
     const uint4* pair_u4 = reinterpret_cast<const uint4*>(pair_out);
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
 
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaGridDependencySynchronize();
+#endif
     if constexpr (kStaticTopk > 0) {
       int32_t ps[kStaticTopk];
 #pragma unroll
@@ -3269,10 +3366,14 @@ __global__ void __launch_bounds__(64) DecodeMulSumKernel(
           const float2 f1 = Unpack2ToFloat(static_cast<OutT*>(nullptr), vs[k].y);
           const float2 f2 = Unpack2ToFloat(static_cast<OutT*>(nullptr), vs[k].z);
           const float2 f3 = Unpack2ToFloat(static_cast<OutT*>(nullptr), vs[k].w);
-          s0 += f0.x; s1 += f0.y;
-          s2 += f1.x; s3 += f1.y;
-          s4 += f2.x; s5 += f2.y;
-          s6 += f3.x; s7 += f3.y;
+          s0 += f0.x;
+          s1 += f0.y;
+          s2 += f1.x;
+          s3 += f1.y;
+          s4 += f2.x;
+          s5 += f2.y;
+          s6 += f3.x;
+          s7 += f3.y;
         }
       }
     } else {
@@ -3284,24 +3385,16 @@ __global__ void __launch_bounds__(64) DecodeMulSumKernel(
           const float2 f1 = Unpack2ToFloat(static_cast<OutT*>(nullptr), v.y);
           const float2 f2 = Unpack2ToFloat(static_cast<OutT*>(nullptr), v.z);
           const float2 f3 = Unpack2ToFloat(static_cast<OutT*>(nullptr), v.w);
-          s0 += f0.x; s1 += f0.y;
-          s2 += f1.x; s3 += f1.y;
-          s4 += f2.x; s5 += f2.y;
-          s6 += f3.x; s7 += f3.y;
+          s0 += f0.x;
+          s1 += f0.y;
+          s2 += f1.x;
+          s3 += f1.y;
+          s4 += f2.x;
+          s5 += f2.y;
+          s6 += f3.x;
+          s7 += f3.y;
         }
       }
-    }
-
-    if constexpr (kHasResidual) {
-      const uint4 res_v = reinterpret_cast<const uint4*>(residual)[static_cast<size_t>(tok) * vec8_n + c8];
-      const float2 r0 = Unpack2ToFloat(static_cast<OutT*>(nullptr), res_v.x);
-      const float2 r1 = Unpack2ToFloat(static_cast<OutT*>(nullptr), res_v.y);
-      const float2 r2 = Unpack2ToFloat(static_cast<OutT*>(nullptr), res_v.z);
-      const float2 r3 = Unpack2ToFloat(static_cast<OutT*>(nullptr), res_v.w);
-      s0 += r0.x; s1 += r0.y;
-      s2 += r1.x; s3 += r1.y;
-      s4 += r2.x; s5 += r2.y;
-      s6 += r3.x; s7 += r3.y;
     }
 
     uint4 out_v;
@@ -3311,11 +3404,12 @@ __global__ void __launch_bounds__(64) DecodeMulSumKernel(
     out_v.w = PackPairToU32(static_cast<OutT*>(nullptr), s6, s7);
     reinterpret_cast<uint4*>(output)[static_cast<size_t>(tok) * vec8_n + c8] = out_v;
   }
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
-inline uintptr_t AlignUpPtr(uintptr_t addr, size_t align) {
-  return (addr + align - 1) & ~(align - 1);
-}
+inline uintptr_t AlignUpPtr(uintptr_t addr, size_t align) { return (addr + align - 1) & ~(align - 1); }
 
 inline bool IsCurrentDeviceSm90() {
 #if defined(HAS_SM90A)
@@ -3369,37 +3463,76 @@ inline void FillShapeMeta(DecodeGemmShapeKind kind, int32_t tile_m, int32_t sm_c
                           int32_t& out_pblocks) {
   switch (kind) {
     case DecodeGemmShapeKind::k128x128:
-      out_bn = 128; out_bk = 128; out_pblocks = sm_count * 4; break;
+      out_bn = 128;
+      out_bk = 128;
+      out_pblocks = sm_count * 4;
+      break;
     case DecodeGemmShapeKind::k128x128_C3:
-      out_bn = 128; out_bk = 128; out_pblocks = sm_count * 3; break;
+      out_bn = 128;
+      out_bk = 128;
+      out_pblocks = sm_count * 3;
+      break;
     case DecodeGemmShapeKind::k256x64:
-      out_bn = 256; out_bk = 64; out_pblocks = (tile_m == 8) ? (sm_count * 3) : (sm_count * 2); break;
+      out_bn = 256;
+      out_bk = 64;
+      out_pblocks = (tile_m == 8) ? (sm_count * 3) : (sm_count * 2);
+      break;
     case DecodeGemmShapeKind::k256x128:
     case DecodeGemmShapeKind::k256x128_S4:
-      out_bn = 256; out_bk = 128; out_pblocks = (tile_m == 8) ? (sm_count * 3) : (sm_count * 2); break;
+      out_bn = 256;
+      out_bk = 128;
+      out_pblocks = (tile_m == 8) ? (sm_count * 3) : (sm_count * 2);
+      break;
     case DecodeGemmShapeKind::k512x64:
     case DecodeGemmShapeKind::k512x64_S5_C2:
     case DecodeGemmShapeKind::k512x64_S4_C2:
-      out_bn = 512; out_bk = 64; out_pblocks = sm_count * 2; break;
+      out_bn = 512;
+      out_bk = 64;
+      out_pblocks = sm_count * 2;
+      break;
     case DecodeGemmShapeKind::k512x64_S4_C3:
     case DecodeGemmShapeKind::k512x64_S3_C3:
-      out_bn = 512; out_bk = 64; out_pblocks = sm_count * 3; break;
+      out_bn = 512;
+      out_bk = 64;
+      out_pblocks = sm_count * 3;
+      break;
     case DecodeGemmShapeKind::k128x64:
     case DecodeGemmShapeKind::k128x64_S5_C4:
-      out_bn = 128; out_bk = 64; out_pblocks = sm_count * 4; break;
+      out_bn = 128;
+      out_bk = 64;
+      out_pblocks = sm_count * 4;
+      break;
     case DecodeGemmShapeKind::k128x64_C3:
     case DecodeGemmShapeKind::k128x64_S5_C3:
-      out_bn = 128; out_bk = 64; out_pblocks = sm_count * 3; break;
+      out_bn = 128;
+      out_bk = 64;
+      out_pblocks = sm_count * 3;
+      break;
     case DecodeGemmShapeKind::k128x128_S5_C4:
-      out_bn = 128; out_bk = 128; out_pblocks = sm_count * 4; break;
+      out_bn = 128;
+      out_bk = 128;
+      out_pblocks = sm_count * 4;
+      break;
     case DecodeGemmShapeKind::k128x128_S4_C5:
-      out_bn = 128; out_bk = 128; out_pblocks = sm_count * 5; break;
+      out_bn = 128;
+      out_bk = 128;
+      out_pblocks = sm_count * 5;
+      break;
     case DecodeGemmShapeKind::k128x128_S3_C6:
-      out_bn = 128; out_bk = 128; out_pblocks = sm_count * 6; break;
+      out_bn = 128;
+      out_bk = 128;
+      out_pblocks = sm_count * 6;
+      break;
     case DecodeGemmShapeKind::k384x128_S3_C2:
-      out_bn = 384; out_bk = 128; out_pblocks = sm_count * 2; break;
+      out_bn = 384;
+      out_bk = 128;
+      out_pblocks = sm_count * 2;
+      break;
     case DecodeGemmShapeKind::k256x64_S5_C3:
-      out_bn = 256; out_bk = 64; out_pblocks = (tile_m == 8) ? (sm_count * 3) : (sm_count * 2); break;
+      out_bn = 256;
+      out_bk = 64;
+      out_pblocks = (tile_m == 8) ? (sm_count * 3) : (sm_count * 2);
+      break;
   }
 }
 
@@ -3440,8 +3573,7 @@ inline void SelectDecodeGemmShape(bool is_gemm1, int32_t N, int32_t K, int32_t t
       }
     } else if (tile_m <= 16) {
       if ((N % 512 == 0) && (K % 64 == 0) &&
-          ((est_active >= 700 &&
-            static_cast<int64_t>(est_tiles) * (N / 512) >= static_cast<int64_t>(sm_count) * 20) ||
+          ((est_active >= 700 && static_cast<int64_t>(est_tiles) * (N / 512) >= static_cast<int64_t>(sm_count) * 20) ||
            est_active >= 900)) {
         out_kind = DecodeGemmShapeKind::k512x64_S5_C2;
         out_bn = 512;
@@ -3493,8 +3625,7 @@ inline void SelectDecodeGemmShape(bool is_gemm1, int32_t N, int32_t K, int32_t t
       return;
     }
     // 256x64 (2 WGs, 256 threads, C3 for TileM=8, C2 for TileM=16)
-    if ((N % 256 == 0) && (K % 64 == 0) && (N >= 2048) &&
-        (static_cast<int64_t>(est_tiles) * (N / 256) >= sm_count)) {
+    if ((N % 256 == 0) && (K % 64 == 0) && (N >= 2048) && (static_cast<int64_t>(est_tiles) * (N / 256) >= sm_count)) {
       out_kind = DecodeGemmShapeKind::k256x64;
       out_bn = 256;
       out_bk = 64;
@@ -3532,9 +3663,9 @@ template <int kTileM, int kBlockN, int kBlockK, int kStages, int kMinBlocksPerSm
           bool kWritePairOut, typename OutT>
 void LaunchOneGemmKernel(bool is_sm90, int32_t pblocks, const uint8_t* A_fp8, const float* A_scale, const uint4* W_u4,
                          const uint8_t* W_scale, const float* global_scale, const DecodeMoePlan* plan,
-                         const int32_t* active_pair_tok_id, const float* active_pair_weight,
-                         const int32_t* tile_expert, const int32_t* tile_pair_start, const int32_t* tile_pair_len,
-                         OutT* out_ptr, int32_t N, int32_t K, cudaStream_t stream) {
+                         const int32_t* active_pair_tok_id, const float* active_pair_weight, const int32_t* tile_expert,
+                         const int32_t* tile_pair_start, const int32_t* tile_pair_len, OutT* out_ptr, int32_t N,
+                         int32_t K, cudaStream_t stream) {
   size_t smem_bytes = 0;
   if (is_sm90) {
     smem_bytes = sizeof(DecodeSmemStage<kTileM, kBlockN, kBlockK>) * kStages;
@@ -3544,245 +3675,244 @@ void LaunchOneGemmKernel(bool is_sm90, int32_t pblocks, const uint8_t* A_fp8, co
       if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
         const uint64_t bit = 1ULL << dev;
         if ((configured_mask.load(std::memory_order_relaxed) & bit) == 0) {
-          cudaFuncSetAttribute(
-              DecodeWfp4Afp8GemmKernel<kTileM, kBlockN, kBlockK, kStages, kMinBlocksPerSm, kNumWarpgroups, kIsGemm1,
-                                       kWritePairOut, OutT>,
-              cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));
+          cudaFuncSetAttribute(DecodeWfp4Afp8GemmKernel<kTileM, kBlockN, kBlockK, kStages, kMinBlocksPerSm,
+                                                        kNumWarpgroups, kIsGemm1, kWritePairOut, OutT>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));
           configured_mask.fetch_or(bit, std::memory_order_relaxed);
         }
       }
     }
   }
-  DecodeWfp4Afp8GemmKernel<kTileM, kBlockN, kBlockK, kStages, kMinBlocksPerSm, kNumWarpgroups, kIsGemm1, kWritePairOut,
-                           OutT>
-      <<<pblocks, 128 * kNumWarpgroups, smem_bytes, stream>>>(
-          A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight, tile_expert,
-          tile_pair_start, tile_pair_len, out_ptr, N, K);
+  constexpr auto kernel = DecodeWfp4Afp8GemmKernel<kTileM, kBlockN, kBlockK, kStages, kMinBlocksPerSm, kNumWarpgroups,
+                                                   kIsGemm1, kWritePairOut, OutT>;
+  LAUNCH_KERNEL_WITH_PDL(kernel, pblocks, 128 * kNumWarpgroups, smem_bytes, stream, A_fp8, A_scale, W_u4, W_scale,
+                         global_scale, plan, active_pair_tok_id, active_pair_weight, tile_expert, tile_pair_start,
+                         tile_pair_len, out_ptr, N, K);
 }
 
 template <bool kIsGemm1, bool kWritePairOut, typename OutT>
 void DispatchGemmKernel(DecodeGemmShapeKind kind, bool is_sm90, int32_t tile_m, int32_t pblocks, const uint8_t* A_fp8,
                         const float* A_scale, const uint4* W_u4, const uint8_t* W_scale, const float* global_scale,
-                        const DecodeMoePlan* plan, const int32_t* active_pair_tok_id,
-                        const float* active_pair_weight, const int32_t* tile_expert, const int32_t* tile_pair_start,
-                        const int32_t* tile_pair_len, OutT* out_ptr, int32_t N, int32_t K, cudaStream_t stream) {
+                        const DecodeMoePlan* plan, const int32_t* active_pair_tok_id, const float* active_pair_weight,
+                        const int32_t* tile_expert, const int32_t* tile_pair_start, const int32_t* tile_pair_len,
+                        OutT* out_ptr, int32_t N, int32_t K, cudaStream_t stream) {
   switch (kind) {
     case DecodeGemmShapeKind::k512x64:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 512, 64, 3, 2, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 512, 64, 3, 2, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k256x128:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 256, 128, 3, 2, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 256, 128, 3, 2, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k256x64:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 256, 64, 3, 3, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 256, 64, 3, 2, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k128x64:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 128, 64, 4, 4, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 128, 64, 4, 4, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k128x64_C3:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 128, 64, 4, 3, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else if (tile_m == 16) {
         LaunchOneGemmKernel<16, 128, 64, 4, 3, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<32, 128, 64, 4, 3, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k128x128:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 128, 128, 4, 4, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 128, 128, 4, 4, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k128x128_S5_C4:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 128, 128, 5, 4, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 128, 128, 5, 4, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k128x64_S5_C4:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 128, 64, 5, 4, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 128, 64, 5, 4, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k128x64_S5_C3:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 128, 64, 5, 3, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 128, 64, 5, 3, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k256x64_S5_C3:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 256, 64, 5, 3, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 256, 64, 5, 2, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k512x64_S5_C2:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 512, 64, 5, 2, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 512, 64, 5, 2, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k512x64_S4_C3:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 512, 64, 4, 3, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 512, 64, 4, 3, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k512x64_S3_C3:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 512, 64, 3, 3, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 512, 64, 3, 3, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k128x128_S4_C5:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 128, 128, 4, 5, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 128, 128, 4, 5, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k128x128_S3_C6:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 128, 128, 3, 6, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 128, 128, 3, 6, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k384x128_S3_C2:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 384, 128, 3, 2, 3, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 384, 128, 3, 2, 3, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k512x64_S4_C2:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 512, 64, 4, 2, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 512, 64, 4, 2, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k256x128_S4:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 256, 128, 4, 3, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<16, 256, 128, 4, 2, 2, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
     case DecodeGemmShapeKind::k128x128_C3:
     default:
       if (tile_m == 8) {
         LaunchOneGemmKernel<8, 128, 128, 4, 3, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else if (tile_m == 16) {
         LaunchOneGemmKernel<16, 128, 128, 4, 3, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       } else {
         LaunchOneGemmKernel<32, 128, 128, 4, 3, 1, kIsGemm1, kWritePairOut, OutT>(
-            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id,
-            active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
+            is_sm90, pblocks, A_fp8, A_scale, W_u4, W_scale, global_scale, plan, active_pair_tok_id, active_pair_weight,
+            tile_expert, tile_pair_start, tile_pair_len, out_ptr, N, K, stream);
       }
       break;
   }
@@ -3823,10 +3953,9 @@ inline DecodeResolvedConfig ResolveDecodeConfig(const DecodeMoeLaunchParams<T>& 
   cfg.tile_m = (p.force_tile_m > 0)
                    ? p.force_tile_m
                    : SelectDecodeTileM(p.total_tokens, eff_topk, active_experts, p.ep_size, p.has_expert_bias);
-  cfg.tile_m2 =
-      (p.force_tile_m2 > 0)
-          ? p.force_tile_m2
-          : SelectDecodeTileMForGemm2(p.total_tokens, eff_topk, active_experts, p.ep_size, p.has_expert_bias);
+  cfg.tile_m2 = (p.force_tile_m2 > 0)
+                    ? p.force_tile_m2
+                    : SelectDecodeTileMForGemm2(p.total_tokens, eff_topk, active_experts, p.ep_size, p.has_expert_bias);
   cfg.denom = std::max<int32_t>(1, p.ep_size);
   cfg.est_active = (p.total_tokens * eff_topk + cfg.denom - 1) / cfg.denom;
   cfg.is_sm90 = IsCurrentDeviceSm90();
@@ -3853,10 +3982,10 @@ inline DecodeResolvedConfig ResolveDecodeConfig(const DecodeMoeLaunchParams<T>& 
 
   const int32_t est_unique_experts = EstDecodeUniqueExperts(cfg.est_active, active_experts, p.has_expert_bias);
   const int32_t est_tiles2 = std::max<int32_t>(est_unique_experts, (cfg.est_active + cfg.tile_m2 - 1) / cfg.tile_m2);
-  const bool mulsum_supported =
-      cfg.is_sm90 && (sizeof(T) == 2) && (n2 % 128 == 0) && ((reinterpret_cast<uintptr_t>(p.output) & 15u) == 0) &&
-      (eff_topk <= 16) && (k2 / cfg.bk2 <= 16) &&
-      (cfg.scratch_avail_bytes >= cfg.cache1_bytes_aligned + pair_out_bytes);
+  const bool pair_out_supported = cfg.is_sm90 && (sizeof(T) == 2) && (n2 % 128 == 0) &&
+                                  ((reinterpret_cast<uintptr_t>(p.output) & 15u) == 0) && (eff_topk <= 16) &&
+                                  (cfg.scratch_avail_bytes >= cfg.cache1_bytes_aligned + pair_out_bytes);
+  const bool mulsum_supported = pair_out_supported && k2 / cfg.bk2 <= 16;
   if (p.force_mulsum == 0) {
     cfg.gemm2_use_mulsum = false;
   } else if (p.force_mulsum > 0) {
@@ -3865,84 +3994,14 @@ inline DecodeResolvedConfig ResolveDecodeConfig(const DecodeMoeLaunchParams<T>& 
     // Direct RedGlobalAddU32 avoids pair_out GMEM writes + MulSum read/add kernel overhead.
     // On SM90, keep direct reduction active through decode active pairs <= 1600 (~M<=256 topk=6/7).
     constexpr int32_t kMulSumMinActivePairs = 1600;
-    cfg.gemm2_use_mulsum =
-        mulsum_supported &&
-        (cfg.est_active > kMulSumMinActivePairs) &&
-        (static_cast<int64_t>(est_tiles2) * (n2 / cfg.bn2) >= static_cast<int64_t>(sm_count) * 2);
+    cfg.gemm2_use_mulsum = mulsum_supported && (cfg.est_active > kMulSumMinActivePairs) &&
+                           (static_cast<int64_t>(est_tiles2) * (n2 / cfg.bn2) >= static_cast<int64_t>(sm_count) * 2);
   }
+  if (p.shared_output != nullptr && p.force_mulsum > 0) cfg.gemm2_use_mulsum = pair_out_supported;
   return cfg;
 }
 
-template <typename T>
-inline uintptr_t ComputeDecodePartialsAddr(const DecodeMoeLaunchParams<T>& p) {
-  const bool eff_absorb = IsDecodeAbsorbSharedActive(p);
-  const int32_t eff_topk = eff_absorb ? (p.topk + 1) : p.topk;
-  const size_t max_pairs = static_cast<size_t>(std::min<int32_t>(kDecodeMoeMaxPairs, p.total_tokens * eff_topk));
-  uintptr_t cur = AlignUpPtr(reinterpret_cast<uintptr_t>(p.scratch_base), 256);
-  cur = AlignUpPtr(cur + sizeof(DecodeMoePlan), 256);          // plan
-  cur = AlignUpPtr(cur + max_pairs * sizeof(int32_t), 256);    // active_pair_tok_id
-  cur = AlignUpPtr(cur + max_pairs * sizeof(int32_t), 256);    // active_pair_expert_id
-  cur = AlignUpPtr(cur + max_pairs * sizeof(float), 256);      // active_pair_weight
-  cur = AlignUpPtr(cur + max_pairs * sizeof(int32_t), 256);    // tile_expert
-  cur = AlignUpPtr(cur + max_pairs * sizeof(int32_t), 256);    // tile_pair_start
-  cur = AlignUpPtr(cur + max_pairs * sizeof(int32_t), 256);    // tile_pair_len
-  cur = AlignUpPtr(cur + max_pairs * sizeof(int32_t), 256);    // tile_expert2
-  cur = AlignUpPtr(cur + max_pairs * sizeof(int32_t), 256);    // tile_pair_start2
-  cur = AlignUpPtr(cur + max_pairs * sizeof(int32_t), 256);    // tile_pair_len2
-  cur = AlignUpPtr(cur + max_pairs * sizeof(float), 256);      // act2_scale
-  cur = AlignUpPtr(cur + max_pairs * sizeof(int32_t), 256);    // scratch_topk_ids
-  cur = AlignUpPtr(cur + max_pairs * sizeof(float), 256);      // scratch_topk_weights
-  cur = AlignUpPtr(cur + max_pairs * sizeof(int32_t), 256);    // tok_pair_idx
-  return AlignUpPtr(cur, 256);
-}
-
 }  // namespace
-
-template <typename T>
-bool CanDecodeMoeFuseResidual(const DecodeMoeLaunchParams<T>& p) {
-  if (p.total_tokens <= 0 || p.hidden_size <= 0 || p.inter_size <= 0 || p.num_experts <= 0 || p.topk <= 0 ||
-      p.scratch_base == nullptr || p.output == nullptr || p.residual == nullptr) {
-    return false;
-  }
-  if (p.absorb_shared_expert && !IsDecodeAbsorbSharedActive(p)) {
-    return false;
-  }
-  if constexpr (sizeof(T) != 2) {
-    return false;
-  }
-  if ((reinterpret_cast<uintptr_t>(p.output) & 15u) != 0 ||
-      (reinterpret_cast<uintptr_t>(p.residual) & 15u) != 0) {
-    return false;
-  }
-  const uintptr_t partials_addr = ComputeDecodePartialsAddr(p);
-  const DecodeResolvedConfig cfg = ResolveDecodeConfig(p, partials_addr);
-  if (cfg.gemm2_use_mulsum) {
-    return true;
-  }
-  // Direct RedGlobalAddU32 into output initializes output with residual before GEMM2.
-  // If output == residual AND overlaps gating_output, Prep would race reading gating_output.
-  if (!cfg.is_sm90) {
-    return false;
-  }
-  const bool eff_absorb = IsDecodeAbsorbSharedActive(p);
-  const int32_t eff_topk = eff_absorb ? (p.topk + 1) : p.topk;
-  const int32_t denom = std::max<int32_t>(1, p.ep_size);
-  const int32_t num_global_experts = p.num_experts * denom;
-  const bool can_gate =
-      (p.gating_output != nullptr && num_global_experts <= 512 && p.topk <= 16 && eff_topk <= 16 &&
-       p.total_tokens <= kDecodeMoeMaxTokens);
-  if (can_gate && (p.output == p.residual)) {
-    const uintptr_t out_begin = reinterpret_cast<uintptr_t>(p.output);
-    const uintptr_t out_end = out_begin + static_cast<size_t>(p.total_tokens) * p.hidden_size * sizeof(T);
-    const uintptr_t gate_begin = reinterpret_cast<uintptr_t>(p.gating_output);
-    const size_t gate_elem_bytes = p.gating_is_fp32 ? sizeof(float) : sizeof(T);
-    const uintptr_t gate_end = gate_begin + static_cast<size_t>(p.total_tokens) * num_global_experts * gate_elem_bytes;
-    if (out_begin < gate_end && gate_begin < out_end) {
-      return false;
-    }
-  }
-  return true;
-}
 
 template <typename T>
 bool LaunchHummingWfp4Afp8DecodeMoe(const DecodeMoeLaunchParams<T>& p, cudaStream_t stream) {
@@ -3955,6 +4014,14 @@ bool LaunchHummingWfp4Afp8DecodeMoe(const DecodeMoeLaunchParams<T>& p, cudaStrea
   if (p.scratch_base == nullptr) {
     std::fprintf(stderr, "[LaunchHummingWfp4Afp8DecodeMoe] null scratch_base; skipping launch.\n");
     return false;
+  }
+
+  if (p.shared_output != nullptr) {
+    if constexpr (sizeof(T) != 2) return false;
+    if (p.output == nullptr || (reinterpret_cast<uintptr_t>(p.output) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(p.shared_output) & 15u) != 0 || p.hidden_size % 128 != 0 || p.topk > 16 ||
+        p.total_tokens > kDecodeMoeMaxTokens)
+      return false;
   }
 
   const bool eff_absorb = IsDecodeAbsorbSharedActive(p);
@@ -4051,8 +4118,7 @@ bool LaunchHummingWfp4Afp8DecodeMoe(const DecodeMoeLaunchParams<T>& p, cudaStrea
   const bool gemm2_needs_zero = gemm2_use_mulsum && (sk_mode2 != 3);
   const size_t req_zero_bytes = cache1_bytes_aligned + (gemm2_needs_zero ? pair_out_bytes : 0);
 
-  const size_t total_zero_bytes =
-      std::min(scratch_avail_bytes, req_zero_bytes);
+  const size_t total_zero_bytes = std::min(scratch_avail_bytes, req_zero_bytes);
   const size_t zero_vec4 = total_zero_bytes >> 4;
 
   // 1. Prep (+ optional fused gating & EP map) + Quantize hidden_states + Zero workspace
@@ -4060,9 +4126,8 @@ bool LaunchHummingWfp4Afp8DecodeMoe(const DecodeMoeLaunchParams<T>& p, cudaStrea
   const int32_t num_global_experts = routed_experts * denom;
   const bool compact512_fast = (active_experts <= 512 && total_pairs_cap <= 4096);
   const bool compact512_256 = (active_experts <= 512 && total_pairs_cap <= 1024);
-  const bool can_gate =
-      (p.gating_output != nullptr && num_global_experts <= 512 && routed_topk <= 16 && eff_topk <= 16 &&
-       p.total_tokens <= kDecodeMoeMaxTokens);
+  const bool can_gate = (p.gating_output != nullptr && num_global_experts <= 512 && routed_topk <= 16 &&
+                         eff_topk <= 16 && p.total_tokens <= kDecodeMoeMaxTokens);
   const int32_t gate_single_max_m = (p.force_single_prep_max_m > 0) ? p.force_single_prep_max_m : 16;
   const bool single_prep512 = (active_experts <= 512 && total_pairs_cap <= 1024 &&
                                (can_gate ? (p.total_tokens <= gate_single_max_m) : (p.total_tokens <= 64)));
@@ -4072,128 +4137,131 @@ bool LaunchHummingWfp4Afp8DecodeMoe(const DecodeMoeLaunchParams<T>& p, cudaStrea
   const uintptr_t gate_begin = reinterpret_cast<uintptr_t>(p.gating_output);
   const size_t gate_elem_bytes = p.gating_is_fp32 ? sizeof(float) : sizeof(T);
   const uintptr_t gate_end = gate_begin + static_cast<size_t>(p.total_tokens) * num_global_experts * gate_elem_bytes;
-  // CommonMlp aliases gating_output and moe output buffers; when !gemm2_use_mulsum, defer zeroing output
+  // Defer output initialization when it overlaps gating_output and GEMM2 reduces directly
   // until after the fused gate finishes reading gating_output so parallel CTAs/warps cannot overwrite logits.
-  const bool has_direct_residual =
-      (!gemm2_use_mulsum && p.residual != nullptr && sizeof(T) == 2 &&
-       ((reinterpret_cast<uintptr_t>(p.residual) & 15u) == 0));
-  const bool residual_inplace = has_direct_residual && (p.residual == p.output);
   const bool out_overlaps_gate =
       can_gate && !gemm2_use_mulsum && (p.output != nullptr) && (out_begin < gate_end) && (gate_begin < out_end);
-  const bool defer_output_zero = out_overlaps_gate && !residual_inplace;
-  // When residual_inplace (residual == output && !out_overlaps_gate): skip zeroing output in Prep!
-  // output already holds residual; RedGlobalAddU32 in GEMM2 accumulates MoE onto it at 0 extra copy cost.
-  const bool skip_output_zero_in_prep = gemm2_use_mulsum || out_overlaps_gate || residual_inplace;
-  const T* prep_residual = (has_direct_residual && !skip_output_zero_in_prep) ? p.residual : nullptr;
+  const bool skip_output_init_in_prep = gemm2_use_mulsum || out_overlaps_gate;
+  const T* init_shared_output = gemm2_use_mulsum ? nullptr : p.shared_output;
   if (single_prep512) {
     const int prep_blocks = std::max(2, sm_count);
-    if (can_gate && skip_output_zero_in_prep) {
-      DecodeSinglePrep512Kernel<T, true, true><<<prep_blocks, 512, 0, stream>>>(
-          p.hidden_states, p.output, prep_residual, p.topk_ids, p.topk_weights, p.gating_output, p.gating_is_fp32,
-          p.e_score_bias,
-          p.renormalize, p.routed_scaling_factor, act1_fp8, act1_scale, cache1_out, plan, active_pair_tok_id,
-          active_pair_expert_id, active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, tile_expert2,
-          tile_pair_start2, tile_pair_len2, mulsum_pair_idx, p.total_tokens, p.hidden_size, p.inter_size,
-          active_experts, routed_topk, eff_absorb, p.ep_size, p.local_expert_start, tile_m, tile_m2, bn1, bk1,
-          pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2, zero_vec4);
+    if (can_gate && skip_output_init_in_prep) {
+      constexpr auto kernel = DecodeSinglePrep512Kernel<T, true, true>;
+      LAUNCH_KERNEL_WITH_PDL(
+          kernel, prep_blocks, 512, 0, stream, p.hidden_states, p.output, init_shared_output, p.topk_ids,
+          p.topk_weights, p.gating_output, p.gating_is_fp32, p.e_score_bias, p.renormalize, p.routed_scaling_factor,
+          act1_fp8, act1_scale, cache1_out, plan, active_pair_tok_id, active_pair_expert_id, active_pair_weight,
+          tile_expert, tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2, mulsum_pair_idx,
+          p.total_tokens, p.hidden_size, p.inter_size, active_experts, routed_topk, eff_absorb, p.ep_size,
+          p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2, zero_vec4);
     } else if (can_gate) {
-      DecodeSinglePrep512Kernel<T, true, false><<<prep_blocks, 512, 0, stream>>>(
-          p.hidden_states, p.output, prep_residual, p.topk_ids, p.topk_weights, p.gating_output, p.gating_is_fp32,
-          p.e_score_bias,
-          p.renormalize, p.routed_scaling_factor, act1_fp8, act1_scale, cache1_out, plan, active_pair_tok_id,
-          active_pair_expert_id, active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, tile_expert2,
-          tile_pair_start2, tile_pair_len2, mulsum_pair_idx, p.total_tokens, p.hidden_size, p.inter_size,
-          active_experts, routed_topk, eff_absorb, p.ep_size, p.local_expert_start, tile_m, tile_m2, bn1, bk1,
-          pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2, zero_vec4);
-    } else if (skip_output_zero_in_prep) {
-      DecodeSinglePrep512Kernel<T, false, true><<<prep_blocks, 512, 0, stream>>>(
-          p.hidden_states, p.output, prep_residual, p.topk_ids, p.topk_weights, nullptr, p.gating_is_fp32,
-          p.e_score_bias,
-          p.renormalize, p.routed_scaling_factor, act1_fp8, act1_scale, cache1_out, plan, active_pair_tok_id,
-          active_pair_expert_id, active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, tile_expert2,
-          tile_pair_start2, tile_pair_len2, mulsum_pair_idx, p.total_tokens, p.hidden_size, p.inter_size,
-          active_experts, routed_topk, eff_absorb, p.ep_size, p.local_expert_start, tile_m, tile_m2, bn1, bk1,
-          pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2, zero_vec4);
+      constexpr auto kernel = DecodeSinglePrep512Kernel<T, true, false>;
+      LAUNCH_KERNEL_WITH_PDL(
+          kernel, prep_blocks, 512, 0, stream, p.hidden_states, p.output, init_shared_output, p.topk_ids,
+          p.topk_weights, p.gating_output, p.gating_is_fp32, p.e_score_bias, p.renormalize, p.routed_scaling_factor,
+          act1_fp8, act1_scale, cache1_out, plan, active_pair_tok_id, active_pair_expert_id, active_pair_weight,
+          tile_expert, tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2, mulsum_pair_idx,
+          p.total_tokens, p.hidden_size, p.inter_size, active_experts, routed_topk, eff_absorb, p.ep_size,
+          p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2, zero_vec4);
+    } else if (skip_output_init_in_prep) {
+      constexpr auto kernel = DecodeSinglePrep512Kernel<T, false, true>;
+      LAUNCH_KERNEL_WITH_PDL(
+          kernel, prep_blocks, 512, 0, stream, p.hidden_states, p.output, init_shared_output, p.topk_ids,
+          p.topk_weights, nullptr, p.gating_is_fp32, p.e_score_bias, p.renormalize, p.routed_scaling_factor, act1_fp8,
+          act1_scale, cache1_out, plan, active_pair_tok_id, active_pair_expert_id, active_pair_weight, tile_expert,
+          tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2, mulsum_pair_idx,
+          p.total_tokens, p.hidden_size, p.inter_size, active_experts, routed_topk, eff_absorb, p.ep_size,
+          p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2, zero_vec4);
     } else {
-      DecodeSinglePrep512Kernel<T, false, false><<<prep_blocks, 512, 0, stream>>>(
-          p.hidden_states, p.output, prep_residual, p.topk_ids, p.topk_weights, nullptr, p.gating_is_fp32,
-          p.e_score_bias,
-          p.renormalize, p.routed_scaling_factor, act1_fp8, act1_scale, cache1_out, plan, active_pair_tok_id,
-          active_pair_expert_id, active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, tile_expert2,
-          tile_pair_start2, tile_pair_len2, mulsum_pair_idx, p.total_tokens, p.hidden_size, p.inter_size,
-          active_experts, routed_topk, eff_absorb, p.ep_size, p.local_expert_start, tile_m, tile_m2, bn1, bk1,
-          pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2, zero_vec4);
+      constexpr auto kernel = DecodeSinglePrep512Kernel<T, false, false>;
+      LAUNCH_KERNEL_WITH_PDL(
+          kernel, prep_blocks, 512, 0, stream, p.hidden_states, p.output, init_shared_output, p.topk_ids,
+          p.topk_weights, nullptr, p.gating_is_fp32, p.e_score_bias, p.renormalize, p.routed_scaling_factor, act1_fp8,
+          act1_scale, cache1_out, plan, active_pair_tok_id, active_pair_expert_id, active_pair_weight, tile_expert,
+          tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2, mulsum_pair_idx,
+          p.total_tokens, p.hidden_size, p.inter_size, active_experts, routed_topk, eff_absorb, p.ep_size,
+          p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2, zero_vec4);
     }
   } else if (can_gate) {
     const int gate_blocks = p.total_tokens + sm_count;
-    if (skip_output_zero_in_prep) {
-      DecodeFastGateQuantZeroKernel<T, true><<<gate_blocks, 256, 0, stream>>>(
-          p.hidden_states, p.output, prep_residual, p.gating_output, p.gating_is_fp32, p.e_score_bias, p.renormalize,
-          p.routed_scaling_factor, act1_fp8, act1_scale, cache1_out, scratch_topk_ids, scratch_topk_weights,
-          p.total_tokens, p.hidden_size, num_global_experts, routed_topk, zero_vec4);
+    if (skip_output_init_in_prep) {
+      constexpr auto kernel = DecodeFastGateQuantZeroKernel<T, true>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, gate_blocks, 256, 0, stream, p.hidden_states, p.output, init_shared_output,
+                             p.gating_output, p.gating_is_fp32, p.e_score_bias, p.renormalize, p.routed_scaling_factor,
+                             act1_fp8, act1_scale, cache1_out, scratch_topk_ids, scratch_topk_weights, p.total_tokens,
+                             p.hidden_size, num_global_experts, routed_topk, zero_vec4);
     } else {
-      DecodeFastGateQuantZeroKernel<T, false><<<gate_blocks, 256, 0, stream>>>(
-          p.hidden_states, p.output, prep_residual, p.gating_output, p.gating_is_fp32, p.e_score_bias, p.renormalize,
-          p.routed_scaling_factor, act1_fp8, act1_scale, cache1_out, scratch_topk_ids, scratch_topk_weights,
-          p.total_tokens, p.hidden_size, num_global_experts, routed_topk, zero_vec4);
+      constexpr auto kernel = DecodeFastGateQuantZeroKernel<T, false>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, gate_blocks, 256, 0, stream, p.hidden_states, p.output, init_shared_output,
+                             p.gating_output, p.gating_is_fp32, p.e_score_bias, p.renormalize, p.routed_scaling_factor,
+                             act1_fp8, act1_scale, cache1_out, scratch_topk_ids, scratch_topk_weights, p.total_tokens,
+                             p.hidden_size, num_global_experts, routed_topk, zero_vec4);
     }
     if (compact512_fast) {
       if (total_pairs_cap <= 1024) {
-        DecodeFastPrep512Kernel<2><<<1, 512, 0, stream>>>(
-            scratch_topk_ids, scratch_topk_weights, plan, active_pair_tok_id, active_pair_expert_id, active_pair_weight,
-            tile_expert, tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2,
-            mulsum_pair_idx,
-            p.total_tokens, p.hidden_size, p.inter_size, active_experts, routed_topk, eff_absorb,
-            p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2);
+        constexpr auto kernel = DecodeFastPrep512Kernel<2>;
+        LAUNCH_KERNEL_WITH_PDL(kernel, 1, 512, 0, stream, scratch_topk_ids, scratch_topk_weights, plan,
+                               active_pair_tok_id, active_pair_expert_id, active_pair_weight, tile_expert,
+                               tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2,
+                               mulsum_pair_idx, p.total_tokens, p.hidden_size, p.inter_size, active_experts,
+                               routed_topk, eff_absorb, p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2,
+                               bk2, pblocks2, sk_mode1, sk_mode2);
       } else if (total_pairs_cap <= 2048) {
-        DecodeFastPrep512Kernel<4><<<1, 512, 0, stream>>>(
-            scratch_topk_ids, scratch_topk_weights, plan, active_pair_tok_id, active_pair_expert_id, active_pair_weight,
-            tile_expert, tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2,
-            mulsum_pair_idx,
-            p.total_tokens, p.hidden_size, p.inter_size, active_experts, routed_topk, eff_absorb,
-            p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2);
+        constexpr auto kernel = DecodeFastPrep512Kernel<4>;
+        LAUNCH_KERNEL_WITH_PDL(kernel, 1, 512, 0, stream, scratch_topk_ids, scratch_topk_weights, plan,
+                               active_pair_tok_id, active_pair_expert_id, active_pair_weight, tile_expert,
+                               tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2,
+                               mulsum_pair_idx, p.total_tokens, p.hidden_size, p.inter_size, active_experts,
+                               routed_topk, eff_absorb, p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2,
+                               bk2, pblocks2, sk_mode1, sk_mode2);
       } else {
-        DecodeFastPrep512Kernel<8><<<1, 512, 0, stream>>>(
-            scratch_topk_ids, scratch_topk_weights, plan, active_pair_tok_id, active_pair_expert_id, active_pair_weight,
-            tile_expert, tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2,
-            mulsum_pair_idx,
-            p.total_tokens, p.hidden_size, p.inter_size, active_experts, routed_topk, eff_absorb,
-            p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2);
+        constexpr auto kernel = DecodeFastPrep512Kernel<8>;
+        LAUNCH_KERNEL_WITH_PDL(kernel, 1, 512, 0, stream, scratch_topk_ids, scratch_topk_weights, plan,
+                               active_pair_tok_id, active_pair_expert_id, active_pair_weight, tile_expert,
+                               tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2,
+                               mulsum_pair_idx, p.total_tokens, p.hidden_size, p.inter_size, active_experts,
+                               routed_topk, eff_absorb, p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2,
+                               bk2, pblocks2, sk_mode1, sk_mode2);
       }
     } else {
-      DecodeFastPrepKernel<false><<<1, 256, 0, stream>>>(
-          scratch_topk_ids, scratch_topk_weights, plan, active_pair_tok_id, active_pair_expert_id, active_pair_weight,
-          tile_expert, tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2, mulsum_pair_idx,
-          p.total_tokens, p.hidden_size, p.inter_size, active_experts, routed_topk, eff_absorb, p.local_expert_start,
-          tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2);
+      constexpr auto kernel = DecodeFastPrepKernel<false>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, 1, 256, 0, stream, scratch_topk_ids, scratch_topk_weights, plan,
+                             active_pair_tok_id, active_pair_expert_id, active_pair_weight, tile_expert,
+                             tile_pair_start, tile_pair_len, tile_expert2, tile_pair_start2, tile_pair_len2,
+                             mulsum_pair_idx, p.total_tokens, p.hidden_size, p.inter_size, active_experts, routed_topk,
+                             eff_absorb, p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2,
+                             sk_mode1, sk_mode2);
     }
   } else {
     const int prep_blocks = std::max(2, sm_count);
     if (compact512_256) {
-      DecodePrepQuant1Kernel<T, false, true><<<prep_blocks, 256, 0, stream>>>(
-          p.hidden_states, p.output, prep_residual, p.topk_ids, p.topk_weights, nullptr, p.gating_is_fp32,
-          p.e_score_bias,
-          p.renormalize, p.routed_scaling_factor, act1_fp8, act1_scale, cache1_out, plan, active_pair_tok_id,
-          active_pair_expert_id, active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, tile_expert2,
-          tile_pair_start2, tile_pair_len2, mulsum_pair_idx, p.total_tokens, p.hidden_size, p.inter_size,
-          active_experts, routed_topk, eff_absorb, p.ep_size, p.local_expert_start, tile_m, tile_m2, bn1, bk1,
-          pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2, zero_vec4, skip_output_zero_in_prep);
+      constexpr auto kernel = DecodePrepQuant1Kernel<T, false, true>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, prep_blocks, 256, 0, stream, p.hidden_states, p.output, init_shared_output,
+                             p.topk_ids, p.topk_weights, nullptr, p.gating_is_fp32, p.e_score_bias, p.renormalize,
+                             p.routed_scaling_factor, act1_fp8, act1_scale, cache1_out, plan, active_pair_tok_id,
+                             active_pair_expert_id, active_pair_weight, tile_expert, tile_pair_start, tile_pair_len,
+                             tile_expert2, tile_pair_start2, tile_pair_len2, mulsum_pair_idx, p.total_tokens,
+                             p.hidden_size, p.inter_size, active_experts, routed_topk, eff_absorb, p.ep_size,
+                             p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2, sk_mode1,
+                             sk_mode2, zero_vec4, skip_output_init_in_prep);
     } else {
-      DecodePrepQuant1Kernel<T, false, false><<<prep_blocks, 256, 0, stream>>>(
-          p.hidden_states, p.output, prep_residual, p.topk_ids, p.topk_weights, nullptr, p.gating_is_fp32,
-          p.e_score_bias,
-          p.renormalize, p.routed_scaling_factor, act1_fp8, act1_scale, cache1_out, plan, active_pair_tok_id,
-          active_pair_expert_id, active_pair_weight, tile_expert, tile_pair_start, tile_pair_len, tile_expert2,
-          tile_pair_start2, tile_pair_len2, mulsum_pair_idx, p.total_tokens, p.hidden_size, p.inter_size,
-          active_experts, routed_topk, eff_absorb, p.ep_size, p.local_expert_start, tile_m, tile_m2, bn1, bk1,
-          pblocks1, bn2, bk2, pblocks2, sk_mode1, sk_mode2, zero_vec4, skip_output_zero_in_prep);
+      constexpr auto kernel = DecodePrepQuant1Kernel<T, false, false>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, prep_blocks, 256, 0, stream, p.hidden_states, p.output, init_shared_output,
+                             p.topk_ids, p.topk_weights, nullptr, p.gating_is_fp32, p.e_score_bias, p.renormalize,
+                             p.routed_scaling_factor, act1_fp8, act1_scale, cache1_out, plan, active_pair_tok_id,
+                             active_pair_expert_id, active_pair_weight, tile_expert, tile_pair_start, tile_pair_len,
+                             tile_expert2, tile_pair_start2, tile_pair_len2, mulsum_pair_idx, p.total_tokens,
+                             p.hidden_size, p.inter_size, active_experts, routed_topk, eff_absorb, p.ep_size,
+                             p.local_expert_start, tile_m, tile_m2, bn1, bk1, pblocks1, bn2, bk2, pblocks2, sk_mode1,
+                             sk_mode2, zero_vec4, skip_output_init_in_prep);
     }
   }
-  if (defer_output_zero) {
+  if (out_overlaps_gate) {
     const size_t out_bytes = static_cast<size_t>(p.total_tokens) * p.hidden_size * sizeof(T);
-    if (has_direct_residual && p.residual != p.output) {
-      cudaMemcpyAsync(p.output, p.residual, out_bytes, cudaMemcpyDeviceToDevice, stream);
-    } else if (!residual_inplace) {
+    if (init_shared_output != nullptr) {
+      if (p.output != init_shared_output)
+        cudaMemcpyAsync(p.output, init_shared_output, out_bytes, cudaMemcpyDeviceToDevice, stream);
+    } else {
       cudaMemsetAsync(p.output, 0, out_bytes, stream);
     }
   }
@@ -4212,28 +4280,33 @@ bool LaunchHummingWfp4Afp8DecodeMoe(const DecodeMoeLaunchParams<T>& p, cudaStrea
   const int32_t known_active = (denom <= 1) ? total_pairs_cap : -1;
   if (p.inter_size <= 512 && sizeof(T) == 2) {
     const int reduce_blocks = std::max(1, std::min(total_pairs_cap, sm_count * 8));
-    DecodeReduceSiluQuantKernel<128, true, 4, T><<<reduce_blocks, 128, 0, stream>>>(
-        cache1_out, plan, act2_fp8, act2_scale, p.inter_size, p.swiglu_limit, known_active);
+    constexpr auto kernel = DecodeReduceSiluQuantKernel<128, true, 4, T>;
+    LAUNCH_KERNEL_WITH_PDL(kernel, reduce_blocks, 128, 0, stream, cache1_out, plan, act2_fp8, act2_scale, p.inter_size,
+                           p.swiglu_limit, known_active);
   } else if (p.inter_size <= 640 && sizeof(T) == 2) {
     const int reduce_blocks = std::max(1, std::min(total_pairs_cap, sm_count * 8));
-    DecodeReduceSiluQuantKernel<160, true, 4, T><<<reduce_blocks, 160, 0, stream>>>(
-        cache1_out, plan, act2_fp8, act2_scale, p.inter_size, p.swiglu_limit, known_active);
+    constexpr auto kernel = DecodeReduceSiluQuantKernel<160, true, 4, T>;
+    LAUNCH_KERNEL_WITH_PDL(kernel, reduce_blocks, 160, 0, stream, cache1_out, plan, act2_fp8, act2_scale, p.inter_size,
+                           p.swiglu_limit, known_active);
   } else if (p.inter_size <= 768) {
     const int reduce_blocks = std::max(1, std::min(total_pairs_cap, sm_count * 8));
-    DecodeReduceSiluQuantKernel<96, true, 8, T><<<reduce_blocks, 96, 0, stream>>>(
-        cache1_out, plan, act2_fp8, act2_scale, p.inter_size, p.swiglu_limit, known_active);
+    constexpr auto kernel = DecodeReduceSiluQuantKernel<96, true, 8, T>;
+    LAUNCH_KERNEL_WITH_PDL(kernel, reduce_blocks, 96, 0, stream, cache1_out, plan, act2_fp8, act2_scale, p.inter_size,
+                           p.swiglu_limit, known_active);
   } else if (p.inter_size <= 1024) {
     const int reduce_blocks = std::max(1, std::min(total_pairs_cap, sm_count * 8));
-    DecodeReduceSiluQuantKernel<128, true, 8, T><<<reduce_blocks, 128, 0, stream>>>(
-        cache1_out, plan, act2_fp8, act2_scale, p.inter_size, p.swiglu_limit, known_active);
+    constexpr auto kernel = DecodeReduceSiluQuantKernel<128, true, 8, T>;
+    LAUNCH_KERNEL_WITH_PDL(kernel, reduce_blocks, 128, 0, stream, cache1_out, plan, act2_fp8, act2_scale, p.inter_size,
+                           p.swiglu_limit, known_active);
   } else {
     const int reduce_blocks =
         (p.ep_size > 1)
             ? std::max(1, std::min(total_pairs_cap,
                                    std::max(sm_count * 2, (total_pairs_cap + p.ep_size - 1) / p.ep_size * 2)))
             : std::max(1, std::min(total_pairs_cap, sm_count * 8));
-    DecodeReduceSiluQuantKernel<256, false, 8, T><<<reduce_blocks, 256, 0, stream>>>(
-        cache1_out, plan, act2_fp8, act2_scale, p.inter_size, p.swiglu_limit, known_active);
+    constexpr auto kernel = DecodeReduceSiluQuantKernel<256, false, 8, T>;
+    LAUNCH_KERNEL_WITH_PDL(kernel, reduce_blocks, 256, 0, stream, cache1_out, plan, act2_fp8, act2_scale, p.inter_size,
+                           p.swiglu_limit, known_active);
   }
   if (p.evt_silu_end) cudaEventRecord(p.evt_silu_end, stream);
 
@@ -4245,53 +4318,49 @@ bool LaunchHummingWfp4Afp8DecodeMoe(const DecodeMoeLaunchParams<T>& p, cudaStrea
   const int32_t* g2_tile_pair_len = (tile_m2 != tile_m) ? tile_pair_len2 : tile_pair_len;
   if constexpr (sizeof(T) == 2) {
     if (gemm2_use_mulsum) {
-      DispatchGemmKernel<false, true, T>(kind2, is_sm90, tile_m2, pblocks2, act2_fp8, act2_scale,
-                                         reinterpret_cast<const uint4*>(p.w2),
-                                         reinterpret_cast<const uint8_t*>(p.w2_scales), p.w2_global_scale, plan,
-                                         active_pair_tok_id, active_pair_weight, g2_tile_expert, g2_tile_pair_start,
-                                         g2_tile_pair_len, gemm2_out, n2, k2, stream);
+      DispatchGemmKernel<false, true, T>(
+          kind2, is_sm90, tile_m2, pblocks2, act2_fp8, act2_scale, reinterpret_cast<const uint4*>(p.w2),
+          reinterpret_cast<const uint8_t*>(p.w2_scales), p.w2_global_scale, plan, active_pair_tok_id,
+          active_pair_weight, g2_tile_expert, g2_tile_pair_start, g2_tile_pair_len, gemm2_out, n2, k2, stream);
     } else {
-      DispatchGemmKernel<false, false, T>(kind2, is_sm90, tile_m2, pblocks2, act2_fp8, act2_scale,
-                                          reinterpret_cast<const uint4*>(p.w2),
-                                          reinterpret_cast<const uint8_t*>(p.w2_scales), p.w2_global_scale, plan,
-                                          active_pair_tok_id, active_pair_weight, g2_tile_expert, g2_tile_pair_start,
-                                          g2_tile_pair_len, gemm2_out, n2, k2, stream);
+      DispatchGemmKernel<false, false, T>(
+          kind2, is_sm90, tile_m2, pblocks2, act2_fp8, act2_scale, reinterpret_cast<const uint4*>(p.w2),
+          reinterpret_cast<const uint8_t*>(p.w2_scales), p.w2_global_scale, plan, active_pair_tok_id,
+          active_pair_weight, g2_tile_expert, g2_tile_pair_start, g2_tile_pair_len, gemm2_out, n2, k2, stream);
     }
   } else {
-    DispatchGemmKernel<false, false, T>(kind2, is_sm90, tile_m2, pblocks2, act2_fp8, act2_scale,
-                                        reinterpret_cast<const uint4*>(p.w2),
-                                        reinterpret_cast<const uint8_t*>(p.w2_scales), p.w2_global_scale, plan,
-                                        active_pair_tok_id, active_pair_weight, g2_tile_expert, g2_tile_pair_start,
-                                        g2_tile_pair_len, gemm2_out, n2, k2, stream);
+    DispatchGemmKernel<false, false, T>(
+        kind2, is_sm90, tile_m2, pblocks2, act2_fp8, act2_scale, reinterpret_cast<const uint4*>(p.w2),
+        reinterpret_cast<const uint8_t*>(p.w2_scales), p.w2_global_scale, plan, active_pair_tok_id, active_pair_weight,
+        g2_tile_expert, g2_tile_pair_start, g2_tile_pair_len, gemm2_out, n2, k2, stream);
+  }
+  if (gemm2_use_mulsum && p.shared_output != nullptr) {
+    if (p.evt_gemm2_end) cudaEventRecord(p.evt_gemm2_end, stream);
+    if (p.evt_mulsum_start) cudaEventRecord(p.evt_mulsum_start, stream);
+    InvokeHummingMoeFinalize(gemm2_out, nullptr, nullptr, tok_pair_idx, p.shared_output, p.output, p.total_tokens, n2,
+                             eff_topk, false, stream);
+    if (p.evt_mulsum_end) cudaEventRecord(p.evt_mulsum_end, stream);
+    return true;
   }
   if (gemm2_use_mulsum) {
     if (p.evt_mulsum_start) cudaEventRecord(p.evt_mulsum_start, stream);
     const int32_t x_blocks = ((n2 >> 3) + 63) / 64;
     const dim3 mul_grid(x_blocks, p.total_tokens);
-    const bool has_residual = (p.residual != nullptr) && ((reinterpret_cast<uintptr_t>(p.residual) & 15u) == 0);
-    auto launch_mulsum = [&](auto res_tag) {
-      constexpr bool kHasRes = decltype(res_tag)::value;
-      if (eff_topk == 6) {
-        DecodeMulSumKernel<T, 6, kHasRes><<<mul_grid, 64, 0, stream>>>(
-            p.output, p.residual, gemm2_out, tok_pair_idx, n2, eff_topk);
-      } else if (eff_topk == 7) {
-        DecodeMulSumKernel<T, 7, kHasRes><<<mul_grid, 64, 0, stream>>>(
-            p.output, p.residual, gemm2_out, tok_pair_idx, n2, eff_topk);
-      } else if (eff_topk == 3) {
-        DecodeMulSumKernel<T, 3, kHasRes><<<mul_grid, 64, 0, stream>>>(
-            p.output, p.residual, gemm2_out, tok_pair_idx, n2, eff_topk);
-      } else if (eff_topk == 8) {
-        DecodeMulSumKernel<T, 8, kHasRes><<<mul_grid, 64, 0, stream>>>(
-            p.output, p.residual, gemm2_out, tok_pair_idx, n2, eff_topk);
-      } else {
-        DecodeMulSumKernel<T, 0, kHasRes><<<mul_grid, 64, 0, stream>>>(
-            p.output, p.residual, gemm2_out, tok_pair_idx, n2, eff_topk);
-      }
-    };
-    if (has_residual) {
-      launch_mulsum(std::true_type{});
+    if (eff_topk == 6) {
+      constexpr auto kernel = DecodeMulSumKernel<T, 6>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, mul_grid, 64, 0, stream, p.output, gemm2_out, tok_pair_idx, n2, eff_topk);
+    } else if (eff_topk == 7) {
+      constexpr auto kernel = DecodeMulSumKernel<T, 7>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, mul_grid, 64, 0, stream, p.output, gemm2_out, tok_pair_idx, n2, eff_topk);
+    } else if (eff_topk == 3) {
+      constexpr auto kernel = DecodeMulSumKernel<T, 3>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, mul_grid, 64, 0, stream, p.output, gemm2_out, tok_pair_idx, n2, eff_topk);
+    } else if (eff_topk == 8) {
+      constexpr auto kernel = DecodeMulSumKernel<T, 8>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, mul_grid, 64, 0, stream, p.output, gemm2_out, tok_pair_idx, n2, eff_topk);
     } else {
-      launch_mulsum(std::false_type{});
+      constexpr auto kernel = DecodeMulSumKernel<T, 0>;
+      LAUNCH_KERNEL_WITH_PDL(kernel, mul_grid, 64, 0, stream, p.output, gemm2_out, tok_pair_idx, n2, eff_topk);
     }
     if (p.evt_mulsum_end) cudaEventRecord(p.evt_mulsum_end, stream);
   } else {
@@ -4301,10 +4370,6 @@ bool LaunchHummingWfp4Afp8DecodeMoe(const DecodeMoeLaunchParams<T>& p, cudaStrea
   if (p.evt_gemm2_end) cudaEventRecord(p.evt_gemm2_end, stream);
   return true;
 }
-
-template bool CanDecodeMoeFuseResidual<__nv_bfloat16>(const DecodeMoeLaunchParams<__nv_bfloat16>&);
-template bool CanDecodeMoeFuseResidual<__half>(const DecodeMoeLaunchParams<__half>&);
-template bool CanDecodeMoeFuseResidual<float>(const DecodeMoeLaunchParams<float>&);
 
 template bool LaunchHummingWfp4Afp8DecodeMoe<__nv_bfloat16>(const DecodeMoeLaunchParams<__nv_bfloat16>&, cudaStream_t);
 template bool LaunchHummingWfp4Afp8DecodeMoe<__half>(const DecodeMoeLaunchParams<__half>&, cudaStream_t);

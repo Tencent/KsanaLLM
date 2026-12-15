@@ -21,30 +21,18 @@ CpCommunicator::CpCommunicator(const RuntimeConfig& runtime_config, std::shared_
     : context_(context) {
 #ifdef ENABLE_CUDA
   inter_data_type_ = runtime_config.inter_data_type;
-  EventCreateWithFlags(&comm_finish_event_, EVENT_DISABLE_TIMING);
   nccl_all_gather_layer_ = std::make_shared<NcclAllGatherLayer>();
   nccl_all_gather_layer_->Init({}, runtime_config, context_, context_->device->GetDeviceId());
   gather_first_dim_layer_ = std::make_shared<GatherFirstDimLayer>();
   gather_first_dim_layer_->Init({}, runtime_config, context_, context_->device->GetDeviceId());
 #elif defined(ENABLE_KUNLUN)
   inter_data_type_ = runtime_config.inter_data_type;
-  EventCreateWithFlags(&input_ready_event_, EVENT_DISABLE_TIMING);
-  EventCreateWithFlags(&comm_finish_event_, EVENT_DISABLE_TIMING);
   bkcl_all_gather_layer_ = std::make_shared<BkclAllGatherLayer>();
   bkcl_all_gather_layer_->Init({}, runtime_config, context_, context_->device->GetDeviceId());
   gather_first_dim_layer_ = std::make_shared<GatherFirstDimLayer>();
   gather_first_dim_layer_->Init({}, runtime_config, context_, context_->device->GetDeviceId());
   copy_layer_ = std::make_shared<CopyLayer>();
   copy_layer_->Init({}, runtime_config, context_, context_->device->GetDeviceId());
-#endif
-}
-
-CpCommunicator::~CpCommunicator() {
-#ifdef ENABLE_KUNLUN
-  EventDestroy(input_ready_event_);
-#endif
-#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
-  EventDestroy(comm_finish_event_);
 #endif
 }
 
@@ -119,13 +107,6 @@ Status CpCommunicator::AllGatherImpl(const Tensor& local, Tensor& output, size_t
   }
 
   STATUS_CHECK_RETURN(nccl_all_gather_layer_->Forward(gather_input, &output, nullptr, {}, &cp_comm));
-
-  // NOTE(karlluo): multiple event in nccl will cause preformance regression, so the comm stream is
-  // only synchronized when context/decode do not already run serially.
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(comm_finish_event_, context_->device->GetCommStream());
-    StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
-  }
 #elif defined(ENABLE_KUNLUN)
   // Mirrors the CUDA branch above exactly; see its comments for the rationale. The only mechanical
   // difference is BkclAllGatherLayer's vector-based interface: input_tensors.size() == 1 selects its
@@ -164,19 +145,10 @@ Status CpCommunicator::AllGatherImpl(const Tensor& local, Tensor& output, size_t
   }
 
   {
-    if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
-      EventRecord(input_ready_event_, context_->device->GetPrimaryComputeStream());
-      StreamWaitEvent(context_->device->GetCommStream(), input_ready_event_);
-    }
     std::vector<Tensor> inputs = {*gather_input};
     std::vector<Tensor> outputs = {output};
     STATUS_CHECK_RETURN(bkcl_all_gather_layer_->Forward(inputs, outputs, {}, &cp_comm));
     output = outputs[0];
-  }
-
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(comm_finish_event_, context_->device->GetCommStream());
-    StreamWaitEvent(context_->device->GetPrimaryComputeStream(), comm_finish_event_);
   }
 #else
   output = local;

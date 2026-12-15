@@ -38,12 +38,7 @@ Status BkclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, 
     return Status(RET_INVALID_ARGUMENT, "BKCL allreduce requires input and output tensors");
   }
   const DataType input_dtype = input_tensors[0].dtype;
-  XPUStream stream;
-  if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    stream = context_->device->GetPrimaryComputeStream().Get();
-  } else {
-    stream = context_->device->GetCommStream().Get();
-  }
+  XPUStream stream = context_->device->GetPrimaryComputeStream().Get();
 
   // CP's ATTN_TP sub-group reduces over its own communicator and rank count instead of the
   // node-wide TP ones (mirrors NcclAllReduceSumLayer::Forward); a sub-group stays identity-sized

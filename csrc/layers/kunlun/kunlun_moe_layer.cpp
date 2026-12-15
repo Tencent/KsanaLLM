@@ -214,10 +214,9 @@ Status KunlunMoeLayer::SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspa
 }
 
 Status KunlunMoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1,
-                               const Tensor* w2, const Tensor* shared_output, Tensor* output, Tensor* workspace,
+                               const Tensor* w2, const Tensor* /*eplb_map*/, Tensor* output, Tensor* workspace,
                                const Tensor* e_score_bias, const Tensor* input_ids, const LayerExecContext& exec_ctx) {
   // Adapt the typed BaseMoeLayer interface to the vector-based ForwardT below.
-  // The unused eplb_map slot carries shared_output for fused finalize.
   // Kunlun ignores input_ids for hash gating, but it DOES support the sigmoid-routing
   // e-score-correction bias and — for the sqrtsoftplus gate — per-token VL (image-span) routing.
   // ForwardT reads the text bias from input_tensors[5] (with [4] the expert_map placeholder slot),
@@ -251,13 +250,13 @@ Status KunlunMoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating
   Status status;
   switch (inter_data_type_) {
     case DataType::TYPE_FP16:
-      status = ForwardT<float16>(input_tensors, output_tensors, input_ids, shared_output, exec_ctx);
+      status = ForwardT<float16>(input_tensors, output_tensors, input_ids, exec_ctx);
       break;
     case DataType::TYPE_BF16:
-      status = ForwardT<bfloat16>(input_tensors, output_tensors, input_ids, shared_output, exec_ctx);
+      status = ForwardT<bfloat16>(input_tensors, output_tensors, input_ids, exec_ctx);
       break;
     case DataType::TYPE_FP32:
-      status = ForwardT<float>(input_tensors, output_tensors, input_ids, shared_output, exec_ctx);
+      status = ForwardT<float>(input_tensors, output_tensors, input_ids, exec_ctx);
       break;
     default:
       KLLM_THROW(fmt::format("{}: Unsupported Dtype type: {}.", __PRETTY_FUNCTION__, inter_data_type_));
@@ -269,8 +268,7 @@ Status KunlunMoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating
 
 template <typename T>
 Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
-                                const Tensor* input_ids, const Tensor* shared_output_tensor,
-                                const LayerExecContext& exec_ctx) {
+                                const Tensor* input_ids, const LayerExecContext& exec_ctx) {
   // Input tensors:
   //   [0] hidden_states [num_tokens, hidden_units]
   //   [1] gating_output [num_tokens, num_experts]
@@ -331,6 +329,7 @@ Status KunlunMoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   xdnn::Context* ctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(GetComputeStream(exec_ctx)));
   const int64_t ncluster = ctx->ncluster();
 
+  const Tensor* shared_output_tensor = exec_ctx.shared_expert_output;
   const T* shared_output = shared_output_tensor != nullptr ? shared_output_tensor->GetPtr<T>() : nullptr;
 
   // Activation type and gated-ness, validated and cached in Init (params_ never changes after Init).

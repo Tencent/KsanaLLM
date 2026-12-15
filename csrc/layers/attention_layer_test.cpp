@@ -100,7 +100,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
   std::vector<size_t> input_shape = {2, 12288};
   CreateHalfDataTypeTensor(qkv, input_shape, GetDataType<half>());
   CreateHalfDataTypeTensor(input_len, {2}, GetDataType<uint64_t>(), sizeof(uint64_t));
-  CreateHalfDataTypeTensor(prefix_offsets, {2}, GetDataType<int>(), sizeof(int));
+  CreateHalfDataTypeTensor(prefix_offsets, {2}, GetDataType<uint64_t>(), sizeof(uint64_t));
   CreateHalfDataTypeTensor(pos, {2}, GetDataType<uint64_t>(), /*dtype_size*/ sizeof(uint64_t));
   CreateHalfDataTypeTensor(mask, {2}, GetDataType<uint64_t>(), /*dtype_size*/ sizeof(uint64_t));
 
@@ -121,7 +121,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
   void* input_len_ptr = input_len.GetPtr<void>();
   std::vector<uint64_t> input_len_cpu({0, 2});
   Memcpy(input_len_ptr, input_len_cpu.data(), input_len_cpu.size() * sizeof(uint64_t), MEMCPY_HOST_TO_DEVICE);
-  Memset(prefix_offsets.GetPtr<void>(), 0, 2 * sizeof(int));
+  Memset(prefix_offsets.GetPtr<void>(), 0, 2 * sizeof(uint64_t));
   flag_tensor.GetPtr<bool>()[0] = true;  // use_cache
   Tensor output_tensor;
   CreateHalfDataTypeTensor(output_tensor, input_shape, GetDataType<half>());
@@ -247,7 +247,7 @@ constexpr int kPagedRotaryDim = 128;
 constexpr int kPagedMaxPositionEmbeddings = 2048;
 constexpr int kPagedQkvCols = (kPagedHeadNum + kPagedKvHeadNum * 2) * kPagedHeadSize;  // fused QKV row stride
 constexpr int kPagedOutCols = kPagedHeadNum * kPagedHeadSize;                          // attention output width
-constexpr size_t kPagedKvBlockBytes = 1 << 20;   // 1 MiB per K/V block, >> what the kernels touch
+constexpr size_t kPagedKvBlockBytes = 1 << 20;    // 1 MiB per K/V block, >> what the kernels touch
 constexpr size_t kPagedWorkspaceBytes = 1 << 20;  // covers the fp8 Q workspace the FA3 path quantizes into
 
 // hpc-ops kernels are Hopper (sm90a) only; Blackwell (sm100/sm120) has no kernel image for them,
@@ -344,13 +344,13 @@ std::vector<std::any> MakePagedInitParams(DataType kv_cache_dtype, bool is_multi
                                kPagedHeadNum,
                                kPagedKvHeadNum,
                                static_cast<uint32_t>(kPagedHeadSize),
-                               kPagedQkvCols,          // stride_size
+                               kPagedQkvCols,           // stride_size
                                static_cast<size_t>(1),  // tensor_para_size
                                kv_cache_dtype,
                                1.0f,  // k_scale: the hpc fp8 kernels take a per-tensor dequant scale
                                1.0f,  // v_scale
                                static_cast<uint32_t>(kPagedRotaryDim),
-                               10000.0f,                // rope_theta
+                               10000.0f,                  // rope_theta
                                static_cast<uint32_t>(0),  // qk_rope_head_dim
                                static_cast<uint32_t>(0),  // qk_nope_head_dim
                                static_cast<uint32_t>(0),  // q_lora_rank
@@ -375,16 +375,15 @@ std::vector<std::any> MakePagedInitParams(DataType kv_cache_dtype, bool is_multi
 // either kernel propagates to the caller. `allow_paged_fa3` is the per-call FA3 paged opt-in and
 // only matters once hpc-ops is off, since the hpc branches return before the FA dispatch.
 void RunPagedPrefillAndDecode(DataType kv_cache_dtype, const RuntimeConfig& runtime_config,
-                              std::shared_ptr<Context> context, PagedKvCache& cache,
-                              bool allow_paged_fa3 = false) {
+                              std::shared_ptr<Context> context, PagedKvCache& cache, bool allow_paged_fa3 = false) {
   Tensor cos_sin_cache_tensor(MemoryLocation::LOCATION_DEVICE, GetDataType<half>(),
                               {kPagedRotaryDim, kPagedMaxPositionEmbeddings});
   Tensor empty_mrope_section;
   Tensor empty_q_norm_weight;
   Tensor empty_k_norm_weight;
   // The FA3 paged fp8 path compacts Q into the layer workspace; the hpc paths ignore it.
-  auto workspace = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
-                                            std::vector<size_t>{kPagedWorkspaceBytes});
+  auto workspace =
+      std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, std::vector<size_t>{kPagedWorkspaceBytes});
 
   // ============================ Prefill (AttenVarlen paged branches) ============================
   {
@@ -404,7 +403,8 @@ void RunPagedPrefillAndDecode(DataType kv_cache_dtype, const RuntimeConfig& runt
 
     // seqlen / cumulative offsets (uint64, read as int64): {0, total_tokens}.
     Tensor input_len = UploadDeviceTensor<uint64_t>({0, static_cast<uint64_t>(total_tokens)});
-    Tensor prefix_offsets = ZeroDeviceTensor({static_cast<size_t>(batch + 1)}, TYPE_INT32);
+    // CacheCopyFlashAttnLayout reads prefix offsets as size_t, matching production's uint64 tensor.
+    Tensor prefix_offsets = ZeroDeviceTensor({static_cast<size_t>(batch + 1)}, GetDataType<uint64_t>());
     Tensor pos = UploadDeviceTensor<uint64_t>({0, 1});
     Tensor mask = UploadDeviceTensor<uint64_t>({1, 1});
     Tensor kv_cache_offset = UploadDeviceTensor<int32_t>({0, 1});  // kv_cache_offset (int) per seq
@@ -439,6 +439,9 @@ void RunPagedPrefillAndDecode(DataType kv_cache_dtype, const RuntimeConfig& runt
     flash_params.allow_paged_fa3 = allow_paged_fa3;
 
     EXPECT_TRUE(flash_attention_layer.Forward(flash_params, &output_tensor).OK());
+    // Check the async prefill before its inputs are destroyed (cudaFree can report kernel errors).
+    StreamSynchronize(context->device->GetPrimaryComputeStream());
+    CUDA_CHECK(cudaGetLastError());
     EXPECT_EQ(output_tensor.shape[0], static_cast<size_t>(total_tokens));
     EXPECT_EQ(output_tensor.shape[1], static_cast<size_t>(kPagedOutCols));
   }
@@ -471,8 +474,9 @@ void RunPagedPrefillAndDecode(DataType kv_cache_dtype, const RuntimeConfig& runt
     // forward_shape carries scalars in its .shape vector (see forwarding_context.cpp):
     // [3]=batch, [4]=max_tokens, [5]=layer_block_num, [12]=total_decode_tokens.
     Tensor forward_shape(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
-    forward_shape.shape = {0, 0, 0, static_cast<size_t>(batch), static_cast<size_t>(context_len),
-                           static_cast<size_t>(1), 0, 0, 0, 0, 0, 0, static_cast<size_t>(total_tokens)};
+    forward_shape.shape = {
+        0, 0, 0, static_cast<size_t>(batch),       static_cast<size_t>(context_len), static_cast<size_t>(1), 0, 0, 0,
+        0, 0, 0, static_cast<size_t>(total_tokens)};
 
     PagedAttentionInputs inputs;
     inputs.query = &query;
@@ -492,26 +496,21 @@ void RunPagedPrefillAndDecode(DataType kv_cache_dtype, const RuntimeConfig& runt
 
     std::vector<Tensor> paged_outputs = {paged_output};
     EXPECT_TRUE(paged_attention_layer.Forward(inputs, paged_outputs).OK());
+    StreamSynchronize(context->device->GetPrimaryComputeStream());
+    CUDA_CHECK(cudaGetLastError());
     EXPECT_EQ(paged_outputs[0].shape[0], static_cast<size_t>(total_tokens));
     EXPECT_EQ(paged_outputs[0].shape[1], static_cast<size_t>(kPagedOutCols));
   }
-
-  // Both Forward calls above are async, so an illegal access inside a kernel would otherwise surface
-  // as an unrelated later test failing. Drain and check here instead, while the cause is still on
-  // screen — these paths compute their own scratch sizes, which is where such a bug would come from.
-  StreamSynchronize(context->device->GetPrimaryComputeStream());
-  CUDA_CHECK(cudaGetLastError());
 }
 
 // Base config for the paged tests. `use_hpc_attention` is the RESOLVED flag — the one
 // IsUsingHpcAttention() reads — not flash_attn_impl_choice, which on its own no longer selects
 // hpc-ops since `auto` can resolve to it too (see ResolveUseHpcAttention).
-AttnBackendConfig MakePagedAttnBackendConfig(DataType kv_cache_dtype, size_t block_token_num,
-                                             bool use_hpc_attention) {
+AttnBackendConfig MakePagedAttnBackendConfig(DataType kv_cache_dtype, size_t block_token_num, bool use_hpc_attention) {
   AttnBackendConfig config;
   Singleton<Environment>::GetInstance()->GetAttnBackendConfig(config);
-  config.flash_attn_impl_choice = use_hpc_attention ? AttnBackendConfig::FlashAttnImplChoice::HPC
-                                                    : AttnBackendConfig::FlashAttnImplChoice::AUTO;
+  config.flash_attn_impl_choice =
+      use_hpc_attention ? AttnBackendConfig::FlashAttnImplChoice::HPC : AttnBackendConfig::FlashAttnImplChoice::AUTO;
   config.use_hpc_attention = use_hpc_attention;
   config.enable_blocked_multi_token_forwarding_kv = true;  // precondition for every paged branch
   config.use_flashinfer_for_decode = false;
@@ -560,6 +559,7 @@ TEST_F(LayerTest, HpcPagedAttentionFp8KvCacheTest) {
     GTEST_SKIP() << "hpc-ops attention is compiled for SM90 (Hopper) only.";
   }
   for (size_t block_token_num : {32, 64}) {
+    SCOPED_TRACE(::testing::Message() << "block_token_num=" << block_token_num);
     const AttnBackendConfig hpc_cfg =
         MakePagedAttnBackendConfig(TYPE_FP8_E4M3, block_token_num, /*use_hpc_attention=*/true);
     ScopedAttnBackendConfig scoped_cfg(hpc_cfg);

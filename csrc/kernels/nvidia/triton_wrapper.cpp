@@ -86,9 +86,6 @@ TritonWrapper::TritonWrapper() {
       "hidden_size",         "rms_eps",         "mhc_pre_eps", "mhc_sinkhorn_eps",
       "mhc_post_mult_value", "sinkhorn_repeat", "n_splits",    "mhc_mult"};
   kernel_key_map_["mhc_head_big_fuse_kernel"] = {"hidden_size", "rms_eps", "mhc_pre_eps", "n_splits", "mhc_mult"};
-  kernel_key_map_["mhc_reduce_sinkhorn_kernel"] = {
-      "hidden_size",         "rms_eps",         "mhc_pre_eps", "mhc_sinkhorn_eps",
-      "mhc_post_mult_value", "sinkhorn_repeat", "n_splits",    "mhc_mult"};
   kernel_key_map_["mhc_apply_pre_kernel"] = {"hidden_size", "mhc_mult"};
   kernel_key_map_["mhc_apply_pre_with_norm_kernel"] = {"hidden_size", "norm_eps", "mhc_mult"};
   kernel_key_map_["_quant_tensor_kernel"] = {"N"};
@@ -506,8 +503,8 @@ IndexerCandidateArtifact FindIndexerCandidateArtifact(const std::string& kernels
   const auto configs = FindKernelArtifactPaths(kernels_dir, stem + ".json");
   const auto cubins = FindKernelArtifactPaths(kernels_dir, stem + ".cubin");
   if (configs.size() != 1 || cubins.size() != 1) {
-    throw std::runtime_error(fmt::format("{} needs one JSON and one cubin, found {} and {}", stem, configs.size(),
-                                         cubins.size()));
+    throw std::runtime_error(
+        fmt::format("{} needs one JSON and one cubin, found {} and {}", stem, configs.size(), cubins.size()));
   }
   const auto directory = fs::path(configs.front()).parent_path();
   if (directory != fs::path(cubins.front()).parent_path() || (!job_dir.empty() && directory != job_dir)) {
@@ -618,7 +615,7 @@ namespace {
 void LaunchIndexerCandidate(const TritonKernel& kernel, void** args, unsigned x, unsigned y, cudaStream_t stream) {
   // These artifacts use ordinary stream dependencies, without the PDL protocol.
   CUDA_CHECK_WITH_LOG(cuLaunchKernel(kernel.kernel, x, y, 1, kernel.block_x, kernel.block_y, kernel.block_z,
-                                    kernel.shm_size, stream, args, nullptr),
+                                     kernel.shm_size, stream, args, nullptr),
                       "Indexer candidate launch");
 }
 }  // namespace
@@ -632,18 +629,17 @@ void TritonWrapper::SortIndexerCandidates(const IndexerCandidateKernels& kernels
 
 void TritonWrapper::ScoreIndexerCandidates(const IndexerCandidateKernels& kernels, const uint8_t* query,
                                            const void* cache, const float* weights, const int32_t* block_table,
-                                           const int32_t* lengths, const int32_t* candidates,
-                                           const int32_t* batch_ids, float* logits, int rows, int width,
-                                           int table_stride, int cache_stride, int queries_per_request,
-                                           cudaStream_t stream) {
+                                           const int32_t* lengths, const int32_t* candidates, const int32_t* batch_ids,
+                                           float* logits, int rows, int width, int table_stride, int cache_stride,
+                                           int queries_per_request, cudaStream_t stream) {
   if (rows == 0) return;
   const int64_t elements = static_cast<int64_t>(rows) * width;
   KLLM_CHECK(elements > 0 && elements <= std::numeric_limits<int>::max());
   int count = static_cast<int>(elements);
   auto clear_args = TritonArgs(&logits, &count);
   LaunchIndexerCandidate(*kernels.clear, clear_args.data(), CeilDiv(count, kIndexerCandidateClearTile), 1, stream);
-  auto args = TritonArgs(&query, &cache, &cache, &weights, &block_table, &lengths, &candidates, &batch_ids,
-                         &logits, &table_stride, &cache_stride, &width, &queries_per_request);
+  auto args = TritonArgs(&query, &cache, &cache, &weights, &block_table, &lengths, &candidates, &batch_ids, &logits,
+                         &table_stride, &cache_stride, &width, &queries_per_request);
   constexpr int kCandidatePositions = IndexerCandidateKernels::kCapacity * IndexerCandidateKernels::kGroup;
   static_assert(kCandidatePositions % kIndexerCandidateScoreTile == 0);
   LaunchIndexerCandidate(*kernels.score, args.data(), kCandidatePositions / kIndexerCandidateScoreTile, rows, stream);
@@ -1136,11 +1132,10 @@ void TritonWrapper::InvokeHcMix(const T* hyper_input_normed, const T* w_down, co
   void* counters_ptr = counters;
 
   auto args = TritonArgs(&x_ptr, &w_down_ptr, &w_up_ptr, &t_raw_ptr, &out_ptr, &counters_ptr, &K, &LOWRANK, &HS,
-                        &num_rows, &num_ctas, &inv_hc);
+                         &num_rows, &num_ctas, &inv_hc);
 
-  std::unordered_map<std::string, std::string> map = {{"HC", ConvertToString(hc)},
-                                                      {"HS", ConvertToString(hs)},
-                                                      {"LOWRANK", ConvertToString(lowrank)}};
+  std::unordered_map<std::string, std::string> map = {
+      {"HC", ConvertToString(hc)}, {"HS", ConvertToString(hs)}, {"LOWRANK", ConvertToString(lowrank)}};
 
   // Persistent kernel: 1 CTA per SM, grid barriers coordinate the phases.
   size_t grid_x = static_cast<size_t>(num_ctas);
@@ -1149,17 +1144,17 @@ void TritonWrapper::InvokeHcMix(const T* hyper_input_normed, const T* w_down, co
   InvokeTritonKernel(kernel_name, args.data(), map, grid_x, 1, 1, stream, /*allow_pdl=*/false);
 }
 
-#define INVOKE_HC_MIX(T)                                                                                          \
-  template void TritonWrapper::InvokeHcMix<T>(const T* hyper_input_normed, const T* w_down, const T* w_up,        \
-                                              float* t_raw, int32_t* counters, T* output, int rows, int hc,      \
-                                              int hs, int lowrank, cudaStream_t stream)
+#define INVOKE_HC_MIX(T)                                                                                            \
+  template void TritonWrapper::InvokeHcMix<T>(const T* hyper_input_normed, const T* w_down, const T* w_up,          \
+                                              float* t_raw, int32_t* counters, T* output, int rows, int hc, int hs, \
+                                              int lowrank, cudaStream_t stream)
 INVOKE_HC_MIX(half);
 INVOKE_HC_MIX(__nv_bfloat16);
 #undef INVOKE_HC_MIX
 
-void TritonWrapper::InvokePleNgramHash(const int64_t* contexts, const int64_t* multipliers,
-                                       const int64_t* vocab_sizes, const int64_t* offsets, int64_t* output,
-                                       int num_outputs, int32_t eos_token_id, cudaStream_t stream) {
+void TritonWrapper::InvokePleNgramHash(const int64_t* contexts, const int64_t* multipliers, const int64_t* vocab_sizes,
+                                       const int64_t* offsets, int64_t* output, int num_outputs, int32_t eos_token_id,
+                                       cudaStream_t stream) {
   // Runtime (non-constexpr) arg order matches the python signature:
   //   contexts_ptr, multipliers_ptr, vocab_sizes_ptr, offsets_ptr, output_ptr,
   //   num_outputs, eos_token_id

@@ -149,7 +149,6 @@ bool DcuCustomCollectives::EnsureReady() {
 
 bool DcuCustomCollectives::PrepareGraph() {
   if (tp_size_ <= 1) return true;
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) return false;
   // Qwen TP2 graphs deliberately capture only the fixed-address AITER
   // collective. RCCL remains the eager fallback, but is not admitted into
   // this graph path until its multi-rank capture ordering is validated.
@@ -159,9 +158,7 @@ bool DcuCustomCollectives::PrepareGraph() {
 Status DcuCustomCollectives::Reduce(const Tensor& input, Tensor& output) {
   PROFILE_EVENT_SCOPE(D2D_CommunicationStaging_AiterCustomAllReduce, "D2D.CommunicationStaging.AiterCustomAllReduce",
                       rank_);
-  hipStream_t stream = context_->global->IsRunContextDecodeAndDecodeSerially()
-                           ? context_->device->GetPrimaryComputeStream().Get()
-                           : context_->device->GetCommStream().Get();
+  hipStream_t stream = context_->device->GetPrimaryComputeStream().Get();
   std::string error;
   if (!InvokeAiterCustomAllReduceBf16(
           aiter_custom_all_reduce_handle_.get(), input.GetPtr<void>(), output.GetPtr<void>(), input.GetElementNumber(),
@@ -176,9 +173,7 @@ Status DcuCustomCollectives::Reduce(const Tensor& input, Tensor& output) {
 Status DcuCustomCollectives::Gather(const Tensor& input, Tensor& output) {
   PROFILE_EVENT_SCOPE(D2D_CommunicationStaging_AiterCustomAllGather, "D2D.CommunicationStaging.AiterCustomAllGather",
                       rank_);
-  hipStream_t stream = context_->global->IsRunContextDecodeAndDecodeSerially()
-                           ? context_->device->GetPrimaryComputeStream().Get()
-                           : context_->device->GetCommStream().Get();
+  hipStream_t stream = context_->device->GetPrimaryComputeStream().Get();
   std::string error;
   if (!InvokeAiterCustomAllGatherLastDimBf16(
           aiter_custom_all_reduce_handle_.get(), input.GetPtr<void>(), output.GetPtr<void>(), input.GetElementNumber(),

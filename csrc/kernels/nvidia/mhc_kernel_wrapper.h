@@ -7,7 +7,7 @@
 
 namespace ksana_llm {
 
-// mHC (Hyper-Connection) AOT TileLang kernels for mHC models.
+// mHC (Hyper-Connection) CUDA and AOT TileLang kernels for mHC models.
 
 // Normal mHC pre: fuse split-K partial reduction, RMS scaling, sigmoid /
 // sinkhorn coefficient computation, and the pre-weighted collapse of the
@@ -30,10 +30,10 @@ void InvokeMhcHeadBigFuse(void* gemm_out_mul, void* gemm_out_sqrsum, void* mhc_s
                           void* layer_input, int num_tokens, int hidden_size, float rms_eps, float mhc_pre_eps,
                           int n_splits, int mhc_mult, cudaStream_t stream);
 
-// Shifted mHC stage 1: reduce this sublayer's split-K GEMM partials into the
-// pre/post/comb coefficients consumed by the next sublayer. pre_mix is stored
-// to global memory instead of being applied here; the next sublayer applies it
-// via InvokeMhcApplyPre[WithNorm].
+// Shifted mHC stage 1: reduce split-K GEMM partials into pre/post/comb.
+// pre_mix is stored for the next sublayer's InvokeMhcApplyPre[WithNorm];
+// post_mix and comb_mix update the current sublayer's residual.
+// Uses native CUDA; requires mhc_mult == 4.
 void InvokeMhcReduceSinkhorn(void* gemm_out_mul, void* gemm_out_sqrsum, void* mhc_scale, void* mhc_base, void* pre_mix,
                              void* post_mix, void* comb_mix, int num_tokens, int hidden_size, float rms_eps,
                              float mhc_pre_eps, float mhc_sinkhorn_eps, float mhc_post_mult_value, int sinkhorn_repeat,

@@ -131,6 +131,9 @@ class BaseMoeLayer : public BaseLayer {
   // Only backends that consume LayerExecContext::vl_correction_bias may opt in.
   virtual bool SupportsVlRouting() const { return false; }
 
+  // Shared output is consumed after all expert GEMMs.
+  virtual bool SupportsSharedOutputFusion() const { return false; }
+
   // True if this MoE backend supports absorbing one quantized shared expert
   // (stored at expert slot params_.expert_num_per_node) during Decode for `hidden_states`
   // using weights `w1`/`w2`.

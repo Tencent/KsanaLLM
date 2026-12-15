@@ -67,11 +67,13 @@ Status DSparkLayer::ForwardMarkovEmbedConfidence(void* embed_out, float* out, co
                                                  int batch_size, int hidden_dim, int markov_rank, int vocab_size,
                                                  int out_stride) {
   auto stream = context_->device->GetPrimaryComputeStream().Get();
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkMarkovEmbedLookup<bfloat16>(embed_out, token_ids, emb_table,
-                                                                                     batch_size, markov_rank, stream));
   if (out != nullptr) {
-    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkConfidence(out, hidden, embed_out, weight, batch_size,
-                                                                      hidden_dim, markov_rank, 1, out_stride, stream));
+    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkMarkovEmbedConfidence(
+        embed_out, out, token_ids, hidden, emb_table, weight, batch_size, hidden_dim, markov_rank, 1, out_stride,
+        stream));
+  } else {
+    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkMarkovEmbedLookup<bfloat16>(
+        embed_out, token_ids, emb_table, batch_size, markov_rank, stream));
   }
   return Status();
 }

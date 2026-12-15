@@ -55,7 +55,6 @@ class DeviceContextT {
   Stream& GetDistributedSendCommStream() { return *dist_send_comm_stream_; }
   Stream& GetDistributedRecvCommStream() { return *dist_recv_comm_stream_; }
 
-  inline bool IsRunContextDecodeAndDecodeSerially() { return is_contextdecode_and_decode_run_serially_; }
   inline bool IsGemmFp8Supported() { return is_gemm_fp8_supported_; }
 
   // Weight status management
@@ -106,7 +105,6 @@ class DeviceContextT {
   std::shared_ptr<Stream> d2h_stream_ = nullptr;
   std::shared_ptr<Stream> d2d_stream_ = nullptr;
 
-  bool is_contextdecode_and_decode_run_serially_{true};
   bool is_gemm_fp8_supported_{false};
   int driver_version_;
 

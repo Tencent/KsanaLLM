@@ -177,9 +177,7 @@ class MhcKernelWrapperTest : public testing::Test {
       GTEST_SKIP() << "mHC AOT cubins target SM90; skipping on compute capability " << major;
     }
     const std::string dir = Singleton<TritonWrapper>::GetInstance()->GetKernelsDir();
-    const std::string canary = dir +
-                               "/mhc/mhc_reduce_sinkhorn_kernel_hidden_size_5120_rms_eps_1e-06_mhc_pre_eps_1e-06_"
-                               "mhc_sinkhorn_eps_1e-06_mhc_post_mult_value_2_sinkhorn_repeat_20_n_splits_16_mhc_mult_4";
+    const std::string canary = dir + "/mhc/mhc_apply_pre_with_norm_kernel_hidden_size_5120_norm_eps_1e-06_mhc_mult_4";
     if (!std::filesystem::exists(canary + ".json") || !std::filesystem::exists(canary + ".cubin")) {
       GTEST_SKIP() << "mHC shifted AOT artifacts not found under " << dir;
     }

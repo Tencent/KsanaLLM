@@ -29,82 +29,13 @@
 #include <vector>
 
 #include "csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
+#include "csrc/kernels/nvidia/all_reduce/custom_all_reduce_v2.cuh"
 #include "csrc/utils/nvidia/cuda_utils.h"
 
 using namespace llm_kernels::utils;
 
 namespace llm_kernels {
 namespace nvidia {
-
-#define DINLINE __device__ __forceinline__
-
-// scalar cast functions
-DINLINE float upcast_s(half val) { return __half2float(val); }
-
-template <typename T>
-DINLINE T downcast_s(float val);
-template <>
-DINLINE half downcast_s(float val) {
-  return __float2half(val);
-}
-
-// scalar add functions
-// for some reason when compiling with Pytorch, the + operator for half and
-// bfloat is disabled so we call the intrinsics directly
-DINLINE half& assign_add(half& a, half b) {
-  a = __hadd(a, b);
-  return a;
-}
-DINLINE float& assign_add(float& a, float b) { return a += b; }
-
-#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
-DINLINE float upcast_s(nv_bfloat16 val) { return __bfloat162float(val); }
-template <>
-DINLINE nv_bfloat16 downcast_s(float val) {
-  return __float2bfloat16(val);
-}
-DINLINE nv_bfloat16& assign_add(nv_bfloat16& a, nv_bfloat16 b) {
-  a = __hadd(a, b);
-  return a;
-}
-#endif
-
-template <typename T, int N>
-DINLINE array_t<T, N>& packed_assign_add(array_t<T, N>& a, array_t<T, N> b) {
-#pragma unroll
-  for (int i = 0; i < N; i++) {
-    assign_add(a.data[i], b.data[i]);
-  }
-  return a;
-}
-
-template <typename T, int N>
-DINLINE array_t<float, N> upcast(array_t<T, N> val) {
-  if constexpr (std::is_same<T, float>::value) {
-    return val;
-  } else {
-    array_t<float, N> out;
-#pragma unroll
-    for (int i = 0; i < N; i++) {
-      out.data[i] = upcast_s(val.data[i]);
-    }
-    return out;
-  }
-}
-
-template <typename O>
-DINLINE O downcast(array_t<float, O::size> val) {
-  if constexpr (std::is_same<typename O::type, float>::value) {
-    return val;
-  } else {
-    O out;
-#pragma unroll
-    for (int i = 0; i < O::size; i++) {
-      out.data[i] = downcast_s<typename O::type>(val.data[i]);
-    }
-    return out;
-  }
-}
 
 static DINLINE void st_flag_release(FlagType* flag_addr, FlagType flag) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -152,12 +83,10 @@ DINLINE void multi_gpu_barrier(const RankSignals& sg, Signal* self_sg, int rank,
     auto self_counter_ptr = &self_sg->peer_counter[val % 2][blockIdx.x][threadIdx.x];
     if constexpr (need_fence) {
       st_flag_release(peer_counter_ptr, val);
-      while (ld_flag_acquire(self_counter_ptr) != val)
-        ;
+      while (ld_flag_acquire(self_counter_ptr) != val);
     } else {
       st_flag_volatile(peer_counter_ptr, val);
-      while (ld_flag_volatile(self_counter_ptr) != val)
-        ;
+      while (ld_flag_volatile(self_counter_ptr) != val);
     }
   }
   if constexpr (is_start || need_fence) __syncthreads();
@@ -249,21 +178,30 @@ __global__ void __launch_bounds__(512, 1)
 // Note: this class does not own any device memory. Any required buffers
 // are passed in from the constructor.
 CustomAllreduce::CustomAllreduce(void* rank_data, size_t rank_data_sz, int rank, int world_size, bool full_nvlink,
-                                 uint32_t root_rank)
+                                 uint32_t root_rank, size_t max_push_message_bytes)
     : rank_(rank),
       world_size_(world_size),
       full_nvlink_(full_nvlink),
       root_rank_(root_rank),
+      max_push_message_bytes_(max_push_message_bytes),
       d_rank_data_base_(reinterpret_cast<RankData*>(rank_data)),
       d_rank_data_end_(d_rank_data_base_ + rank_data_sz / sizeof(RankData)) {
   saved_d_rank_data_base_ = d_rank_data_base_;
   saved_d_rank_data_end_ = d_rank_data_end_;
+  if (max_push_message_bytes_ > 0) {
+    push_slot_bytes_ = GetPushSlotBytes(world_size, max_push_message_bytes_);
+    push_blocks_ = GetSMCount();
+  }
 }
 
 void CustomAllreduce::RegisterSignalBuffer(Signal** signals) {
-  self_sg_ = signals[rank_];
+  const size_t push_bytes = GetPushWorkspaceBytes(world_size_, max_push_message_bytes_);
+  push_counter_ = reinterpret_cast<uint64_t*>(signals[rank_]);
+  self_sg_ = reinterpret_cast<Signal*>(reinterpret_cast<uint8_t*>(signals[rank_]) + push_bytes);
   for (int i = 0; i < world_size_; i++) {
-    sg_.signals[i + root_rank_] = signals[i + root_rank_];
+    auto* base = reinterpret_cast<uint8_t*>(signals[i + root_rank_]);
+    push_workspaces_[i] = base + alignof(Signal);
+    sg_.signals[i + root_rank_] = reinterpret_cast<Signal*>(base + push_bytes);
   }
 }
 
@@ -308,6 +246,23 @@ void CustomAllreduce::AllReduce(cudaStream_t stream, T* input, T* output, int si
   if (block_limit > kMaxBlocks)
     throw std::runtime_error("max supported block limit is " + std::to_string(kMaxBlocks) + ". Got " +
                              std::to_string(block_limit));
+
+  if (UsesPush(static_cast<size_t>(size) * sizeof(T))) {
+    switch (world_size_) {
+#define PUSH_CASE(n)                                                            \
+  case n: {                                                                     \
+    custom_all_reduce_v2::Launch<T, n>(*this, input, output, size / d, stream); \
+    return;                                                                     \
+  }
+      PUSH_CASE(2)
+      PUSH_CASE(4)
+      PUSH_CASE(6)
+      PUSH_CASE(8)
+#undef PUSH_CASE
+      default:
+        throw std::runtime_error("push allreduce does not support world size " + std::to_string(world_size_));
+    }
+  }
 
   RankData* ptrs;
   cudaStreamCaptureStatus status;

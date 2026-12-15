@@ -56,7 +56,7 @@ class DeepSeekV41DecoderLayer {
   DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext& creation_context,
                           ModelCreationConfig& model_creation_config, MhcBuffers& mhc_buffers,
                           Dsv41AttnBuffer& dsv41_attn_buffer, TensorBuffer* moe_buffer,
-                          TensorBuffer* shared_expert_buffer = nullptr,
+                          TensorBuffer*& shared_expert_buffer,
                           std::shared_ptr<CpCommunicator> cp_communicator = nullptr,
                           SpCommunicator* sp_communicator = nullptr);
 
@@ -94,7 +94,6 @@ class DeepSeekV41DecoderLayer {
   // every other sublayer consumes the coefficients its predecessor published.
   const bool is_first_global_sublayer_;
   const bool enable_full_shared_expert_;
-  const bool enable_decode_moe_residual_fusion_;
   int32_t image_token_id_{-1};
   bool vision_enabled_{false};
 
@@ -116,12 +115,12 @@ class DeepSeekV41DecoderLayer {
   std::shared_ptr<Dsv41Mqa> mqa_;
 
   std::shared_ptr<TwoLayeredFFN> mlp_;
-  std::shared_ptr<SharedExpertLayer> shared_expert_;
+  std::unique_ptr<SharedExpertLayer> shared_expert_;
   std::shared_ptr<Linear> expert_gate_;
   std::shared_ptr<MoE> moe_;
 
   TensorBuffer* const moe_buffer_;
-  TensorBuffer* const shared_expert_buffer_;
+  TensorBuffer* shared_expert_buffer_ = nullptr;
 };
 
 // DSpark speculative layer forward declaration.

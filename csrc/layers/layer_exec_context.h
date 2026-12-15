@@ -20,9 +20,7 @@ struct LayerExecContext {
   const Tensor* vl_correction_bias = nullptr;        // Optional per-expert VL routing bias.
   int64_t image_token_id = -1;                      // Selects VL bias when input_ids match.
   bool skip_vl_correction_bias = false;             // True when batch has no image tokens; skips VL bias selection.
-  const Tensor* residual_input = nullptr;           // Optional residual tensor to fuse into MoE output add.
-  Tensor* fused_output_target = nullptr;            // Optional direct output target when residual add is fused.
-  bool* residual_fused_out = nullptr;               // Set to true if MoE fused residual_input into target.
+  const Tensor* shared_expert_output = nullptr;     // Added only by the final MoE reduction.
   bool absorb_shared_expert = false;                // When true, Decode MoE absorbs shared expert at slot E.
   // When true, SharedExpertLayer preserves hidden_buffer_0/1 without swap.
   bool preserve_shared_expert_input = false;

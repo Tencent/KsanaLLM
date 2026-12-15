@@ -41,10 +41,14 @@ template <typename BiasT>
 void InvokeDSparkLogitsAdd(const void* logits, const void* bias, float* out, int batch_size, int vocab_size,
                            cudaStream_t stream);
 
-// Inputs and proj weight are both bf16; accumulation and output are fp32.
-void InvokeDSparkConfidence(float* out, const void* head_hidden, const void* markov_embed, const void* proj_weight,
-                            int num_tokens, int hidden_dim, int markov_rank, int head_hidden_stride, int out_stride,
-                            cudaStream_t stream);
+// BF16 lookup + confidence in one launch. Publishes the unmodified [B, R]
+// embedding for the subsequent Markov GEMM and computes
+// sigmoid(dot(head_hidden[b], weight[:H]) + dot(emb_table[token_ids[b]], weight[H:])).
+// Hidden rows are head_hidden_stride * hidden_dim elements apart; output rows
+// are out_stride elements apart. An empty batch does not access pointers.
+void InvokeDSparkMarkovEmbedConfidence(void* embed_out, float* out, const uint32_t* token_ids, const void* head_hidden,
+                                       const void* emb_table, const void* proj_weight, int batch_size, int hidden_dim,
+                                       int markov_rank, int head_hidden_stride, int out_stride, cudaStream_t stream);
 
 }  // namespace nvidia
 }  // namespace llm_kernels

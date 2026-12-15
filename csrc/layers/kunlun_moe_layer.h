@@ -26,19 +26,22 @@ class KunlunMoeLayer : public BaseMoeLayer {
 
   Status SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspace_buffer) override;
 
-  // The unused eplb_map input slot carries optional shared output on Kunlun.
   Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
-                 const Tensor* shared_output, Tensor* output, Tensor* workspace, const Tensor* e_score_bias = nullptr,
+                 const Tensor* eplb_map, Tensor* output, Tensor* workspace, const Tensor* e_score_bias = nullptr,
                  const Tensor* input_ids = nullptr, const LayerExecContext& exec_ctx = {}) override;
 
   // VL routing (image-span tokens select experts with vl_correction_bias) is implemented for the
   // sqrtsoftplus gate via XpuMoeTopkSoftplusSqrt's bias_vl / image_mask arguments.
   bool SupportsVlRouting() const override { return true; }
 
+  bool SupportsSharedOutputFusion() const override {
+    return inter_data_type_ == TYPE_FP16 || inter_data_type_ == TYPE_BF16;
+  }
+
  private:
   template <typename T>
   Status ForwardT(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
-                  const Tensor* input_ids, const Tensor* shared_output, const LayerExecContext& exec_ctx);
+                  const Tensor* input_ids, const LayerExecContext& exec_ctx);
 
  protected:
   // MoE configuration

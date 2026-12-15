@@ -27,7 +27,6 @@ namespace ksana_llm {
 class CpCommunicator {
  public:
   CpCommunicator(const RuntimeConfig& runtime_config, std::shared_ptr<Context> context);
-  ~CpCommunicator();
 
   // Pre-allocates the scratch buffers AllGatherKv/AllGatherHidden use (the post-collective gather
   // buffer and the pre-collective padding buffer -- see AllGatherImpl). Must be called once, after
@@ -107,7 +106,6 @@ class CpCommunicator {
   // local.shape[0] < max_rank_tokens, since local itself may not have that many spare rows to read.
   Tensor padded_local_buffer_;
   bool reserved_ = false;
-  Event comm_finish_event_;
 #elif defined(ENABLE_KUNLUN)
   // Mirrors the CUDA members above exactly; see their comments for the rationale (identical on
   // Kunlun -- only the collective layer type differs). GatherFirstDimLayer is shared across
@@ -125,8 +123,6 @@ class CpCommunicator {
   size_t reserved_gather_bytes_ = 0;
   Tensor padded_local_buffer_;
   bool reserved_ = false;
-  Event input_ready_event_;
-  Event comm_finish_event_;
 #endif
 };
 

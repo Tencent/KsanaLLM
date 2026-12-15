@@ -28,13 +28,6 @@
 
 namespace ksana_llm {
 
-#ifdef ENABLE_CUDA
-// The TRT reduction derives its dtype/shape contract from the layer's own inter dtype, which only Init
-// sets; a routing test needs to drive it explicitly.
-struct TrtAllReduceTestPeer {
-  static void SetInterDtype(TrtAllReduceSumLayer& layer, DataType dtype) { layer.inter_data_type_ = dtype; }
-};
-#endif
 namespace {
 
 // Typical node: 8 GPUs, H20/H800-class.
@@ -58,13 +51,9 @@ TEST(AttentionDpReduceBufferTest, GroupCount_Adp2_IsTwo) {
   EXPECT_EQ(AttentionDpGroupCount(kTp8, 4), 2u);
 }
 
-TEST(AttentionDpReduceBufferTest, GroupCount_Adp4_IsFour) {
-  EXPECT_EQ(AttentionDpGroupCount(8, 2), 4u);
-}
+TEST(AttentionDpReduceBufferTest, GroupCount_Adp4_IsFour) { EXPECT_EQ(AttentionDpGroupCount(8, 2), 4u); }
 
-TEST(AttentionDpReduceBufferTest, GroupCount_Adp8_FullDataParallel) {
-  EXPECT_EQ(AttentionDpGroupCount(8, 1), 8u);
-}
+TEST(AttentionDpReduceBufferTest, GroupCount_Adp8_FullDataParallel) { EXPECT_EQ(AttentionDpGroupCount(8, 1), 8u); }
 
 TEST(AttentionDpReduceBufferTest, GroupCount_Tp1_IsOne) {
   // 单卡退化：绝不能 floor-divide 成 0（历史 bug：tp < attn_tp 时清空 offsets）。
@@ -162,8 +151,7 @@ TEST(AttentionDpReduceBufferTest, GroupCountMatchesModelInputFormula) {
       if (tp % dp != 0) continue;
       const size_t attn_tp = tp / dp;
       const size_t model_input_route_dp_size = std::max<size_t>(1, tp / attn_tp);
-      EXPECT_EQ(AttentionDpGroupCount(tp, attn_tp), model_input_route_dp_size)
-          << "tp=" << tp << " dp=" << dp;
+      EXPECT_EQ(AttentionDpGroupCount(tp, attn_tp), model_input_route_dp_size) << "tp=" << tp << " dp=" << dp;
     }
   }
 }
@@ -173,12 +161,12 @@ TEST(AttentionDpReduceBufferTest, GroupCountMatchesModelInputFormula) {
 //
 // These are pure decisions too, and they live next to the ADP geometry because both choose which
 // collective the attention output path takes. The risk they guard against is a silently wrong sum: the
-// TRT layer is bound to the node-wide TP topology, so borrowing it for the CP communicator is only
+// Custom layer is bound to the node-wide TP topology, so borrowing it for the CP communicator is only
 // valid when the attention weight shard is 1 (attn_tp == 1, which makes cp_rank == node rank for
 // every member of the group).
 // -----------------------------------------------------------------------------
 
-// ReduceCpSum and its routing predicate are CUDA-only (they borrow the NVIDIA TRT reduction for a
+// ReduceCpSum and its routing predicate are CUDA-only (they borrow the NVIDIA Custom reduction for a
 // cp_comm that only CUDA's NCCLParam publishes), so this whole section is compiled there only.
 #ifdef ENABLE_CUDA
 namespace {
@@ -192,91 +180,23 @@ bool HasVisibleCudaDevice() {
 }
 
 }  // namespace
-// 4-rank PCP: tp == cp == 4, attn_tp == 1 -> cp_comm and the TP group are the same four ranks in the
-// same order, and a decode-TP message of 32 x 5120 bf16 rows sits below the 1 MiB tier.
-constexpr int kPcpCpWorld = 4;
-constexpr size_t kPcpTp = 4;
-constexpr size_t kDecodeMsgBytes = 32 * kHidden * sizeof(uint16_t);
-constexpr size_t kTrtThreshold1MiB = 1 * 1024 * 1024;
-
-TEST(CpReduceSumRoutingTest, ReusesTrtForMatchingTopology) {
-  for (int rank = 0; rank < kPcpCpWorld; ++rank) {
-    EXPECT_TRUE(ModelCommunicator::ShouldReuseTrtReduceForCpSum(true, false, true, true, kPcpCpWorld, rank,
-                                                                kPcpTp, rank,
-                                                               kDecodeMsgBytes, kTrtThreshold1MiB))
-        << "rank " << rank;
+TEST(CpReduceSumRoutingTest, CustomRequiresMatchingTopologyAndSupportedTensor) {
+  for (int rank = 0; rank < 4; ++rank) {
+    EXPECT_TRUE(ModelCommunicator::ShouldReuseCustomForCpSum(true, true, 4, rank, 4, rank));
   }
+  // Add-card groups and reordered ranks must never sum unrelated sequences through TP signals.
+  EXPECT_FALSE(ModelCommunicator::ShouldReuseCustomForCpSum(true, true, 4, 0, 8, 0));
+  EXPECT_FALSE(ModelCommunicator::ShouldReuseCustomForCpSum(true, true, 4, 3, 4, 0));
+  EXPECT_FALSE(ModelCommunicator::ShouldReuseCustomForCpSum(true, true, 1, 0, 1, 0));
+  EXPECT_FALSE(ModelCommunicator::ShouldReuseCustomForCpSum(false, true, 4, 0, 4, 0));
+  // Covers unsupported dtype, alignment and capacity, as decided by the layer's CanUse.
+  EXPECT_FALSE(ModelCommunicator::ShouldReuseCustomForCpSum(true, false, 4, 0, 4, 0));
 }
 
-TEST(CpReduceSumRoutingTest, RejectsRankOrWidthMismatch) {
-  // Add-card CP: 8 devices, two CP groups of 4. cp_comm is narrower than the TP group, so the TP
-  // reduction would also sum the other request group's partials.
-  EXPECT_FALSE(ModelCommunicator::ShouldReuseTrtReduceForCpSum(true, false, true, true, 4, 0, 8, 0, kDecodeMsgBytes,
-                                                               kTrtThreshold1MiB));
-  EXPECT_FALSE(ModelCommunicator::ShouldReuseTrtReduceForCpSum(true, false, true, true, 4, 4, 8, 4, kDecodeMsgBytes,
-                                                               kTrtThreshold1MiB));
-  // Same width, different rank order: the TP workspaces would reduce in the wrong order.
-  EXPECT_FALSE(ModelCommunicator::ShouldReuseTrtReduceForCpSum(true, false, true, true, 4, 3, 4, 0, kDecodeMsgBytes,
-                                                               kTrtThreshold1MiB));
-  // A single-rank CP group has nothing to reduce.
-  EXPECT_FALSE(ModelCommunicator::ShouldReuseTrtReduceForCpSum(true, false, true, true, 1, 0, 4, 0, kDecodeMsgBytes,
-                                                               kTrtThreshold1MiB));
-}
-
-TEST(CpReduceSumRoutingTest, RejectsUnusableTrtLayerOrMessage) {
-  // No TRT layer (tp outside {2,4}, no P2P access, or an MLA model).
-  EXPECT_FALSE(ModelCommunicator::ShouldReuseTrtReduceForCpSum(false, false, true, true, kPcpCpWorld, 0, kPcpTp, 0,
-                                                               kDecodeMsgBytes, kTrtThreshold1MiB));
-  // The layer's workspaces were never IPC-exchanged with the peer ranks (IPC bootstrap skipped), so
-  // a reduction would dereference a null peer pointer.
-  EXPECT_FALSE(ModelCommunicator::ShouldReuseTrtReduceForCpSum(true, false, false, true, kPcpCpWorld, 0, kPcpTp, 0,
-                                                               kDecodeMsgBytes, kTrtThreshold1MiB));
-  // The layer would cudaStreamSynchronize after every call: 40+ full-step serializations per step.
-  EXPECT_FALSE(ModelCommunicator::ShouldReuseTrtReduceForCpSum(true, true, true, true, kPcpCpWorld, 0, kPcpTp, 0,
-                                                               kDecodeMsgBytes, kTrtThreshold1MiB));
-  // Message above the TRT workspace tier (a large mixed-step decode batch).
-  EXPECT_FALSE(ModelCommunicator::ShouldReuseTrtReduceForCpSum(true, false, true, true, kPcpCpWorld, 0, kPcpTp, 0,
-                                                               kTrtThreshold1MiB + 16, kTrtThreshold1MiB));
-  // Empty message.
-  EXPECT_FALSE(ModelCommunicator::ShouldReuseTrtReduceForCpSum(true, false, true, true, kPcpCpWorld, 0, kPcpTp, 0, 0,
-                                                               kTrtThreshold1MiB));
-  // Dtype/shape contract of the reduction itself.
-  EXPECT_FALSE(ModelCommunicator::ShouldReuseTrtReduceForCpSum(true, false, true, false, kPcpCpWorld, 0, kPcpTp, 0,
-                                                               kDecodeMsgBytes, kTrtThreshold1MiB));
-}
-
-TEST(CpReduceSumRoutingTest, TrtTensorContractChecksRowWidthNotElementCount) {
-  if (!HasVisibleCudaDevice()) {
-    GTEST_SKIP() << "This case builds CUDA tensors (pinned host memory) and needs one visible device";
-  }
-  TrtAllReduceSumLayer layer;
-  TrtAllReduceTestPeer::SetInterDtype(layer, TYPE_BF16);
-
-  // The decode-TP message shape: [tokens, hidden_units], 5120 bf16 per row.
-  EXPECT_TRUE(layer.CanReduceOnStream(Tensor(MemoryLocation::LOCATION_HOST, TYPE_BF16, {32, kHidden})));
-  EXPECT_TRUE(layer.CanReduceOnStream(Tensor(MemoryLocation::LOCATION_HOST, TYPE_BF16, {1, 8})));
-
-  // A 12-wide bf16 tile has 24 elements (24 % 8 == 0) while the kernel asserts on hidden_dim, not on
-  // the element count: 12 % 8 != 0. This is exactly what an element-count-only guard would let through.
-  EXPECT_FALSE(layer.CanReduceOnStream(Tensor(MemoryLocation::LOCATION_HOST, TYPE_BF16, {2, 12})));
-  // Not a 2D tile, or an empty one.
-  EXPECT_FALSE(layer.CanReduceOnStream(Tensor(MemoryLocation::LOCATION_HOST, TYPE_BF16, {64})));
-  EXPECT_FALSE(layer.CanReduceOnStream(Tensor(MemoryLocation::LOCATION_HOST, TYPE_BF16, {4, 8, 8})));
-  EXPECT_FALSE(layer.CanReduceOnStream(Tensor(MemoryLocation::LOCATION_HOST, TYPE_BF16, {0, 8})));
-  EXPECT_FALSE(layer.CanReduceOnStream(Tensor(MemoryLocation::LOCATION_HOST, TYPE_BF16, {4, 0})));
-  // The layer dispatches on its own inter dtype, so another type would be reinterpreted.
-  EXPECT_FALSE(layer.CanReduceOnStream(Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {32, kHidden})));
-
-  // The sync flag is exposed so the routing guard can reject the layer (tests above).
-  EXPECT_FALSE(layer.NeedSync());
-  // A stack-constructed layer has no device ext, i.e. no IPC-exchanged workspaces: never "ready".
-  EXPECT_FALSE(layer.PeersReady());
-}
-
-// ReduceCpSum only reaches ForwardOnStream. A single-rank layer has no collective at all -- every
-// entry point degrades to one device-to-device copy -- so the layer's own Forward/ForwardT dispatch and
+// A single-rank layer has no collective at all -- Forward degrades to one device-to-device copy
+// on the primary compute stream -- so the Forward/ForwardT dispatch and
 // the alignment predicate's accepting branch are cheap to pin here.
-TEST(CpReduceSumRoutingTest, SingleRankForwardEntryPointsArePlainCopies) {
+TEST(CpReduceSumRoutingTest, SingleRankForwardIsPlainCopy) {
   if (!HasVisibleCudaDevice()) {
     GTEST_SKIP() << "This case runs a device copy and needs one visible device";
   }
@@ -296,13 +216,10 @@ TEST(CpReduceSumRoutingTest, SingleRankForwardEntryPointsArePlainCopies) {
   auto& stream = context->device->GetPrimaryComputeStream();
 
   ASSERT_TRUE(layer.Forward(&tensor, &tensor).OK());
-  ASSERT_TRUE(layer.ForwardOnStream(&tensor, &tensor, stream.Get()).OK());
   StreamSynchronize(stream);
   EXPECT_EQ(tensor.shape, (std::vector<size_t>{4, 16}));
   EXPECT_EQ(tensor.dtype, TYPE_BF16);
 
-  // 16 bf16 columns is a 32-byte row, i.e. a 16-byte multiple: the predicate's accepting branch.
-  EXPECT_TRUE(layer.CanReduceOnStream(tensor));
   std::vector<uint16_t> host_out(64, 0);
   Memcpy(host_out.data(), tensor.GetPtr<void>(), host_out.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
   EXPECT_EQ(host_out, host_in);
@@ -331,7 +248,7 @@ TEST(CpReduceSumRoutingTest, ReduceCpSumSingleRankPreservesShapeAndValues) {
   Memcpy(tensor.GetPtr<void>(), host_in.data(), host_in.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE);
 
   auto& stream = context->device->GetPrimaryComputeStream();
-  ASSERT_TRUE(layer.ForwardOnStream(&tensor, &tensor, stream.Get()).OK());
+  ASSERT_TRUE(layer.Forward(&tensor, &tensor).OK());
   StreamSynchronize(stream);
 
   EXPECT_EQ(tensor.GetPtr<void>(), orig_ptr);

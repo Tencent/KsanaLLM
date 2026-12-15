@@ -55,8 +55,6 @@ class GlobalContext {
     return tensor_parallel_size_;
   }
 
-  inline bool IsRunContextDecodeAndDecodeSerially() { return is_contextdecode_and_decode_run_serially_; }
-
   inline bool IsGemmFp8Supported() { return is_gemm_fp8_supported_; }
 
   // Whether current node is standalone mode.
@@ -122,8 +120,6 @@ class GlobalContext {
   const int decode_grouping_{0};
   static constexpr int defalt_device_id_{0};
 
-  // if true, only one thread execute context_decode/decode and context_decode decode run in sync
-  bool is_contextdecode_and_decode_run_serially_{true};
   bool is_gemm_fp8_supported_{false};
 
   // pipeline config.

@@ -17,8 +17,6 @@ setting:
     # 是否启用cudagraph用于decode阶段加速, 当前启用默认只开启decode阶段batchsize=1,2,3
     # 不开启更多batchsize是因为每个batchsize的cudagraph实例会占用15~25mb左右显存
     enable_cuda_graph: false
-    # 是否启用 CUDA BF16 小 N MMA GEMM 快速路径（开启时同步启用 SM90 cuBLASLt workspace），默认关闭
-    enable_small_n_bf16_gemm: false
     # 是否要在每个节点存储所有的 shared_expert
     enable_full_shared_expert: false
     # MOE topk score阈值，低于该阈值的token将被过滤，默认为0表示不过滤
@@ -36,9 +34,6 @@ setting:
     # 是否开启 Decode 阶段 shared_expert 动态量化并吸收入 MoE 权重执行（需开启 decode_fast_moe）
     # 可由环境变量 KSANA_ENABLE_DECODE_SHARED_ABSORPTION 覆盖
     enable_decode_shared_expert_absorption: false
-    # 是否开启 Decode MoE 阶段 shared_expert 调度前置与 MulSum 残差累加融合（需开启 decode_fast_moe）
-    # 可由环境变量 KSANA_ENABLE_DECODE_MOE_RESIDUAL_FUSION 覆盖
-    enable_decode_moe_residual_fusion: false
 
   # 日志配置
   log:

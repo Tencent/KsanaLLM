@@ -31,14 +31,7 @@ Status NcclAllReduceSumLayer::Init(const std::vector<std::any>& parameters, cons
 
 Status NcclAllReduceSumLayer::Forward(const Tensor* input, Tensor* output, const LayerExecContext& exec_ctx,
                                       const NCCLSubComm* sub_comm) {
-  // NOTE(karlluo): multiple event in nccl will cause preformance regression
-  // nccl stream just enable when IsRunContextDecodeAndDecodeSerially == false
-  cudaStream_t* stream;
-  if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    stream = &(context_->device->GetPrimaryComputeStream().Get());
-  } else {
-    stream = &(context_->device->GetCommStream().Get());
-  }
+  cudaStream_t* stream = &(context_->device->GetPrimaryComputeStream().Get());
 
   ncclComm_t comm = context_->device->ext->GetNCCLParam().nccl_comm;
   size_t group_size = context_->global->GetTensorParallelSize();

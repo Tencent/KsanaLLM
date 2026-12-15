@@ -308,14 +308,11 @@ class DeepSeekV41Test : public DeepSeekV41TestBase {};
 TEST_F(DeepSeekV41Test, ForwardFP8Test) { RunForward(); }
 #endif
 
-TEST_F(DeepSeekV41ModelTest, LayerExecContextResidualAndVlBiasDefaults) {
+TEST_F(DeepSeekV41ModelTest, LayerExecContextVlBiasDefaults) {
   LayerExecContext ctx;
   EXPECT_FALSE(ctx.skip_vl_correction_bias);
   EXPECT_FALSE(ctx.preserve_shared_expert_input);
   EXPECT_EQ(ctx.vl_correction_bias, nullptr);
-  EXPECT_EQ(ctx.residual_input, nullptr);
-  EXPECT_EQ(ctx.fused_output_target, nullptr);
-  EXPECT_EQ(ctx.residual_fused_out, nullptr);
 }
 
 #ifdef ENABLE_CUDA

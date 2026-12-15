@@ -370,7 +370,7 @@ INVOKE_RMS_NORM(__nv_bfloat16);
   template <>                                                                                                        \
   void InvokeMatMul<T>(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,          \
                        const void* a_ptr, const void* b_ptr, void* c_ptr, cudaStream_t& stream, void* workspace_ptr, \
-                       cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size, bool untransposed_weight) {        \
+                       cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size, bool untransposed_weight) {       \
     const cublasOperation_t weight_op = untransposed_weight ? CUBLAS_OP_T : CUBLAS_OP_N;                             \
     const int lda = untransposed_weight ? k : n;                                                                     \
     CUDA_CHECK(llm_kernels::nvidia::InvokeCublasGemm(                                                                \
@@ -387,7 +387,7 @@ INVOKE_MATMUL(__nv_bfloat16, CUDA_R_16BF);
   template <>                                                                                                        \
   void InvokeMatMulFp32Out<T>(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,   \
                               const void* a_ptr, const void* b_ptr, void* c_ptr, cudaStream_t& stream,               \
-                              void* workspace_ptr, cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size,        \
+                              void* workspace_ptr, cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size,       \
                               bool untransposed_weight) {                                                            \
     const cublasOperation_t weight_op = untransposed_weight ? CUBLAS_OP_T : CUBLAS_OP_N;                             \
     const int lda = untransposed_weight ? k : n;                                                                     \
@@ -621,9 +621,9 @@ CONCAT_MLA_K(__nv_bfloat16);
 // signals: 所有GPU共享的中间结果的指针数组
 // rank_data & rank_data_sz: 当前GPU的中间结果数据
 void CustomAllReduceInit(void** ptr, void* rank_data, size_t rank_data_sz, int cur_rank, int total_ranks,
-                         bool is_full_nvlink, uint32_t root_rank) {
+                         bool is_full_nvlink, uint32_t root_rank, size_t max_push_message_bytes) {
   *ptr = new llm_kernels::nvidia::CustomAllreduce(rank_data, rank_data_sz, cur_rank, total_ranks, is_full_nvlink,
-                                                  root_rank);
+                                                  root_rank, max_push_message_bytes);
 }
 
 void CustomAllReduceRegisterBuffer(void* ptr, void** input_handles, cudaStream_t& stream) {

@@ -21,5 +21,14 @@ void mhc_post(void* out,                    // [t, hc, d]
               const float* comb_res_mix,    // [t, hc, hc]
               size_t total_tokens, size_t d, cudaStream_t stream);
 
+// Shifted mHC coefficient generation, hc fixed at 4. All tensors are FP32.
+// mul: [n_splits, total_tokens, 24], sqrsum: [n_splits, total_tokens],
+// scale: [3], base: [24], pre/post: [total_tokens, 4], comb: [total_tokens, 16].
+// The pre coefficients are stored for the next sublayer; post and comb update
+// the current sublayer's residual. Empty batches do not launch a kernel.
+void mhc_reduce_sinkhorn(const float* mul, const float* sqrsum, const float* scale, const float* base, float* pre,
+                         float* post, float* comb, size_t total_tokens, int hidden_size, float rms_eps, float pre_eps,
+                         float sinkhorn_eps, float post_mult, int sinkhorn_repeat, int n_splits, cudaStream_t stream);
+
 }  // namespace nvidia
 }  // namespace llm_kernels

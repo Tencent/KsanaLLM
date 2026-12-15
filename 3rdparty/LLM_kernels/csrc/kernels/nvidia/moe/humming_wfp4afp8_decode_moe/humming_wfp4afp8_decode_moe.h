@@ -58,7 +58,7 @@ inline int32_t SelectDecodeTileMForGemm2(int32_t total_tokens, int32_t topk, int
   return SelectDecodeTileM(total_tokens, topk, num_experts, ep_size, has_expert_bias);
 }
 
-// Exact metadata bytes (with worst-case 256B alignment per buffer) matching ComputeDecodePartialsAddr.
+// Metadata bytes with worst-case 256B alignment per buffer, matching the decode workspace layout.
 inline size_t GetDecodeMoeMetaBytes(size_t max_pairs) {
   const size_t plan_bytes = ((sizeof(DecodeMoePlan) + 255) / 256) * 256;
   // 10 int32_t + 3 float arrays of length max_pairs (all 4-byte elements), each aligned to 256B.
@@ -100,8 +100,8 @@ template <typename T>
 struct DecodeMoeLaunchParams {
   const T* hidden_states = nullptr;
   T* output = nullptr;
-  // Optional residual tensor added to output before writing final sum (supports output == residual).
-  const T* residual = nullptr;
+  // Optional shared expert: seeds direct output in prep, or is added in the final pair reduction.
+  const T* shared_output = nullptr;
   const int32_t* topk_ids = nullptr;
   const float* topk_weights = nullptr;
 
@@ -164,12 +164,18 @@ struct DecodeMoeLaunchParams {
   int32_t force_mulsum = -1;  // -1 = auto, 0 = direct RedGlobalAddU32, 1 = pair_out + MulSum
 };
 
-template <typename T>
-bool CanDecodeMoeFuseResidual(const DecodeMoeLaunchParams<T>& p);
-
 // Returns true if the decode MoE kernels were launched, false if pre-launch validation failed
 // (e.g., null pointers or insufficient scratch_bytes) so the caller can fall back cleanly.
 template <typename T>
 bool LaunchHummingWfp4Afp8DecodeMoe(const DecodeMoeLaunchParams<T>& p, cudaStream_t stream);
+
+// Weighted token-major prefill output, or already-weighted expert-major decode
+// output when pair_indices is supplied. Accumulate routed and shared outputs
+// in FP32, converting to the output dtype only when storing the final result.
+// weights and pair_indices are mutually exclusive.
+template <typename T>
+void InvokeHummingMoeFinalize(const T* expert_output, const float* weights, const int32_t* topk_ids,
+                              const int32_t* pair_indices, const T* shared_output, T* output, int tokens,
+                              int hidden_size, int topk, bool is_ep, cudaStream_t stream);
 
 }  // namespace llm_kernels::nvidia::moe

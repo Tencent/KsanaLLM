@@ -28,8 +28,6 @@ ModelOutput::ModelOutput(const size_t max_logits_num, const size_t vocab_size, c
     EventCreateWithFlags(&prompt_score_inputs_copy_event, EVENT_DISABLE_TIMING);
     prompt_score_inputs_copy_event_created_ = true;
   }
-
-  EventCreateWithFlags(&compute_ready_event, EVENT_DISABLE_TIMING);
 }
 
 ModelOutput::~ModelOutput() {
@@ -39,7 +37,6 @@ ModelOutput::~ModelOutput() {
     }
     EventDestroy(prompt_score_inputs_copy_event);
   }
-  EventDestroy(compute_ready_event);
 }
 
 }  // namespace ksana_llm

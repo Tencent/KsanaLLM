@@ -24,12 +24,7 @@ Status BkclAllGatherLayer::Forward(const std::vector<Tensor>& input_tensors, std
     return Status();
   }
 
-  XPUStream stream;
-  if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    stream = context_->device->GetPrimaryComputeStream().Get();
-  } else {
-    stream = context_->device->GetCommStream().Get();
-  }
+  XPUStream stream = context_->device->GetPrimaryComputeStream().Get();
 
   BKCLDataType dtype = GetBkclDataType(sub_comm != nullptr ? input_tensors[0].dtype : inter_data_type_);
   size_t send_count = input_tensors[0].GetElementNumber();
@@ -57,9 +52,7 @@ Status BkclAllGatherLayer::Forward(const std::vector<Tensor>& input_tensors, std
   } else {
     // Permute [group_size, h, w_per] → [h, group_size, w_per] via xdnn::transpose kernel.
     // This is equivalent to the NVIDIA path's InvokePermute<T>(..., {1,0,2}, stream).
-    auto& rearrange_stream = context_->global->IsRunContextDecodeAndDecodeSerially()
-                                 ? context_->device->GetPrimaryComputeStream()
-                                 : context_->device->GetCommStream();
+    auto& rearrange_stream = context_->device->GetPrimaryComputeStream();
 
     // Set up temp tensor with 3D shape for permute
     Tensor temp_3d = input_tensors[1];

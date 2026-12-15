@@ -7,20 +7,39 @@
 #ifdef ENABLE_KUNLUN
 #  include "layers/kunlun_int8_matmul_layer.h"
 #endif
+#if defined(ENABLE_CUDA) && defined(ENABLE_FP8)
+#  include "layers/blockwise_matmul_layer.h"
+#endif
 
 namespace ksana_llm {
 
-#ifdef ENABLE_KUNLUN
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
 Status Linear::GetQuantizedInput(size_t rows, Tensor& quantized, Tensor& scales, const LayerExecContext& exec_ctx) {
+#  ifdef ENABLE_KUNLUN
   auto* layer = dynamic_cast<KunlunInt8MatMulLayer*>(proj_layer_.get());
   KLLM_CHECK_WITH_INFO(layer != nullptr, "Linear backend does not support INT8 input quantization");
   return layer->GetQuantizedInput(rows, quantized, scales, exec_ctx);
+#  elif defined(ENABLE_FP8)
+  auto* layer = dynamic_cast<BlockwiseMatMulLayer*>(proj_layer_.get());
+  KLLM_CHECK_WITH_INFO(layer != nullptr, "Linear backend does not support blockwise FP8 input quantization");
+  return layer->GetQuantizedInput(rows, quantized, scales);
+#  else
+  return Status(RET_INVALID_ARGUMENT, "FP8 input quantization is not available");
+#  endif
 }
 
 Status Linear::QuantizeInput(const Tensor& input, Tensor& quantized, Tensor& scales, const LayerExecContext& exec_ctx) {
+#  ifdef ENABLE_KUNLUN
   auto* layer = dynamic_cast<KunlunInt8MatMulLayer*>(proj_layer_.get());
   KLLM_CHECK_WITH_INFO(layer != nullptr, "Linear backend does not support INT8 input quantization");
   return layer->QuantizeInput(input, quantized, scales, exec_ctx);
+#  elif defined(ENABLE_FP8)
+  auto* layer = dynamic_cast<BlockwiseMatMulLayer*>(proj_layer_.get());
+  KLLM_CHECK_WITH_INFO(layer != nullptr, "Linear backend does not support blockwise FP8 input quantization");
+  return layer->QuantizeInput(input, quantized, scales, exec_ctx);
+#  else
+  return Status(RET_INVALID_ARGUMENT, "FP8 input quantization is not available");
+#  endif
 }
 
 #endif

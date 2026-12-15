@@ -282,11 +282,23 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
         attn_config.layer_info.dsa->index_share_for_mtp_iteration, attn_config.layer_info.dsv4_compress_ratios_ptr);
     if (base_cfg->dsv41_attn->IsIndexSourceLayer(static_cast<uint32_t>(layer_idx)) &&
         !indexer_skip_layers.count(layer_idx)) {
-#ifdef ENABLE_KUNLUN
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
       // Both Q projections consume q_a; native/mixed checkpoints keep independent projections.
       const Tensor main_q_weight = creation_context.base_weight->GetModelWeights(attn_prefix + ".wq_b.weight");
       const Tensor index_q_weight = creation_context.base_weight->GetModelWeights(attn_prefix + ".indexer.wq_b.weight");
-      reuse_q_quant_ = main_q_weight.dtype == TYPE_INT8 && index_q_weight.dtype == TYPE_INT8;
+#  ifdef ENABLE_KUNLUN
+      constexpr DataType q_quant_dtype = TYPE_INT8;
+#  else
+      constexpr DataType q_quant_dtype = TYPE_FP8_E4M3;
+#  endif
+      reuse_q_quant_ = main_q_weight.dtype == q_quant_dtype && index_q_weight.dtype == q_quant_dtype &&
+                       (creation_context.runtime_config.inter_data_type == TYPE_BF16 ||
+                        creation_context.runtime_config.inter_data_type == TYPE_FP16);
+#  ifdef ENABLE_CUDA
+      // CUDA shares blockwise FP8 only; PCP Q projections use different row ranges.
+      reuse_q_quant_ =
+          reuse_q_quant_ && cp_size_ == 1 && base_cfg->quant && base_cfg->quant->method == QUANT_BLOCK_FP8_E4M3;
+#  endif
       if (reuse_q_quant_) {
         KLLM_CHECK_WITH_INFO(main_q_weight.shape.at(1) == q_lora_rank_ && index_q_weight.shape.at(1) == q_lora_rank_,
                              "DSV4.1 Q projections must both consume q_lora_rank columns");
@@ -302,7 +314,7 @@ Dsv41Mqa::Dsv41Mqa(int layer_idx, bool is_neox, LayerCreationContext& creation_c
   }
 
   // Forward quantizes Q once before either projection. Only these two Q projections share this
-  // workspace, so the indexer's intervening K/top-k kernels cannot overwrite the INT8 rows or scales.
+  // workspace, so the indexer's intervening K/top-k kernels cannot overwrite the quantized rows or scales.
   // Kunlun passes the same Q rows to both GEMMs, including full prefill + local decode under CP.
   LayerCreationContext query_creation_context = creation_context;
   if (reuse_q_quant_) query_creation_context.workspace_mgr = dsv41_attn_buffer_.q_quant_workspace_mgr;
@@ -849,13 +861,17 @@ Status Dsv41Mqa::ForwardImpl(std::vector<Tensor>& hidden_buffer_tensors_0, std::
         projected.qkv.GetView({input_rows, static_cast<size_t>(q_lora_rank_)}),
         projected.qkv.GetView({input_rows, static_cast<size_t>(head_dim_)}, q_lora_rank_), q_a_tensor, kv_a_tensor));
   }
-#ifdef ENABLE_KUNLUN
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
   Tensor q_a_scales;
   if (reuse_q_quant_) {
     Tensor quantized_q;
     STATUS_CHECK_RETURN(wq_b_proj_->QuantizeInput(q_a_tensor, quantized_q, q_a_scales));
+#  ifdef ENABLE_KUNLUN
     q_a_tensor = quantized_q;
+#  endif
   }
+#endif
+#ifdef ENABLE_KUNLUN
   if (sp_active) {
     // Gather local Q and its scales back into the shared quantization workspace.
     std::vector<Tensor*> fields{&q_a_tensor};

@@ -3,8 +3,8 @@
 ==============================================================================*/
 #pragma once
 
-#include <memory>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "configure/context.h"
@@ -44,6 +44,7 @@ struct BKCLSubComm;  // Forward declaration from device/kunlun/bkcl_utils.h
 // The collective communicator library.
 class ModelCommunicator {
   friend struct ModelCommunicatorTestPeer;
+
  public:
   ModelCommunicator(Tensor* input, int rank, const RuntimeConfig& runtime_config, std::shared_ptr<Context> context);
   ~ModelCommunicator();
@@ -56,6 +57,15 @@ class ModelCommunicator {
 
   // The all-gather reduce.
   Status AllGather(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);
+
+  // The Custom layer owns the private-input contract and selects its reduction kernel.
+  bool SupportsPrivateBufferReduce() const {
+#ifdef ENABLE_CUDA
+    return tp_custom_all_reduce_sum_layer_ != nullptr && tp_custom_all_reduce_sum_layer_->SupportsPrivateBuffers();
+#else
+    return false;
+#endif
+  }
 
   // The reduce-sum reduce. sub_comm (CUDA: NCCLSubComm, Kunlun: BKCLSubComm) restricts the collective
   // to a CP ATTN_TP sub-group instead of the node-wide TP group -- see NCCLParam::attn_tp_comm /
@@ -77,35 +87,13 @@ class ModelCommunicator {
 #ifdef ENABLE_CUDA
   // Sum `tensor` in place over the CP communicator, on `stream`.
   //
-  // With a single attention weight shard (attn_tp == 1, the PCP configuration) cp_comm holds exactly
-  // the node TP group's members in the same rank order (ComputeCpGroupTopology gives cp_rank == rank
-  // only then), so the TP TRT reduction computes precisely this sum: ~15.7 us -> ~9.7 us per call at
-  // the decode-TP message size, with no extra workspace (the layer already exists for the layer-wise
-  // TP reduce) and no cross-stream event pair, since it is issued inline on the caller's stream.
-  // trtllm_all_reduce's oneshot_lamport kernel reads allreduce_in into registers before writing the
-  // sum, so input == output is safe.
-  //
-  // Every guard in CanReuseTrtReduceForCpSum must hold; otherwise this falls back to a plain
-  // ncclAllReduce on the same stream, which is still event-free because the caller's stream is also
-  // the consumer of the result.
+  // Reuse Custom for the identical TP topology and an admitted input buffer.
+  // The layer selects its kernel internally; other messages/groups/streams use NCCL.
   Status ReduceCpSum(Tensor& tensor, const NCCLSubComm& cp_comm, Stream& stream);
 
-  // Pure routing decision of ReduceCpSum, exposed so every guard combination stays unit-testable
-  // without a live NCCL communicator (see forwarding_context_dp_reduce_test.cpp).
-  //   has_trt_layer          : the TP TRT reduction exists at all (tp in {2,4} and P2P supported).
-  //   trt_need_sync          : the layer would cudaStreamSynchronize after every call.
-  //   trt_peers_ready        : its workspaces are IPC-exchanged with every node rank.
-  //   trt_supports_tensor    : inter dtype + 2D tile with a 16-byte-multiple row width.
-  //   cp_world_size/cp_rank  : the CP communicator this reduction must cover.
-  //   tp_size/rank           : this communicator's node-wide TP group.
-  //   bytes                  : the message size; trt_threshold_bytes is the layer's workspace size.
-  static bool ShouldReuseTrtReduceForCpSum(bool has_trt_layer, bool trt_need_sync, bool trt_peers_ready,
-                                           bool trt_supports_tensor, int cp_world_size, int cp_rank, size_t tp_size,
-                                           int rank, size_t bytes, size_t trt_threshold_bytes);
-
-  // The live form of ShouldReuseTrtReduceForCpSum: gathers this communicator's values and the TRT
-  // layer's tensor preconditions.
-  bool CanReuseTrtReduceForCpSum(const NCCLSubComm& cp_comm, const Tensor& tensor) const;
+  static bool ShouldReuseCustomForCpSum(bool enabled, bool supports_tensor, int cp_world_size, int cp_rank,
+                                        size_t tp_size, int rank);
+  bool CanReuseCustomForCpSum(const NCCLSubComm& cp_comm, const Tensor& tensor) const;
 #endif
 
 #if defined(ENABLE_CUDA) && (defined(HAS_SM120) || defined(HAS_SM120A))
@@ -134,16 +122,15 @@ class ModelCommunicator {
   // The custom all reduce layer.
   std::shared_ptr<CustomAllReduceSumLayer> tp_custom_all_reduce_sum_layer_;
 
+  // H20 TP4 eager: V2 and default NCCL cross over at about 40 MiB.
+  bool use_custom_allreduce_v2_ = false;
+  static constexpr size_t kCustomAllReduceV2Threshold4GPU = 40 * 1024 * 1024;
+
   // Base pointer that was IPC-exported as this rank's custom-all-reduce input
   // (= ForwardingBuffers::shared_buffer base, see InitTensorParaCustomAllReduceSumLayer).
   //
-  // CustomAllReduceSumLayer refreshes ONLY its own `input_handles_[rank_]` on every forward
-  // (custom_all_reduce_sum_layer.cpp: ForwardT). Peer entries stay bound to whatever each peer
-  // exported once at startup, so the kernel can only be correct when the current reduce input is
-  // exactly that exported base pointer on every rank. Any other buffer (attention-DP's
-  // dp_reduce_buffer, enable_full_shared_expert's hidden_buffer_1, ...) would make each rank read
-  // its peers' shared_buffer instead -- silently wrong results, no error. ReduceSum therefore
-  // requires an exact match before selecting the custom path.
+  // Legacy pull requires this exact input address on every rank. V2 push reads its
+  // local input and can also reduce private attention-DP/shared-expert buffers.
   void* custom_reduce_base_ptr_ = nullptr;
 
   // Count silent downgrades from custom all-reduce to TRT/NCCL for periodic logging.
@@ -180,9 +167,6 @@ class ModelCommunicator {
 
   // Use for custom all reduce layer.
   Tensor* input_;
-
-  // Whether the communication is finished.
-  Event comm_finish_event_;
 
   uint32_t tp_size_ = 1;
 

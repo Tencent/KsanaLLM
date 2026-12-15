@@ -36,12 +36,7 @@ Status RcclAllGatherLayer::Forward(const std::vector<Tensor>& input_tensors, std
   const size_t h = input_tensors[0].shape[0];
   const size_t w_per = input_tensors[0].shape[1];
 
-  hipStream_t* stream;
-  if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    stream = &(context_->device->GetPrimaryComputeStream().Get());
-  } else {
-    stream = &(context_->device->GetCommStream().Get());
-  }
+  hipStream_t* stream = &(context_->device->GetPrimaryComputeStream().Get());
 
   // dim-0 path: rccl writes directly into output[0]. dim-1 path: rccl writes
   // into input[1] (workspace), then a (1,0,2) permute folds it into output[0].
