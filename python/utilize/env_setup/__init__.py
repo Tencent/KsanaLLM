@@ -91,6 +91,16 @@ def _detect_kunlun() -> bool:
         return False
 
 
+def is_kunlun_platform() -> bool:
+    """Public alias of the Kunlun platform probe.
+
+    平台探测是这个项目的关键分支点，framework 的其它模块（如
+    `utilize.xpu_noc_idle_monitor`）需要同一份判定口径。对外暴露公开名字，
+    把"探测逻辑怎么实现"留在本模块内部；内部改名/合并时只需维护这一层别名。
+    """
+    return _detect_kunlun()
+
+
 def _parse_yaml_env_enabled(config_file: Optional[str]) -> bool:
     """Parse environment_variable_config.enable_env_setup from YAML.
 

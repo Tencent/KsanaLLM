@@ -45,6 +45,12 @@ This document lists all environment variables consumed by the KsanaLLM project (
 | `KSANA_MOE_GATE_BACKEND` | MoE gate topk/softplus backend selector | None |
 | `KSANA_TEST_WITH_SERVER` | Enable HTTP router client test with real server | None |
 
+## Kunlun / P800
+
+| Environment Variable | Description | Default Value |
+| --- | --- | --- |
+| `KSANA_XPU_NOC_IDLE_MONITOR` | Kunlun-only kernel-log watchdog (`utilize/xpu_noc_idle_monitor.py`), started after model init on Kunlun XPU. It tails the kernel log (`/dev/kmsg`, falling back to `dmesg -W`) every 100ms, maps the `KLRM: (PCI:...)` address in a `wait_for_noc_idle() timeout` line to an `xpu-smi` card number, and **exits the process with exit code `70`** when the faulting card belongs to this process (the card is filtered by `XPU_VISIBLE_DEVICES`, so another instance's card only produces an ERROR log). Exit code `70` follows the repo convention for unrecoverable worker exits (`python/ksana_encoder/worker.py`), so supervisors can tell a NOC hang from a normal crash (`1`). A single matching line is enough to exit (no confirmation window). Set `0`/`off`/`false` to disable the watchdog entirely (e.g. while debugging). See [docs/kunlun/noc_idle_monitor.md](kunlun/noc_idle_monitor.md) | `1` (enabled) |
+
 ## Qwen3-VL Plugin (ViT encoder)
 
 Read once when `python/ksana_plugin/qwen3_vl/modeling.py` / `ksana_plugin.py` is imported. With every

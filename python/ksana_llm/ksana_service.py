@@ -23,6 +23,7 @@ from ksana_llm.arg_utils import EngineArgs
 from ksana_llm.exceptions import KsanaEngineError
 from request_id import generate_request_id, try_install_redis_allocator_from_yaml
 from transformers import logging as hf_logging
+from utilize.xpu_noc_idle_monitor import start_xpu_noc_idle_monitor, stop_xpu_noc_idle_monitor
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +109,8 @@ class LLMService:
             await self._warmup_multimodal()
             yield
         finally:
+            # 先停内核日志巡检，再走引擎清理：清理期的日志不该再被当成服务期故障。
+            stop_xpu_noc_idle_monitor()
             await self.model.close_engine()
 
     async def _warmup_multimodal(self):
@@ -728,6 +731,12 @@ class KsanaService:
         # per-executor nsys sessions instead of entering the serving loop.
         if getattr(self._engine_args, "model_perf_profile_tool", "none") == "nsys":
             return
+
+        # P800(昆仑)：服务起来后巡检 KLRM 内核日志。驱动打出
+        # "kl3_wait_for_noc_idle() timeout" 说明该卡 NOC 已挂死，业务侧只会看到请求
+        # 不再返回；巡检把日志里的 PCI 地址翻译成卡号（与 xpu-smi 一致），故障卡属于
+        # 本进程时退出，交给外部 supervisor 重启 ksana。非昆仑平台为 no-op。
+        start_xpu_noc_idle_monitor()
 
         if self._engine_args.endpoint != "python":
             signal.pause()
