@@ -172,6 +172,10 @@ class CommonModel : public BaseModel, public ModelDelegate {
 #endif
 
  protected:
+  // V4/V4.1 call MQA directly and bypass CommonAttention's input-event waits. CUDA parsing records
+  // rotary_embedding_event after all attention metadata uploads; wait once at the model entry.
+  static void WaitForAttentionMetadata(Stream& compute_stream, ForwardingContext& forwarding_context);
+
   struct HiddenStateSaveConfig {
     Tensor* buffer = nullptr;
     HiddenStateSaveStage stage = HiddenStateSaveStage::kBeforeHeadFold;

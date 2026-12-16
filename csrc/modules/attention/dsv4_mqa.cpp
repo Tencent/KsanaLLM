@@ -296,7 +296,7 @@ Status Dsv4Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreation
 
   // Sized the same way MqaSharedAttentionMeta sizes swa_block_indices_tensor/c128_block_indices_tensor
   // (see MqaSharedAttentionMeta::kSwaSize and the aligned_c128_max computed per-step in
-  // deepseek_v4_mqa_builder.cpp): kSwaSize columns for SWA, index_topk columns for C4, and for C128
+  // deepseek_v4_mqa_builder.cpp): draft-aligned SWA width, index_topk columns for C4, and for C128
   // the true worst-case aligned_c128_max = RoundUp(max_seq_len / kC128Ratio, kTopkBlockSize) --
   // a function of the model's max sequence length, NOT of max_step_token_num. The previous
   // max_token_num-wide column sizing both wasted memory whenever max_step_token_num greatly
@@ -304,11 +304,13 @@ Status Dsv4Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreation
   // silently under-allocate (write past this buffer into whatever memory follows it) whenever
   // max_step_token_num fell below max_seq_len / kC128Ratio, e.g. under chunked prefill where a
   // single long request's aligned_c128_max can exceed one chunk's max_step_token_num.
-  constexpr size_t kSwaSize = 128;  // MqaSharedAttentionMeta::kSwaSize
-  const size_t aligned_c128_max_worst = RoundUp<size_t>(runtime_config.max_seq_len / MqaSharedAttentionMeta::kC128Ratio,
-                                                        MqaSharedAttentionMeta::kTopkBlockSize);
+  const auto* dspark = attn_config.layer_info.base_cfg->dspark;
+  const size_t swa_width_capacity =
+      Dsv4SwaIndicesWidth(MqaSharedAttentionMeta::kSwaSize, dspark ? dspark->dspark_block_size : 0);
+  const size_t aligned_c128_max_worst =
+      RoundUp<size_t>(runtime_config.max_seq_len / MqaSharedAttentionMeta::kC128Ratio, kTopkBlockSize);
   const size_t index_topk = attn_config.layer_info.dsa->index_topk;
-  const size_t swa_bytes = cp_local_tokens * kSwaSize * GetTypeSize(TYPE_INT32);
+  const size_t swa_bytes = cp_local_tokens * swa_width_capacity * GetTypeSize(TYPE_INT32);
   const size_t c128_bytes = cp_local_tokens * aligned_c128_max_worst * GetTypeSize(TYPE_INT32);
   const size_t c4_bytes = cp_local_tokens * index_topk * GetTypeSize(TYPE_INT32);
   if (cp_size > 1) {
@@ -322,7 +324,7 @@ Status Dsv4Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreation
     // that comparison by at least an order of magnitude -- CreateAliasedBufferTensor's own
     // KLLM_CHECK_WITH_INFO is the actual enforcement if a future parameter change ever violated it.
     dsv4_attn_buffer.cp_local_swa_block_indices_buffer = buffer_mgr->CreateAliasedBufferTensor(
-        "dsv4_attn_buffer.cp_local_swa_block_indices_buffer", {cp_local_tokens * kSwaSize}, TYPE_INT32,
+        "dsv4_attn_buffer.cp_local_swa_block_indices_buffer", {cp_local_tokens * swa_width_capacity}, TYPE_INT32,
         dsv4_attn_buffer.cp_full_expanded_q_buffer, /*byte_offset=*/0);
     dsv4_attn_buffer.cp_local_c128_block_indices_buffer = buffer_mgr->CreateAliasedBufferTensor(
         "dsv4_attn_buffer.cp_local_c128_block_indices_buffer", {cp_local_tokens * aligned_c128_max_worst}, TYPE_INT32,
@@ -338,7 +340,7 @@ Status Dsv4Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreation
     // there is nothing to alias into -- fall back to ordinary (zero-sized, since cp_local_tokens is
     // also 0 here) ownership, matching every other cp_local_*/cp_full_* buffer's convention.
     dsv4_attn_buffer.cp_local_swa_block_indices_buffer = buffer_mgr->CreateBufferTensor(
-        "dsv4_attn_buffer.cp_local_swa_block_indices_buffer", {cp_local_tokens * kSwaSize}, TYPE_INT32);
+        "dsv4_attn_buffer.cp_local_swa_block_indices_buffer", {cp_local_tokens * swa_width_capacity}, TYPE_INT32);
     dsv4_attn_buffer.cp_local_c128_block_indices_buffer = buffer_mgr->CreateBufferTensor(
         "dsv4_attn_buffer.cp_local_c128_block_indices_buffer", {cp_local_tokens * aligned_c128_max_worst}, TYPE_INT32);
     dsv4_attn_buffer.cp_local_c4_topk_indices_buffer = buffer_mgr->CreateBufferTensor(
@@ -1039,8 +1041,11 @@ Status Dsv4Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicat
       cp_communicator->ScatterToLocal(full_expanded_q, local_expanded_q, flash_meta.local_abs_positions_dev));
 
   CREATE_BUFFER_SCOPE(cp_local_swa_tensors, dsv4_attn_buffer_.cp_local_swa_block_indices_buffer);
-  Tensor local_swa_indices =
-      cp_local_swa_tensors[0].GetView({local_token_count, mqa_meta.swa_block_indices_tensor.shape[1]}, 0);
+  const size_t swa_width = mqa_meta.swa_block_indices_tensor.shape[1];
+  if (local_token_count * swa_width > cp_local_swa_tensors[0].GetElementNumber()) {
+    return Status(RET_EXCEED_CAPACITY, "PCP local SWA indices exceed the allocated buffer capacity");
+  }
+  Tensor local_swa_indices = cp_local_swa_tensors[0].GetView({local_token_count, swa_width}, 0);
   STATUS_CHECK_RETURN(cp_communicator->ScatterToLocal(mqa_meta.swa_block_indices_tensor, local_swa_indices,
                                                       flash_meta.local_abs_positions_dev));
 

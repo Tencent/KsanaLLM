@@ -11,11 +11,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #  include "device/nvidia/nccl_utils.h"
+#  include "models/deepseek_v4/deepseek_v4_model.h"
+#  include "models/deepseek_v41/deepseek_v41_model.h"
 #endif
 #include "configure/global_context.h"
 #include "helpers/block_cache_layout_helper.h"
@@ -232,7 +235,95 @@ class ModelInputTest : public testing::Test {
   std::shared_ptr<Context> context_;
   std::shared_ptr<BaseModelConfig> model_config_;
   std::unique_ptr<ModelInput> model_input;
+#ifdef ENABLE_CUDA
+  void CheckRotaryEventOrdersMetadataUpload(BaseModelConfig& config,
+                                            const std::function<void(Stream&, ForwardingContext&)>& wait_for_metadata);
+#endif
 };
+
+#ifdef ENABLE_CUDA
+namespace {
+
+class TailUploadMetaCreator final : public AttentionMetaCreator {
+ public:
+  TailUploadMetaCreator(const Config& config, std::function<void()> upload)
+      : AttentionMetaCreator(config), upload_(std::move(upload)) {}
+
+  void PrepareLateLayerTailMetadata(const FlashAttentionMeta&, SharedAttentionMeta&, const AttentionBuilderConfig&,
+                                    const std::vector<std::unique_ptr<PagedAttentionMeta>>&,
+                                    const std::vector<ForwardRequest>&) override {
+    upload_();
+  }
+
+ protected:
+  bool ShouldFlashUseCache(const FlashAttentionMeta&) const override { return false; }
+
+ private:
+  std::function<void()> upload_;
+};
+
+}  // namespace
+
+TEST_F(ModelInputTest, DeepSeekV41RotaryEventOrdersLateMetadataUpload) {
+  DeepSeekV41Config config;
+  CopyBaseModelConfigFields(config, *model_config_);
+  config.dsv4_attn = &config.dsv4_attn_config;
+  config.dsv41_attn = &config.dsv41_attn_config;
+  CheckRotaryEventOrdersMetadataUpload(config, DeepSeekV41Model::WaitForAttentionMetadata);
+}
+
+TEST_F(ModelInputTest, DeepSeekV4RotaryEventOrdersMetadataUpload) {
+  DeepSeekV4Config config;
+  CopyBaseModelConfigFields(config, *model_config_);
+  config.dsv4_attn = &config.dsv4_attn_config;
+  CheckRotaryEventOrdersMetadataUpload(config, DeepSeekV4Model::WaitForAttentionMetadata);
+}
+
+void ModelInputTest::CheckRotaryEventOrdersMetadataUpload(
+    BaseModelConfig& config, const std::function<void(Stream&, ForwardingContext&)>& wait_for_metadata) {
+  auto runtime = model_input->runtime_config_;
+  runtime.enable_decoder_swa_bounded_replay = true;
+  PipelineConfig pipeline;
+  ASSERT_TRUE(Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline).OK());
+  auto input = std::make_shared<ModelInput>(runtime, 0, context_, model_input->block_cache_layout_, config, pipeline);
+  ForwardingContext forwarding_context;
+  forwarding_context.GetModelInput(ForwardingContext::kMainModelInputSlot) = input;
+  forwarding_context.SetActiveModelInputSlot(ForwardingContext::kMainModelInputSlot);
+
+  auto& h2d_stream = context_->device->GetH2DStream();
+  auto& compute_stream = context_->device->GetPrimaryComputeStream();
+  ASSERT_NE(h2d_stream.Get(), compute_stream.Get());
+  Tensor host_position(LOCATION_HOST, TYPE_INT64, {1});
+  *host_position.GetPtr<int64_t>() = 17;
+  Tensor device_position(LOCATION_DEVICE, TYPE_INT64, {1});
+  Tensor readback_position(LOCATION_HOST, TYPE_INT64, {1});
+  *readback_position.GetPtr<int64_t>() = 0;
+  bool uploaded = false;
+
+  input->ReplaceAttentionMetaCreator(std::make_unique<TailUploadMetaCreator>(input->GetCreatorConfig(), [&] {
+    MemcpyAsync(device_position.GetPtr<void>(), host_position.GetPtr<void>(), sizeof(int64_t), MEMCPY_HOST_TO_DEVICE,
+                h2d_stream);
+    uploaded = true;
+  }));
+
+  EmbeddingSlice embedding_slice;
+  ForwardRequest request{};
+  request.forwarding_tokens = std::make_shared<std::vector<int>>(3, 1);
+  request.input_refit_embedding = &embedding_slice;
+  request.force_flash_attention = true;
+  const std::vector<ForwardRequest> requests{request};
+  ASSERT_NO_THROW(input->ParseFromRequests(requests, RunMode::kMain));
+  ASSERT_TRUE(uploaded);
+  ASSERT_FALSE(HasFatalFailure());
+
+  // Read back on the consumer stream after its metadata wait, without synchronizing the upload stream.
+  wait_for_metadata(compute_stream, forwarding_context);
+  MemcpyAsync(readback_position.GetPtr<void>(), device_position.GetPtr<void>(), sizeof(int64_t), MEMCPY_DEVICE_TO_HOST,
+              compute_stream);
+  StreamSynchronize(compute_stream);
+  EXPECT_EQ(*readback_position.GetPtr<int64_t>(), 17);
+}
+#endif
 
 #ifdef ENABLE_KUNLUN
 TEST_F(ModelInputTest, PcpV41MultiRowLogitsPreserveGlobalAndDsparkOrder) {
@@ -1328,8 +1419,8 @@ class ATBKVCacheTestBase : public testing::Test {
         config_json << "  \"torch_dtype\": \"bfloat16\",\n";
         config_json << "  \"hidden_size\": 7168,\n";
         config_json << "  \"num_attention_heads\": 64,\n";  // -> model_config.head_num == 64
-        config_json << "  \"num_hidden_layers\": 4,\n";  // 少量层即可，单测按 layer_num_on_node_ 动态取值
-        config_json << "  \"kv_lora_rank\": 512,\n";     // -> mla_config.kv_lora_rank == 512
+        config_json << "  \"num_hidden_layers\": 4,\n";     // 少量层即可，单测按 layer_num_on_node_ 动态取值
+        config_json << "  \"kv_lora_rank\": 512,\n";        // -> mla_config.kv_lora_rank == 512
         config_json << "  \"max_position_embeddings\": 4096\n";
       }
       config_json << "}\n";
@@ -2702,8 +2793,8 @@ TEST_F(ModelInputTest, CpFullRotaryPosMatchesPrefillAndDecode) {
   // cp_full_rotary_embedding_pos holds full 16 prefill + 1 decode = 17 positions.
   ASSERT_EQ(standard_shared.cp_full_rotary_embedding_pos.shape[0], 17u);
   std::vector<int64_t> actual(17);
-  Memcpy(actual.data(), standard_shared.cp_full_rotary_embedding_pos.GetPtr<void>(),
-         actual.size() * sizeof(int64_t), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(actual.data(), standard_shared.cp_full_rotary_embedding_pos.GetPtr<void>(), actual.size() * sizeof(int64_t),
+         MEMCPY_DEVICE_TO_HOST);
   for (int i = 0; i < 16; ++i) {
     EXPECT_EQ(actual[i], 10 + i);
   }
@@ -2718,11 +2809,11 @@ class QwenMhaPrefixTest : public ATBKVCacheTest {
     ATBKVCacheTest::SetUp();
     auto group = std::make_shared<MockBlockAllocatorGroupForATB>(10, reinterpret_cast<void*>(0x1000000));
     BlockAllocatorGroupCreationFunc create_group =
-        [group](const BlockAllocatorGroupConfig&, std::shared_ptr<MemoryAllocatorInterface>,
-                std::shared_ptr<Context>, BlockAllocatorCreationFunc) { return group; };
+        [group](const BlockAllocatorGroupConfig&, std::shared_ptr<MemoryAllocatorInterface>, std::shared_ptr<Context>,
+                BlockAllocatorCreationFunc) { return group; };
     block_manager_ = std::make_shared<BlockAllocatorManager>(
-        false, BlockAllocatorManagerConfig{{0, group->GetBlockAllocatorGroupConfig()}}, nullptr,
-        model_input->context_, nullptr, create_group);
+        false, BlockAllocatorManagerConfig{{0, group->GetBlockAllocatorGroupConfig()}}, nullptr, model_input->context_,
+        nullptr, create_group);
   }
 
   ForwardRequest MakeRequest(int64_t req_id, std::vector<int>& tokens, size_t cached, std::vector<int32_t> blocks) {

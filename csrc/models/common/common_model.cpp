@@ -632,6 +632,12 @@ Status CommonModel::LmHeadPost(ForwardingContext& forwarding_context,
   return Status();
 }
 
+void CommonModel::WaitForAttentionMetadata(Stream& compute_stream, ForwardingContext& forwarding_context) {
+  if (!forwarding_context.IsGraphCapturing()) {
+    StreamWaitEvent(compute_stream, forwarding_context.GetModelInput()->rotary_embedding_event);
+  }
+}
+
 void CommonModel::SetForwardProfileMetrics(ProfileMetrics* pm, ForwardPerfMetrics* current) {
   if (forwarding_context_) {
     forwarding_context_->profile_metrics = pm;

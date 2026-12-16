@@ -5,6 +5,7 @@
 #include "layers/nvidia/dsv41_mqa_meta.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -150,6 +151,31 @@ TEST_F(NvidiaMqaMetaTest, MixedRowsMatchAbsolutePositionOracleAndPrepareOnce) {
       }
     }
   }
+}
+
+TEST_F(NvidiaMqaMetaTest, SwaCapacityCoversDraftAlignmentBoundaries) {
+  for (const auto [block_size, width] :
+       {std::array<size_t, 2>{0, 128}, {1, 192}, {5, 192}, {63, 192}, {64, 192}, {65, 256}, {129, 320}}) {
+    SCOPED_TRACE(block_size);
+    draft.dspark_block_size = block_size;
+    model.dspark = block_size == 0 ? nullptr : &draft;
+    MqaV41SharedAttentionMeta meta;
+    meta.Init(runtime, model, 1, 0, layout);
+    EXPECT_EQ(meta.swa_width_capacity, width);
+    EXPECT_EQ(meta.window_indices_tensor.shape, (std::vector<size_t>{runtime.max_step_token_num, width}));
+    const size_t rows = std::max(size_t{1}, block_size);
+    const std::vector<ForwardRequest> requests{Request(130, rows)};
+    meta.Partition(requests, 0, true);
+    EXPECT_EQ(meta.batch.window_indices_tensor.shape, (std::vector<size_t>{rows, width}));
+    meta.Partition(requests, 0, false);
+    EXPECT_EQ(meta.batch.window_indices_tensor.shape, (std::vector<size_t>{rows, kDsv41SwaSize}));
+  }
+}
+
+TEST_F(NvidiaMqaMetaTest, RejectsSwaMetadataWidthBeyondAllocation) {
+  const std::vector<ForwardRequest> requests{Request(130, 1)};
+  owner.swa_width_capacity = owner.window_indices_tensor.shape[1] + 64;
+  EXPECT_THROW(owner.Partition(requests, 0, true), std::runtime_error);
 }
 
 TEST_F(NvidiaMqaMetaTest, DSparkWindowAndModeChangesReuseCapacity) {

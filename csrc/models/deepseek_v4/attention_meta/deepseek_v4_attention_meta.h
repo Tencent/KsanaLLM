@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
+#include "layers/dsv4_attention_workspace.h"
 #include "models/base/attention_meta/attention_meta.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "models/base/attention_meta/c4_indexer_attention_meta.h"
@@ -87,7 +88,6 @@ struct MqaSharedAttentionMeta {
   static constexpr size_t kSwaSize = 128;
   static constexpr size_t kC4Ratio = C4IndexerSharedAttentionMeta::kC4Ratio;
   static constexpr size_t kC128Ratio = 128;
-  static constexpr size_t kTopkBlockSize = 64;  // FlashMLA kernel performs block-style index reads
   static_assert(kSwaSize % kTopkBlockSize == 0, "kSwaSize must be a multiple of kTopkBlockSize");
   static constexpr size_t kFallbackWriteAllThreshold = 9;  // for compressor kernel
 

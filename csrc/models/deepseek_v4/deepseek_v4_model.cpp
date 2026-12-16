@@ -79,9 +79,8 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
     // add-card (no DeepEP, node-wide EP8): the routed output is node-wide sharded, but CommonMlp
     // AllReduces it node-wide first, so it is complete by the time the boundary AllReduce runs.
     is_routed_output_tp_complete_ =
-        using_deepep_runtime_ ||
-        (model_creation_config.attn_config.layer_info.cp_size > 1 &&
-         creation_context.runtime_config.parallel_basic_config.deployment_mode == 1);
+        using_deepep_runtime_ || (model_creation_config.attn_config.layer_info.cp_size > 1 &&
+                                  creation_context.runtime_config.parallel_basic_config.deployment_mode == 1);
 
     if (enable_shared_expert_moe_dispatch_overlap_ && using_deepep_runtime_) {
       // SBO interface lives on BaseMoeLayer, so no dynamic_cast is needed.
@@ -249,15 +248,15 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
       if (dp_grouping_active_ && decode_full_tokens > 0) {
         Tensor decode_local = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
                                                                  local_dp_context_tokens * hidden_units);
-        Tensor decode_full = cp_full_tensors[0].GetView({decode_full_tokens, hidden_units},
-                                                        full_dp_context_tokens * hidden_units);
+        Tensor decode_full =
+            cp_full_tensors[0].GetView({decode_full_tokens, hidden_units}, full_dp_context_tokens * hidden_units);
         STATUS_CHECK_RETURN(MergeDecodeOutputs(decode_local, decode_full, forwarding_context));
       } else if (dp_decode_tokens_now > 0) {
         // Non add-card CP has no group merge. Park this rank's decode output into the spare
         // buffer's decode range [full_dp_context_tokens, full_tokens) so the full_tokens-width
         // copyback below restores it instead of overwriting it with stale scratch bytes.
-        Tensor decode_park = cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units},
-                                                        full_dp_context_tokens * hidden_units);
+        Tensor decode_park =
+            cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
         Tensor decode_src = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
                                                                local_dp_context_tokens * hidden_units);
         MemcpyAsync(decode_park.GetPtr<void>(), decode_src.GetPtr<void>(), decode_src.GetTotalBytes(),
@@ -271,8 +270,8 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
                                                         model_input->flash_meta->cp_max_rank_tokens));
       hidden_buffer_tensors_0[0].shape = full_hidden_view.shape;
       MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>(), cp_full_tensors[0].GetPtr<void>(),
-                  full_tokens * hidden_units * hidden_buffer_tensors_0[0].GetDTypeSize(),
-                  MEMCPY_DEVICE_TO_DEVICE, stream);
+                  full_tokens * hidden_units * hidden_buffer_tensors_0[0].GetDTypeSize(), MEMCPY_DEVICE_TO_DEVICE,
+                  stream);
     } else {
       mqa_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context, cp_communicator_,
                     /*cp_collective_active=*/cp_active_this_step);
@@ -769,8 +768,7 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
   const size_t moe_buffer_size =
       moe_buffer_tokens * model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
   KLLM_CHECK_WITH_INFO(creation_context.base_cfg->mhc != nullptr, "DeepSeekV4 requires a non-null mhc config");
-  Mhc::CreateBuffers(CommonModel::GetBufferManager(), *creation_context.base_cfg->mhc, creation_context,
-                     mhc_buffers_);
+  Mhc::CreateBuffers(CommonModel::GetBufferManager(), *creation_context.base_cfg->mhc, creation_context, mhc_buffers_);
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
   // Allocate independent buffers for shared expert multi-stream parallel execution.
@@ -931,6 +929,7 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
 
 Status DeepSeekV4Model::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
   PROFILE_EVENT_SCOPE(DS_LayerForward_, "DS_LayerForward", forwarding_context.GetCurrentRank());
+  WaitForAttentionMetadata(context_->device->GetPrimaryComputeStream(), forwarding_context);
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
 
   if (run_mode == RunMode::kMain) {

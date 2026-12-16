@@ -65,28 +65,28 @@ struct Dsv41AttnBuffer {
 
   // ── PCP (cp_size > 1) full-sequence scratch, mirroring Dsv4AttnBuffer's cp_* fields (see that
   // struct's comments for the sizing rationale; same formulas, V4.1 shapes) ──
-  TensorBuffer* cp_full_x_buffer = nullptr;             // [cp_full_tokens, 4 * head_dim]: compressor /
-                                                        //   indexer scratch (no gathered hidden states).
-  TensorBuffer* cp_full_q_a_buffer = nullptr;           // Gathered rank-local q_a on CUDA (... -> compressor
-                                                        //   projection), gathered C2 projection on Kunlun.
-  TensorBuffer* cp_full_kv_a_buffer = nullptr;          // [cp_full_tokens, head_dim]
-  TensorBuffer* cp_full_rotary_pos_buffer = nullptr;    // [cp_full_tokens] int64
-  TensorBuffer* cp_full_q_buffer = nullptr;             // This rank's own Q rows (wq_b output):
-                                                        //   CP shards the whole Q path, so no
-                                                        //   full-sequence Q is ever materialized.
-  TensorBuffer* cp_full_workspace_buffer = nullptr;     // [cp_full_tokens, qkv + compressor + indexer
-                                                        //   projection widths]
-  TensorBuffer* cp_local_q_a_buffer = nullptr;           // [cp_local_tokens, q_lora_rank] rank-local q_a
-                                                        //   (wq_b's input under PCP). CUDA only.
-  TensorBuffer* cp_full_expanded_q_buffer = nullptr;    // Unused (zero-sized) on CUDA since PCP shards
-                                                        //   Q normalization; kept for Kunlun.
+  TensorBuffer* cp_full_x_buffer = nullptr;           // [cp_full_tokens, 4 * head_dim]: compressor /
+                                                      //   indexer scratch (no gathered hidden states).
+  TensorBuffer* cp_full_q_a_buffer = nullptr;         // Gathered rank-local q_a on CUDA (... -> compressor
+                                                      //   projection), gathered C2 projection on Kunlun.
+  TensorBuffer* cp_full_kv_a_buffer = nullptr;        // [cp_full_tokens, head_dim]
+  TensorBuffer* cp_full_rotary_pos_buffer = nullptr;  // [cp_full_tokens] int64
+  TensorBuffer* cp_full_q_buffer = nullptr;           // This rank's own Q rows (wq_b output):
+                                                      //   CP shards the whole Q path, so no
+                                                      //   full-sequence Q is ever materialized.
+  TensorBuffer* cp_full_workspace_buffer = nullptr;   // [cp_full_tokens, qkv + compressor + indexer
+                                                      //   projection widths]
+  TensorBuffer* cp_local_q_a_buffer = nullptr;        // [cp_local_tokens, q_lora_rank] rank-local q_a
+                                                      //   (wq_b's input under PCP). CUDA only.
+  TensorBuffer* cp_full_expanded_q_buffer = nullptr;  // Unused (zero-sized) on CUDA since PCP shards
+                                                      //   Q normalization; kept for Kunlun.
   // This rank's own rows. Each one is its own allocation since PCP shards the Q path: the previous
   // cp_full_expanded_q_buffer alias target no longer exists on CUDA.
   TensorBuffer* cp_local_expanded_q_buffer = nullptr;    // [cp_local_tokens, 64 * head_dim], QNorm+RoPE output
   TensorBuffer* cp_local_topk_indices_buffer = nullptr;  // [cp_local_tokens, index_topk] int32
   TensorBuffer* cp_local_rotary_pos_buffer = nullptr;    // [cp_local_tokens] int64
   // SWA window indices for this rank's own rows (ScatterToLocal of mqa_meta.window_indices_tensor).
-  TensorBuffer* cp_local_swa_block_indices_buffer = nullptr;  // [cp_local_tokens, kSwaSize] int32
+  TensorBuffer* cp_local_swa_block_indices_buffer = nullptr;  // [cp_local_tokens, swa_width_capacity] int32
   // DecoderLayer's scatter/gather dance scratch. Trunk-sized when CP is on; zero-sized when
   // cp_size <= 1 (never touched -- the consumer sits under cp_active_this_step).
   TensorBuffer* cp_local_hidden_buffer = nullptr;      // [cp_trunk_tokens, hidden]
@@ -133,7 +133,7 @@ class Dsv41Mqa {
   //   dp_tokens          : this step's rows for this rank's group (prefill + decode).
   //   hidden_units / q_stride : trunk width / this rank's full attention row width.
   static bool CanBypassSingleRankAttnTpAllReduceFor(int cp_size, int attn_tp_world_size, size_t attn_dp_group_size,
-                                                   size_t dp_tokens, size_t hidden_units, size_t q_stride);
+                                                    size_t dp_tokens, size_t hidden_units, size_t q_stride);
 
   // Pre-allocate dsv41_attn_buffer. Called once during model creation.
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
@@ -183,7 +183,7 @@ class Dsv41Mqa {
   Status ProjectQueriesByPhase(const Tensor& q_a, Tensor& q, size_t prefill, size_t decode);
   // wo_a + wo_b for both phases and the CP-group sum of the decode rows only (see the definition).
   Status ProjectDecodeTpOutput(Tensor& attention, Tensor& workspace, Tensor& target, size_t prefill, size_t decode,
-                              ForwardingContext& forwarding_context);
+                               ForwardingContext& forwarding_context);
 #endif
 
 #ifdef ENABLE_KUNLUN
@@ -203,8 +203,8 @@ class Dsv41Mqa {
   // True iff layer_idx + 1 == LateLayerStart(): publish the packed C1 topk here (set in ctor).
   bool pcp_tail_boundary_ = false;
   Status ForwardKunlunPcp(CpCommunicator& communicator, const Tensor& x, const Tensor& norm_scratch,
-                          Tensor& attn_output, ForwardingContext& forwarding_context,
-                          const Dsv41PcpSpInputs* prepared, Tensor& local_topk_indices);
+                          Tensor& attn_output, ForwardingContext& forwarding_context, const Dsv41PcpSpInputs* prepared,
+                          Tensor& local_topk_indices);
   Status PreparePcpSpInputs(SpCommunicator& sp, CpCommunicator& cp, const Tensor& storage, const Tensor& norm_storage,
                             ForwardingContext& context, Dsv41PcpSpInputs& prepared);
 #else

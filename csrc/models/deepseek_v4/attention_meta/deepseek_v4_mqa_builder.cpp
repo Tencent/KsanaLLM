@@ -233,10 +233,9 @@ void PrepareBlockIndicesAndTopkLengths(MqaAttentionMeta& mqa_meta, MqaSharedAtte
     }
     for (int m = 0; m < kTailStride; ++m) {
       const int pos = tail_first_j + m;
-      row[m] = use_buffer
-                   ? GetSwaBufferTokenPos(swa_block_idx_offsets, pos, mqa_shared.block_token_num, req_buffer_start,
-                                          swa_start_blk)
-                   : GetSwaPoolTokenPos(swa_block_ids, swa_block_idx_offsets, pos, mqa_shared.block_token_num);
+      row[m] = use_buffer ? GetSwaBufferTokenPos(swa_block_idx_offsets, pos, mqa_shared.block_token_num,
+                                                 req_buffer_start, swa_start_blk)
+                          : GetSwaPoolTokenPos(swa_block_ids, swa_block_idx_offsets, pos, mqa_shared.block_token_num);
     }
     if (use_buffer) {
       req_buffer_start += buffer_slots;
@@ -257,12 +256,10 @@ void PrepareBlockIndicesAndTopkLengths(MqaAttentionMeta& mqa_meta, MqaSharedAtte
 
   const bool noncausal = (config.run_mode == RunMode::kDSpark);
   const size_t effective_swa_size =
-      noncausal ? RoundUp(MqaSharedAttentionMeta::kSwaSize + config.model_config.dspark->dspark_block_size,
-                          MqaSharedAttentionMeta::kTopkBlockSize)
+      noncausal ? Dsv4SwaIndicesWidth(MqaSharedAttentionMeta::kSwaSize, config.model_config.dspark->dspark_block_size)
                 : MqaSharedAttentionMeta::kSwaSize;
   const int block_table_stride = static_cast<int>(standard_meta.block_table.shape[1]);
-  const int aligned_c128_max =
-      RoundUp(c128_max_seq_len_clamp1, static_cast<int>(MqaSharedAttentionMeta::kTopkBlockSize));
+  const int aligned_c128_max = RoundUp(c128_max_seq_len_clamp1, static_cast<int>(kTopkBlockSize));
 
   // Defensive: size the per-meta views by the actual extend-row count, which the caller's
   // total_dp_input_ids_len should match.

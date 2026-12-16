@@ -439,9 +439,9 @@ Status DeepSeekV41DecoderLayer::ForwardAttention(std::vector<Tensor>& hidden_buf
       const bool mixed_stage3 = ModelInput::PcpMixedStage3Enabled();
       // This rank never owns more prefill rows than the whole group, so the compact layout always fits
       // the trunk-sized workspace (which is allocated at the attention Q row pitch).
-      KLLM_CHECK_WITH_INFO(combined_tokens <= full_hidden_view.shape[0],
-                           fmt::format("CP compact layout needs {} rows, the trunk has {}", combined_tokens,
-                                       full_hidden_view.shape[0]));
+      KLLM_CHECK_WITH_INFO(
+          combined_tokens <= full_hidden_view.shape[0],
+          fmt::format("CP compact layout needs {} rows, the trunk has {}", combined_tokens, full_hidden_view.shape[0]));
       // Compact workspace for this layer: this rank's zigzag prefill rows, then this group's decode rows.
       Tensor compact_hidden = cp_hidden_stash[0];
       compact_hidden.shape = {combined_tokens, hidden_units};
@@ -485,7 +485,7 @@ Status DeepSeekV41DecoderLayer::ForwardAttention(std::vector<Tensor>& hidden_buf
           Tensor hidden_decode_src = cp_hidden_stash[0].GetView(
               {dp_decode_tokens_now, hidden_units}, (full_dp_context_tokens + group_decode_offset) * hidden_units);
           Tensor hidden_decode_dst = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
-                                                                       local_dp_context_tokens * hidden_units);
+                                                                        local_dp_context_tokens * hidden_units);
           STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&hidden_decode_src, &hidden_decode_dst));
         }
       }
@@ -521,9 +521,9 @@ Status DeepSeekV41DecoderLayer::ForwardAttention(std::vector<Tensor>& hidden_buf
               !dp_grouping_active_ && mqa_->CanBypassSingleRankAttnTpAllReduce(forwarding_context);
           // Attention weights shard across ATTN_TP; CP peers own different token rows.
           if (!skip_attn_tp_all_reduce) {
-            attn_status = tp_comm_->AllReduce(reduce_buffer_tensors, cp_work, is_multi_token_forward,
-                                              forwarding_context,
-                                              /*use_attn_tp_scope=*/true);
+            attn_status =
+                tp_comm_->AllReduce(reduce_buffer_tensors, cp_work, is_multi_token_forward, forwarding_context,
+                                    /*use_attn_tp_scope=*/true);
           }
         }
       }
@@ -568,10 +568,10 @@ Status DeepSeekV41DecoderLayer::ForwardAttention(std::vector<Tensor>& hidden_buf
                                                           model_input->flash_meta->token_reverse_index,
                                                           model_input->flash_meta->cp_max_rank_tokens));
         if (full_decode_tokens > 0) {
-          Tensor decode_src = compact_hidden.GetView({dp_decode_tokens_now, hidden_units},
-                                                     local_dp_context_tokens * hidden_units);
-          Tensor decode_dst = full_hidden_view.GetView({full_decode_tokens, hidden_units},
-                                                       full_dp_context_tokens * hidden_units);
+          Tensor decode_src =
+              compact_hidden.GetView({dp_decode_tokens_now, hidden_units}, local_dp_context_tokens * hidden_units);
+          Tensor decode_dst =
+              full_hidden_view.GetView({full_decode_tokens, hidden_units}, full_dp_context_tokens * hidden_units);
           if (dp_grouping_active_) {
             STATUS_CHECK_RETURN(MergeDecodeOutputs(decode_src, decode_dst, forwarding_context));
           } else {
@@ -594,8 +594,7 @@ Status DeepSeekV41DecoderLayer::ForwardAttention(std::vector<Tensor>& hidden_buf
                                                                  local_dp_context_tokens * hidden_units);
           STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&decode_src, &decode_park));
         }
-        Tensor combined_prefill_local =
-            hidden_buffer_tensors_0[0].GetView({local_dp_context_tokens, hidden_units}, 0);
+        Tensor combined_prefill_local = hidden_buffer_tensors_0[0].GetView({local_dp_context_tokens, hidden_units}, 0);
         STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(combined_prefill_local, cp_full_tensors[0],
                                                           model_input->flash_meta->token_reverse_index,
                                                           model_input->flash_meta->cp_max_rank_tokens));
@@ -623,8 +622,8 @@ Status DeepSeekV41DecoderLayer::ForwardAttention(std::vector<Tensor>& hidden_buf
       const bool skip_attn_tp_all_reduce =
           !dp_grouping_active_ && mqa_->CanBypassSingleRankAttnTpAllReduce(forwarding_context);
       if (!skip_attn_tp_all_reduce) {
-        STATUS_CHECK_RETURN(tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0,
-                                                is_multi_token_forward, forwarding_context,
+        STATUS_CHECK_RETURN(tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward,
+                                                forwarding_context,
                                                 /*use_attn_tp_scope=*/cp_size_ > 1));
       }
     }
@@ -1292,6 +1291,7 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
 
 Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
   PROFILE_EVENT_SCOPE(DS_LayerForward_, "DS_LayerForward", forwarding_context.GetCurrentRank());
+  WaitForAttentionMetadata(context_->device->GetPrimaryComputeStream(), forwarding_context);
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
 
   struct TailViewGuard {

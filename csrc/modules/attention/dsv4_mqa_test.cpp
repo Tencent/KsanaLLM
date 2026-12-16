@@ -2,7 +2,10 @@
 
 ==============================================================================*/
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 
@@ -11,6 +14,7 @@
 #include "executor/inflight_resource.h"
 #include "helpers/block_cache_layout_helper.h"
 #include "helpers/model_test_helper.h"
+#include "layers/gather_first_dim_layer.h"
 #include "models/base/base_weight.h"
 #include "models/common/common_model.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta_creator.h"
@@ -406,6 +410,122 @@ class Dsv4MqaTest : public testing::Test {
     test_model->CommonAttention(0, bs1, false, {forward});
   }
 };
+
+class Dsv4MqaSwaCapacityTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    int count = 0;
+    GetDeviceCount(&count);
+    if (count == 0) GTEST_SKIP() << "PCP scratch allocation needs a visible device";
+    SetDevice(0);
+    context = std::make_shared<Context>();
+    context->global = std::make_shared<GlobalContext>(1, 1, 1, Singleton<Environment>::GetInstance());
+    context->global->InitDistributedConfig();
+    context->device = std::make_shared<DeviceContext>(1);
+    base.hidden_units = 512;
+    base.size_per_head = 512;
+    base.weight_data_type = TYPE_BF16;
+    base.dsv4_attn = &base.dsv4_attn_config;
+    base.dsv4_attn_config.q_lora_rank = 128;
+    base.dsa_config.index_n_heads = 32;
+    base.dsa_config.index_head_dim = 128;
+    base.dsa_config.index_topk = 512;
+    attention.layer_info.base_cfg = &base;
+    attention.layer_info.dsa = &base.dsa_config;
+    attention.layer_info.head_num_per_tp = 8;
+    runtime.max_step_token_num = 16;
+    runtime.max_seq_len = 256;
+    runtime.max_batch_size = 1;
+    runtime.mtp_step_num = 5;
+    runtime.inter_data_type = TYPE_BF16;
+    manager.SetRank(0);
+  }
+
+  Status Allocate(size_t cp_size, size_t draft) {
+    attention.layer_info.cp_size = cp_size;
+    runtime.parallel_basic_config.attn_cp_size = cp_size;
+    base.dspark = draft == 0 ? nullptr : &base.dspark_config;
+    base.dspark_config.dspark_block_size = draft;
+    return Dsv4Mqa::CreateBuffers(&manager, attention, runtime, buffers);
+  }
+
+  std::shared_ptr<Context> context;
+  DeepSeekV4Config base;
+  AttentionCreationConfig attention{};
+  RuntimeConfig runtime{};
+  BufferManager manager;
+  Dsv4AttnBuffer buffers{};
+};
+
+TEST_F(Dsv4MqaSwaCapacityTest, DraftWidthsPreserveCapacityAndAliasOffsets) {
+  for (size_t cp_size : {1u, 2u}) {
+    for (const auto [draft, width] :
+         {std::array<size_t, 2>{0, 128}, {1, 192}, {5, 192}, {63, 192}, {64, 192}, {65, 256}, {129, 320}}) {
+      SCOPED_TRACE(::testing::Message() << "cp=" << cp_size << " draft=" << draft);
+      ASSERT_TRUE(Allocate(cp_size, draft).OK());
+      const Tensor& swa = buffers.cp_local_swa_block_indices_buffer->PeekTensor();
+      const Tensor& c128 = buffers.cp_local_c128_block_indices_buffer->PeekTensor();
+      const Tensor& c4 = buffers.cp_local_c4_topk_indices_buffer->PeekTensor();
+      const Tensor& rotary = buffers.cp_local_rotary_pos_buffer->PeekTensor();
+      const size_t rows = rotary.GetElementNumber();
+      EXPECT_EQ(rows, cp_size == 1 ? 0u : 10u);
+      EXPECT_EQ(swa.dtype, TYPE_INT32);
+      EXPECT_EQ(swa.GetElementNumber(), rows * width);
+      if (cp_size == 1) continue;
+      const Tensor& backing = buffers.cp_full_expanded_q_buffer->PeekTensor();
+      const auto* start = backing.GetPtr<uint8_t>();
+      EXPECT_EQ(swa.GetPtr<uint8_t>(), start);
+      EXPECT_EQ(c128.GetPtr<uint8_t>(), start + swa.GetTotalBytes());
+      EXPECT_EQ(c4.GetPtr<uint8_t>(), start + swa.GetTotalBytes() + c128.GetTotalBytes());
+      const size_t rotary_offset = swa.GetTotalBytes() + c128.GetTotalBytes() + c4.GetTotalBytes();
+      EXPECT_EQ(rotary.GetPtr<uint8_t>(), start + rotary_offset);
+      EXPECT_LE(rotary_offset + rotary.GetTotalBytes(), backing.GetTotalBytes());
+    }
+  }
+}
+
+TEST_F(Dsv4MqaSwaCapacityTest, DraftSwaGatherDoesNotOverwriteNeighboringAliases) {
+  ASSERT_TRUE(Allocate(/*cp_size=*/2, /*draft=*/5).OK());
+  const Tensor& swa = buffers.cp_local_swa_block_indices_buffer->PeekTensor();
+  const size_t rows = buffers.cp_local_rotary_pos_buffer->PeekTensor().GetElementNumber();
+  constexpr size_t kWidth = 192;
+  ASSERT_EQ(swa.GetElementNumber(), rows * kWidth);
+  ASSERT_GT(rows, 0u);
+  const std::array<const Tensor*, 3> neighbors = {&buffers.cp_local_c128_block_indices_buffer->PeekTensor(),
+                                                  &buffers.cp_local_c4_topk_indices_buffer->PeekTensor(),
+                                                  &buffers.cp_local_rotary_pos_buffer->PeekTensor()};
+  for (const Tensor* neighbor : neighbors) {
+    ASSERT_GT(neighbor->GetTotalBytes(), 0u);
+    ASSERT_EQ(cudaMemset(neighbor->GetPtr<void>(), 0x5A, neighbor->GetTotalBytes()), cudaSuccess);
+  }
+  Tensor full(LOCATION_DEVICE, TYPE_INT32, {2 * rows, kWidth});
+  Tensor positions(LOCATION_DEVICE, TYPE_INT32, {rows});
+  std::vector<int32_t> source(full.GetElementNumber()), selected(rows);
+  for (size_t i = 0; i < source.size(); ++i) source[i] = static_cast<int32_t>(i + 17);
+  for (size_t i = 0; i < rows; ++i) selected[i] = static_cast<int32_t>(2 * i + 1);
+  ASSERT_EQ(cudaMemcpy(full.GetPtr<void>(), source.data(), full.GetTotalBytes(), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(positions.GetPtr<void>(), selected.data(), positions.GetTotalBytes(), cudaMemcpyHostToDevice),
+            cudaSuccess);
+  Tensor local = swa.GetView({rows, kWidth});
+  // ScatterToLocal uses this gather for CP row selection; write every row of the draft-width alias.
+  GatherFirstDimLayer gather;
+  ASSERT_TRUE(gather.Init({}, runtime, context, 0).OK());
+  ASSERT_TRUE(gather.Forward(&full, &positions, &local).OK());
+  StreamSynchronize(context->device->GetPrimaryComputeStream());
+  std::vector<int32_t> actual(local.GetElementNumber());
+  ASSERT_EQ(cudaMemcpy(actual.data(), local.GetPtr<void>(), local.GetTotalBytes(), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  for (size_t row = 0; row < rows; ++row) {
+    for (size_t col = 0; col < kWidth; ++col) {
+      ASSERT_EQ(actual[row * kWidth + col], source[selected[row] * kWidth + col]);
+    }
+  }
+  for (const Tensor* neighbor : neighbors) {
+    std::vector<uint8_t> bytes(neighbor->GetTotalBytes());
+    ASSERT_EQ(cudaMemcpy(bytes.data(), neighbor->GetPtr<void>(), bytes.size(), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_TRUE(std::all_of(bytes.begin(), bytes.end(), [](uint8_t value) { return value == 0x5A; }));
+  }
+}
 
 TEST_F(Dsv4MqaTest, ForwardWithDsv4MqaKvFP8DsMlaTest) {
   SetupBf16Config();

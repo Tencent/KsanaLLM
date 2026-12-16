@@ -11,6 +11,13 @@
 
 namespace ksana_llm {
 
+inline constexpr size_t kTopkBlockSize = 64;  // FlashMLA kernel performs block-style index reads.
+
+// Shared SWA row capacity for metadata, CP scratch and attention workspaces.
+inline constexpr size_t Dsv4SwaIndicesWidth(size_t sliding_window, size_t dspark_block_size) {
+  return (sliding_window + dspark_block_size + kTopkBlockSize - 1) / kTopkBlockSize * kTopkBlockSize;
+}
+
 #if defined(HAS_SM90) || defined(HAS_SM90A)
 // Sparse MLA reserves LSE plus split-KV LSE/output accumulators. For T=B*Q,
 // its SM90 heuristic gives parts=max(SMs/Q/(heads/64), 1), so
@@ -27,7 +34,6 @@ inline size_t Dsv4Sm90SparseWorkspaceBytes(size_t tokens, size_t heads, size_t d
 // Shape contract shared by the metadata producer and the SM120 adapter. All
 // scratch lives in LayerWorkspaceManager, whose lifetime covers queued kernels.
 struct Dsv4AttentionCapacity {
-  static constexpr size_t kCandidateAlignment = 64;
   static constexpr size_t kDecodeTokenLimit = 64;
   static constexpr size_t kWorkspaceAlignment = 256;
 
@@ -50,11 +56,11 @@ struct Dsv4AttentionCapacity {
     // C128 enumerates every compressed position. Its metadata builder clamps
     // empty sequences to one candidate before rounding the row to 64 entries.
     const size_t extra_width = compress_ratio == 128
-                                   ? Align(std::max(size_t{1}, max_seq_len / compress_ratio), kCandidateAlignment)
+                                   ? Align(std::max(size_t{1}, max_seq_len / compress_ratio), kTopkBlockSize)
                                    : (compress_ratio > 0 ? index_topk : 0);
-    const size_t swa_width = Align(sliding_window + dspark_block_size, kCandidateAlignment);
+    const size_t swa_width = Dsv4SwaIndicesWidth(sliding_window, dspark_block_size);
     if (swa_width > kMaxKernelSize || extra_width > kMaxKernelSize ||
-        (compress_ratio > 0 && (extra_width == 0 || extra_width % kCandidateAlignment != 0))) {
+        (compress_ratio > 0 && (extra_width == 0 || extra_width % kTopkBlockSize != 0))) {
       throw std::invalid_argument("DSV4 attention candidate widths must be positive and 64-aligned");
     }
     return {max_tokens, swa_width, extra_width};

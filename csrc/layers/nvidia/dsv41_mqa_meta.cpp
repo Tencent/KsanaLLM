@@ -7,7 +7,7 @@
 #include "csrc/kernels/nvidia/attention_meta/prepare_dsv4_mqa_meta.h"
 #include "csrc/kernels/nvidia/flash_sparse_mla/flash_sparse_mla.h"
 #include "device/nvidia/cuda_utils.h"
-#include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
+#include "layers/dsv4_attention_workspace.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
@@ -56,7 +56,7 @@ void MqaV41SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, const 
                 {&swa_prefix_tail_block_indices_tensor_, TYPE_INT32, max_batch_size * kDsv41SwaSize}},
                sizeof(int32_t));
   const size_t draft = model_config.dspark != nullptr ? model_config.dspark->dspark_block_size : 0;
-  swa_width_capacity = RoundUp(kDsv41SwaSize + draft, MqaSharedAttentionMeta::kTopkBlockSize);
+  swa_width_capacity = Dsv4SwaIndicesWidth(kDsv41SwaSize, draft);
   window_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, swa_width_capacity});
 
 #if defined(HAS_SM120) || defined(HAS_SM120A)
@@ -233,8 +233,9 @@ void MqaV41SharedAttentionMeta::Partition(const std::vector<ForwardRequest>& req
     meta.token_num += extend;
   }
   meta.raw_out_loc_tensor = upload_.GetView(raw_out_loc_tensor, {meta.token_num}, meta.raw_out_loc_host);
-  meta.window_indices_tensor =
-      window_indices_tensor.GetView({meta.token_num, noncausal ? swa_width_capacity : kDsv41SwaSize});
+  const size_t width = noncausal ? swa_width_capacity : kDsv41SwaSize;
+  KLLM_CHECK_WITH_INFO(width <= window_indices_tensor.shape[1], "MQA SWA metadata width exceeds allocated capacity");
+  meta.window_indices_tensor = window_indices_tensor.GetView({meta.token_num, width});
   meta.positions_tensor = upload_.GetView(positions_tensor, {meta.token_num}, meta.positions_host);
   const size_t lengths = meta.token_num == 0 ? 0 : meta.requests.size() + 1;
   cu_extend_lens_tensor_ = upload_.GetView(cu_extend_lens_tensor_, {lengths}, cu_extend_lens_host_);

@@ -86,7 +86,7 @@ struct MqaV41SharedAttentionMeta {
   // Fixed-capacity backing tensors; active ranges live in batch/prefill/decode views.
   Tensor positions_tensor;       // DEVICE, INT64, [max_token_num]
   Tensor raw_out_loc_tensor;     // DEVICE, INT32, [max_token_num]
-  Tensor window_indices_tensor;  // DEVICE, INT32, [max_token_num, kDsv41SwaSize]
+  Tensor window_indices_tensor;  // DEVICE, INT32, [max_token_num, swa_width_capacity]
 #if defined(HAS_SM120) || defined(HAS_SM120A)
   // Backing storage belongs to the same model-input owner as the original indices.
   Tensor sm120_swa_indices_tensor;

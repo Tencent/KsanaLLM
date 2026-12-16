@@ -164,8 +164,7 @@ void MqaSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer
   const size_t max_seq_len = runtime_config.max_seq_len;
   // DSpark non-causal attention needs wider SWA indices: window + block_size tokens, aligned to kTopkBlockSize.
   const size_t dspark_block_size = base_cfg->dspark ? base_cfg->dspark->dspark_block_size : 0;
-  const size_t effective_swa_size =
-      dspark_block_size > 0 ? RoundUp(kSwaSize + dspark_block_size, kTopkBlockSize) : kSwaSize;
+  const size_t effective_swa_size = Dsv4SwaIndicesWidth(kSwaSize, dspark_block_size);
 
   raw_out_loc_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
   swa_block_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num, effective_swa_size});

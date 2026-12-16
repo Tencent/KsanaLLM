@@ -845,6 +845,9 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   }
 
 #ifdef ENABLE_CUDA
+  if (base_cfg_->dsv4_attn != nullptr) {
+    EventRecord(rotary_embedding_event, context_->device->GetH2DStream());
+  }
   PrepareCudagraphParams(forward_reqs);
 #endif
 
