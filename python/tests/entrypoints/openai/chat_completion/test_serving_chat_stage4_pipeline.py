@@ -427,6 +427,7 @@ async def test_dsv41_recipe_strips_trailing_eos_without_auto_tool_choice(
         msg = result.choices[0].message
         assert msg.reasoning_content == "step"
         assert msg.content == "answer"
+        assert "tool_calls" not in msg.model_dump(exclude_none=True)
         assert "<｜end▁of▁sentence｜>" not in (msg.content or "")
     else:
         reasoning, content, finish = [], [], None
@@ -437,6 +438,7 @@ async def test_dsv41_recipe_strips_trailing_eos_without_auto_tool_choice(
             if ch["finish_reason"] is not None:
                 finish = ch["finish_reason"]
             delta = ch["delta"]
+            assert "tool_calls" not in delta
             if delta.get("reasoning_content"):
                 reasoning.append(delta["reasoning_content"])
             if delta.get("content"):
@@ -611,7 +613,8 @@ async def test_deepseek_v4_skip_special_tokens_false_still_uses_recipe_output(
     )
     res = await serving.create_chat_completion(req)
     if not stream:
-        assert res.choices[0].message.content == "hello world"
+        msg = res.choices[0].message.model_dump(exclude_none=True)
+        assert msg == {"role": "assistant", "content": "hello world"}
     else:
         content, _ = await _collect_stream_content(res)
         assert content == "hello world"

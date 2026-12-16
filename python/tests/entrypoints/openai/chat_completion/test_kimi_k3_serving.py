@@ -155,7 +155,7 @@ async def test_tool_choice_none_bypasses_automatic_tool_parser(monkeypatch):
     choice = response.choices[0]
     assert choice.message.reasoning_content == "reason"
     assert choice.message.content == "answer"
-    assert choice.message.tool_calls == []
+    assert choice.message.tool_calls is None
     assert choice.finish_reason == "stop"
 
 

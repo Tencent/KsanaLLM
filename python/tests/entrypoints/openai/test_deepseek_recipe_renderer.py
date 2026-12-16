@@ -1,5 +1,6 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 
+import copy
 import os
 import unittest
 
@@ -105,6 +106,111 @@ class TestEffortBudget(unittest.TestCase):
         for value in (0, 101, 1.0, True):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 renderer.parse_effort_budget(value)
+
+
+class TestStructuredOutputs(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+
+        tokenizer = Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+        cls.recipe = renderer.DeepSeekRecipe("dsv41", tokenizer)
+
+    def test_strict_any_of_preserves_both_definition_paths(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "value": {
+                    "anyOf": [
+                        {"$ref": "#/$defs/Item"},
+                        {"anyOf": [{"$ref": "#/definitions/Item"}, {"type": "null"}]},
+                    ],
+                }
+            },
+            "required": ["value"],
+            "additionalProperties": False,
+            "$defs": {"Item": {"type": "string"}},
+            "definitions": {"Item": {"type": "boolean"}},
+        }
+        body = {
+            "messages": [{"role": "user", "content": "Return a value."}],
+            "thinking": False,
+        }
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {"name": "result", "schema": schema, "strict": True},
+        }
+        conversation = self.recipe.convert({**body, "response_format": response_format})
+        self.assertEqual(conversation.response_schema, schema)
+
+        tools = [{
+            "type": "function",
+            "function": {"name": "save", "parameters": schema, "strict": True},
+        }]
+        conversation = self.recipe.convert({**body, "tools": tools})
+        self.assertEqual(conversation.tools[0].parameters, schema)
+
+    def test_json_object_with_or_without_instruction(self):
+        cases = (
+            ("Return an object.", "Return an object."),
+            ([{"type": "text", "text": "Return an object."}], "Return an object."),
+            ("Return a JSON object.", "Return a JSON object."),
+        )
+        for spec in ("dsv4", "dsv41"):
+            recipe = renderer.DeepSeekRecipe(spec, self.recipe.hf_tokenizer)
+            for content, text in cases:
+                with self.subTest(spec=spec, content=content):
+                    body = {
+                        "messages": [
+                            {"role": "system", "content": "Be terse."},
+                            {"role": "user", "content": content},
+                        ],
+                        "thinking": False,
+                        "response_format": {"type": "json_object"},
+                    }
+                    original_messages = copy.deepcopy(body["messages"])
+                    conversation = recipe.convert(body, mutate_body=True)
+                    self.assertEqual(body["messages"], original_messages)
+                    self.assertEqual(body["response_format"], {"type": "json_object"})
+                    self.assertEqual(conversation.response_format, "json_object")
+                    self.assertEqual(
+                        [(message.role, message.content) for message in conversation.messages],
+                        [("system", "Be terse."), ("user", text)],
+                    )
+                    prompt = recipe._encoding.render_conversation(conversation).prompt
+                    self.assertIn("## Response Format:", prompt)
+                    self.assertNotIn("Respond with a JSON object.", prompt)
+
+    def test_json_object_retry_keeps_prefix_validation(self):
+        body = {
+            "messages": [
+                {"role": "user", "content": "Return an object."},
+                {"role": "assistant", "content": "Here is"},
+            ],
+            "thinking": False,
+            "continue_final_message": True,
+            "response_format": {"type": "json_object"},
+        }
+        with self.assertRaisesRegex(ValueError, "json_object should not be used with prefix"):
+            self.recipe.convert(body)
+
+    def test_json_object_retry_keeps_strict_tool_validation(self):
+        body = {
+            "messages": [{"role": "user", "content": "Return an object."}],
+            "thinking": False,
+            "response_format": {"type": "json_object"},
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "save",
+                    "strict": True,
+                    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+                },
+            }],
+        }
+        with self.assertRaisesRegex(ValueError, "response_format should not be used with tools"):
+            self.recipe.convert(body)
 
 
 @pytest.mark.skipif(

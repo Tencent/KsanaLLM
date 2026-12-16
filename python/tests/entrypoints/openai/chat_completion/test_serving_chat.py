@@ -103,7 +103,6 @@ async def test_full_response_projects_plain_text_usage_cache_and_timing():
     assert choice.message.model_dump(exclude_none=True) == {
         "role": "assistant",
         "content": "answer",
-        "tool_calls": [],
     }
     assert choice.finish_reason == "stop"
     assert response.usage.prompt_tokens == 4
@@ -319,7 +318,7 @@ async def test_auto_tool_choice_preserves_plain_model_content():
     【背景与目的】：
     客户端传入了 tools，但模型决定直接用自然语言回答。
     验证工具解析器返回空调用后，服务层完整保留模型原生输出文本作为 content，
-    tool_calls 为空列表，且 finish_reason 正常标记为 stop。
+    响应省略 tool_calls，且 finish_reason 正常标记为 stop。
     """
     RecordingToolParser.received.clear()
     serving = _make_serving(tool_parser=RecordingToolParser)
@@ -330,7 +329,7 @@ async def test_auto_tool_choice_preserves_plain_model_content():
     choice = response.choices[0]
     assert RecordingToolParser.received == ["plain answer"]
     assert choice.message.content == "plain answer"
-    assert choice.message.tool_calls == []
+    assert "tool_calls" not in choice.message.model_dump(exclude_none=True)
     assert choice.finish_reason == "stop"
 
 

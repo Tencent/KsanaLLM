@@ -242,9 +242,9 @@ def test_sse_serialization_matches_openai_wire_format_and_utf8():
     assert "usage" not in fin_payload
 
     # Direct sse_utils serialization matches wire format
-    assert sse_utils.serialize_delta_message(DeltaMessage(content="", role="assistant")) == {
-        "role": "assistant"
-    }
+    for tool_calls in (None, []):
+        delta = DeltaMessage(content="", role="assistant", tool_calls=tool_calls)
+        assert sse_utils.serialize_delta_message(delta) == {"role": "assistant"}
 
 
 @pytest.mark.asyncio

@@ -27,6 +27,7 @@ from ksana_encoder.caller import EncoderRuntime, NativeResult  # noqa: E402
 from ksana_encoder.model import load_model_module  # noqa: E402
 from ksana_encoder.model import EncoderError, processor_digest  # noqa: E402
 from ksana_encoder.service import EncoderService  # noqa: E402
+from ksana_encoder.status import RET_INVALID_ARGUMENT  # noqa: E402
 
 load_vision_module = partial(load_model_module,
                              Path(ksana_encoder.__file__).resolve().parents[1] / 'ksana_plugin/deepseek_v41')
@@ -806,7 +807,7 @@ def test_service_error_timing_keeps_completed_phases_and_empty_batches(service, 
     assert reply['timing']['batches'] == [] and reply['timing']['service_wall_ms'] >= 0
 
 
-@pytest.mark.parametrize('case', ['plain', 'missing', 'mismatch', 'bad', 'valid'])
+@pytest.mark.parametrize('case', ['plain', 'missing', 'mismatch', 'bad', 'bad_second', 'valid'])
 def test_actual_engine_preprocessing_gate_never_reaches_llm_after_image_failure(runtime, case):
     # Execute the actual generate prefix up to the first LLM enqueue. Replace only
     # model construction and I/O; preprocessing and exception propagation are real.
@@ -831,6 +832,9 @@ def test_actual_engine_preprocessing_gate_never_reaches_llm_after_image_failure(
     records = [] if case in ('plain', 'missing') else [png_record()] * (2 if case == 'mismatch' else 1)
     if case == 'bad':
         records = [{'data': b'broken'}]
+    elif case == 'bad_second':
+        tokens.insert(2, 99)
+        records = [png_record(), {'data': b'broken'}]
 
     def build(*args, **kwargs):
         return (SimpleNamespace(input_tokens=tokens[:]), SimpleNamespace(),
@@ -845,11 +849,12 @@ def test_actual_engine_preprocessing_gate_never_reaches_llm_after_image_failure(
                          logger=SimpleNamespace(debug=lambda *_: None))
         exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), 'exec'), namespace)
         run = namespace['generate'](engine, {})
-        if case in ('missing', 'mismatch', 'bad'):
-            from PIL import UnidentifiedImageError
-            expected = UnidentifiedImageError if case == 'bad' else KsanaEngineError
-            with pytest.raises(expected):
+        if case in ('missing', 'mismatch', 'bad', 'bad_second'):
+            with pytest.raises(KsanaEngineError) as failure:
                 asyncio.run(run)
+            if case in ('bad', 'bad_second'):
+                assert failure.value.error_code == RET_INVALID_ARGUMENT
+                assert f'IMAGE data at index {int(case == "bad_second")}' in str(failure.value)
             assert not value.client.submitted
         else:
             actual = asyncio.run(run)

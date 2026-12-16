@@ -129,7 +129,13 @@ class CallerPlanner:
                     self.cache.move_to_end(key)
             hit = plan is not None
             if not hit:
-                plan = self.adapter.plan(raw, digest=digest)
+                try:
+                    plan = self.adapter.plan(raw, digest=digest)
+                except EncoderError as error:
+                    raise EncoderError(
+                        f"An exception occurred while loading IMAGE data at index {index}: {error}",
+                        error.ret_code,
+                    ) from error
                 if self.cache_entries:
                     with self.cache_lock:
                         self.cache[key] = plan

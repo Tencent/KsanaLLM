@@ -712,7 +712,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             and delta_message.content == ""
             and delta_message.role is None
             and delta_message.reasoning_content is None
-            and delta_message.tool_calls == []
+            and not delta_message.tool_calls
             and delta_message.hidden_states is None
         ):
             return None
@@ -2222,7 +2222,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                         role=role,
                         reasoning_content=reasoning_content,
                         content=content,
-                        tool_calls=parsed_calls,
+                        tool_calls=parsed_calls or None,
                     )
 
                 # -------- Route 2/3: Decode -> Stage 1 Reasoning -> Stage 2 Tool Parsing --------
@@ -2596,7 +2596,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     role=role,
                     reasoning_content=reasoning_content,
                     content="",
-                    tool_calls=built_calls,
+                    tool_calls=built_calls or None,
                 ),
                 "tool_calls",
             )

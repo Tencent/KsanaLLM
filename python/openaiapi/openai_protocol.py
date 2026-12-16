@@ -710,7 +710,7 @@ class ChatMessage(BaseModel):
     reasoning_content: Optional[str] = None
     content: Optional[str] = None
     name: Optional[str] = None
-    tool_calls: Optional[List[ToolCall]] = Field(default_factory=list)
+    tool_calls: Optional[List[ToolCall]] = None
     tool_call_id: Optional[str] = None
 
 
@@ -1215,7 +1215,7 @@ class DeltaMessage(BaseModel):
     role: Optional[str] = None
     content: Optional[str] = None
     reasoning_content: Optional[str] = None
-    tool_calls: Optional[list[DeltaToolCall]] = Field(default_factory=list)
+    tool_calls: Optional[list[DeltaToolCall]] = None
     hidden_states: Optional[object] = None
 
 

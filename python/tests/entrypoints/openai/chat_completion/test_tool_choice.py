@@ -115,5 +115,5 @@ async def test_badcase_tool_choice_none_bypasses_auto_parser():
     choice = response.choices[0]
     assert RecordingToolParser.received == []
     assert choice.message.content == "unexpected|call"
-    assert choice.message.tool_calls == []
+    assert choice.message.tool_calls is None
     assert choice.finish_reason == "stop"

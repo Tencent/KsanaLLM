@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ksana_encoder.model import EncoderError, ImagePlan
+from ksana_encoder.status import RET_INVALID_ARGUMENT
 
 # mm_prefix_cache 由多个模型共用，旧插件通过同一搜索路径导入。
 PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -34,7 +35,11 @@ def load_raw(record: dict, *, max_bytes=None) -> bytes:
 def plan_image(raw: bytes, config, *, content_digest=None) -> ImagePlan:
     from PIL import Image
     config = vision_config(config)
-    with Image.open(io.BytesIO(raw)) as image:
+    try:
+        image = Image.open(io.BytesIO(raw))
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise EncoderError('Could not decode image header', RET_INVALID_ARGUMENT) from error
+    with image:
         llm_height, llm_width, height, width = image_processing.plan_image_grid(image.width, image.height, config)
     content_hash = (mm_prefix_cache.content_hash_from_bytes(raw) if content_digest is None
                     else int.from_bytes(content_digest[:8], 'big'))

@@ -20,9 +20,12 @@ import orjson
 from openaiapi.plain_span_token_cache import PlainSpanTokenCache
 
 DEEPSEEK_RECIPE_INSTALL_HINT = (
-    "Serving DeepSeek-V4 / V4.1 requires the `deepseek-recipe` package (DeepSeek's "
-    "reference encoder and parser; wheels for Linux and macOS). Install it with "
-    "`pip install deepseek-recipe`."
+    "Serving DeepSeek-V4 / V4.1 requires the `sgl-deepseek-recipe` package. "
+    "Install it from requirements.txt."
+)
+_MISSING_JSON_INSTRUCTION = (
+    "Prompt must contain the word 'json' in some form to use 'response_format' "
+    "of type 'json_object'."
 )
 
 logger = logging.getLogger(__name__)
@@ -356,7 +359,37 @@ class DeepSeekRecipe:
                 for tool in tools
             ]
         try:
-            converted = recipe.ChatCompletionRequest(normalized).convert(self._options)
+            try:
+                conversation = (
+                    recipe.ChatCompletionRequest(normalized).convert(self._options).conversation
+                )
+            except recipe.ConversionError as error:
+                if (
+                    (normalized.get("response_format") or {}).get("type") != "json_object"
+                    or _error_message(error.body) != _MISSING_JSON_INSTRUCTION
+                ):
+                    raise
+                if any(
+                    message.get("role") == "assistant" and message.get("prefix")
+                    for message in normalized["messages"]
+                ):
+                    raise ValueError(
+                        "response_format json_object should not be used with prefix"
+                    ) from error
+                # Keep response_format present for Recipe's tool validation. Ksana
+                # enforces JSON decoding from the original request independently.
+                retry = {**normalized, "response_format": {"type": "text"}}
+                plain = (
+                    recipe.ChatCompletionRequest(retry).convert(self._options).conversation
+                )
+                conversation = recipe.Conversation(
+                    plain.messages,
+                    thinking_mode=plain.thinking_mode,
+                    tools=plain.tools,
+                    tool_choice=plain.tool_choice,
+                    reasoning_effort=plain.reasoning_effort,
+                    response_format="json_object",
+                )
         except recipe.ConversionError as error:
             message = _error_message(error.body)
             located = re.match(r"\.messages\[(\d+)\]", message)
@@ -365,10 +398,8 @@ class DeepSeekRecipe:
                 message = f".messages[{index}]{message[located.end() :]}"
             raise ValueError(message) from error
         if not declarations:
-            return converted.conversation
-        return _declare_message_tools(
-            converted.conversation, declarations, self._encoding
-        )
+            return conversation
+        return _declare_message_tools(conversation, declarations, self._encoding)
 
     def _get_plain_tokenizer(self) -> Any:
         if self._plain_tokenizer is not None:

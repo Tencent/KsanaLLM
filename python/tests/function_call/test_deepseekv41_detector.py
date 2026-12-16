@@ -352,6 +352,33 @@ class TestDeepSeekV41ConstrainedDecoding(unittest.TestCase):
             self.assertTrue(_is_grammar_accept_string(grammar, self._render({"city": "Paris"})))
             self.assertFalse(_is_grammar_accept_string(grammar, self._render({"unknown": "Paris"})))
 
+    def test_recursive_root_ref_accepts_nested_json(self):
+        for indirect in (False, True):
+            with self.subTest(indirect=indirect):
+                ref = "#/$defs/Node" if indirect else "#"
+                schema = {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "child": {"anyOf": [{"$ref": ref}, {"type": "null"}]},
+                    },
+                    "required": ["label", "child"],
+                    "additionalProperties": False,
+                    "$defs": {"root_ref_0": {"type": "number"}},
+                }
+                if indirect:
+                    schema["$defs"]["Node"] = {"$ref": "#"}
+                self.tools[0].function.parameters = schema
+                original_parameters = json.dumps(self.tools[0].function.parameters)
+                grammar = self._grammar("required")
+                leaf = {"label": "leaf", "child": None}
+                branch = {"label": "branch", "child": leaf}
+                for child, accepted in ((branch, True), ({"label": 1, "child": None}, False)):
+                    rendered = self._render({"label": "root", "child": child})
+                    call = "\n\n" + rendered.removesuffix("<｜end▁of▁sentence｜>")
+                    self.assertEqual(_is_grammar_accept_string(grammar, call), accepted)
+                self.assertEqual(json.dumps(self.tools[0].function.parameters), original_parameters)
+
     def test_parallel_and_named_choice_limit_calls(self):
         for parallel in (False, True):
             grammar = self._grammar(parallel=parallel)

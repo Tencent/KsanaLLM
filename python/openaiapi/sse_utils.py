@@ -14,9 +14,11 @@ from openaiapi.openai_protocol import DeltaFunctionCall, DeltaMessage, DeltaTool
 
 
 def serialize_delta_message(delta_message: DeltaMessage) -> Dict[str, Any]:
-    """Serialize ``DeltaMessage`` preserving exclude_unset, exclude_none, and non-empty strings."""
+    """Serialize set fields, omitting None, empty strings and empty tool calls."""
     if type(delta_message) is not DeltaMessage or getattr(delta_message, "model_extra", None):
         delta_dict = delta_message.model_dump(exclude_unset=True, exclude_none=True)
+        if delta_dict.get("tool_calls") == []:
+            del delta_dict["tool_calls"]
         return {k: v for k, v in delta_dict.items() if v != ""}
 
     fields_set = delta_message.model_fields_set
@@ -35,7 +37,7 @@ def serialize_delta_message(delta_message: DeltaMessage) -> Dict[str, Any]:
             delta_dict["reasoning_content"] = reasoning_val
     if "tool_calls" in fields_set:
         tool_calls = delta_message.tool_calls
-        if tool_calls is not None:
+        if tool_calls:
             serialized_calls = []
             for tc in tool_calls:
                 if type(tc) is not DeltaToolCall or getattr(tc, "model_extra", None):
