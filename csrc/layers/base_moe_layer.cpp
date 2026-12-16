@@ -87,8 +87,7 @@ void BaseMoeLayer::AggregateExpertLoadMonitor() {
   Stream& compute_stream = context_->device->GetPrimaryComputeStream();
   // Same stream as NcclAllReduceSumLayer: the collective must follow the communicator's
   // stream so every rank issues them in one order.
-  Stream& aggregate_stream =
-      context_->global->IsRunContextDecodeAndDecodeSerially() ? compute_stream : context_->device->GetCommStream();
+  Stream& aggregate_stream = compute_stream;
   expert_load_monitor_->BeginForward(static_cast<int>(params_.layer_idx), compute_stream, aggregate_stream);
 }
 
