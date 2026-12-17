@@ -268,7 +268,7 @@ cmake -DSM=90a -DCMAKE_BUILD_TYPE=Release \
 | CMake 变量 | 是否必须 | 说明 |
 |---|---|---|
 | `USE_MOONCAKE_REAL_STORE` | 是 | 设为 `ON` 启用真实 Mooncake Store 后端（默认 `OFF`，使用 mock 后端） |
-| `PD_V2_MOONCAKE_REF` | 否 | 要拉取的 Mooncake git ref，默认 `v0.3.14-rc1-ksana.1`，与 pd_v2 后端共用 |
+| `PD_V2_MOONCAKE_REF` | 否 | 要拉取的 Mooncake git ref，默认 `v0.3.14-rc1-ksana.2`，与 pd_v2 后端共用 |
 | `MOONCAKE_SOURCE_ROOT` | 否 | 复用已有的 Mooncake checkout，跳过拉取。必须处于上述 ref；不匹配时 CMake 只告警并回退到自动拉取的版本 |
 | `MOONCAKE_BUILD_ROOT` | 否 | 该 checkout 的编译产物目录，默认为 `${MOONCAKE_SOURCE_ROOT}/build` |
 

@@ -45,9 +45,10 @@ endif()
 #                deliver an empty payload after a large (~194 KB) stage WRITE
 #   6957e760     upstream strict_local_numa + TENT fixes for H20
 #   v0.3.14-rc1          upstream baseline
-#   v0.3.14-rc1-ksana.1  current (pcg-mlp/Mooncake with KsanaLLM patches 0003-0008 merged)
+#   v0.3.14-rc1-ksana.1  pcg-mlp/Mooncake with KsanaLLM patches 0003-0008 merged
+#   v0.3.14-rc1-ksana.2  current (pcg-mlp/Mooncake tag v0.3.14-rc1-ksana.2)
 if(NOT DEFINED PD_V2_MOONCAKE_REF)
-  set(PD_V2_MOONCAKE_REF "v0.3.14-rc1-ksana.1")
+  set(PD_V2_MOONCAKE_REF "v0.3.14-rc1-ksana.2")
 endif()
 
 set(MOONCAKE_DEPS_PREFIX ${THIRD_PARTY_PATH}/install/mooncake_pd_v2_deps)
