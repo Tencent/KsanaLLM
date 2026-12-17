@@ -2,7 +2,9 @@
  * Copyright 2024 Tencent Inc.  All rights reserved.
  */
 
-#include <cstdlib>
+#include <algorithm>
+#include <limits>
+#include <type_traits>
 
 #include <gtest/gtest.h>
 
@@ -80,18 +82,60 @@ class LlamaNvidiaSamplersTestSuit : public NvidiaTestSuitBase {
   }
 
   template <typename T>
-  void TestGreedyEqual() {
-    if (std::getenv("ENABLE_NEW_ARGMAX") == nullptr) {
-      return;
+  void TestGreedyPreserveReductionOrder() {
+    constexpr int32_t batch_size = 9;
+    constexpr int32_t vocab_size = 2049;
+    // Preserve the existing 512-thread tree's tie order, rather than selecting the smallest token index.
+    const std::vector<uint32_t> expected = {512, 100, 0, 0, 512, 0, 2048, 2048, 1};
+    BufferMeta cpu_input = CreateBuffer<T>(MemoryType::MEMORY_CPU_PINNED, {batch_size, vocab_size});
+    T* data = static_cast<T*>(cpu_input.data_ptr);
+    std::fill_n(data, batch_size * vocab_size, static_cast<T>(-5.0f));
+    for (uint32_t index : {1u, 512u}) data[index] = static_cast<T>(1.0f);
+    for (uint32_t index : {31u, 45u, 99u, 100u}) data[vocab_size + index] = static_cast<T>(1.0f);
+    std::fill_n(data + 2 * vocab_size, vocab_size, static_cast<T>(-std::numeric_limits<float>::infinity()));
+    for (int row : {3, 4, 7}) {
+      std::fill_n(data + row * vocab_size, vocab_size, static_cast<T>(std::numeric_limits<float>::quiet_NaN()));
     }
+    for (uint32_t index : {1u, 512u}) {
+      data[4 * vocab_size + index] = static_cast<T>(std::numeric_limits<float>::infinity());
+    }
+    for (int index = 0; index < vocab_size; ++index) {
+      data[5 * vocab_size + index] = static_cast<T>(index % 2 == 0 ? -0.0f : 0.0f);
+    }
+    data[6 * vocab_size + 2048] = static_cast<T>(1.0f);
+    data[7 * vocab_size + 2048] = static_cast<T>(1.0f);
+    // Keep native comparisons for half/bfloat16 subnormal values, including with --use_fast_math.
+    constexpr float tiny = std::is_same<T, float>::value  ? std::numeric_limits<float>::min()
+                           : std::is_same<T, half>::value ? 0x1p-24f
+                                                          : 0x1p-133f;
+    std::fill_n(data + 8 * vocab_size, vocab_size, static_cast<T>(0.0f));
+    data[8 * vocab_size + 1] = static_cast<T>(tiny * 2.0f);
+    data[8 * vocab_size + 512] = static_cast<T>(tiny);
+
+    BufferMeta input = CopyToDevice<T>(cpu_input);
+    BufferMeta result = CreateBuffer<uint32_t>(MemoryType::MEMORY_GPU, {batch_size});
+    InvokeArgMaxReduce<T>(static_cast<T*>(input.data_ptr), batch_size, vocab_size,
+                          static_cast<uint32_t*>(result.data_ptr), stream);
+    CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+    BufferMeta cpu_result = CopyToHost<uint32_t>(result);
+    const uint32_t* actual = static_cast<uint32_t*>(cpu_result.data_ptr);
+    for (int row = 0; row < batch_size; ++row) EXPECT_EQ(expected[row], actual[row]) << "row=" << row;
+    DeleteBuffer(cpu_result);
+    DeleteBuffer(result);
+    DeleteBuffer(input);
+    DeleteBuffer(cpu_input);
+  }
+
+  template <typename T>
+  void TestGreedyEqual() {
     // create kernel's buffer
     int32_t batch_size = 3;
     int32_t vocab_size = 120;
     T max_logit = -0.5;
     // construct multiple maximum values for each batch
     std::vector<std::vector<uint32_t>> max_pos = {{1, 23}, {8, 87, 119}, {31, 45, 99, 100}};
-    // When there are multiple maximum values, return the first one
-    std::vector<uint32_t> base_result = {1, 8, 31};
+    // Equal maxima follow the existing 512-thread tree's tie order.
+    std::vector<uint32_t> base_result = {1, 8, 100};
 
     // [batch_size, vocab_size]
     BufferMeta cpu_input =
@@ -127,9 +171,6 @@ class LlamaNvidiaSamplersTestSuit : public NvidiaTestSuitBase {
 
 TEST_F(LlamaNvidiaSamplersTestSuit, LlamaGreedyCommonTest) {
   TestGreedyCommon<float>();
-  if (std::getenv("ENABLE_NEW_ARGMAX") == nullptr) {
-    return;
-  }
   TestGreedyCommon<half>();
   TestGreedyCommon<__nv_bfloat16>();
 }
@@ -138,6 +179,12 @@ TEST_F(LlamaNvidiaSamplersTestSuit, LlamaGreedyEqualTest) {
   TestGreedyEqual<float>();
   TestGreedyEqual<half>();
   TestGreedyEqual<__nv_bfloat16>();
+}
+
+TEST_F(LlamaNvidiaSamplersTestSuit, LlamaGreedyPreserveReductionOrderTest) {
+  TestGreedyPreserveReductionOrder<float>();
+  TestGreedyPreserveReductionOrder<half>();
+  TestGreedyPreserveReductionOrder<__nv_bfloat16>();
 }
 
 TEST_F(LlamaNvidiaSamplersTestSuit, LlamaGreedyLargeVocabSizeTest) {
@@ -171,21 +218,18 @@ TEST_F(LlamaNvidiaSamplersTestSuit, LlamaGreedyLargeVocabSizeTest) {
 
 TEST_F(LlamaNvidiaSamplersTestSuit, LlamaGreedyMultipleShapesTest) {
   using DataType = float;
-  std::vector<std::pair<int32_t, int32_t>> shapes = {
-      {1, 65536},  {2, 65536},  {4, 65536},  {8, 65536},
-      {16, 65536},  {32, 65536}, {1, 152064}, {2, 152064},
-      {4, 152064}, {8, 152064}, {2, 304128}
-  };
+  std::vector<std::pair<int32_t, int32_t>> shapes = {{1, 65536},  {2, 65536},  {4, 65536},  {8, 65536},
+                                                     {16, 65536}, {32, 65536}, {1, 152064}, {2, 152064},
+                                                     {4, 152064}, {8, 152064}, {2, 304128}};
 
   for (const auto& s : shapes) {
     const int32_t batch_size = s.first;
     const int32_t vocab_size = s.second;
 
     // Prepare random input directly on GPU
-    BufferMeta input = CreateBuffer<DataType>(
-        MemoryType::MEMORY_GPU,
-        {static_cast<size_t>(batch_size), static_cast<size_t>(vocab_size)},
-        /*is_random_init*/ true, /*low*/ -5.0, /*high*/ 5.0);
+    BufferMeta input = CreateBuffer<DataType>(MemoryType::MEMORY_GPU,
+                                              {static_cast<size_t>(batch_size), static_cast<size_t>(vocab_size)},
+                                              /*is_random_init*/ true, /*low*/ -5.0, /*high*/ 5.0);
 
     // Output buffer on GPU
     BufferMeta result = CreateBuffer<uint32_t>(MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size)});
@@ -393,78 +437,75 @@ TEST_F(LlamaNvidiaSamplersTestSuit, InvokeRepetitionPenaltyTest) {
 
 TEST_F(LlamaNvidiaSamplersTestSuit, ApplyTokenBitmaskInplaceHalfTest) {
   using DataType = __half;
-  
+
   // 使用batch_size=2来验证多batch场景，不再验证 batch = 1 的情况
   int32_t batch_size = 2;
   int32_t vocab_size = 16;
   int32_t logits_stride = vocab_size;
   // 计算bitmask步长：每个int32可以存储32个bit，所以需要(vocab_size + 31) / 32个int32来存储所有vocab的掩码
   int32_t bitmask_stride = (vocab_size + 31) / 32;
-  
+
   // 创建logits数据 - 扩展范围包含负值以验证负值掩码场景
-  BufferMeta logits = CreateBuffer<DataType>(MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size), static_cast<size_t>(vocab_size)}, true, -1.5, 1.5);
-  
+  BufferMeta logits = CreateBuffer<DataType>(
+      MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size), static_cast<size_t>(vocab_size)}, true, -1.5, 1.5);
+
   // 创建bitmask数据：为每个batch设置不同的掩码模式
-  BufferMeta cpu_bitmask = CreateBuffer<int32_t>(MemoryType::MEMORY_CPU_PINNED, {static_cast<size_t>(batch_size), static_cast<size_t>(bitmask_stride)});
+  BufferMeta cpu_bitmask = CreateBuffer<int32_t>(
+      MemoryType::MEMORY_CPU_PINNED, {static_cast<size_t>(batch_size), static_cast<size_t>(bitmask_stride)});
   int32_t* bitmask_ptr = static_cast<int32_t*>(cpu_bitmask.data_ptr);
-  
+
   // batch 0: mask所有偶数位置的token (0xAAAA = 1010101010101010)
   bitmask_ptr[0] = 0xAAAA;
   // batch 1: mask所有奇数位置的token (0x5555 = 0101010101010101)
   bitmask_ptr[1] = 0x5555;
-  
+
   BufferMeta bitmask = CopyToDevice<int32_t>(cpu_bitmask);
-  
+
   // 复制原始logits用于验证
   BufferMeta original_logits = CopyToHost<DataType>(logits);
-  
+
   // 调用kernel
-  ApplyTokenBitmaskInplace<DataType>(
-    static_cast<DataType*>(logits.data_ptr),
-    static_cast<const int32_t*>(bitmask.data_ptr),
-    nullptr,
-    vocab_size,
-    logits_stride,
-    bitmask_stride,
-    batch_size,
-    stream
-  );
-  
+  ApplyTokenBitmaskInplace<DataType>(static_cast<DataType*>(logits.data_ptr),
+                                     static_cast<const int32_t*>(bitmask.data_ptr), nullptr, vocab_size, logits_stride,
+                                     bitmask_stride, batch_size, stream);
+
   CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
-  
+
   // 验证结果
   BufferMeta result_logits = CopyToHost<DataType>(logits);
   DataType* original_ptr = static_cast<DataType*>(original_logits.data_ptr);
   DataType* result_ptr = static_cast<DataType*>(result_logits.data_ptr);
-  
+
   // 验证batch 0: 偶数位置应该被mask，奇数位置保持不变
   for (int i = 0; i < vocab_size; i++) {
     int batch0_idx = 0 * vocab_size + i;
     if (i % 2 == 0) {
       // 偶数位置应该被mask为负无穷
-      EXPECT_TRUE(std::isinf(static_cast<float>(result_ptr[batch0_idx])) && static_cast<float>(result_ptr[batch0_idx]) < 0)
-        << "Batch 0, position " << i << " should be masked (negative infinity)";
+      EXPECT_TRUE(std::isinf(static_cast<float>(result_ptr[batch0_idx])) &&
+                  static_cast<float>(result_ptr[batch0_idx]) < 0)
+          << "Batch 0, position " << i << " should be masked (negative infinity)";
     } else {
       // 奇数位置应该保持不变
       EXPECT_EQ(static_cast<float>(result_ptr[batch0_idx]), static_cast<float>(original_ptr[batch0_idx]))
-        << "Batch 0, position " << i << " should remain unchanged";
+          << "Batch 0, position " << i << " should remain unchanged";
     }
   }
-  
+
   // 验证batch 1: 奇数位置应该被mask，偶数位置保持不变
   for (int i = 0; i < vocab_size; i++) {
     int batch1_idx = 1 * vocab_size + i;
     if (i % 2 == 1) {
       // 奇数位置应该被mask为负无穷
-      EXPECT_TRUE(std::isinf(static_cast<float>(result_ptr[batch1_idx])) && static_cast<float>(result_ptr[batch1_idx]) < 0)
-        << "Batch 1, position " << i << " should be masked (negative infinity)";
+      EXPECT_TRUE(std::isinf(static_cast<float>(result_ptr[batch1_idx])) &&
+                  static_cast<float>(result_ptr[batch1_idx]) < 0)
+          << "Batch 1, position " << i << " should be masked (negative infinity)";
     } else {
       // 偶数位置应该保持不变
       EXPECT_EQ(static_cast<float>(result_ptr[batch1_idx]), static_cast<float>(original_ptr[batch1_idx]))
-        << "Batch 1, position " << i << " should remain unchanged";
+          << "Batch 1, position " << i << " should remain unchanged";
     }
   }
-  
+
   // 清理内存
   DeleteBuffer(result_logits);
   DeleteBuffer(original_logits);
@@ -475,79 +516,75 @@ TEST_F(LlamaNvidiaSamplersTestSuit, ApplyTokenBitmaskInplaceHalfTest) {
 
 TEST_F(LlamaNvidiaSamplersTestSuit, ApplyTokenBitmaskInplaceFloatTest) {
   using DataType = float;
-  
+
   // 测试参数 - 使用batch_size=2来验证多batch独立处理
   int32_t batch_size = 2;
-  int32_t vocab_size = 32;  // 验证vocab_size为32的情况下，测试更复杂的掩码模式（32正好是一个int32的位数，便于测试完整的位掩码）
+  int32_t vocab_size =
+      32;  // 验证vocab_size为32的情况下，测试更复杂的掩码模式（32正好是一个int32的位数，便于测试完整的位掩码）
   int32_t logits_stride = vocab_size;
 
   // 计算bitmask步长：每个int32可以存储32个bit，所以需要(vocab_size + 31) / 32个int32来存储所有vocab的掩码
-  int32_t bitmask_stride = (vocab_size + 31) / 32;  
+  int32_t bitmask_stride = (vocab_size + 31) / 32;
 
   // 创建logits数据 - 扩展范围包含负值以验证负值掩码场景
-  BufferMeta logits = CreateBuffer<DataType>(MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size), static_cast<size_t>(vocab_size)}, true, -1.5, 1.5);
-  
+  BufferMeta logits = CreateBuffer<DataType>(
+      MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size), static_cast<size_t>(vocab_size)}, true, -1.5, 1.5);
+
   // 创建bitmask数据：为每个batch设置不同的掩码模式
-  BufferMeta cpu_bitmask = CreateBuffer<int32_t>(MemoryType::MEMORY_CPU_PINNED, {static_cast<size_t>(batch_size), static_cast<size_t>(bitmask_stride)});
+  BufferMeta cpu_bitmask = CreateBuffer<int32_t>(
+      MemoryType::MEMORY_CPU_PINNED, {static_cast<size_t>(batch_size), static_cast<size_t>(bitmask_stride)});
   int32_t* bitmask_ptr = static_cast<int32_t*>(cpu_bitmask.data_ptr);
-  
+
   // batch 0: mask前16位 (0xFFFF0000)
   bitmask_ptr[0] = 0xFFFF0000;
   // batch 1: mask后16位 (0x0000FFFF)
   bitmask_ptr[1] = 0x0000FFFF;
-  
+
   BufferMeta bitmask = CopyToDevice<int32_t>(cpu_bitmask);
-  
+
   // 复制原始logits用于验证
   BufferMeta original_logits = CopyToHost<DataType>(logits);
-  
+
   // 调用kernel
-  ApplyTokenBitmaskInplace<DataType>(
-    static_cast<DataType*>(logits.data_ptr),
-    static_cast<const int32_t*>(bitmask.data_ptr),
-    nullptr,
-    vocab_size,
-    logits_stride,
-    bitmask_stride,
-    batch_size,
-    stream
-  );
-  
+  ApplyTokenBitmaskInplace<DataType>(static_cast<DataType*>(logits.data_ptr),
+                                     static_cast<const int32_t*>(bitmask.data_ptr), nullptr, vocab_size, logits_stride,
+                                     bitmask_stride, batch_size, stream);
+
   CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
-  
+
   // 验证结果
   BufferMeta result_logits = CopyToHost<DataType>(logits);
   DataType* original_ptr = static_cast<DataType*>(original_logits.data_ptr);
   DataType* result_ptr = static_cast<DataType*>(result_logits.data_ptr);
-  
+
   // 验证batch 0: 前16位应该被mask，后16位保持不变
   for (int i = 0; i < vocab_size; i++) {
     int batch0_idx = 0 * vocab_size + i;
     if (i < 16) {
       // 前16位应该被mask为负无穷
       EXPECT_TRUE(std::isinf(result_ptr[batch0_idx]) && result_ptr[batch0_idx] < 0)
-        << "Batch 0, position " << i << " should be masked (negative infinity)";
+          << "Batch 0, position " << i << " should be masked (negative infinity)";
     } else {
       // 后16位应该保持不变
       EXPECT_EQ(result_ptr[batch0_idx], original_ptr[batch0_idx])
-        << "Batch 0, position " << i << " should remain unchanged";
+          << "Batch 0, position " << i << " should remain unchanged";
     }
   }
-  
+
   // 验证batch 1: 后16位应该被mask，前16位保持不变
   for (int i = 0; i < vocab_size; i++) {
     int batch1_idx = 1 * vocab_size + i;
     if (i >= 16) {
       // 后16位应该被mask为负无穷
       EXPECT_TRUE(std::isinf(result_ptr[batch1_idx]) && result_ptr[batch1_idx] < 0)
-        << "Batch 1, position " << i << " should be masked (negative infinity)";
+          << "Batch 1, position " << i << " should be masked (negative infinity)";
     } else {
       // 前16位应该保持不变
       EXPECT_EQ(result_ptr[batch1_idx], original_ptr[batch1_idx])
-        << "Batch 1, position " << i << " should remain unchanged";
+          << "Batch 1, position " << i << " should remain unchanged";
     }
   }
-  
+
   // 清理内存
   DeleteBuffer(result_logits);
   DeleteBuffer(original_logits);

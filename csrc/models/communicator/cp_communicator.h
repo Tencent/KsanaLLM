@@ -73,7 +73,7 @@ class CpCommunicator {
   // ModelCommunicator collective (which needs every rank in its tp group to see the same rows) safe
   // to run on the restored full sequence -- see ForwardingContext::GetCpTrunkCommunicator.
   // local_abs_positions is CpCoordinator::PartitionZigzag's local_abs_positions output, uploaded once
-  // per step as an int32 device tensor (FlashAttentionMeta::local_abs_positions_dev). Purely a local
+  // per step as an int32 device tensor (FlashAttentionMeta::local_abs_positions). Purely a local
   // gather (no collective), so it needs no padding and no max_rank_tokens.
   Status ScatterToLocal(Tensor& full, Tensor& local_out, const Tensor& local_abs_positions);
 

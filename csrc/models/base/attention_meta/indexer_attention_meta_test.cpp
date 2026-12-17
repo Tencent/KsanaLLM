@@ -99,6 +99,13 @@ class IndexerAttentionMetaTest : public testing::Test {
     }
   }
 
+  void SetLocalPositions(const std::vector<int>& positions) {
+    flash_meta_.local_abs_positions_host = Tensor(LOCATION_HOST, TYPE_INT32, {positions.size()});
+    if (!positions.empty()) {
+      std::copy(positions.begin(), positions.end(), flash_meta_.local_abs_positions_host.GetPtr<int>());
+    }
+  }
+
   IndexerSharedAttentionMeta indexer_shared_;
   IndexerAttentionMeta indexer_meta_;
   FlashAttentionMeta flash_meta_;
@@ -233,7 +240,7 @@ TEST_F(IndexerAttentionMetaTest, ChunkGuardPreservesPhysicalTailCanaries) {
     auto config = MakeConfig();
     if (cp) {
       config.cp_size = 2;
-      flash_meta_.local_abs_positions = {0, 1, 6, 7};
+      SetLocalPositions({0, 1, 6, 7});
     }
     EXPECT_THROW(PrepareFlashIndexer(indexer_meta_, indexer_shared_, flash_meta_, config), std::runtime_error);
     EXPECT_EQ(starts.back(), kGuard);
@@ -800,7 +807,7 @@ TEST_F(IndexerAttentionMetaTest, CpLocalIndexerMatchesFullSequence) {
 
   // Localized path (cp_size=2).
   ResetSharedOffsets();
-  flash_meta_.local_abs_positions = local_abs;
+  SetLocalPositions(local_abs);
   auto local_config = MakeConfig();
   local_config.cp_size = 2;
   local_config.cp_rank = 0;
@@ -846,7 +853,7 @@ TEST_F(IndexerAttentionMetaTest, CpLocalIndexerWithPrefix) {
   const std::vector<int> full_end = indexer_meta_.cu_seq_len_end_host;
 
   ResetSharedOffsets();
-  flash_meta_.local_abs_positions = local_abs;
+  SetLocalPositions(local_abs);
   auto local_config = MakeConfig();
   local_config.cp_size = 2;
   local_config.cp_rank = 0;
@@ -876,7 +883,7 @@ TEST_F(IndexerAttentionMetaTest, CpLocalIndexerRank1ComplementaryPartition) {
   const std::vector<int> full_end = indexer_meta_.cu_seq_len_end_host;
 
   ResetSharedOffsets();
-  flash_meta_.local_abs_positions = local_abs;
+  SetLocalPositions(local_abs);
   auto local_config = MakeConfig();
   local_config.cp_size = 2;
   local_config.cp_rank = 1;
@@ -908,7 +915,7 @@ TEST_F(IndexerAttentionMetaTest, CpLocalIndexerMultiChunk) {
   const std::vector<int> full_end = indexer_meta_.cu_seq_len_end_host;
 
   ResetSharedOffsets();
-  flash_meta_.local_abs_positions = local_abs;
+  SetLocalPositions(local_abs);
   auto local_config = MakeConfig();
   local_config.cp_size = 2;
   local_config.cp_rank = 0;
@@ -940,7 +947,7 @@ TEST_F(IndexerAttentionMetaTest, CpLocalIndexerHierarchicalFallsThrough) {
   EnableHierarchicalIndexer();
   BuildFlashInput(/*extend_lens=*/{16, 8}, /*prefix_lens=*/{0, 0});
 
-  // Simulate PrepareCpFlashSlots narrowing flash_meta_.total_dp_input_ids_len to the zigzag-local
+  // Simulate PrepareCpLocalPositions narrowing flash_meta_.total_dp_input_ids_len to the zigzag-local
   // share while hierarchical indexer metadata must still cover the global gathered batch.
   flash_meta_.total_dp_input_ids_len = 12;
 
@@ -974,7 +981,7 @@ TEST_F(IndexerAttentionMetaTest, CpLocalFlashIndexerLocalMatchesCpBranch) {
   CpCoordinator::PartitionZigzag(seq_lens, 2, 0, split_list, cp_reverse_index, per_rank_logical, per_rank_actual,
                                  local_abs);
   ASSERT_FALSE(local_abs.empty());
-  flash_meta_.local_abs_positions = local_abs;
+  SetLocalPositions(local_abs);
   const size_t local_rows = flash_meta_.total_dp_input_ids_len = local_abs.size();
 
   // Reference: the CP-local branch of PrepareFlashIndexer (cp_size > 1, non-hierarchical model).
@@ -1018,7 +1025,7 @@ TEST_F(IndexerAttentionMetaTest, CpLocalFlashIndexerLocalHierarchicalCandidateBl
   CpCoordinator::PartitionZigzag(seq_lens, 2, 0, split_list, cp_reverse_index, per_rank_logical, per_rank_actual,
                                  local_abs);
   ASSERT_FALSE(local_abs.empty());
-  flash_meta_.local_abs_positions = local_abs;
+  SetLocalPositions(local_abs);
   flash_meta_.total_dp_input_ids_len = local_abs.size();
 
   // Reference: the full-sequence walk, which is what the late-layer tail replay reads.
@@ -1063,7 +1070,7 @@ TEST_F(IndexerAttentionMetaTest, CpLocalFlashIndexerLocalHierarchicalCandidateBl
   // A rank that owns no prefill rows must still produce a valid, empty meta: zero chunks, zero rows.
   ResetSharedOffsets();
   indexer_meta_ = IndexerAttentionMeta{};
-  flash_meta_.local_abs_positions.clear();
+  SetLocalPositions({});
   flash_meta_.total_dp_input_ids_len = 0;
   PrepareFlashIndexerLocal(indexer_meta_, indexer_shared_, flash_meta_, config);
   EXPECT_EQ(indexer_meta_.total_dp_input_ids_len, size_t{0});

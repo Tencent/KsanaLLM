@@ -121,7 +121,7 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
   size_t rotary_host_idx = 0;
   size_t cp_req_idx = 0;
   size_t req_idx = 0;
-  // CP: PrepareCpFlashSlots numbers local_abs_positions as NEW-token offsets into the all-gathered
+  // CP: PrepareCpLocalPositions numbers local_abs_positions as NEW-token offsets into the all-gathered
   // batch (its ScatterToLocal row indices), starting at this request's own base. Rotary positions
   // need each token's TRUE absolute position in the sequence, so the cached-prefix length has to be
   // added back on top of the within-request offset.
@@ -129,7 +129,7 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
   for (const auto& req : meta.dp_reqs) {
     if (config_.cp_size > 1) {
       // PCP: this rank owns a non-contiguous zigzag chunk pair, not a [prefix_cache_len, len) range, so
-      // rotary positions must come from the absolute positions ModelInput::PrepareCpFlashSlots recorded
+      // rotary positions must come from the absolute positions PrepareCpLocalPositions recorded
       // rather than from iota.
       const auto& offsets = meta.local_abs_position_offsets;
       const int begin = offsets[cp_req_idx];
@@ -137,20 +137,19 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
       const size_t req_rows = static_cast<size_t>(end - begin);
       const int64_t skip_len = static_cast<int64_t>(req->GetSkipTokenNum());
       for (size_t i = 0; i < req_rows; ++i) {
-        const size_t gathered_pos = static_cast<size_t>(meta.local_abs_positions[begin + i]);
-        rotary_pos_host[rotary_host_idx + i] =
-            skip_len + static_cast<int64_t>(gathered_pos - cp_running_base);
+        const size_t gathered_pos = static_cast<size_t>(meta.local_abs_positions_host.GetPtr<const int>()[begin + i]);
+        rotary_pos_host[rotary_host_idx + i] = skip_len + static_cast<int64_t>(gathered_pos - cp_running_base);
       }
       rotary_host_idx += req_rows;
       // Per-request base of the NEW-token numbering inside local_abs_positions. It advances by the
-      // request's full new-token count (all ranks), matching PrepareCpFlashSlots' running_kv_offset.
+      // request's full new-token count (all ranks), matching PrepareCpLocalPositions' running_kv_offset.
       cp_running_base += req->GetInputIdsLength();
       ++cp_req_idx;
     } else if (compact_cached_prefix) {
       const size_t extend_len = req->GetInputIdsLength();
       KLLM_CHECK_WITH_INFO(rotary_host_idx + extend_len <= rotary_pos_host.size(), "Flash rotary row count overflow");
-      std::iota(rotary_pos_host.begin() + rotary_host_idx,
-                rotary_pos_host.begin() + rotary_host_idx + extend_len, req->GetSkipTokenNum());
+      std::iota(rotary_pos_host.begin() + rotary_host_idx, rotary_pos_host.begin() + rotary_host_idx + extend_len,
+                req->GetSkipTokenNum());
       rotary_host_idx += extend_len;
     } else {
       // mask real prefix(exclude flexible cache), now equals kv_cached_token_num
@@ -236,8 +235,7 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
     standard_shared.cp_full_rotary_embedding_pos.shape[0] += full_total_tokens;
     if (full_total_tokens > 0) {
       MemcpyAsync(cp_full_view.GetPtr<void>(), standard_shared.cp_full_rotary_pos_host.data(),
-                  sizeof(int64_t) * full_total_tokens, MEMCPY_HOST_TO_DEVICE,
-                  config_.context->device->GetH2DStream());
+                  sizeof(int64_t) * full_total_tokens, MEMCPY_HOST_TO_DEVICE, config_.context->device->GetH2DStream());
     }
   }
   EventRecord(config_.rotary_embedding_event, config_.context->device->GetH2DStream());

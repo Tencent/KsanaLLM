@@ -33,6 +33,10 @@ class BlockwiseMatMulLayer : public MatMulBaseLayer {
   // RoundUp(m, 4) pitch DeepGEMM derives for its scale TMA descriptor.
   void EnablePitchedRowOutput(int output_outer_stride);
 
+  bool SupportsGroupMajorInput() const {
+    return block_size_ == 32 && !skip_quant_ && !scale_ue8m0_ && inter_data_type_ == TYPE_BF16;
+  }
+
   // --- test access ---
   void SetGemmType(BlockwiseMatMulLayer::Fp8GemmType gemm_type);
   BlockwiseMatMulLayer::Fp8GemmType PickGemmType(size_t m);

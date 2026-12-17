@@ -173,12 +173,7 @@ These paths use the existing SM architecture selection. LPAR requires matching h
 | --- | --- | --- |
 | `ENABLE_MODEL_PERF` | ModelPerf 防误开开关；必须为 `1`，并同时给出 `--model-perf-config` 才进入测量模式 | Unset |
 | `MODEL_PERF_CONFIG` | 忽略；不得单独激活 ModelPerf | None |
-| `ENABLE_MODEL_CACHE` | Enable serialized weight cache load/store | Unset |
 | `KLLM_FC_TRANS_B` | Keep the loaded `[n, k]` layout for the listed projection weights instead of `Permute2D` to `[k, n]`; the GEMM then reads them with `CUBLAS_OP_T` and `lda = k`. Comma list of `qkv`, `o`, `gate_up`, `down`, `lm_head`; `1`/`all` enables all, `0`/`off`/`none`/unset disables. CUDA only. Measured on L20 + Qwen3-VL-8B: p50 TPOT −9.1% together with `MATMUL_LAYER_USE_WORKSPACE`; not yet validated on other models or architectures | Unset (historical `[k, n]`) |
-| `MODEL_CACHE_PATH` | Base path for cached model weights | `model_config_.path` |
-| `ENABLE_OLD_LOADER` | Force old weight loader path | Unset |
-| `ENABLE_NEW_ARGMAX` | Enable new argmax kernel path (sampler tests) | Unset |
-| `USE_OLD_ARGMAX` | Force old argmax kernel implementation | Unset |
 | `ENABLE_LAYER_TRACKER` | Enable per-layer progress tracker | `0` |
 | `ENABLE_PROFILE_EVENT` | Enable internal profile event tracing | Unset |
 | `KSANA_EXECUTOR_MAP` | Path to write executor_map.json after mp.spawn (rank/pid). Unset: no file (serving unchanged). If unset but `KSANA_PERF_RUN_DIR` is set, writes `$KSANA_PERF_RUN_DIR/executor_map.json` | Unset |

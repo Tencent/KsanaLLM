@@ -271,7 +271,7 @@ Status DeepSeekV41TailAttentionMetadata::Build(const FlashAttentionMeta& full_fl
     STATUS_CHECK_RETURN(BuildLateLayerTailLayout(full_flash.dp_reqs, kDsv41SwaSize, layout));
     // The GLOBAL new-token count of this batch, summed from the requests by BuildLateLayerTailLayout
     // rather than read off full_flash.total_dp_input_ids_len: under PCP
-    // ModelInput::PrepareCpFlashSlots has already narrowed that field to this rank's zigzag-local
+    // PrepareCpLocalPositions has already narrowed that field to this rank's zigzag-local
     // share, while the row space below (and the trunk gather in
     // DeepSeekV41Model::GatherTailRowsInPlace) needs the full packed extend. The late layers run the
     // whole tail redundantly on every CP rank -- the trunk is all-gathered back to full width at the

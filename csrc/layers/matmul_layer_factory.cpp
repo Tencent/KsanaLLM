@@ -12,12 +12,12 @@
 #include "layers/cutlass_matmul_layer.h"
 #include "layers/finegrained_mixed_dtype_gemm_layer.h"
 #include "layers/fp8_matmul_layer.h"
-#include "layers/fp8_moe_layer.h"
 #include "layers/machete_matmul_layer.h"
 #include "layers/marlin_matmul_layer.h"
-#include "layers/marlin_moe_layer.h"
 #include "layers/matmul_layer.h"
-#include "layers/moe_layer.h"
+#ifdef ENABLE_CUDA
+#  include "models/deepseek_v41/deepseek_v41_weight_utils.h"
+#endif
 #ifdef ENABLE_DCU
 #  include "layers/hygon_int8_matmul_layer.h"
 #endif
@@ -126,6 +126,13 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
       params.emplace_back();
     }
     params.push_back(true);
+#ifdef ENABLE_CUDA
+    const Tensor& weight = base_weight->GetModelWeights(weight_name);
+    if (base_cfg_->type == "deepseek_v41" && weight.dtype == TYPE_BF16 &&
+        IsV41TinyGemmWeight(weight_name, weight.shape)) {
+      params.emplace_back(std::pair{static_cast<int>(weight.shape[0]), static_cast<int>(weight.shape[1])});
+    }
+#endif
   }
   // w4a8_awq
   const WeightStatus& weight_status = context_->device->GetWeightStatus(weight_name);
@@ -181,8 +188,8 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
       // K is needed before Linear requests the shared quantization workspace.
       std::vector<std::any> kunlun_params{quantized_weight.shape[1]};
       kunlun_params.insert(kunlun_params.end(), init_params.begin(), init_params.end());
-      return CreateLayer(TYPE_INT8, input_type, output_type, kunlun_params,
-                         is_klx_int8 ? quant_mode : QUANT_W4A8_KLX, DEFAULT_LINEAR_BACKEND);
+      return CreateLayer(TYPE_INT8, input_type, output_type, kunlun_params, is_klx_int8 ? quant_mode : QUANT_W4A8_KLX,
+                         DEFAULT_LINEAR_BACKEND);
     }
   }
 #endif
@@ -295,8 +302,7 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
     return CreateLayer(weight_type, input_type, output_type, init_params, QUANT_NONE, DEFAULT_LINEAR_BACKEND);
   }
   // default layer
-  return CreateLayer(base_weight, weight_name, input_type, output_type, params, QUANT_NONE,
-                     DEFAULT_LINEAR_BACKEND);
+  return CreateLayer(base_weight, weight_name, input_type, output_type, params, QUANT_NONE, DEFAULT_LINEAR_BACKEND);
 }
 
 std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::CreateLayer(std::shared_ptr<BaseWeight> base_weight,

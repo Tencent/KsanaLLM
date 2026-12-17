@@ -17,7 +17,7 @@ void PrepareFlashIndexer(IndexerAttentionMeta& indexer_meta, IndexerSharedAttent
                          const FlashAttentionMeta& flash_meta, const AttentionBuilderConfig& config);
 
 // CP-localized (cp_size > 1) variant of PrepareFlashIndexer: the Q side covers only this rank's
-// zigzag-local rows (flash_meta.local_abs_positions) while the K side stays global. Used by callers
+// zigzag-local rows (flash_meta.local_abs_positions_host) while the K side stays global. Used by callers
 // whose indexer runs rank-local (Dsv41Mqa's CUDA PCP path); the full-sequence meta of the same step
 // is still needed for the late-layer tail replay, so both are built side by side.
 void PrepareFlashIndexerLocal(IndexerAttentionMeta& indexer_meta, IndexerSharedAttentionMeta& indexer_shared,

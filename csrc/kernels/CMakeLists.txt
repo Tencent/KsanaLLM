@@ -21,6 +21,7 @@ if(WITH_CUDA)
     llm_kernels_nvidia_kernel_assemble_tokens_hidden llm_kernels_nvidia_kernel_cast
     llm_kernels_nvidia_kernel_concat llm_kernels_nvidia_kernel_identity
     llm_kernels_nvidia_kernel_rotary_embedding llm_kernels_nvidia_kernel_all_reduce
+    llm_kernels_nvidia_kernel_all_gather
     llm_kernels_nvidia_kernel_permute llm_kernels_nvidia_kernel_alibi
     llm_kernels_nvidia_kernel_samplers llm_kernels_nvidia_kernel_asymmetric_gemm
     llm_kernels_nvidia_kernel_gptq_marlin llm_kernels_nvidia_kernel_weight_only_batched_gemv

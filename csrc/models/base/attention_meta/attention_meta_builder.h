@@ -117,7 +117,7 @@ struct StandardSharedAttentionMeta : public SharedAttentionMeta {
   std::vector<Tensor> retired_draft_block_tables;
 
   // Scratch for context parallelism: CpCoordinator::PartitionZigzag's cp_reverse_index for the
-  // whole dp batch, uploaded once per step by ModelInput::PrepareCpFlashSlots and viewed by every
+  // whole dp batch, uploaded once per step by PrepareCpLocalPositions and viewed by every
   // FlashAttentionMeta (see FlashAttentionMeta::token_reverse_index). Allocated unconditionally,
   // like rotary_embedding_pos, since it stays unused (and cheap) when cp_size == 1.
   Tensor cp_token_reverse_index;
@@ -136,13 +136,17 @@ struct StandardSharedAttentionMeta : public SharedAttentionMeta {
   size_t decode_group_max_tokens = 0;
   size_t decode_group_token_capacity = 0;
 
-  // Device mirror of FlashAttentionMeta::local_abs_positions (int32, GatherFirstDimLayer's expected
-  // index dtype), uploaded once per step by ModelInput::PrepareCpFlashSlots and viewed by every
-  // FlashAttentionMeta (see FlashAttentionMeta::local_abs_positions_dev). Used to select this
-  // cp_rank's local rows back out of a full-sequence tensor (the inverse of token_reverse_index's
-  // gather), e.g. after a CP-unaware ModelCommunicator collective has been run on the restored full
-  // sequence -- see ForwardingContext::GetCpTrunkCommunicator.
+  // CP indices into the full packed hidden input: [zigzag prefill | this group's decode].
+  // DeepSeekV41DecoderLayer::ForwardAttention gathers both ranges with ScatterToLocal in mixed CP batches.
+  // FlashAttentionMeta views the prefill range; paged metas do not consume separate index views.
   Tensor cp_local_abs_positions;
+  // Host backing keeps its capacity shape; per-step metas take views of the written rows.
+  Tensor cp_local_abs_positions_host;
+  // Zigzag-split flash queries, build slots and the KV reverse index, then bind the flash row views.
+  // Append decode indices only for V4.1 mixed batches, whose decoder consumes the shared tensor directly.
+  // No-op when CP is disabled.
+  void PrepareCpLocalPositions(FlashAttentionMeta& flash, const std::vector<std::unique_ptr<PagedAttentionMeta>>& pages,
+                               const AttentionBuilderConfig& config);
 
   Tensor layer_kv_cache_ptr;
   Tensor eagle3_draft_layer_kv_cache_ptr;

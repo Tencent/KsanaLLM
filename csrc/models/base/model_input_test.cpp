@@ -32,6 +32,7 @@
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta_creator.h"
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "runtime/speculative/mtp/mtp_gather_index_builder.h"
+#include "tests/batch_meta_test_helper.h"
 #include "tests/test.h"
 #include "utils/singleton.h"
 
@@ -2743,6 +2744,72 @@ TEST_F(ModelInputTest, CpFlashAdmitsMultiRowOnlyForTheDsparkDraftForward) {
   }
 }
 
+#ifdef ENABLE_CUDA
+TEST_F(ModelInputTest, CpMixedIndicesUseCurrentDecodeGroupOffsetsAndPreserveFlashViews) {
+  SamplingConfig sampling;
+  sampling.max_new_tokens = 2;
+  auto request = [&](size_t cached, size_t rows, uint32_t group, bool flash) {
+    ForwardRequest req;
+    req.forwarding_tokens = std::make_shared<std::vector<int>>(cached + rows, 1);
+    req.kv_cached_token_num = cached;
+    req.prefix_cache_len = cached;
+    req.attn_dp_group_id = group;
+    req.sampling_config = &sampling;
+    req.force_flash_attention = flash;
+    req.force_paged_attention = !flash;
+    return req;
+  };
+  const std::vector<ForwardRequest> requests{request(10, 16, 0, true), request(20, 3, 0, false),
+                                             request(20, 1, 0, false), request(20, 2, 1, false),
+                                             request(20, 1, 1, false)};
+  auto& shared = *model_input->shared_attention_meta->GetStandard();
+  model_input->runtime_config_.parallel_basic_config.attn_cp_size = 2;
+  model_input->runtime_config_.parallel_basic_config.decode_grouping = 1;
+  model_input->attn_dp_group_id_ = 1;
+  model_input->attn_dp_group_size_ = 2;
+  model_input->attn_dp_group_offsets_ = {0, 99};  // Prior-step offsets must not enter the new index map.
+  model_input->cp_size_ = 2;
+  model_input->cp_rank_ = 1;
+  model_input->builder_config_->cp_size = model_input->cp_size_;
+  model_input->builder_config_->cp_rank = model_input->cp_rank_;
+  model_input->builder_config_->attn_dp_group_id = model_input->attn_dp_group_id_;
+  shared.decode_group_offsets_host.resize(2);
+  shared.decode_group_token_capacity = 64;
+  shared.decode_group_reverse_index_host.reserve(64);
+  shared.decode_group_reverse_index = Tensor(LOCATION_DEVICE, TYPE_INT32, {64});
+  Dsv41AttnConfig v41_attn_config;
+  const std::vector<int> prefill_indices{4, 5, 6, 7, 8, 9, 10, 11};
+  for (bool v41_mixed_gather : {false, true}) {
+    SCOPED_TRACE(v41_mixed_gather);
+    model_input->attn_dp_group_offsets_ = {0, 99};
+    model_config_->dsv41_attn = v41_mixed_gather ? &v41_attn_config : nullptr;
+    model_input->PrepareInputInfo(requests);
+    StreamSynchronize(context_->device->GetH2DStream());
+
+    std::vector<int> expected_indices = prefill_indices;
+    if (v41_mixed_gather) expected_indices.insert(expected_indices.end(), {20, 21, 22});
+    EXPECT_EQ(testing_utils::HostValues<int>(
+                  shared.cp_local_abs_positions_host.GetView({shared.cp_local_abs_positions.GetElementNumber()})),
+              expected_indices);
+    // V4.1 ForwardAttention reads this device tensor directly, including this group's decode rows.
+    EXPECT_EQ(testing_utils::Download<int>(shared.cp_local_abs_positions, context_->device->GetH2DStream()),
+              expected_indices);
+    const auto host_positions = model_input->flash_meta->local_abs_positions_host;
+    EXPECT_EQ(host_positions.GetPtr<void>(), shared.cp_local_abs_positions_host.GetPtr<void>());
+    EXPECT_EQ(testing_utils::HostValues<int>(host_positions), prefill_indices);
+    EXPECT_EQ(model_input->flash_meta->local_abs_positions.shape, (std::vector<size_t>{8}));
+    ASSERT_EQ(model_input->page_metas.size(), 2u);
+  }
+
+  // Decode-only V4.1 batches bypass the CP gather, so they must not generate or upload row indices.
+  const std::vector<ForwardRequest> decode_only_requests(requests.begin() + 1, requests.end());
+  model_input->PrepareInputInfo(decode_only_requests);
+  EXPECT_EQ(shared.cp_local_abs_positions.GetElementNumber(), 0u);
+  EXPECT_EQ(model_input->flash_meta->local_abs_positions.GetElementNumber(), 0u);
+  model_config_->dsv41_attn = nullptr;
+}
+#endif
+
 TEST_F(ModelInputTest, CpFullRotaryPosMatchesPrefillAndDecode) {
   // Mixed batch under cp_size=4: one prefill request with prefix cache hit (skip=10, new=16)
   // and one verify-style paged decode request (cached=20, new=1).
@@ -2771,19 +2838,22 @@ TEST_F(ModelInputTest, CpFullRotaryPosMatchesPrefillAndDecode) {
   model_input->cp_size_ = 4;
   model_input->cp_rank_ = 1;
   model_input->dp_total_prefix_len = 10;
+  model_input->builder_config_->cp_size = 4;
+  model_input->builder_config_->cp_rank = 1;
   model_input->PrepareInputInfo(forward_reqs);
 
   auto builder_cfg = MakeAttentionBuilderConfig();
   builder_cfg.enable_blocked_multi_token_forwarding_kv = true;
   builder_cfg.cp_size = 4;
   builder_cfg.cp_rank = 1;
-  StandardFlashAttentionMetaBuilder flash_builder(builder_cfg);
+  model_input->flash_builder_ = std::make_unique<StandardFlashAttentionMetaBuilder>(builder_cfg);
   StandardPagedAttentionMetaBuilder paged_builder(builder_cfg);
   auto& shared_meta = *model_input->shared_attention_meta;
   auto& standard_shared = *shared_meta.GetStandard();
   standard_shared.dp_dst_flexible_kv_cache_tensor.shape = {0};
 
-  flash_builder.PrepareFlashRotary(*model_input->flash_meta, shared_meta, model_input->dp_total_prefix_len);
+  model_input->flash_meta->use_cache = false;
+  model_input->PreparePrefill();
   ASSERT_EQ(model_input->page_metas.size(), 1u);
   paged_builder.PrepareDecodeRotary(*model_input->page_metas[0], shared_meta);
   StreamSynchronize(model_input->context_->device->GetH2DStream());
@@ -2978,84 +3048,5 @@ TEST_F(QwenMhaPrefixTest, FlashTableClearedForPlainPrefillAndPageOnlyBatch) {
 }
 
 #endif
-
-namespace {
-
-ForwardRequest MakeRotaryRequest(size_t token_len, int kv_cached_token_num, int prefix_cache_len) {
-  ForwardRequest req;
-  req.req_id = 0;
-  req.forwarding_tokens = std::make_shared<std::vector<int>>(token_len, 0);
-  req.kv_cached_token_num = kv_cached_token_num;
-  req.prefix_cache_len = prefix_cache_len;
-  return req;
-}
-
-}  // namespace
-
-// The step-level CP rotary upload is shared by every CP attention layer, so its host source must be
-// exactly what the previous per-layer build produced: for each request in dispatch order, the rope
-// positions of that request's EXTEND tokens (skip..seq_len), where skip = max(kv_cached, prefix).
-TEST(CpFullRotaryPosTest, BuildsExtendPositionsPerRequestInDispatchOrder) {
-  ForwardRequest prefixed = MakeRotaryRequest(/*token_len=*/5, /*kv_cached=*/2, /*prefix_cache=*/0);
-  ForwardRequest fresh = MakeRotaryRequest(3, 0, 0);
-  ForwardRequest flexible = MakeRotaryRequest(4, 0, /*prefix_cache=*/1);
-  std::vector<ForwardRequest*> dp_reqs{&prefixed, &fresh, &flexible};
-
-  std::vector<int64_t> host(9, -1);
-  EXPECT_EQ(ModelInput::BuildCpFullRotaryPosHost(dp_reqs, host), 9u);
-  EXPECT_EQ(host, (std::vector<int64_t>{2, 3, 4, 0, 1, 2, 1, 2, 3}));
-
-  // A row space narrower than the extend rows truncates instead of overflowing it.
-  std::vector<int64_t> narrow(5, -1);
-  EXPECT_EQ(ModelInput::BuildCpFullRotaryPosHost(dp_reqs, narrow), 5u);
-  EXPECT_EQ(narrow, (std::vector<int64_t>{2, 3, 4, 0, 1}));
-
-  // An empty batch keeps the buffer untouched and reports nothing written.
-  std::vector<ForwardRequest*> none;
-  std::vector<int64_t> untouched(3, -1);
-  EXPECT_EQ(ModelInput::BuildCpFullRotaryPosHost(none, untouched), 0u);
-  EXPECT_EQ(untouched, (std::vector<int64_t>{-1, -1, -1}));
-}
-
-// One Prepare per step must publish exactly one shared tensor holding this step's positions, and
-// Clear must retire it so the next step cannot read stale positions.
-TEST_F(ModelInputTest, PrepareCpFullRotaryPosUploadsOncePerStep) {
-  ASSERT_NE(model_input, nullptr);
-  EXPECT_EQ(model_input->GetCpFullRotaryPos(), nullptr);
-
-  auto flash = std::make_unique<FlashAttentionMeta>();
-  // Rows are the CP group's full-sequence prefill rows; 4 = one request with 2 cached + 4 extend.
-  flash->token_reverse_index = Tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_INT32, {4});
-  ForwardRequest req = MakeRotaryRequest(/*token_len=*/6, /*kv_cached=*/2, /*prefix_cache=*/0);
-  flash->dp_reqs = {&req};
-  model_input->flash_meta = std::move(flash);
-
-  Tensor scratch(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT64, {4});
-  ASSERT_TRUE(model_input->PrepareCpFullRotaryPos(scratch).OK());
-  const Tensor* published = model_input->GetCpFullRotaryPos();
-  ASSERT_NE(published, nullptr);
-  EXPECT_EQ(published->shape, std::vector<size_t>({4}));
-  EXPECT_EQ(published->GetPtr<void>(), scratch.GetPtr<void>());
-
-  std::vector<int64_t> readback(4, -1);
-  Memcpy(readback.data(), published->GetPtr<void>(), sizeof(int64_t) * readback.size(), MEMCPY_DEVICE_TO_HOST);
-  EXPECT_EQ(readback, (std::vector<int64_t>{2, 3, 4, 5}));
-
-  model_input->ClearCpFullRotaryPos();
-  EXPECT_EQ(model_input->GetCpFullRotaryPos(), nullptr);
-}
-
-TEST_F(ModelInputTest, PrepareCpFullRotaryPosRejectsTruncatedRows) {
-  ASSERT_NE(model_input, nullptr);
-  auto flash = std::make_unique<FlashAttentionMeta>();
-  // token_reverse_index claims 6 rows while dp_reqs only provides 4 extend tokens.
-  flash->token_reverse_index = Tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_INT32, {6});
-  ForwardRequest req = MakeRotaryRequest(/*token_len=*/6, /*kv_cached=*/2, /*prefix_cache=*/0);
-  flash->dp_reqs = {&req};
-  model_input->flash_meta = std::move(flash);
-
-  Tensor scratch(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT64, {6});
-  EXPECT_THROW(model_input->PrepareCpFullRotaryPos(scratch), std::runtime_error);
-}
 
 }  // namespace ksana_llm

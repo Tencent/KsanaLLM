@@ -11,6 +11,19 @@
 
 namespace ksana_llm {
 
+// Only the four measured replicated BF16 projections keep [N,K] for tiny GEMM.
+inline bool IsV41TinyGemmWeight(const std::string& name, const std::vector<size_t>& shape) {
+  if (shape.size() != 2) return false;
+  const size_t n = shape[0], k = shape[1];
+  const auto ends_with = [&name](const char* suffix) {
+    const std::string s(suffix);
+    return name.size() >= s.size() && name.compare(name.size() - s.size(), s.size(), s) == 0;
+  };
+  return (k == 5120 && (n == 384 || n == 128) && ends_with(".mlp.gate.weight")) ||
+         (k == 5120 && n == 32 && ends_with(".self_attn.indexer.weights_proj.weight")) ||
+         (k == 512 && n == 128 && ends_with(".self_attn.indexer.wk.weight"));
+}
+
 // Weight-name classification helpers shared by DeepSeekV41WeightLoader and its unit tests.
 // All of them take the name *after* the weight map has been applied, i.e. in the framework's
 // internal `model.layers.<N>.<...>` / `model.mtp.<N>.<...>` namespace.

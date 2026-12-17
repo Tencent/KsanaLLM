@@ -479,7 +479,7 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
   // PCP replicates the full KV cache on every rank (see cp_coordinator.h), so once CP is active this
   // must write the full gathered latent using the full per-request offsets (dp_input_offset) rather
   // than this rank's local zigzag-chunk view (dp_prefill_q_offset) -- PCP forbids prefix-cache-hit
-  // requests (ModelInput::PrepareCpFlashSlots), so "new tokens to write" is simply every token.
+  // requests (PrepareCpLocalPositions), so "new tokens to write" is simply every token.
   const Tensor& kv_cache_src = cp_active ? *inputs.cp_full_kv_buffer : kv_buffer;
   const Tensor& k_rope_cache_src = cp_active ? *inputs.cp_full_k_rope_buffer : k_rope_buffer;
   const Tensor& kv_cache_write_offset = dp_prefill_q_offset;

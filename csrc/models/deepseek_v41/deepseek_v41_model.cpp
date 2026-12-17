@@ -18,7 +18,6 @@
 #include "configure/environment.h"
 #include "device/device_utils.h"
 #include "layers/assemble_tokens_hidden_layer.h"
-#include "layers/copy_layer.h"
 #include "layers/emb_lookup_layer.h"
 #include "models/base/model_input.h"
 #include "models/base/utils.h"
@@ -142,8 +141,6 @@ DeepSeekV41DecoderLayer::DeepSeekV41DecoderLayer(int layer_idx, bool is_moe, Lay
   tp_comm_ = std::make_shared<TpCommunicator>();
   // PCP: model-wide instance, threaded from CreateLayers (see the header). cp_size is recorded
   // for Forward's cp_active_this_step decision and the AllReduce scope.
-  cp_copy_layer_ = std::make_unique<CopyLayer>();
-  cp_copy_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
   cp_size_ = model_creation_config.attn_config.layer_info.cp_size;
   dp_grouping_active_ = creation_context.runtime_config.parallel_basic_config.IsAddCardDpGrouping();
   if (cp_size_ > 1) {
@@ -208,7 +205,7 @@ Status DeepSeekV41DecoderLayer::ForwardSequenceParallel(bool multi_token, Forwar
         const auto& flash = ctx.GetModelInput()->GetFlashMeta();
         STATUS_CHECK_RETURN(cp_communicator_->AllGatherKvToTokenShard(
             partial[0], local_output, flash.token_reverse_index, flash.cp_max_rank_tokens,
-            flash.local_abs_positions.size(), sp.RowOffset(), sp.ValidRows()));
+            flash.local_abs_positions.GetElementNumber(), sp.RowOffset(), sp.ValidRows()));
       } else {
         STATUS_CHECK_RETURN(sp.AllGather(local_output, full_hidden[0]));
         STATUS_CHECK_RETURN(ForwardAttention(full_hidden, partial, multi_token, ctx));
@@ -398,100 +395,21 @@ Status DeepSeekV41DecoderLayer::ForwardAttention(std::vector<Tensor>& hidden_buf
   {
     if (cp_active_this_step) {
       CREATE_BUFFER_SCOPE(cp_hidden_stash, dsv41_attn_buffer_.cp_local_hidden_buffer);
-      CREATE_BUFFER_SCOPE(cp_full_tensors, dsv41_attn_buffer_.cp_full_attn_output_buffer);
 
-      const Tensor full_hidden_view = hidden_buffer_tensors_0[0];
+      Tensor full_hidden_view = hidden_buffer_tensors_0[0];
       const size_t hidden_units = full_hidden_view.shape[1];
       const size_t full_dp_context_tokens = model_input->dp_context_tokens;
       const size_t dp_decode_tokens_now = model_input->dp_decode_tokens;
-      const size_t local_dp_context_tokens = model_input->flash_meta->local_abs_positions.size();
+      const size_t local_dp_context_tokens = model_input->flash_meta->local_abs_positions.shape[0];
       const size_t combined_tokens = local_dp_context_tokens + dp_decode_tokens_now;
-      const size_t group_decode_offset = dp_grouping_active_ ? model_input->GetAttnDpGroupOffset() : 0;
       const size_t full_decode_tokens = full_hidden_view.shape[0] - full_dp_context_tokens;
 
-#ifdef ENABLE_KUNLUN
-      // Kunlun: the narrow local workspace receives this rank's rows straight out of the full trunk and
-      // the trunk itself is handed to the attention block as its wide Q-head output scratch, so neither
-      // direction needs a full-trunk staging copy.
+      // Gather zigzag prefill and this group's decode into the same local workspace.
       auto& cp_work = cp_hidden_stash;
-      const Tensor& full_input = full_hidden_view;
-      cp_work[0].dtype = full_hidden_view.dtype;
-      cp_work[0].shape = {combined_tokens, hidden_units};
-      Tensor hidden_prefill_src = full_input.GetView({full_dp_context_tokens, hidden_units}, 0);
-      Tensor hidden_prefill_dst = cp_work[0].GetView({local_dp_context_tokens, hidden_units}, 0);
-      STATUS_CHECK_RETURN(cp_communicator_->ScatterToLocal(hidden_prefill_src, hidden_prefill_dst,
-                                                           model_input->flash_meta->local_abs_positions_dev));
-      if (dp_decode_tokens_now > 0) {
-        Tensor hidden_decode_src = full_input.GetView({dp_decode_tokens_now, hidden_units},
-                                                      (full_dp_context_tokens + group_decode_offset) * hidden_units);
-        Tensor hidden_decode_dst =
-            cp_work[0].GetView({dp_decode_tokens_now, hidden_units}, local_dp_context_tokens * hidden_units);
-        STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&hidden_decode_src, &hidden_decode_dst));
-      }
-#else
-      // CUDA Stage 3 (move every row exactly once): the narrow direction scatters straight out of the
-      // trunk into the dedicated compact workspace -- a different buffer, so nothing has to be staged
-      // first -- the attention writes its output in place there, and the CP gather below re-orders
-      // straight into the trunk's row space. The pre-Stage-3 formulation round-tripped the whole trunk
-      // through that workspace twice per layer; ModelInput::PcpMixedStage3Enabled() /
-      // KSANA_DISABLE_PCP_MIXED_OPT=1 keeps it available for A/B in the same binary.
-      auto& cp_work = hidden_buffer_tensors_0;
-      const bool mixed_stage3 = ModelInput::PcpMixedStage3Enabled();
-      // This rank never owns more prefill rows than the whole group, so the compact layout always fits
-      // the trunk-sized workspace (which is allocated at the attention Q row pitch).
-      KLLM_CHECK_WITH_INFO(
-          combined_tokens <= full_hidden_view.shape[0],
-          fmt::format("CP compact layout needs {} rows, the trunk has {}", combined_tokens, full_hidden_view.shape[0]));
-      // Compact workspace for this layer: this rank's zigzag prefill rows, then this group's decode rows.
-      Tensor compact_hidden = cp_hidden_stash[0];
-      compact_hidden.shape = {combined_tokens, hidden_units};
-      // The Stage-3 path hands the compact workspace to the attention block as if it were the trunk and
-      // restores the real handle on every exit path (including a failed status).
-      struct CompactTrunkScope {
-        std::vector<Tensor>& trunk;
-        Tensor saved;
-        bool restored = false;
-        void Restore() {
-          if (!restored) {
-            trunk[0] = saved;
-            restored = true;
-          }
-        }
-        ~CompactTrunkScope() { Restore(); }
-      } compact_trunk_scope{hidden_buffer_tensors_0, full_hidden_view};
-      if (mixed_stage3) {
-        Tensor hidden_prefill_src = full_hidden_view.GetView({full_dp_context_tokens, hidden_units}, 0);
-        Tensor hidden_prefill_dst = compact_hidden.GetView({local_dp_context_tokens, hidden_units}, 0);
-        STATUS_CHECK_RETURN(cp_communicator_->ScatterToLocal(hidden_prefill_src, hidden_prefill_dst,
-                                                             model_input->flash_meta->local_abs_positions_dev));
-        if (dp_decode_tokens_now > 0) {
-          Tensor hidden_decode_src = full_hidden_view.GetView(
-              {dp_decode_tokens_now, hidden_units}, (full_dp_context_tokens + group_decode_offset) * hidden_units);
-          Tensor hidden_decode_dst =
-              compact_hidden.GetView({dp_decode_tokens_now, hidden_units}, local_dp_context_tokens * hidden_units);
-          STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&hidden_decode_src, &hidden_decode_dst));
-        }
-        hidden_buffer_tensors_0[0] = compact_hidden;
-      } else {
-        cp_hidden_stash[0].shape = full_hidden_view.shape;
-        STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&full_hidden_view, &cp_hidden_stash[0]));
+      const auto& indices = model_input->GetSharedAttentionMeta().GetStandard()->cp_local_abs_positions;
+      KLLM_CHECK_WITH_INFO(indices.shape[0] == combined_tokens, "CP input indices must cover all local token rows");
+      STATUS_CHECK_RETURN(cp_communicator_->ScatterToLocal(full_hidden_view, cp_work[0], indices));
 
-        hidden_buffer_tensors_0[0].shape = {combined_tokens, hidden_units};
-        Tensor hidden_prefill_src = cp_hidden_stash[0].GetView({full_dp_context_tokens, hidden_units}, 0);
-        Tensor hidden_prefill_dst = hidden_buffer_tensors_0[0].GetView({local_dp_context_tokens, hidden_units}, 0);
-        STATUS_CHECK_RETURN(cp_communicator_->ScatterToLocal(hidden_prefill_src, hidden_prefill_dst,
-                                                             model_input->flash_meta->local_abs_positions_dev));
-        if (dp_decode_tokens_now > 0) {
-          Tensor hidden_decode_src = cp_hidden_stash[0].GetView(
-              {dp_decode_tokens_now, hidden_units}, (full_dp_context_tokens + group_decode_offset) * hidden_units);
-          Tensor hidden_decode_dst = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
-                                                                        local_dp_context_tokens * hidden_units);
-          STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&hidden_decode_src, &hidden_decode_dst));
-        }
-      }
-#endif
-
-      Status attn_status;
       {
         // RAII: restore dp_context_tokens on every exit path (a stuck shrank value silently
         // desynchronizes the ranks' later CP collectives -- see DeepSeekV4DecoderLayer's identical
@@ -506,113 +424,42 @@ Status DeepSeekV41DecoderLayer::ForwardAttention(std::vector<Tensor>& hidden_buf
 #ifdef ENABLE_KUNLUN
         // Q-head output can be wider than hidden_units. Reuse the existing wide
         // main buffer only after its input rows have been copied into cp_work.
-        attn_status = mqa_->ForwardWithPcpScratch(cp_work, reduce_buffer_tensors, forwarding_context, cp_communicator_,
-                                                  hidden_buffer_tensors_0[0]);
+        STATUS_CHECK_RETURN(mqa_->ForwardWithPcpScratch(cp_work, reduce_buffer_tensors, forwarding_context,
+                                                        cp_communicator_, hidden_buffer_tensors_0[0]));
 #else
-        attn_status = mqa_->Forward(cp_work, reduce_buffer_tensors, forwarding_context, cp_communicator_,
-                                    /*cp_collective_active=*/true);
+        STATUS_CHECK_RETURN(mqa_->Forward(cp_work, reduce_buffer_tensors, forwarding_context, cp_communicator_,
+                                          /*cp_collective_active=*/true));
 #endif
-        if (attn_status.OK()) {
-          // A single-rank ATTN_TP sub-communicator would turn this all-reduce into a D2D copy of rows
-          // the mqa already wrote into cp_work (see Dsv41Mqa::CanBypassSingleRankAttnTpAllReduce); skip
-          // it in that case. Same helper, same arguments as inside Forward, so the output target and
-          // this decision cannot diverge.
-          const bool skip_attn_tp_all_reduce =
-              !dp_grouping_active_ && mqa_->CanBypassSingleRankAttnTpAllReduce(forwarding_context);
-          // Attention weights shard across ATTN_TP; CP peers own different token rows.
-          if (!skip_attn_tp_all_reduce) {
-            attn_status =
-                tp_comm_->AllReduce(reduce_buffer_tensors, cp_work, is_multi_token_forward, forwarding_context,
-                                    /*use_attn_tp_scope=*/true);
-          }
+        // A single-rank ATTN_TP sub-communicator would turn this all-reduce into a D2D copy of rows
+        // the mqa already wrote into cp_work (see Dsv41Mqa::CanBypassSingleRankAttnTpAllReduce); skip
+        // it in that case. Same helper, same arguments as inside Forward, so the output target and
+        // this decision cannot diverge.
+        const bool skip_attn_tp_all_reduce =
+            !dp_grouping_active_ && mqa_->CanBypassSingleRankAttnTpAllReduce(forwarding_context);
+        // Attention weights shard across ATTN_TP; CP peers own different token rows.
+        if (!skip_attn_tp_all_reduce) {
+          STATUS_CHECK_RETURN(tp_comm_->AllReduce(reduce_buffer_tensors, cp_work, is_multi_token_forward,
+                                                  forwarding_context, /*use_attn_tp_scope=*/true));
         }
       }
-      STATUS_CHECK_RETURN(attn_status);
 
-      // Merge the step's decode rows back into the trunk and restore the gathered prefill rows.
-#ifdef ENABLE_KUNLUN
-      if (dp_grouping_active_ && full_decode_tokens > 0) {
-        Tensor decode_local =
-            cp_work[0].GetView({dp_decode_tokens_now, hidden_units}, local_dp_context_tokens * hidden_units);
-        Tensor decode_full =
-            cp_full_tensors[0].GetView({full_decode_tokens, hidden_units}, full_dp_context_tokens * hidden_units);
-        STATUS_CHECK_RETURN(MergeDecodeOutputs(decode_local, decode_full, forwarding_context));
-      } else if (dp_decode_tokens_now > 0) {
-        Tensor decode_park =
-            cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
-        Tensor decode_src =
-            cp_work[0].GetView({dp_decode_tokens_now, hidden_units}, local_dp_context_tokens * hidden_units);
-        STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&decode_src, &decode_park));
-      }
-      Tensor combined_prefill_local = cp_work[0].GetView({local_dp_context_tokens, hidden_units}, 0);
-      // The trunk's own row space is the gather target: no copy-back round trip.
-      STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(combined_prefill_local, hidden_buffer_tensors_0[0],
-                                                        model_input->flash_meta->token_reverse_index,
-                                                        model_input->flash_meta->cp_max_rank_tokens));
-      hidden_buffer_tensors_0[0].shape = full_hidden_view.shape;
-      if (full_decode_tokens > 0) {
-        Tensor decode_park =
-            cp_full_tensors[0].GetView({full_decode_tokens, hidden_units}, full_dp_context_tokens * hidden_units);
-        Tensor decode_final_dst = hidden_buffer_tensors_0[0].GetView({full_decode_tokens, hidden_units},
-                                                                     full_dp_context_tokens * hidden_units);
-        STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&decode_park, &decode_final_dst));
-      }
-#else
-      compact_trunk_scope.Restore();
-      if (mixed_stage3) {
-        Tensor full_prefill_dst = full_hidden_view.GetView({full_dp_context_tokens, hidden_units}, 0);
-        Tensor combined_prefill_local = compact_hidden.GetView({local_dp_context_tokens, hidden_units}, 0);
-        // dst is the trunk itself: GatherFirstDim reads CpCommunicator's own gather scratch, never the
-        // local rows it is about to overwrite, so no staging copy is needed.
-        STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(combined_prefill_local, full_prefill_dst,
-                                                          model_input->flash_meta->token_reverse_index,
-                                                          model_input->flash_meta->cp_max_rank_tokens));
-        if (full_decode_tokens > 0) {
-          Tensor decode_src =
-              compact_hidden.GetView({dp_decode_tokens_now, hidden_units}, local_dp_context_tokens * hidden_units);
-          Tensor decode_dst =
-              full_hidden_view.GetView({full_decode_tokens, hidden_units}, full_dp_context_tokens * hidden_units);
-          if (dp_grouping_active_) {
-            STATUS_CHECK_RETURN(MergeDecodeOutputs(decode_src, decode_dst, forwarding_context));
-          } else {
-            STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&decode_src, &decode_dst));
-          }
-        }
+      const auto& flash = *model_input->flash_meta;
+      if (!dp_grouping_active_ || full_decode_tokens == 0) {
+        const Tensor local_hidden = cp_work[0].GetView({combined_tokens, hidden_units});
+        STATUS_CHECK_RETURN(
+            cp_communicator_->AllGatherKvWithLocalTail(local_hidden, full_hidden_view, flash.token_reverse_index,
+                                                       flash.cp_max_rank_tokens, local_dp_context_tokens));
       } else {
-        // Pre-Stage-3 formulation: park the decode rows, gather the prefill rows into the CP output
-        // buffer, then copy both blocks back into the trunk.
-        if (dp_grouping_active_ && full_decode_tokens > 0) {
-          Tensor decode_local = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
-                                                                   local_dp_context_tokens * hidden_units);
-          Tensor decode_full =
-              cp_full_tensors[0].GetView({full_decode_tokens, hidden_units}, full_dp_context_tokens * hidden_units);
-          STATUS_CHECK_RETURN(MergeDecodeOutputs(decode_local, decode_full, forwarding_context));
-        } else if (dp_decode_tokens_now > 0) {
-          Tensor decode_park =
-              cp_full_tensors[0].GetView({dp_decode_tokens_now, hidden_units}, full_dp_context_tokens * hidden_units);
-          Tensor decode_src = hidden_buffer_tensors_0[0].GetView({dp_decode_tokens_now, hidden_units},
-                                                                 local_dp_context_tokens * hidden_units);
-          STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&decode_src, &decode_park));
-        }
-        Tensor combined_prefill_local = hidden_buffer_tensors_0[0].GetView({local_dp_context_tokens, hidden_units}, 0);
-        STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(combined_prefill_local, cp_full_tensors[0],
-                                                          model_input->flash_meta->token_reverse_index,
-                                                          model_input->flash_meta->cp_max_rank_tokens));
-        // Copy the gathered full prefill rows back into the trunk; the trunk's shape is restored only after the copy
-        // because the copy re-describes dst with the source's shape.
-        Tensor full_prefill_src = cp_full_tensors[0].GetView({full_dp_context_tokens, hidden_units}, 0);
-        Tensor full_prefill_dst = hidden_buffer_tensors_0[0].GetView({full_dp_context_tokens, hidden_units}, 0);
-        STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&full_prefill_src, &full_prefill_dst));
-        hidden_buffer_tensors_0[0].shape = full_hidden_view.shape;
-        if (full_decode_tokens > 0) {
-          Tensor decode_park =
-              cp_full_tensors[0].GetView({full_decode_tokens, hidden_units}, full_dp_context_tokens * hidden_units);
-          Tensor decode_final_dst = hidden_buffer_tensors_0[0].GetView({full_decode_tokens, hidden_units},
-                                                                       full_dp_context_tokens * hidden_units);
-          STATUS_CHECK_RETURN(cp_copy_layer_->Forward(&decode_park, &decode_final_dst));
-        }
+        Tensor local_prefill = cp_work[0].GetView({local_dp_context_tokens, hidden_units});
+        Tensor full_prefill = full_hidden_view.GetView({full_dp_context_tokens, hidden_units});
+        STATUS_CHECK_RETURN(cp_communicator_->AllGatherKv(local_prefill, full_prefill, flash.token_reverse_index,
+                                                          flash.cp_max_rank_tokens));
+        Tensor local_decode =
+            cp_work[0].GetView({dp_decode_tokens_now, hidden_units}, local_dp_context_tokens * hidden_units);
+        Tensor full_decode =
+            full_hidden_view.GetView({full_decode_tokens, hidden_units}, full_dp_context_tokens * hidden_units);
+        STATUS_CHECK_RETURN(MergeDecodeOutputs(local_decode, full_decode, forwarding_context));
       }
-#endif
     } else {
       STATUS_CHECK_RETURN(mqa_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context,
                                         cp_communicator_, /*cp_collective_active=*/false));
@@ -1197,10 +1044,16 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
   bool apply_prev_post = false;
 #ifdef ENABLE_KUNLUN
   SpCommunicator::StepScope sp_scope(sp_communicator_.get());
-  // The tail boundary and DSpark capture need a materialized residual; Engram gates local rows.
+#endif
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
+  // The tail boundary and DSpark capture need the completed residual.
   const auto requires_full_residual = [&](int layer_idx) {
     return layer_idx == tail_boundary_layer ||
            (use_dspark && base_model_config_->dspark->dspark_target_layer_ids.count(layer_idx) > 0);
+  };
+  // Engram also needs the completed residual, but may read it from local SP storage.
+  const auto requires_completed_post = [&](int layer_idx) {
+    return requires_full_residual(layer_idx) || engram_module_.HasLayer(layer_idx);
   };
 #endif
   // Scan once for the whole layer loop. Tail/DP/SP views only remove rows from this batch,
@@ -1216,9 +1069,12 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
 
   for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
        layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
+    KLLM_CHECK_WITH_INFO(!apply_prev_post || !requires_completed_post(layer_idx),
+                         "Residual readers require completed FFN post before entering the decoder layer");
+#endif
 #ifdef ENABLE_KUNLUN
     if (requires_full_residual(layer_idx)) {
-      KLLM_CHECK_WITH_INFO(!apply_prev_post, "Full residual reader requires completed FFN post");
       STATUS_CHECK_RETURN(MaterializeSequenceParallel(residual_buffer[0]));
     }
 #endif
@@ -1228,7 +1084,6 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
     if (engram_module_.HasLayer(layer_idx)) {
       const Tensor* input_ids = needs_image_mask ? &input.input_ids : nullptr;
 #ifdef ENABLE_KUNLUN
-      KLLM_CHECK_WITH_INFO(!apply_prev_post, "Engram requires completed FFN post");
       auto& sp = *sp_communicator_;
       if (sp.IsActive()) {
         std::vector<Tensor> local_residual{sp.InputBuffer().GetView({sp.ValidRows(), residual_buffer[0].shape[1]})};
@@ -1259,11 +1114,12 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
       before_ffn = [&] { return EnterLateLayerTail(forwarding_context, residual_buffer, dspark_slot); };
     }
     bool defer_post = false;
-#ifdef ENABLE_KUNLUN
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
     const int next_layer = layer_idx + 1;
-    // Engram also reads completed residuals, but can keep them in local SP storage.
     defer_post = !before_ffn && next_layer <= forwarding_context.GetPipelineConfig().upper_layer_idx &&
-                 !requires_full_residual(next_layer) && !engram_module_.HasLayer(next_layer);
+                 !requires_completed_post(next_layer);
+#endif
+#ifdef ENABLE_KUNLUN
     // Materialize the source layer for the row switch; subsequent layers may re-enter SP over the tail.
     if (!before_ffn) {
       STATUS_CHECK_RETURN(BeginSequenceParallel(residual_buffer[0], forwarding_context, /*seed_pre=*/layer_idx != 0));
@@ -1273,6 +1129,7 @@ Status DeepSeekV41Model::ForwardDecoderLayers(ForwardingContext& forwarding_cont
                                                     apply_prev_post, defer_post, before_ffn, skip_vl_correction_bias));
     apply_prev_post = defer_post;
   }
+  KLLM_CHECK_WITH_INFO(!apply_prev_post, "Decoder layer loop must complete the final FFN MHC post");
 
 #ifdef ENABLE_KUNLUN
   auto& sp = *sp_communicator_;
@@ -1331,19 +1188,6 @@ Status DeepSeekV41Model::LayerForward(ForwardingContext& forwarding_context, con
       KLLM_CHECK_WITH_INFO(!forwarding_context.GetForwardingBuffers()->HasExternalNextStepHiddenBuffer(),
                            "decoder SWA bounded replay cannot export full prompt hidden states");
       view_guard.emplace(*this, residual_buffer[0], forwarding_context);
-    }
-
-    // Stage-3 PCP: upload this step's full-sequence rotary positions once instead of once per CP
-    // layer (V4.1 attention is sharded over 21 layers, each of which previously rebuilt the identical
-    // host vector and re-issued the identical H2D). Only steps that actually enter the CP attention
-    // block need it: a decode-only step has no prefill rows, and a captured graph never contains the
-    // block (its rows and its H2D are re-established by the eager step that precedes each replay).
-    if (ModelInput::PcpMixedStage3Enabled() && cp_communicator_ != nullptr && input.dp_context_tokens > 0 &&
-        !input.IsLateLayerTailActive() && !forwarding_context.IsGraphCapturing()) {
-      CREATE_BUFFER_SCOPE(cp_step_rotary_pos_tensors, dsv41_attn_buffer_.cp_full_rotary_pos_buffer);
-      STATUS_CHECK_RETURN(input.PrepareCpFullRotaryPos(cp_step_rotary_pos_tensors[0]));
-    } else {
-      input.ClearCpFullRotaryPos();
     }
 
     // Engram SubmitStep: async hash + gather for every engram layer of this step. Only the

@@ -13,6 +13,15 @@
 
 namespace ksana_llm {
 
+bool Linear::SupportsGroupMajorInput() const {
+#if defined(ENABLE_CUDA) && defined(ENABLE_FP8)
+  const auto* layer = dynamic_cast<const BlockwiseMatMulLayer*>(proj_layer_.get());
+  return layer != nullptr && layer->SupportsGroupMajorInput();
+#else
+  return false;
+#endif
+}
+
 #if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
 Status Linear::GetQuantizedInput(size_t rows, Tensor& quantized, Tensor& scales, const LayerExecContext& exec_ctx) {
 #  ifdef ENABLE_KUNLUN

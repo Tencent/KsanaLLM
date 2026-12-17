@@ -21,9 +21,7 @@ const MhcConfig& RequireMhcConfig(const BaseModelConfig* base_cfg) {
 
 Mhc::Mhc(const std::string& weight_name, const LayerCreationContext& creation_context, MhcBuffers& mhc_buffers,
          const std::string& norm_weight_name)
-    : context_(creation_context.context),
-      mhc_config_(RequireMhcConfig(creation_context.base_cfg)),
-      mhc_buffers_(mhc_buffers) {
+    : mhc_config_(RequireMhcConfig(creation_context.base_cfg)), mhc_buffers_(mhc_buffers) {
   mhc_layer_ = std::make_unique<MhcLayer>();
   mhc_layer_->Init({creation_context.base_cfg->layernorm_eps, mhc_config_.hc_mult, mhc_config_.hc_sinkhorn_iters,
                     mhc_config_.hc_eps, creation_context.base_cfg->hidden_units},
@@ -56,10 +54,8 @@ Status Mhc::CreateBuffers(BufferManager* buffer_mgr, const MhcConfig& mhc_config
   KLLM_CHECK(mix_hc > 0 && rows <= std::numeric_limits<size_t>::max() / mix_hc / sizeof(float));
   mhc_buffers.partial_rows_capacity = rows;
   mhc_buffers.mix_width_capacity = mix_hc;
-  mhc_buffers.mix_h_buffer = buffer_mgr->CreateBufferTensor(
-      "mhc_buffers.mix_h_buffer", {1, rows, mix_hc}, TYPE_FP32);
-  mhc_buffers.norm_buffer =
-      buffer_mgr->CreateBufferTensor("mhc_buffers.norm_buffer", {1, rows}, TYPE_FP32);
+  mhc_buffers.mix_h_buffer = buffer_mgr->CreateBufferTensor("mhc_buffers.mix_h_buffer", {1, rows, mix_hc}, TYPE_FP32);
+  mhc_buffers.norm_buffer = buffer_mgr->CreateBufferTensor("mhc_buffers.norm_buffer", {1, rows}, TYPE_FP32);
   KLLM_LOG_INFO << fmt::format("mHC scratch: partial_rows={}, mix_width={}, bytes={}", rows, mix_hc,
                                rows * (mix_hc + 1) * sizeof(float));
   mhc_buffers.h_post_buffer =
@@ -206,11 +202,15 @@ Status Mhc::ComputeShiftCoefficients(const Tensor& residual) {
                                 &norm_buffer_tensors[0]);
 }
 
-bool Mhc::FusePostPreWithNorm(const Tensor& residual) const {
+bool Mhc::FusePostPreWithNorm(const Tensor& hidden, const Tensor& residual) const {
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
+  if (!mhc_config_.hc_use_shift || mhc_config_.hc_mult != 4 || residual.shape[1] != 4 * 5120) return false;
+#endif
 #ifdef ENABLE_KUNLUN
   // P800 BF16/H5120: use separate post/pre for M=257..288.
-  return mhc_config_.hc_use_shift && residual.shape[1] == mhc_config_.hc_mult * 5120 &&
-         (residual.shape[0] <= 256 || residual.shape[0] >= 289);
+  return residual.shape[0] <= 256 || residual.shape[0] >= 289;
+#elif defined(ENABLE_CUDA)
+  return hidden.dtype == TYPE_BF16 && residual.dtype == TYPE_BF16 && norm_weight_.dtype == TYPE_BF16;
 #else
   return false;
 #endif
@@ -218,8 +218,8 @@ bool Mhc::FusePostPreWithNorm(const Tensor& residual) const {
 
 Status Mhc::PostPreShiftForwardWithNorm(std::vector<Tensor>& hidden, std::vector<Tensor>& residual) {
   KLLM_CHECK(hidden.size() == 1 && residual.size() == 1);
-#ifdef ENABLE_KUNLUN
-  if (FusePostPreWithNorm(residual[0])) {
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
+  if (FusePostPreWithNorm(hidden[0], residual[0])) {
     PROFILE_EVENT_SCOPE(PostPreShiftForwardWithNorm,
                         fmt::format("Mhc_PostPreShiftForwardWithNorm_seq{}", residual[0].shape[0]));
     {

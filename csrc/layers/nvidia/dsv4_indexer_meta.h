@@ -98,7 +98,7 @@ class Dsv4IndexerMeta {
   // chunk boundaries, positions, store locations -- covers only the rows in local_abs_positions, while
   // the K side stays global (per-request compressed offsets and the visible-length walk into the full
   // sequence). local_abs_positions is expressed in the new-token-only space, monotonically increasing
-  // (see ModelInput::PrepareCpFlashSlots). Must run after BindBatchViews/Partition and before Prepare.
+  // (see PrepareCpLocalPositions). Must run after BindBatchViews/Partition and before Prepare.
   void SetPcpPrefillRows(Dsv4IndexerBatchMeta& meta, const std::vector<int>& local_abs_positions);
 
   // Select replay Q rows while retaining each source chunk's KV coordinates.

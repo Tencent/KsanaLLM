@@ -26,6 +26,8 @@ class Linear {
   // Convenience overload for callers holding output in a vector; delegates to the typed Forward above.
   Status Forward(Tensor input_tensor, std::vector<Tensor>& output_tensors, const LayerExecContext& exec_ctx = {});
 
+  bool SupportsGroupMajorInput() const;
+
 #if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
   // Fused producers write these workspace views before a Linear constructed with skip_quant=true.
   // Producer and consumer must use the same exec_ctx and run before any workspace overwrite.

@@ -85,11 +85,10 @@ class Mhc {
                            Tensor* workspace_tensor = nullptr);
 
  private:
-  bool FusePostPreWithNorm(const Tensor& residual) const;
+  bool FusePostPreWithNorm(const Tensor& hidden, const Tensor& residual) const;
 
   Status ComputeShiftCoefficients(const Tensor& residual);
 
-  std::shared_ptr<Context> context_;
   const MhcConfig& mhc_config_;
 
   MhcBuffers& mhc_buffers_;

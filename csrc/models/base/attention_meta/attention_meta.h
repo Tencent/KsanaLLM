@@ -103,20 +103,25 @@ struct FlashAttentionMeta : public StandardAttentionMeta {
   // Whether this prefill batch will populate the kv-cache tensors.
   bool use_cache = true;
 
+  // CP prefill row indices into the full packed hidden input, viewed from
+  // StandardSharedAttentionMeta::cp_local_abs_positions and consumed by ScatterToLocal.
+  Tensor local_abs_positions;
+
   // Context parallelism splits a request's query over the cp ranks while the kv cache stays
   // replicated, so neither the rope positions nor the causal extent of the local query can be
-  // derived from the request alone any more. Both vectors below stay empty when cp_size == 1 and
+  // derived from the request alone any more. The host view and offsets stay empty when cp_size == 1 and
   // consumers then keep their existing per-request derivation.
   //
-  // Absolute position, inside its own sequence, of every locally-owned token, concatenated over
-  // dp_reqs in order. local_abs_position_offsets holds the dp_reqs.size() + 1 prefix sums used to
+  // Row index of every locally-owned new token in the gathered sequence-major batch, excluding
+  // cached prefixes. local_abs_position_offsets holds the dp_reqs.size() + 1 prefix sums used to
   // slice it per request.
-  std::vector<int> local_abs_positions;
+  // Read-only prefill view of StandardSharedAttentionMeta::cp_local_abs_positions_host.
+  Tensor local_abs_positions_host;
   std::vector<int> local_abs_position_offsets;
 
   // CpCoordinator::PartitionZigzag's per_rank_actual_token value (identical across ranks): every
   // rank's local row count, padded up to the largest rank's, for this step's dp batch. A batch mixing
-  // requests of different lengths makes each rank's raw local_abs_positions.size() diverge (zigzag
+  // requests of different lengths makes each rank's local row count diverge (zigzag
   // splits per-request, not per-batch), but ncclAllGather requires every rank to contribute the same
   // element count -- CpCommunicator::AllGatherKv/AllGatherHidden pad their local input up to this
   // count before the collective and rely on it to size the gathered (rank-major) output's per-rank
@@ -125,17 +130,9 @@ struct FlashAttentionMeta : public StandardAttentionMeta {
 
   // View into StandardSharedAttentionMeta::cp_token_reverse_index for this step's dp batch:
   // CpCoordinator::PartitionZigzag's cp_reverse_index, uploaded once per step by
-  // ModelInput::PrepareCpFlashSlots and shared by every layer's CpCommunicator::AllGatherKv call to
-  // reorder the all-gathered KV from rank-major back to sequence-major absolute order. Unset when
-  // cp_size == 1.
+  // StandardSharedAttentionMeta::PrepareCpLocalPositions and shared by every layer's CpCommunicator::AllGatherKv call
+  // to reorder the all-gathered KV from rank-major back to sequence-major absolute order. Unset when cp_size == 1.
   Tensor token_reverse_index;
-
-  // View into StandardSharedAttentionMeta::cp_local_abs_positions for this step's dp batch: the
-  // int32 device mirror of local_abs_positions above, uploaded once per step by
-  // ModelInput::PrepareCpFlashSlots. Used as a GatherFirstDimLayer index to select this cp_rank's
-  // local rows back out of a full-sequence tensor -- see ForwardingContext::GetCpTrunkCommunicator.
-  // Unset when cp_size == 1.
-  Tensor local_abs_positions_dev;
 
   // One entry per flash slot. A cp request contributes two slots, its zigzag chunk pair, and each
   // slot only sees the causal prefix up to its own end, so extend/seq lengths differ between them.

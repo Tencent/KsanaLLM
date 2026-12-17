@@ -134,10 +134,10 @@ __global__ void __launch_bounds__(1024, 1) one_shot(const __grid_constant__ Push
 #pragma unroll
     for (int r = 0; r < NRanks; ++r) static_cast<P*>(epoch.slot(params.rank, r))[i] = P{};
   }
-#if __CUDA_ARCH__ >= 900
+  epoch.commit();
+#if __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
-  epoch.commit();
 }
 
 template <typename T, int NRanks>
@@ -196,10 +196,11 @@ __global__ void __launch_bounds__(1024, 1) two_shot(const __grid_constant__ Push
     output[peer * chunk + j] = value;
     static_cast<P*>(epoch.slot(params.rank, peer))[chunk + j] = P{};
   }
-#if __CUDA_ARCH__ >= 900
+  // AllGather also uses these slots and this epoch on the same stream.
+  epoch.commit();
+#if __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
-  epoch.commit();
 }
 
 template <typename T, int NRanks>

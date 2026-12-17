@@ -749,8 +749,9 @@ void Dsv41MqaParallelTest::CheckCpPrefillDecode(uint32_t ratio) {
   request.forwarding_tokens->resize(7);
   ASSERT_TRUE(model->Run({request}, actual, cp, /*cp_collective_active=*/true).OK());
   const auto& flash = model->forwarding_context_->GetModelInput()->GetFlashMeta();
-  EXPECT_EQ(flash.local_abs_positions, rank == 0 ? std::vector<int>({0, 1, 6}) : std::vector<int>({2, 3, 4, 5}));
-  check_output(actual, flash.local_abs_positions, expected);
+  EXPECT_EQ(testing_utils::HostValues<int>(flash.local_abs_positions_host),
+            rank == 0 ? std::vector<int>({0, 1, 6}) : std::vector<int>({2, 3, 4, 5}));
+  check_output(actual, testing_utils::HostValues<int>(flash.local_abs_positions_host), expected);
 
   request.kv_cached_token_num = request.forwarding_tokens->size();
   request.forwarding_tokens->push_back(tokens[7]);
@@ -764,12 +765,12 @@ void Dsv41MqaParallelTest::CheckCpPrefillDecode(uint32_t ratio) {
   request.forwarding_tokens->push_back(tokens[8]);
   ASSERT_TRUE(model->Run({short_request, request}, actual, cp, /*cp_collective_active=*/true).OK());
   const auto& mixed_input = *model->forwarding_context_->GetModelInput();
-  const size_t local_prefill = mixed_input.GetFlashMeta().local_abs_positions.size();
+  const size_t local_prefill = mixed_input.GetFlashMeta().local_abs_positions.shape[0];
   EXPECT_EQ(local_prefill, rank == 0 ? 1u : 0u);
   EXPECT_EQ(mixed_input.dp_decode_tokens, 1u);
   ASSERT_EQ(actual.size(), (local_prefill + 1) * 512);
   check_output(std::vector<float>(actual.begin(), actual.begin() + local_prefill * 512),
-               mixed_input.GetFlashMeta().local_abs_positions, short_expected);
+               testing_utils::HostValues<int>(mixed_input.GetFlashMeta().local_abs_positions_host), short_expected);
   check_output(std::vector<float>(actual.begin() + local_prefill * 512, actual.end()), {8}, expected);
 
   // The previously empty prefill rank must have written position 0 and, for C2, its unpaired state.
@@ -829,9 +830,9 @@ TEST_F(Dsv41MqaParallelTest, ForwardCpSwaMatchesCpuReference) {
   EXPECT_TRUE(model->CanBypassAttnTpAllReduce());
 #endif
   const auto& flash = model->forwarding_context_->GetModelInput()->GetFlashMeta();
-  ASSERT_FALSE(flash.local_abs_positions.empty());
-  ASSERT_LT(flash.local_abs_positions.size(), tokens.size());
-  check_output(output, flash.local_abs_positions);
+  ASSERT_GT(flash.local_abs_positions.shape[0], 0u);
+  ASSERT_LT(flash.local_abs_positions.shape[0], tokens.size());
+  check_output(output, testing_utils::HostValues<int>(flash.local_abs_positions_host));
 
   // The same communicator remains present during decode, while cp_active is false.
   request.kv_cached_token_num = tokens.size();
@@ -843,21 +844,19 @@ TEST_F(Dsv41MqaParallelTest, ForwardCpSwaMatchesCpuReference) {
   std::vector<int> one_token = {233};
   auto short_request = MakeRequest(one_token, tasks, slice);
   slots->Alloc(short_request.req_id);
-#ifdef ENABLE_KUNLUN
-  // Mixed batch: rank 1 owns no prefill rows, but both ranks compute disjoint
-  // decode heads and participate in the decode-only head-shard AllReduce.
+#ifndef ENABLE_KUNLUN
+  // An empty rank must still participate when there is no decode tail either.
+  ASSERT_TRUE(model->Run({short_request}, output, cp, /*cp_collective_active=*/true).OK());
+  check_output(output, testing_utils::HostValues<int>(
+                           model->forwarding_context_->GetModelInput()->GetFlashMeta().local_abs_positions_host));
+#endif
+  // Mixed batch: rank 1 owns no prefill rows, but both ranks still process their decode head shards.
   request.kv_cached_token_num = request.forwarding_tokens->size();
   request.forwarding_tokens->push_back(17);
   ASSERT_TRUE(model->Run({short_request, request}, output, cp, /*cp_collective_active=*/true).OK());
   check_output(output, rank == 0 ? std::vector<int>{0, 6} : std::vector<int>{6});
-#else
-  ASSERT_TRUE(model->Run({short_request}, output, cp, /*cp_collective_active=*/true).OK());
-#endif
   const auto& short_flash = model->forwarding_context_->GetModelInput()->GetFlashMeta();
-  EXPECT_EQ(short_flash.local_abs_positions.size(), rank == 0 ? 1u : 0u);
-#ifndef ENABLE_KUNLUN
-  check_output(output, short_flash.local_abs_positions);
-#endif
+  EXPECT_EQ(short_flash.local_abs_positions.shape[0], rank == 0 ? 1u : 0u);
   short_request.kv_cached_token_num = 1;
   short_request.forwarding_tokens->push_back(1681);
   ASSERT_TRUE(model->Run({short_request}, output, cp, /*cp_collective_active=*/false).OK());
@@ -898,7 +897,8 @@ TEST_F(Dsv41MqaParallelTest, ForwardCpC2RetainsCapacityAfterDecode) {
   // Before the fix this C2 AllGather interpreted the preceding one-row decode
   // shape as capacity and rejected the 16-row PCP write.
   ASSERT_TRUE(model->Run({long_request}, actual, cp, true).OK());
-  const auto& positions = model->forwarding_context_->GetModelInput()->GetFlashMeta().local_abs_positions;
+  const auto positions = testing_utils::HostValues<int>(
+      model->forwarding_context_->GetModelInput()->GetFlashMeta().local_abs_positions_host);
   ASSERT_EQ(actual.size(), positions.size() * 512);
   ASSERT_EQ(actual.size(), expected.size());
   for (size_t t = 0; t < positions.size(); ++t) {

@@ -78,13 +78,11 @@ TEST_F(KunlunInt8FactoryTest, KeepsW4A8W8A8AndLoadTimeDispatchKeys) {
     bool bind_scales;
     QuantMode expected_mode;
   };
-  const std::vector<DispatchCase> cases{{QUANT_W8A8_KLX, QUANT_NONE, false, QUANT_W8A8_KLX},
-                                      {QUANT_W4A8_KLX, QUANT_NONE, false, QUANT_W4A8_KLX},
-                                      {QUANT_NONE, QUANT_W8A8_KLX, false, QUANT_W8A8_KLX},
-                                      {QUANT_NONE, QUANT_W4A8_KLX, false, QUANT_W4A8_KLX},
-                                      {QUANT_W8A8_KLX, QUANT_W4A8_KLX, false, QUANT_W4A8_KLX},
-                                      {QUANT_W4A8_KLX, QUANT_W8A8_KLX, false, QUANT_W8A8_KLX},
-                                      {QUANT_NONE, QUANT_NONE, true, QUANT_W4A8_KLX}};
+  const std::vector<DispatchCase> cases{
+      {QUANT_W8A8_KLX, QUANT_NONE, false, QUANT_W8A8_KLX},     {QUANT_W4A8_KLX, QUANT_NONE, false, QUANT_W4A8_KLX},
+      {QUANT_NONE, QUANT_W8A8_KLX, false, QUANT_W8A8_KLX},     {QUANT_NONE, QUANT_W4A8_KLX, false, QUANT_W4A8_KLX},
+      {QUANT_W8A8_KLX, QUANT_W4A8_KLX, false, QUANT_W4A8_KLX}, {QUANT_W4A8_KLX, QUANT_W8A8_KLX, false, QUANT_W8A8_KLX},
+      {QUANT_NONE, QUANT_NONE, true, QUANT_W4A8_KLX}};
   auto weights = std::make_shared<TestWeight>();
   weights->weight = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT8, {32, 64});
   Tensor scales(MemoryLocation::LOCATION_HOST, TYPE_FP32, {32});
@@ -102,7 +100,7 @@ TEST_F(KunlunInt8FactoryTest, KeepsW4A8W8A8AndLoadTimeDispatchKeys) {
       factory.builder_map_.erase({TYPE_INT8, dtype, dtype, other_mode, DEFAULT_LINEAR_BACKEND});
       std::shared_ptr<MatMulBaseLayer> layer;
       ASSERT_NO_THROW(layer = factory.AutoCreateLayer(weights, "factory_int8.weight", TYPE_INT8, dtype, dtype,
-                                                       DEFAULT_LINEAR_BACKEND, {false, 0.f}));
+                                                      DEFAULT_LINEAR_BACKEND, {false, 0.f}));
       ASSERT_NE(std::dynamic_pointer_cast<KunlunInt8MatMulLayer>(layer), nullptr);
       EXPECT_EQ(layer->GetWorkspaceSize(), 8u * 64u + 8u * sizeof(float));
     }
@@ -119,13 +117,12 @@ TEST_F(KunlunInt8FactoryTest, ExplicitModesAndFloatingPointFallback) {
       auto layer = factory.CreateLayer(TYPE_INT8, dtype, dtype, {size_t{64}}, mode, DEFAULT_LINEAR_BACKEND);
       EXPECT_NE(std::dynamic_pointer_cast<KunlunInt8MatMulLayer>(layer), nullptr);
       weights->weight = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT8, {32, 64});
-      layer = factory.CreateLayer(weights, "factory_int8.weight", dtype, dtype, {size_t{64}}, mode,
-                                  DEFAULT_LINEAR_BACKEND);
+      layer =
+          factory.CreateLayer(weights, "factory_int8.weight", dtype, dtype, {size_t{64}}, mode, DEFAULT_LINEAR_BACKEND);
       EXPECT_NE(std::dynamic_pointer_cast<KunlunInt8MatMulLayer>(layer), nullptr);
       quant_config_.method = mode;
       weights->weight = Tensor(MemoryLocation::LOCATION_HOST, dtype, {32, 64});
-      layer = factory.AutoCreateLayer(weights, "factory_float.weight", dtype, dtype, dtype,
-                                      DEFAULT_LINEAR_BACKEND, {});
+      layer = factory.AutoCreateLayer(weights, "factory_float.weight", dtype, dtype, dtype, DEFAULT_LINEAR_BACKEND, {});
       EXPECT_NE(std::dynamic_pointer_cast<MatMulLayer>(layer), nullptr);
     }
   }
@@ -1224,6 +1221,56 @@ TEST_F(LayerTest, MatMulLayerUntransposedWeightTest) {
                                      torch::TensorOptions().dtype(torch::kFloat32).device(dev));
     auto fp32_ok = (out_fp32 - ref).abs() <= (0.01f * ref.abs() + 0.005f * ref_max);
     EXPECT_TRUE(fp32_ok.all().item<bool>()) << "fp32 out m=" << m;
+  }
+#endif
+}
+
+TEST_F(LayerTest, MatMulLayerTinyBf16FallbackAndFp32Output) {
+#ifdef ENABLE_CUDA
+  runtime_config.inter_data_type = TYPE_BF16;
+  const auto opts = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA, 0);
+  const auto weight = torch::randn({384, 5120}, opts) * 0.1f;
+  Tensor w(LOCATION_DEVICE, TYPE_BF16, {384, 5120}, weight.data_ptr());
+  auto tiny = std::make_shared<MatMulLayer>();
+  auto fallback = std::make_shared<MatMulLayer>();
+  ASSERT_TRUE(tiny->Init({std::any(), std::any(), true, std::pair{384, 5120}}, runtime_config, context_, 0).OK());
+  ASSERT_TRUE(fallback->Init({std::any(), std::any(), true}, runtime_config, context_, 0).OK());
+  if (context_->device->ext->GetComputeCapacity() == 90) {
+    // An unusable matched cuBLASLt algorithm must be bypassed by tiny GEMM.
+    llm_kernels::nvidia::GemmAlgoInfo algo{};
+    algo.gemm_op_type = llm_kernels::nvidia::CUBLASLT_GEMM_ALGO;
+    for (const auto output_type : {CUDA_R_16BF, CUDA_R_32F}) {
+      context_->device->ext->GetGPUGemmAlgoHelper().AddGemmAlgo(
+          90, context_->device->ext->GetCudaVersion(),
+          {1, 1, 384, 5120, CUBLAS_OP_T, CUBLAS_OP_N, CUDA_R_16BF, CUDA_R_16BF, output_type, CUDA_R_32F}, algo);
+    }
+  }
+  for (auto layer : {tiny, fallback}) {
+    auto manager = std::make_shared<LayerWorkspaceManager>(0);
+    layer->SetWorkspaceBuffer(manager->GetWorkspace(layer->GetWorkspaceSize()));
+  }
+  for (const int64_t m : {1, 17, 32, 48, 49, 56, 57, 64, 65, 128}) {
+    const auto input = torch::randn({m, 5120}, opts) * 0.1f;
+    Tensor x(LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(m), 5120}, input.data_ptr());
+    const auto ref = torch::matmul(input.to(torch::kFloat64), weight.to(torch::kFloat64).t());
+    for (const bool fp32 : {false, true}) {
+      auto out = torch::empty({m, 384}, opts.dtype(fp32 ? torch::kFloat32 : torch::kBFloat16));
+      auto baseline = torch::empty_like(out);
+      Tensor y(LOCATION_DEVICE, fp32 ? TYPE_FP32 : TYPE_BF16, {static_cast<size_t>(m), 384}, out.data_ptr());
+      Tensor b(LOCATION_DEVICE, y.dtype, y.shape, baseline.data_ptr());
+      ASSERT_TRUE(tiny->Forward(&x, &w, &y).OK());
+      // The M=1 tuning entry is intentionally unusable; compare fallback on the other shapes.
+      if (m != 1) {
+        ASSERT_TRUE(fallback->Forward(&x, &w, &b).OK());
+      }
+      StreamSynchronize(context_->device->GetPrimaryComputeStream());
+      EXPECT_EQ(y.dtype, fp32 ? TYPE_FP32 : TYPE_BF16);
+      EXPECT_EQ(y.shape, b.shape);
+      const double max_ref = ref.abs().max().item<double>();
+      EXPECT_LE((out.to(torch::kFloat64) - ref).abs().max().item<double>(),
+                fp32 ? 2e-6 + 2e-5 * max_ref : 0.01 * max_ref);
+      if (m > 64) EXPECT_TRUE(torch::equal(out, baseline));
+    }
   }
 #endif
 }

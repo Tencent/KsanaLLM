@@ -301,4 +301,19 @@ Status MhcLayer::ForwardApplyShift(const Tensor* residual, const Tensor* prev_pr
   DISPATCH_BY_3_DTYPE(inter_data_type_, ApplyShiftForwardT, *residual, *prev_pre, *out);
 }
 
+Status MhcLayer::ForwardPostApplyWithNormShift(const Tensor* hidden, const Tensor* prev_pre, const Tensor* h_post,
+                                               const Tensor* h_res, const Tensor* norm_w, Tensor* residual, Tensor* out,
+                                               const LayerExecContext&) {
+  const size_t token_num = hidden->shape[0];
+  auto& device = *context_->device->ext;
+  const bool use_clusters = device.GetComputeCapacity() >= 90 && device.GetSmCount() >= 8;
+  CUDA_CHECK(llm_kernels::nvidia::mhc_post_pre_norm(
+      hidden->GetPtr<void>(), residual->GetPtr<void>(), prev_pre->GetPtr<float>(), h_post->GetPtr<float>(),
+      h_res->GetPtr<float>(), norm_w->GetPtr<void>(), out->GetPtr<void>(), token_num, rms_norm_eps_, use_clusters,
+      context_->device->GetPrimaryComputeStream().Get()));
+  out->shape = {token_num, hidden_dim_};
+  out->dtype = hidden->dtype;
+  return Status();
+}
+
 }  // namespace ksana_llm

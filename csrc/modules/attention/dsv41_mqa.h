@@ -20,6 +20,7 @@
 #include "modules/basic/bmm.h"
 #include "modules/basic/layernorm.h"
 #include "modules/basic/linear.h"
+#include "utils/memory_utils.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -38,6 +39,30 @@ struct Dsv41InputBuffer {
   Tensor compressor;     // BF16, this rank's own rows under PCP, before the compressor's optional FP32 cast.
   Tensor index_weights;  // FP32 indexer weights, this rank's own rows under PCP.
 };
+
+// One field list and alignment rule for both workspace capacity and per-step binding.
+// token_num reserves rows for SP expansion; bound views may expose fewer live rows.
+template <typename Bind>
+size_t LayoutDsv41InputFields(size_t token_num, DataType row_dtype, size_t qkv_width, size_t compressor_width,
+                              size_t index_width, Bind&& bind) {
+  KLLM_CHECK(qkv_width > 0);
+  const struct Field {
+    Tensor Dsv41InputBuffer::* member;
+    DataType dtype;
+    size_t width;
+  } fields[] = {{&Dsv41InputBuffer::qkv, row_dtype, qkv_width},
+                {&Dsv41InputBuffer::compressor, row_dtype, compressor_width},
+                {&Dsv41InputBuffer::index_weights, TYPE_FP32, index_width}};
+  size_t offset = 0;
+  for (const auto& field : fields) {
+    if (field.width == 0) continue;
+    offset = RoundUp(offset, size_t{64});
+    const size_t bytes = token_num * field.width * GetTypeSize(field.dtype);
+    bind(field.member, field.dtype, field.width, offset, bytes);
+    offset += bytes;
+  }
+  return offset;
+}
 
 // Buffers used in DSV4.1 MQA attention.
 // Pre-allocated once during model creation and shared across all DSV4.1 MQA layers.
@@ -65,32 +90,26 @@ struct Dsv41AttnBuffer {
 
   // ── PCP (cp_size > 1) full-sequence scratch, mirroring Dsv4AttnBuffer's cp_* fields (see that
   // struct's comments for the sizing rationale; same formulas, V4.1 shapes) ──
-  TensorBuffer* cp_full_x_buffer = nullptr;           // [cp_full_tokens, 4 * head_dim]: compressor /
-                                                      //   indexer scratch (no gathered hidden states).
-  TensorBuffer* cp_full_q_a_buffer = nullptr;         // Gathered rank-local q_a on CUDA (... -> compressor
-                                                      //   projection), gathered C2 projection on Kunlun.
-  TensorBuffer* cp_full_kv_a_buffer = nullptr;        // [cp_full_tokens, head_dim]
-  TensorBuffer* cp_full_rotary_pos_buffer = nullptr;  // [cp_full_tokens] int64
-  TensorBuffer* cp_full_q_buffer = nullptr;           // This rank's own Q rows (wq_b output):
-                                                      //   CP shards the whole Q path, so no
-                                                      //   full-sequence Q is ever materialized.
-  TensorBuffer* cp_full_workspace_buffer = nullptr;   // [cp_full_tokens, qkv + compressor + indexer
-                                                      //   projection widths]
-  TensorBuffer* cp_local_q_a_buffer = nullptr;        // [cp_local_tokens, q_lora_rank] rank-local q_a
-                                                      //   (wq_b's input under PCP). CUDA only.
-  TensorBuffer* cp_full_expanded_q_buffer = nullptr;  // Unused (zero-sized) on CUDA since PCP shards
-                                                      //   Q normalization; kept for Kunlun.
-  // This rank's own rows. Each one is its own allocation since PCP shards the Q path: the previous
-  // cp_full_expanded_q_buffer alias target no longer exists on CUDA.
-  TensorBuffer* cp_local_expanded_q_buffer = nullptr;    // [cp_local_tokens, 64 * head_dim], QNorm+RoPE output
+  TensorBuffer* cp_full_x_buffer = nullptr;          // [cp_full_tokens, 4 * head_dim]: compressor /
+                                                     //   indexer scratch (no gathered hidden states).
+  TensorBuffer* cp_full_q_a_buffer = nullptr;        // Gathered compressor projection or PCP+SP local Q_a.
+  TensorBuffer* cp_full_kv_a_buffer = nullptr;       // [cp_full_tokens, head_dim]
+  TensorBuffer* cp_full_q_buffer = nullptr;          // This rank's own Q rows (wq_b output):
+                                                     //   CP shards the whole Q path, so no
+                                                     //   full-sequence Q is ever materialized.
+  TensorBuffer* cp_full_workspace_buffer = nullptr;  // [cp_local_tokens, qkv + compressor + indexer
+                                                     //   projection widths]
+  TensorBuffer* cp_local_q_a_buffer = nullptr;       // [cp_local_tokens, q_lora_rank] rank-local q_a
+                                                     //   (wq_b's input under PCP). CUDA only.
+  // This rank's own rows, with independent allocations.
+  TensorBuffer* cp_local_expanded_q_buffer = nullptr;    // QNorm+RoPE output (CUDA only)
   TensorBuffer* cp_local_topk_indices_buffer = nullptr;  // [cp_local_tokens, index_topk] int32
   TensorBuffer* cp_local_rotary_pos_buffer = nullptr;    // [cp_local_tokens] int64
-  // SWA window indices for this rank's own rows (ScatterToLocal of mqa_meta.window_indices_tensor).
-  TensorBuffer* cp_local_swa_block_indices_buffer = nullptr;  // [cp_local_tokens, swa_width_capacity] int32
+  // SWA indices for this rank's own rows, sized for the widest CUDA DSpark draft batch.
+  TensorBuffer* cp_local_swa_block_indices_buffer = nullptr;
   // DecoderLayer's scatter/gather dance scratch. Trunk-sized when CP is on; zero-sized when
   // cp_size <= 1 (never touched -- the consumer sits under cp_active_this_step).
-  TensorBuffer* cp_local_hidden_buffer = nullptr;      // [cp_trunk_tokens, hidden]
-  TensorBuffer* cp_full_attn_output_buffer = nullptr;  // [cp_full_tokens(+decode), hidden]
+  TensorBuffer* cp_local_hidden_buffer = nullptr;  // [cp_trunk_tokens, hidden]
 };
 
 /*
@@ -154,13 +173,11 @@ class Dsv41Mqa {
 #endif
 
  private:
-  // `rows`/`row_dtype` describe the row layout the fields are bound at: under PCP the binding covers the
-  // CP group's full-sequence row count even when only this rank's rows are projected into it, so the
-  // gathered Q/KV block written at offset 0 of the same storage cannot overlap the fields that follow.
+  // SP reserves token_num rows for each field so it can expand the rank-local result in place.
   Dsv41InputBuffer BindInputBuffer(size_t rows, DataType row_dtype, const Tensor& storage, size_t token_num,
                                    ForwardingContext& context) const;
 
-  Status ProjectInputs(const Tensor& x, const Tensor& qkv_x, Dsv41InputBuffer& projected);
+  Status ProjectInputs(const Tensor& x, Dsv41InputBuffer& projected);
 
   // Sentinel for RunDsv4Attention's kv_elem_offset: keep using the query rows' offset.
   static constexpr size_t kKvOffsetFollowsQuery = std::numeric_limits<size_t>::max();

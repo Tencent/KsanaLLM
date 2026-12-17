@@ -18,6 +18,7 @@
 #include "csrc/kernels/nvidia/activation/activation.h"
 #include "csrc/kernels/nvidia/add/add.h"
 #include "csrc/kernels/nvidia/add_mul/add_mul.h"
+#include "csrc/kernels/nvidia/all_gather/custom_all_gather.h"
 #include "csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
 #include "csrc/kernels/nvidia/assemble_tokens_hidden/assemble_tokens_hidden.h"
 #include "csrc/kernels/nvidia/blockwise_gemm/blockwise_gemm.h"
@@ -646,6 +647,35 @@ template void CustomAllReduceRun<float>(void* ptr, void* input, void* result, in
 template void CustomAllReduceRun<half>(void* ptr, void* input, void* result, int data_size, cudaStream_t& stream);
 template void CustomAllReduceRun<__nv_bfloat16>(void* ptr, void* input, void* result, int data_size,
                                                 cudaStream_t& stream);
+
+void CustomAllGatherRun(void* ptr, DataType dtype, const void* input, void* output, size_t bytes, int blocks,
+                        cudaStream_t stream, size_t row_bytes) {
+  KLLM_CHECK_WITH_INFO(ptr != nullptr && input != nullptr && output != nullptr && bytes > 0 && blocks > 0,
+                       "Invalid Custom AllGather arguments");
+  KLLM_CHECK_WITH_INFO(
+      bytes % 16 == 0 && reinterpret_cast<uintptr_t>(input) % 16 == 0 && reinterpret_cast<uintptr_t>(output) % 16 == 0,
+      "Custom AllGather requires 16-byte packed input and aligned buffers");
+  KLLM_CHECK_WITH_INFO(row_bytes == 0 || (row_bytes % 16 == 0 && bytes % row_bytes == 0),
+                       "Invalid Custom AllGather row layout");
+  const auto* reduce_op = static_cast<const llm_kernels::nvidia::CustomAllreduce*>(ptr);
+  KLLM_CHECK_WITH_INFO(reduce_op->self_sg_ != nullptr, "Custom AllGather signals are not initialized");
+  switch (dtype) {
+    case TYPE_FP16:
+      CUDA_CHECK(llm_kernels::nvidia::InvokeCustomAllGather<half>(input, output, bytes, *reduce_op, blocks, stream,
+                                                                  row_bytes));
+      break;
+    case TYPE_BF16:
+      CUDA_CHECK(llm_kernels::nvidia::InvokeCustomAllGather<nv_bfloat16>(input, output, bytes, *reduce_op, blocks,
+                                                                         stream, row_bytes));
+      break;
+    case TYPE_FP32:
+      CUDA_CHECK(llm_kernels::nvidia::InvokeCustomAllGather<float>(input, output, bytes, *reduce_op, blocks, stream,
+                                                                   row_bytes));
+      break;
+    default:
+      KLLM_THROW(fmt::format("Custom AllGather unsupported dtype: {}", GetTypeString(dtype)));
+  }
+}
 
 // Allocate three workspaces required for trt allreduce
 // three buffers: data buffer: [nranks * max_buffer_size]

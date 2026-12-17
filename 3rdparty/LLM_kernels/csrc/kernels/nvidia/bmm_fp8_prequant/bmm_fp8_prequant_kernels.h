@@ -48,5 +48,10 @@ template <typename T>
 void InvokeBmmUnpackGroupedOutput(const void* grouped, void* output, int tokens, int rows, int group_num, int n,
                                   cudaStream_t stream);
 
+// Quantizes BF16 [G, grouped_rows, width] directly into the following block-32 Linear's
+// FP8 [rows, G*width] and column-major FP32 scales [G*width/32, rows], without unpacking.
+void InvokeBmmGroupedOutputQuantFp8E4m3(const void* input, void* a_q, void* a_s, int tokens, int rows, int group_num,
+                                        int width, int grouped_rows, cudaStream_t stream);
+
 }  // namespace nvidia
 }  // namespace llm_kernels

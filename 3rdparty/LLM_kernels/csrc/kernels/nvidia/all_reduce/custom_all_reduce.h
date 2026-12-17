@@ -31,6 +31,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "csrc/kernels/nvidia/all_gather/custom_all_gather.h"
+
 namespace llm_kernels {
 namespace nvidia {
 
@@ -146,7 +148,11 @@ class CustomAllreduce {
     // A two-shot slot holds the source chunk followed by the reduced chunk.
     constexpr size_t kChunksPerSlot = 2;
     const size_t two_shot_slot_bytes = kChunksPerSlot * chunk_bytes;
-    return std::max(GetOneShotMaxMessageBytes(world_size), two_shot_slot_bytes);
+    // AllGather uses all TP4 slots in a phase as one contiguous buffer.
+    // One per-rank input per slot gives enough phase capacity for all four inputs.
+    const size_t max_gather_message_bytes =
+        world_size == kCustomAllGatherRanks && max_push_message_bytes > 0 ? kCustomAllGatherMaxBytes : 0;
+    return std::max({GetOneShotMaxMessageBytes(world_size), two_shot_slot_bytes, max_gather_message_bytes});
   }
 
   static size_t GetPushWorkspaceBytes(int world_size, size_t max_push_message_bytes) {

@@ -39,7 +39,7 @@ class MhcLayer : public BaseLayer {
   // ForwardApplyShift: residual + prev_pre -> collapsed output.
   Status ForwardApplyShift(const Tensor* residual, const Tensor* prev_pre, Tensor* out,
                            const LayerExecContext& exec_ctx = {});
-#ifdef ENABLE_KUNLUN
+#if defined(ENABLE_KUNLUN) || defined(ENABLE_CUDA)
   // Updates residual in place; hidden and out may alias.
   Status ForwardPostApplyWithNormShift(const Tensor* hidden, const Tensor* prev_pre, const Tensor* h_post,
                                        const Tensor* h_res, const Tensor* norm_w, Tensor* residual, Tensor* out,

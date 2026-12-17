@@ -8,6 +8,7 @@
 #include "layers/matmul_layer.h"
 
 #include "3rdparty/LLM_kernels/csrc/kernels/nvidia/gemm_wrapper/gemm_wrapper.h"
+#include "3rdparty/LLM_kernels/csrc/kernels/nvidia/gemm_wrapper/tiny_bf16_gemm.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 
 namespace ksana_llm {
@@ -22,6 +23,13 @@ Status MatMulLayer::Init(const std::vector<std::any>& parameters, const RuntimeC
   // The factory appends a trailing bool for weights the loader kept in their loaded [n, k] layout.
   if (parameters.size() > 2 && parameters[2].type() == typeid(bool)) {
     untransposed_weight_ = std::any_cast<bool>(parameters[2]);
+  }
+  // Factory opts in only the measured V4.1 projections kept in [N,K].
+  if (untransposed_weight_ && inter_data_type_ == TYPE_BF16 && parameters.size() > 3) {
+    const auto [n, k] = std::any_cast<std::pair<int, int>>(parameters[3]);
+    const cudaError_t result = llm_kernels::nvidia::InitTinyBf16Gemm(n, k);
+    if (result != cudaErrorNotSupported) CUDA_CHECK(result);
+    use_tiny_bf16_gemm_ = result == cudaSuccess;
   }
 
   return Status();
@@ -64,6 +72,20 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
   // Otherwise the historical [k, n] layout applies and n is dim 1.
   const int n = static_cast<int>(untransposed_weight_ ? weight.shape[0] : weight.shape[1]);
   const int k = static_cast<int>(input.shape[1]);
+  cudaStream_t compute_stream = GetComputeStream(exec_ctx);
+  if constexpr (std::is_same<T, __nv_bfloat16>::value) {
+    if (use_tiny_bf16_gemm_) {
+      const cudaError_t result = llm_kernels::nvidia::InvokeTinyBf16Gemm(
+          compute_stream, static_cast<int>(input.shape[0]), n, k, input.GetPtr<void>(), weight.GetPtr<void>(),
+          output.GetPtr<void>(), fp32_out);
+      if (result == cudaSuccess) {
+        output.shape = {input.shape[0], static_cast<size_t>(n)};
+        output.dtype = fp32_out ? TYPE_FP32 : input.dtype;
+        return Status();
+      }
+      if (result != cudaErrorNotSupported) CUDA_CHECK(result);
+    }
+  }
   const cublasOperation_t weight_op = untransposed_weight_ ? CUBLAS_OP_T : CUBLAS_OP_N;
   // Tuned algorithms were searched with a cuBLASLt workspace, so only use them when this layer
   // actually provides one (MATMUL_LAYER_USE_WORKSPACE=0 turns it off even on a tuned deployment).
@@ -89,7 +111,6 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
     }
   }
 
-  cudaStream_t compute_stream = GetComputeStream(exec_ctx);
   if (fp32_out) {
     InvokeMatMulFp32Out<T>(context_->device->ext->GetCublasHandle(), context_->device->ext->GetCublasLtHandle(),
                            static_cast<int>(input.shape[0]), n, k, reinterpret_cast<const void*>(input.GetPtr<void>()),

@@ -7,16 +7,118 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/kernel_wrapper.h"
 #endif
 #include "configure/environment.h"
+#include "models/base/cp_coordinator.h"
 #include "profiler/profile_event.h"
 #include "utils/memory_utils.h"
 
 namespace ksana_llm {
+
+void StandardSharedAttentionMeta::PrepareCpLocalPositions(FlashAttentionMeta& flash,
+                                                          const std::vector<std::unique_ptr<PagedAttentionMeta>>& pages,
+                                                          const AttentionBuilderConfig& config) {
+  flash.slots.clear();
+  flash.local_abs_positions_host = Tensor{};
+  flash.local_abs_positions = Tensor{};
+  flash.local_abs_position_offsets.clear();
+  flash.slot_q_offsets.clear();
+  flash.slot_kv_offsets.clear();
+  flash.cp_max_rank_tokens = 0;
+  if (config.cp_size <= 1) {
+    return;
+  }
+
+  std::vector<int> seq_lens;
+  seq_lens.reserve(flash.dp_reqs.size());
+  for (const auto* req : flash.dp_reqs) {
+    // Split only this step's new tokens. Cached prefixes have no rows in the Q/KV input buffers.
+    seq_lens.push_back(static_cast<int>(req->GetInputIdsLength()));
+  }
+
+  // Partition the whole batch once: the all-gather padding stride is shared by every request.
+  // The returned local positions already include each request's sequence-major new-token base.
+  std::vector<int> split_list, reverse_index, per_rank_logical_token, per_rank_actual_token;
+  const size_t base = cp_local_abs_positions.shape[0];
+  const size_t host_capacity = cp_local_abs_positions_host.GetElementNumber();
+  KLLM_CHECK_WITH_INFO(base <= host_capacity, "CP index cursor exceeds the host tensor capacity");
+  Tensor host_indices = cp_local_abs_positions_host.GetView({host_capacity - base}, base);
+  std::vector<int> local_positions;
+  const Status status =
+      CpCoordinator::PartitionZigzag(seq_lens, config.cp_size, config.cp_rank, split_list, reverse_index,
+                                     per_rank_logical_token, per_rank_actual_token, local_positions);
+  KLLM_CHECK_WITH_INFO(status.OK(), "CpCoordinator::PartitionZigzag failed: " + status.GetMessage());
+  const size_t prefill_rows = local_positions.size();
+  KLLM_CHECK_WITH_INFO(prefill_rows <= host_indices.GetElementNumber(), "CP prefill indices exceed host capacity");
+  std::copy(local_positions.begin(), local_positions.end(), host_indices.GetPtr<int>());
+  flash.cp_max_rank_tokens = per_rank_actual_token.empty() ? 0 : static_cast<size_t>(per_rank_actual_token[0]);
+
+  flash.local_abs_position_offsets.push_back(0);
+  size_t running_q_offset = 0;
+  size_t running_kv_offset = 0;
+  for (size_t req_index = 0; req_index < flash.dp_reqs.size(); ++req_index) {
+    const int seq_len = seq_lens[req_index];
+    const int skip_len = static_cast<int>(flash.dp_reqs[req_index]->GetSkipTokenNum());
+    int low_size = 0, high_size = 0, low_causal_len = 0, high_causal_len = 0;
+    CpCoordinator::ZigzagChunkGeometry(seq_len, config.cp_size, config.cp_rank, low_size, high_size, low_causal_len,
+                                       high_causal_len);
+    // Each query slot sees the cached prefix plus the new tokens up to its own chunk end.
+    flash.slots.push_back({req_index, low_size, skip_len + low_causal_len});
+    flash.slots.push_back({req_index, high_size, skip_len + high_causal_len});
+    // Both slots read the same gathered request KV; only their disjoint local Q ranges advance.
+    flash.slot_q_offsets.push_back(running_q_offset);
+    flash.slot_kv_offsets.push_back(running_kv_offset);
+    running_q_offset += low_size;
+    flash.slot_q_offsets.push_back(running_q_offset);
+    flash.slot_kv_offsets.push_back(running_kv_offset);
+    running_q_offset += high_size;
+    flash.local_abs_position_offsets.push_back(static_cast<int>(running_q_offset));
+    running_kv_offset += seq_len;
+  }
+  // Rotary metadata and Q buffers use this rank's local new-token count.
+  flash.total_dp_input_ids_len = prefill_rows;
+
+  Stream& stream = config.context->device->GetH2DStream();
+  // Reuse the shared scratch allocation, advancing its cursor for subsequent metadata views.
+  flash.token_reverse_index = cp_token_reverse_index.GetView({reverse_index.size()}, cp_token_reverse_index.shape[0]);
+  cp_token_reverse_index.shape[0] += reverse_index.size();
+  if (!reverse_index.empty()) {
+    MemcpyAsync(flash.token_reverse_index.GetPtr<void>(), reverse_index.data(), reverse_index.size() * sizeof(int),
+                MEMCPY_HOST_TO_DEVICE, stream);
+  }
+
+  flash.local_abs_positions = cp_local_abs_positions.GetView({prefill_rows}, base);
+  int* indices = host_indices.GetPtr<int>(false);
+  size_t local_rows = prefill_rows;
+  // V4.1 mixed CP batches gather prefill and decode together in ForwardAttention using the shared tensor.
+  // Other models scatter only flash rows; decode-only V4.1 batches do not enter that CP gather path.
+  if (config.model_config.dsv41_attn != nullptr && !flash.dp_reqs.empty()) {
+    size_t decode_offset = running_kv_offset;
+    if (config.runtime_config.parallel_basic_config.IsAddCardDpGrouping()) {
+      decode_offset += decode_group_offsets_host[config.attn_dp_group_id];
+    }
+    for (const auto& page : pages) {
+      const size_t rows = page->total_dp_input_ids_len;
+      KLLM_CHECK_WITH_INFO(rows <= host_indices.GetElementNumber() - local_rows,
+                           "CP decode indices exceed the host tensor capacity");
+      std::iota(indices + local_rows, indices + local_rows + rows, static_cast<int>(decode_offset));
+      local_rows += rows;
+      decode_offset += rows;
+    }
+  }
+  flash.local_abs_positions_host = host_indices.GetView({prefill_rows});
+  Tensor full_indices = cp_local_abs_positions.GetView({local_rows}, base);
+  cp_local_abs_positions.shape[0] += local_rows;
+  if (local_rows > 0) {
+    MemcpyAsync(full_indices.GetPtr<void>(), indices, local_rows * sizeof(int), MEMCPY_HOST_TO_DEVICE, stream);
+  }
+}
+
 namespace attention_meta_builder_detail {
 
 Status BuildDecodeGroupMergeHost(const std::vector<ForwardRequest>& requests, size_t token_capacity,

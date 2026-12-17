@@ -26,7 +26,7 @@
 namespace ksana_llm {
 
 Bmm::Bmm(const std::string& weight_name, const LayerCreationContext& creation_context,
-         const LinearComputeBackend& linear_compute_backend) {
+         const LinearComputeBackend& linear_compute_backend, bool group_major_output) {
   context_ = creation_context.context;
   rank_ = creation_context.rank;
 
@@ -34,6 +34,7 @@ Bmm::Bmm(const std::string& weight_name, const LayerCreationContext& creation_co
   weight_ = creation_context.base_weight->GetModelWeights(weight_name);
 
 #ifdef ENABLE_CUDA
+  fp8_group_major_output_ = group_major_output;
   if (InitFp8Grouped(creation_context)) {
     return;
   }
@@ -95,14 +96,15 @@ bool Bmm::InitFp8Grouped(const LayerCreationContext& creation_context) {
   fp8_fused_prequant_ = false;
 #endif
 
-  // A block32 weight with exactly two groups is the PCP decode-TP wo_a: both groups always carry
-  // the same live row count, so the two per-group (pre-quant + GEMM) pairs collapse into one
-  // all-group pre-quant, one masked M-grouped DeepGEMM launch and one unpack. Wider weights (the
-  // G=8 wo_a) keep the per-group path, whose workspace is a third of this one.
+  // G=8 prefill uses masked GEMM only when the following Linear can consume its output
+  // directly; otherwise keep pitched per-group stores to avoid a large output unpack.
+  fp8_group_major_output_ = fp8_group_major_output_ && creation_context.input_type == TYPE_BF16 && fp8_n_ <= fp8_k_;
 #if ENABLE_DEEPSEEK_DEEPGEMM && !(defined(HAS_SM120) || defined(HAS_SM120A))
-  fp8_masked_grouped_ = fp8_fused_prequant_ && fp8_group_num_ == 2 &&
+  fp8_masked_grouped_ = fp8_fused_prequant_ &&
+                        (fp8_group_num_ == 2 || (fp8_group_num_ == 8 && fp8_group_major_output_)) &&
                         std::getenv("KSANA_DISABLE_BMM_MASKED_GROUPED") == nullptr;
 #endif
+  fp8_group_major_output_ = fp8_group_major_output_ && fp8_masked_grouped_;
   if (fp8_masked_grouped_) {
     // The masked grouped kernel stores whole BLOCK_M tiles of its own group and the tallest masked
     // tile is 128 rows: a capacity that is not a multiple of it would let a padded store run into
@@ -217,8 +219,9 @@ bool Bmm::InitFp8Grouped(const LayerCreationContext& creation_context) {
 #  endif
 }
 
-Status Bmm::ForwardFp8Grouped(const Tensor& input, Tensor& output) {
+Status Bmm::ForwardFp8Grouped(const Tensor& input, Tensor& output, bool group_major_output) {
   KLLM_CHECK_WITH_INFO(fp8_grouped_, "ForwardFp8Grouped called without InitFp8Grouped");
+  output.outer_stride = 0;
   const size_t tokens = input.shape.empty() ? 0 : input.shape[0];
   if (tokens == 0) {
     output.shape = {0, fp8_group_num_, fp8_n_};
@@ -227,7 +230,7 @@ Status Bmm::ForwardFp8Grouped(const Tensor& input, Tensor& output) {
   }
 
   if (fp8_masked_grouped_) {
-    return ForwardFp8MaskedGrouped(input, output);
+    return ForwardFp8MaskedGrouped(input, output, group_major_output);
   }
 
   KLLM_CHECK_WITH_INFO(input.shape.size() == 3 && input.shape[1] == fp8_group_num_ && input.shape[2] == fp8_k_,
@@ -308,7 +311,7 @@ Status Bmm::ForwardFp8Grouped(const Tensor& input, Tensor& output) {
   return Status();
 }
 
-Status Bmm::ForwardFp8MaskedGrouped(const Tensor& input, Tensor& output) {
+Status Bmm::ForwardFp8MaskedGrouped(const Tensor& input, Tensor& output, bool group_major_output) {
   const size_t tokens = input.shape[0];
   KLLM_CHECK_WITH_INFO(input.shape.size() == 3 && input.shape[1] == fp8_group_num_ && input.shape[2] == fp8_k_,
                        fmt::format("Grouped Bmm input shape {} does not match weight [G={}, N={}, K={}]",
@@ -347,6 +350,12 @@ Status Bmm::ForwardFp8MaskedGrouped(const Tensor& input, Tensor& output) {
       a_q, a_s, weight_.GetPtr<void>(), weight_.weight_scales->GetPtr<void>(), d_grouped, masked_m,
       static_cast<int>(fp8_group_num_), static_cast<int>(tokens), static_cast<int>(m_pad), static_cast<int>(fp8_n_),
       static_cast<int>(fp8_k_), stream.Get(), static_cast<int>(fp8_block_));
+  if (group_major_output) {
+    // The view borrows the shared workspace until the following Linear consumes it.
+    output = Tensor(MemoryLocation::LOCATION_DEVICE, input.dtype, {fp8_group_num_, tokens, fp8_n_}, d_grouped);
+    output.outer_stride = m_pad * fp8_n_;
+    return Status();
+  }
   if (input.dtype == TYPE_BF16) {
     llm_kernels::nvidia::InvokeBmmUnpackGroupedOutput<__nv_bfloat16>(
         d_grouped, output.GetPtr<void>(), static_cast<int>(tokens), static_cast<int>(m_pad),
@@ -367,12 +376,14 @@ Status Bmm::ForwardFp8MaskedGrouped(const Tensor& input, Tensor& output) {
 Status Bmm::Forward(const Tensor& input, Tensor& output) {
 #ifdef ENABLE_CUDA
   if (fp8_grouped_) {
-    return ForwardFp8Grouped(input, output);
+    return ForwardFp8Grouped(input, output, /*group_major_output=*/false);
   }
 #endif
 
   if (input.shape[1] == weight_.shape[0] && input.shape[2] == weight_.shape[1]) {
-    return bmm_layer_->Forward(&input, &weight_, &output);
+    STATUS_CHECK_RETURN(bmm_layer_->Forward(&input, &weight_, &output));
+    output.outer_stride = 0;
+    return Status();
   }
 
 #ifdef ENABLE_KUNLUN
@@ -387,12 +398,25 @@ Status Bmm::Forward(const Tensor& input, Tensor& output) {
         Vector2Str(std::vector<size_t>(input.shape)), input.dtype,
         Vector2Str(std::vector<size_t>(weight_.shape)), weight_.dtype,
         Vector2Str(std::vector<size_t>(output.shape)), output.dtype);
-    return bmm_layer_->Forward(&input, &weight_, &output);
+    STATUS_CHECK_RETURN(bmm_layer_->Forward(&input, &weight_, &output));
+    output.outer_stride = 0;
+    return Status();
   }
 #endif
 
   KLLM_THROW("The input shapes: " + Vector2Str(std::vector<size_t>(input.shape)) + " and weight shapes: " +
              Vector2Str(std::vector<size_t>(weight_.shape)) + " of bmm that have not been implemented yet.");
+  return Status();
+}
+
+Status Bmm::ForwardForLinear(const Tensor& input, Tensor& output) {
+#ifdef ENABLE_CUDA
+  if (fp8_grouped_ && fp8_group_major_output_ && !input.shape.empty() && input.shape[0] != 0) {
+    return ForwardFp8Grouped(input, output, /*group_major_output=*/true);
+  }
+#endif
+  STATUS_CHECK_RETURN(Forward(input, output));
+  output.shape = {output.shape[0], output.shape[1] * output.shape[2]};
   return Status();
 }
 

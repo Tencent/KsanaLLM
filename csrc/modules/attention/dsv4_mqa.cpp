@@ -287,8 +287,6 @@ Status Dsv4Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreation
       buffer_mgr->CreateBufferTensor("dsv4_attn_buffer.cp_full_kv_a_buffer", {cp_full_tokens * head_dim}, weight_type);
   dsv4_attn_buffer.cp_full_q_buffer = buffer_mgr->CreateBufferTensor(
       "dsv4_attn_buffer.cp_full_q_buffer", {cp_full_tokens * n_local_heads * head_dim}, weight_type);
-  dsv4_attn_buffer.cp_full_rotary_pos_buffer =
-      buffer_mgr->CreateBufferTensor("dsv4_attn_buffer.cp_full_rotary_pos_buffer", {cp_full_tokens}, TYPE_INT64);
   dsv4_attn_buffer.cp_full_expanded_q_buffer = buffer_mgr->CreateBufferTensor(
       "dsv4_attn_buffer.cp_full_expanded_q_buffer", {cp_full_tokens * kMinNumHeads * head_dim}, weight_type);
   dsv4_attn_buffer.cp_local_expanded_q_buffer = buffer_mgr->CreateBufferTensor(
@@ -510,7 +508,6 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
   CREATE_BUFFER_SCOPE(cp_full_x_tensors, dsv4_attn_buffer_.cp_full_x_buffer);
   CREATE_BUFFER_SCOPE(cp_full_q_a_tensors, dsv4_attn_buffer_.cp_full_q_a_buffer);
   CREATE_BUFFER_SCOPE(cp_full_kv_a_tensors, dsv4_attn_buffer_.cp_full_kv_a_buffer);
-  CREATE_BUFFER_SCOPE(cp_full_rotary_pos_tensors, dsv4_attn_buffer_.cp_full_rotary_pos_buffer);
   // Hoisted here (rather than inside their originating if-blocks below) for the same reason: their
   // outputs (full_topk_indices, full_q) are read again later by RunDsv4AttentionCP.
   CREATE_BUFFER_SCOPE(cp_full_topk_tensors, dsv4_attn_buffer_.cp_full_topk_indices_buffer);
@@ -573,29 +570,9 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
                   MEMCPY_DEVICE_TO_DEVICE, forwarding_context.GetContext()->device->GetPrimaryComputeStream());
     }
 
-    // Full-sequence rotary positions for FlashDsv4AttentionLayer::ForwardWriteOnly's fused RoPE --
-    // built directly from dp_reqs on the host (mirrors the non-CP iota
-    // StandardFlashAttentionMetaBuilder::PrepareFlashRotary already computes for this same model
-    // family) rather than gathered via NCCL: CpCommunicator::AllGatherKv/AllGatherHidden are
-    // hardcoded to the model's float inter_data_type_, not rotary_embedding_pos's int64 dtype.
-    std::vector<int64_t> rotary_pos_host(full_context_tokens);
-    size_t idx = 0;
-    for (const auto* req : flash_meta.dp_reqs) {
-      const size_t extend_len = req->GetInputIdsLength();
-      const size_t seq_len = req->forwarding_tokens->size();
-      const size_t prefix_len = seq_len - extend_len;
-      for (size_t p = prefix_len; p < seq_len; ++p) {
-        rotary_pos_host[idx++] = static_cast<int64_t>(p);
-      }
-    }
-    full_rotary_pos = cp_full_rotary_pos_tensors[0].GetView({full_context_tokens}, 0);
-    // Use the primary compute stream (not GetH2DStream()) -- ForwardWriteOnly's fused RoPE kernel
-    // reads full_rotary_pos on the compute stream right after this, with no explicit cross-stream
-    // sync between them (unlike attention_meta_builder.cpp's H2D uploads, which are always followed
-    // by an explicit StreamSynchronize(GetH2DStream()) before any consumer runs). Copying on the same
-    // stream the consumer uses guarantees ordering without a separate sync call.
-    MemcpyAsync(full_rotary_pos.GetPtr<void>(), rotary_pos_host.data(), idx * sizeof(int64_t), MEMCPY_HOST_TO_DEVICE,
-                forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+    // Reuse the full prefill positions uploaded with this input slot's attention metadata.
+    full_rotary_pos = model_input->GetSharedAttentionMeta().GetStandard()->cp_full_rotary_embedding_pos.GetView(
+        {full_context_tokens});
   }
 
   // ── C4 Indexer (compress_ratio == 4) ─────────────────────────────────────
@@ -1038,7 +1015,7 @@ Status Dsv4Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicat
   Tensor local_expanded_q = cp_local_expanded_q_tensors[0].GetView({local_token_count, expanded_q_cols}, 0);
   local_expanded_q.dtype = expanded_q_dtype;
   STATUS_CHECK_RETURN(
-      cp_communicator->ScatterToLocal(full_expanded_q, local_expanded_q, flash_meta.local_abs_positions_dev));
+      cp_communicator->ScatterToLocal(full_expanded_q, local_expanded_q, flash_meta.local_abs_positions));
 
   CREATE_BUFFER_SCOPE(cp_local_swa_tensors, dsv4_attn_buffer_.cp_local_swa_block_indices_buffer);
   const size_t swa_width = mqa_meta.swa_block_indices_tensor.shape[1];
@@ -1047,7 +1024,7 @@ Status Dsv4Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicat
   }
   Tensor local_swa_indices = cp_local_swa_tensors[0].GetView({local_token_count, swa_width}, 0);
   STATUS_CHECK_RETURN(cp_communicator->ScatterToLocal(mqa_meta.swa_block_indices_tensor, local_swa_indices,
-                                                      flash_meta.local_abs_positions_dev));
+                                                      flash_meta.local_abs_positions));
 
   // This rank's own rows of full_rotary_pos (PER-REQUEST-RELATIVE positions -- see
   // Dsv4AttnBuffer::cp_local_rotary_pos_buffer's comment for why this must NOT be
@@ -1055,7 +1032,7 @@ Status Dsv4Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicat
   CREATE_BUFFER_SCOPE(cp_local_rotary_pos_tensors, dsv4_attn_buffer_.cp_local_rotary_pos_buffer);
   Tensor local_rotary_pos = cp_local_rotary_pos_tensors[0].GetView({local_token_count}, 0);
   STATUS_CHECK_RETURN(
-      cp_communicator->ScatterToLocal(full_rotary_pos, local_rotary_pos, flash_meta.local_abs_positions_dev));
+      cp_communicator->ScatterToLocal(full_rotary_pos, local_rotary_pos, flash_meta.local_abs_positions));
 
   // Declared here so lifetime spans past the if-blocks below.
   Tensor local_c128_indices;
@@ -1095,8 +1072,8 @@ Status Dsv4Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicat
       } else {
         CREATE_BUFFER_SCOPE(cp_local_c4_tensors, dsv4_attn_buffer_.cp_local_c4_topk_indices_buffer);
         local_c4_topk_indices = cp_local_c4_tensors[0].GetView({local_token_count, full_topk_indices.shape[1]}, 0);
-        STATUS_CHECK_RETURN(cp_communicator->ScatterToLocal(full_topk_indices, local_c4_topk_indices,
-                                                            flash_meta.local_abs_positions_dev));
+        STATUS_CHECK_RETURN(
+            cp_communicator->ScatterToLocal(full_topk_indices, local_c4_topk_indices, flash_meta.local_abs_positions));
         attend_inputs.extra_indices = &local_c4_topk_indices;
       }
     } else {  // compress_ratio_ == 128
@@ -1104,7 +1081,7 @@ Status Dsv4Mqa::RunDsv4AttentionCP(std::shared_ptr<CpCommunicator> cp_communicat
       local_c128_indices =
           cp_local_c128_tensors[0].GetView({local_token_count, mqa_meta.c128_block_indices_tensor.shape[1]}, 0);
       STATUS_CHECK_RETURN(cp_communicator->ScatterToLocal(mqa_meta.c128_block_indices_tensor, local_c128_indices,
-                                                          flash_meta.local_abs_positions_dev));
+                                                          flash_meta.local_abs_positions));
       attend_inputs.extra_indices = &local_c128_indices;
       // c128_topk_lengths_tensor is per-request (batch_size rows), not per-token -- identical on
       // every rank regardless of CP, no ScatterToLocal needed.

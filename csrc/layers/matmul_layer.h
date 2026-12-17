@@ -59,6 +59,7 @@ class MatMulLayer : public MatMulBaseLayer {
   bool untransposed_weight_{false};
 
 #ifdef ENABLE_CUDA
+  bool use_tiny_bf16_gemm_{false};
   size_t cublas_workspace_size_{0};
   void* cublas_workspace_ptr_{nullptr};
   cublasLtMatmulAlgo_t* cublaslt_algo_ptr_{nullptr};

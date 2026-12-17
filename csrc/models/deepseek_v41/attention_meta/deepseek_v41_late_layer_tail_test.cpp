@@ -545,7 +545,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailCapacityCoversMixedRowsAndRespectsStepB
 
 // PCP: the tail row space is the GLOBAL packed extend, independent of the zigzag split.
 //
-// Under context parallelism ModelInput::PrepareCpFlashSlots narrows
+// Under context parallelism PrepareCpLocalPositions narrows
 // FlashAttentionMeta::total_dp_input_ids_len to this rank's zigzag-local share, but the late layers
 // leave the CP path entirely (DeepSeekV41DecoderLayer::Forward's cp_active_this_step) and every rank
 // runs the whole tail against the identical all-gathered trunk. So the layout must keep describing
@@ -581,7 +581,7 @@ TEST_F(DeepSeekV41LateLayerTailTest, TailRowSpaceIsGlobalAndIndependentOfTheCpSp
 // view is active), so every CP rank must produce the SAME tail metadata off the identical trunk.
 // This builds one batch twice -- once with the flash meta carrying the global new-token count
 // (cp_size 1) and once with it narrowed to a zigzag-local share, which is what
-// ModelInput::PrepareCpFlashSlots leaves behind under cp_size 2 -- and requires the two to agree row
+// PrepareCpLocalPositions leaves behind under cp_size 2 -- and requires the two to agree row
 // for row. Before this change the second build was rejected outright.
 TEST_F(DeepSeekV41LateLayerTailTest, CpTailBuildMatchesTheNonCpBuildRowForRow) {
   constexpr int kBlockTokens = 64;

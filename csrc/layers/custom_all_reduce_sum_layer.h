@@ -22,6 +22,9 @@ class CustomAllReduceSumLayer : public BaseLayer {
 
   static size_t GetSignalBufferBytes(size_t max_message_bytes, uint32_t world_size, size_t max_push_message_bytes = 0);
 
+  bool CanAllGather(const Tensor& input) const;
+  Status AllGather(const Tensor& input, Tensor& output, size_t row_bytes = 0);
+
   size_t GetMaxMessageBytes() const { return max_message_bytes_; }
   bool SupportsPrivateBuffers() const;
   // Includes the buffer contract of the kernel selected internally by Forward.
@@ -31,6 +34,8 @@ class CustomAllReduceSumLayer : public BaseLayer {
   template <typename T>
   Status ForwardT(const Tensor& input, Tensor& output);
   Status CheckSignalBuffers(size_t required_bytes) const;
+  void InitializeReduceOp();
+  bool IsPackedInput(const Tensor& input) const;
   bool IsValidInput(const Tensor& input) const;
   bool CanUseV2(const Tensor& input) const;
 

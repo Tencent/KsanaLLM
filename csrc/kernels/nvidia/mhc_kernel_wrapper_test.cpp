@@ -14,6 +14,7 @@
 
 #include "test.h"
 
+#include "csrc/kernels/nvidia/mhc/mhc_kernel.h"
 #include "device/nvidia/cuda_utils.h"
 #include "kernels/nvidia/mhc_kernel_wrapper.h"
 #include "kernels/nvidia/triton_wrapper.h"
@@ -198,6 +199,115 @@ class MhcKernelWrapperTest : public testing::Test {
 
   cudaStream_t stream_{nullptr};
 };
+
+class MhcPostPreNormTest : public MhcKernelWrapperTest, public testing::WithParamInterface<int> {
+ protected:
+  static constexpr int kHidden = 5120;
+  struct Result {
+    std::vector<__nv_bfloat16> residual;
+    std::vector<__nv_bfloat16> output;
+  };
+
+  Result Run(int tokens, bool fused, bool alias_hidden, bool clusters = false) {
+    // Separate seeds keep the same token prefix identical across launch-plan boundaries.
+    auto bf16 = [](size_t count, uint32_t seed, float bias) {
+      std::vector<__nv_bfloat16> values(count);
+      for (auto& value : values) value = Fp32ToBf16Rn(bias + LcgStep(seed));
+      return values;
+    };
+    auto fp32 = [](size_t count, uint32_t seed, float bias, float scale) {
+      std::vector<float> values(count);
+      for (auto& value : values) value = bias + scale * LcgStep(seed);
+      return values;
+    };
+    const size_t rows = static_cast<size_t>(tokens) * kHidden;
+    DeviceBuffer hidden(rows * kBf16Bytes), residual(rows * kHcMult * kBf16Bytes);
+    DeviceBuffer updated(rows * kHcMult * kBf16Bytes), output(rows * kBf16Bytes);
+    DeviceBuffer pre(tokens * kHcMult * sizeof(float)), post(tokens * kHcMult * sizeof(float));
+    DeviceBuffer comb(tokens * kHcMult * kHcMult * sizeof(float)), weight(kHidden * kBf16Bytes);
+    hidden.Upload(bf16(rows, 11, 0.f));
+    residual.Upload(bf16(rows * kHcMult, 23, 0.f));
+    weight.Upload(bf16(kHidden, 37, 1.f));
+    pre.Upload(fp32(tokens * kHcMult, 41, 0.5f, 0.25f));
+    post.Upload(fp32(tokens * kHcMult, 53, 1.f, 0.5f));
+    comb.Upload(fp32(tokens * kHcMult * kHcMult, 67, 0.25f, 0.125f));
+    void* out = alias_hidden ? hidden.data() : output.data();
+    if (fused) {
+      ExpectLaunchOk([&] {
+        EXPECT_EQ(llm_kernels::nvidia::mhc_post_pre_norm(hidden.data(), residual.data(), pre.As<float>(),
+                                                         post.As<float>(), comb.As<float>(), weight.data(), out, tokens,
+                                                         kRmsEps, clusters, stream_),
+                  cudaSuccess);
+      });
+    } else {
+      // The old two-stage path stores BF16 post residuals before pre-collapse + RMSNorm.
+      ExpectLaunchOk([&] {
+        llm_kernels::nvidia::mhc_post(updated.data(), hidden.data(), residual.data(), post.As<float>(),
+                                      comb.As<float>(), tokens, kHidden, stream_);
+        InvokeMhcApplyPreWithNorm(pre.data(), updated.data(), weight.data(), out, tokens, kHidden, kRmsEps, kHcMult,
+                                  stream_);
+      });
+    }
+    return {(fused ? residual : updated).Download<__nv_bfloat16>(rows * kHcMult),
+            (alias_hidden ? hidden : output).Download<__nv_bfloat16>(rows)};
+  }
+
+  void ExpectClose(const std::vector<__nv_bfloat16>& actual, const std::vector<__nv_bfloat16>& expected, int ulps) {
+    ASSERT_EQ(actual.size(), expected.size());
+    size_t mismatches = 0, first = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+      const float got = __bfloat162float(actual[i]), ref = __bfloat162float(expected[i]);
+      // Residual stores should match exactly; RMS reductions may differ by up to two BF16 ULPs.
+      const float tolerance =
+          ulps == 0 ? 0.f : std::fmax(1e-6f, ulps * std::ldexp(1.f, std::ilogb(std::fmax(std::fabs(ref), 1e-6f)) - 7));
+      if (!std::isfinite(got) || !std::isfinite(ref) || std::fabs(got - ref) > tolerance) {
+        if (mismatches++ == 0) first = i;
+      }
+    }
+    EXPECT_EQ(mismatches, 0u) << "first mismatch at " << first << ": " << __bfloat162float(actual[first]) << " vs "
+                              << __bfloat162float(expected[first]);
+  }
+};
+
+TEST_P(MhcPostPreNormTest, MatchesSeparateStagesAndHiddenAlias) {
+  const int tokens = GetParam();
+  const auto expected = Run(tokens, false, false);
+  for (bool alias_hidden : {false, true}) {
+    SCOPED_TRACE(alias_hidden);
+    const auto actual = Run(tokens, true, alias_hidden);
+    ExpectClose(actual.residual, expected.residual, 0);
+    ExpectClose(actual.output, expected.output, 2);
+  }
+}
+
+// All 12 tuned plan endpoints and their successors, plus the cluster/early-sync boundaries.
+INSTANTIATE_TEST_SUITE_P(LaunchPlans, MhcPostPreNormTest,
+                         testing::Values(1, 12, 13, 15, 16, 78, 79, 156, 157, 192, 193, 234, 235, 312, 313, 390, 391,
+                                         468, 469, 780, 781, 943, 944, 1170, 1171, 1411, 1412, 1560, 1561));
+
+TEST_F(MhcPostPreNormTest, PackedAndNonPackedAgreeOnSameTokenPrefix) {
+  const auto packed = Run(312, true, false);
+  auto unpacked = Run(313, true, false);
+  unpacked.residual.resize(packed.residual.size());
+  unpacked.output.resize(packed.output.size());
+  ExpectClose(packed.residual, unpacked.residual, 0);
+  ExpectClose(packed.output, unpacked.output, 2);
+}
+
+TEST_F(MhcPostPreNormTest, ClusterReductionAndEarlySyncMatchSeparateStages) {
+  int device = 0, cluster_launch = 0, sm_count = 0;
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaDeviceGetAttribute(&cluster_launch, cudaDevAttrClusterLaunch, device));
+  CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+  if (!cluster_launch || sm_count < 8) GTEST_SKIP() << "Requires support for an eight-CTA cluster";
+  for (int tokens : {1, 12, 13, 15}) {
+    SCOPED_TRACE(tokens);
+    const auto expected = Run(tokens, false, false);
+    const auto actual = Run(tokens, true, true, true);
+    ExpectClose(actual.residual, expected.residual, 0);
+    ExpectClose(actual.output, expected.output, 2);
+  }
+}
 
 // End-to-end mHC pipeline over all hidden sizes of the AOT matrix:
 // GEMM partials -> coefficients -> pre-weighted collapse,

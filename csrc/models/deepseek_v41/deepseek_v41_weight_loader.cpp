@@ -9,11 +9,12 @@
 #include "device/device_utils.h"
 #include "models/base/host_weight_utils.h"
 #include "models/base/utils.h"
+#include "models/deepseek_v4/deepseek_v4_weight_utils.h"
 #include "models/quant/kunlun_int8_weight_quant.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
-#include "utils/weight_layout.h"
 #include "utils/string_utils.h"
+#include "utils/weight_layout.h"
 
 #ifdef ENABLE_KUNLUN
 #  include "device/kunlun/kunlun_device_context_impl.h"
@@ -222,6 +223,18 @@ Status DeepSeekV41WeightLoader::ProcessModelWeights(const std::unordered_map<std
                       deepseek_v41_config_->dspark_config.dspark_n_routed_experts));
     }
 
+#ifdef ENABLE_CUDA
+    if (weight_tensor.dtype == TYPE_BF16 && IsV41TinyGemmWeight(weight_name, weight_tensor.shape)) {
+      // Keep the measured [N,K] layout, using the V4 loader's shared MTP stage-name rewrite.
+      const auto model_weight_name = RewriteV4MtpWeightName(
+          weight_name, deepseek_v41_config_->num_layer,
+          pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(deepseek_v41_config_->num_layer));
+      if (!model_weight_name) continue;
+      CopyReplicatedWeightToDevice(*model_weight_name, weight_tensor, device_model_weights);
+      MarkUntransposedWeight(*model_weight_name);
+      continue;
+    }
+#endif
     v4_weights.emplace(weight_name, weight_tensor);
   }
 
@@ -272,8 +285,7 @@ Status CreateDsv41DecodeTpWeights(std::unordered_map<std::string, Tensor>& weigh
       const size_t row_bytes = shape[1] * full.GetDTypeSize();
       const size_t full_row_bytes = full.shape[1] * full.GetDTypeSize();
       // Slice the CP shard's columns out of the full weight with one strided 2D copy kernel.
-      auto* xpu_ctx =
-          static_cast<xpytorch::xpu::api::Context*>(context.device->ext->GetXpuKernelContext(stream.Get()));
+      auto* xpu_ctx = static_cast<xpytorch::xpu::api::Context*>(context.device->ext->GetXpuKernelContext(stream.Get()));
       KLLM_CHECK_WITH_INFO(
           XpuCopy2d<uint8_t>(xpu_ctx, full.GetPtr<uint8_t>() + cp_rank * row_bytes, shard.GetPtr<uint8_t>(),
                              static_cast<int64_t>(shape[0]), static_cast<int64_t>(full_row_bytes),
@@ -319,7 +331,7 @@ Status CreateDsv41DecodeTpWeights(std::unordered_map<std::string, Tensor>& weigh
   StreamSynchronize(stream);
   return Status();
 }
-#else  // ENABLE_KUNLUN
+#else   // ENABLE_KUNLUN
 
 namespace {
 
@@ -328,8 +340,8 @@ namespace {
 // bf16/fp16 projection is transposed to [k, n] by the loader. Return the dim holding the output
 // channels.
 size_t OutputChannelDim(const std::string& name, const Tensor& weight) {
-  const bool output_first = weight.dtype == DataType::TYPE_FP8_E4M3 ||
-                            weight.dtype == DataType::TYPE_BLOCK_FP8_E4M3 || IsUntransposedWeight(name);
+  const bool output_first = weight.dtype == DataType::TYPE_FP8_E4M3 || weight.dtype == DataType::TYPE_BLOCK_FP8_E4M3 ||
+                            IsUntransposedWeight(name);
   return output_first ? size_t{0} : size_t{1};
 }
 
@@ -338,9 +350,9 @@ size_t OutputChannelDim(const std::string& name, const Tensor& weight) {
 // row, so the shard is a zero-copy view that keeps the checkpoint row pitch and only narrows each
 // row - `outer_stride` carries that pitch to the GEMM.
 Tensor ShardTensorDim(const Tensor& full, size_t dim, int cp_rank, int cp_size) {
-  KLLM_CHECK_WITH_INFO(!full.shape.empty() && dim < full.shape.size() && full.shape[dim] % cp_size == 0,
-                       fmt::format("decode TP cannot split a {}-D tensor along dim {} into {} parts", full.shape.size(),
-                                   dim, cp_size));
+  KLLM_CHECK_WITH_INFO(
+      !full.shape.empty() && dim < full.shape.size() && full.shape[dim] % cp_size == 0,
+      fmt::format("decode TP cannot split a {}-D tensor along dim {} into {} parts", full.shape.size(), dim, cp_size));
   std::vector<size_t> shape = full.shape;
   shape[dim] /= cp_size;
   if (dim == 0) {
@@ -371,8 +383,8 @@ Status CreateDsv41DecodeTpWeights(std::unordered_map<std::string, Tensor>& weigh
   // entries never match these suffixes anyway (they are published together with their weight).
   std::vector<std::string> names;
   for (const auto& [name, weight] : weights) {
-    if (CheckWeightNameEndMatched(name, {".self_attn.wq_b.weight", ".self_attn.wo_a.weight", ".self_attn.wo_b.weight",
-                                        ".attn_sink"})) {
+    if (CheckWeightNameEndMatched(
+            name, {".self_attn.wq_b.weight", ".self_attn.wo_a.weight", ".self_attn.wo_b.weight", ".attn_sink"})) {
       names.push_back(name);
     }
   }
@@ -387,9 +399,9 @@ Status CreateDsv41DecodeTpWeights(std::unordered_map<std::string, Tensor>& weigh
       // The V4 loader already rotated the sink vector so this rank's local heads come first: only
       // that prefix belongs to this rank's full PCP Q weight, and only its share of those heads
       // belongs to this decode rank.
-      KLLM_CHECK_WITH_INFO(full.dtype == DataType::TYPE_FP32 && (full.shape.size() == 1 || full.shape.size() == 2) &&
-                               full.shape[0] > 0,
-                           fmt::format("decode TP needs a non-empty 1-D/2-D fp32 attention sink: {}", name));
+      KLLM_CHECK_WITH_INFO(
+          full.dtype == DataType::TYPE_FP32 && (full.shape.size() == 1 || full.shape.size() == 2) && full.shape[0] > 0,
+          fmt::format("decode TP needs a non-empty 1-D/2-D fp32 attention sink: {}", name));
       const size_t attn_tp = context.global->GetAttentionWeightShardSize();
       KLLM_CHECK_WITH_INFO(attn_tp > 0 && full.shape[0] % (attn_tp * static_cast<size_t>(cp_size)) == 0,
                            fmt::format("decode TP cannot split the {} sink heads of {} over attn_tp {} x cp {}",
@@ -407,19 +419,18 @@ Status CreateDsv41DecodeTpWeights(std::unordered_map<std::string, Tensor>& weigh
     if (full.weight_scales != nullptr) {
       // Blockwise scales follow the weight's own dim order with one entry per block (2-D for a linear
       // projection, 3-D for the grouped wo_a), so the split can reuse the weight's dim index.
-      KLLM_CHECK_WITH_INFO(full.weight_scales->dtype == DataType::TYPE_FP32 &&
-                               full.weight_scales->shape.size() == full.shape.size(),
-                           fmt::format("decode TP needs fp32 blockwise scales of the same rank as the weight: {}",
-                                       name));
+      KLLM_CHECK_WITH_INFO(
+          full.weight_scales->dtype == DataType::TYPE_FP32 && full.weight_scales->shape.size() == full.shape.size(),
+          fmt::format("decode TP needs fp32 blockwise scales of the same rank as the weight: {}", name));
     }
 
     size_t shard_dim = 0;
     if (name.find(".wo_a.weight") != std::string::npos) {
       // Grouped wo_a: [G, N, K] blockwise or [G, K, N] dense, one output group per leading row
       // block, so the CP peers own disjoint groups.
-      KLLM_CHECK_WITH_INFO(full.shape.size() >= 2 && full.shape[0] % cp_size == 0,
-                           fmt::format("decode TP cannot split the {} output groups of {} over cp {}", full.shape[0],
-                                       name, cp_size));
+      KLLM_CHECK_WITH_INFO(
+          full.shape.size() >= 2 && full.shape[0] % cp_size == 0,
+          fmt::format("decode TP cannot split the {} output groups of {} over cp {}", full.shape[0], name, cp_size));
     } else {
       KLLM_CHECK_WITH_INFO(full.shape.size() == 2, fmt::format("decode TP needs a 2-D projection weight: {}", name));
       // wq_b splits its output channels (the decode heads); wo_b splits the matching input

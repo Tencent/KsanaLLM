@@ -19,7 +19,6 @@
 #include "device/device_types.h"
 #include "models/base/attention_meta/flash_attention_meta_builder.h"
 #include "models/base/attention_meta/paged_attention_meta_builder.h"
-#include "models/base/cp_coordinator.h"
 #include "models/base/gather_index_builder_interface.h"
 #include "models/base/layer_creation_context.h"
 #include "multimodal/embedding_device_copy.h"
@@ -634,122 +633,7 @@ void ModelInput::PrepareInputInfo(const std::vector<ForwardRequest>& forward_req
   dp_single_token_request_num = arrays.dp_single_token_request_num;
   dp_batch_size = dp_single_token_request_num + dp_multi_token_request_num;
 
-  PrepareCpFlashSlots(*flash_meta);
-}
-
-void ModelInput::PrepareCpFlashSlots(FlashAttentionMeta& flash_meta) {
-  flash_meta.slots.clear();
-  flash_meta.local_abs_positions.clear();
-  flash_meta.local_abs_position_offsets.clear();
-  flash_meta.slot_q_offsets.clear();
-  flash_meta.slot_kv_offsets.clear();
-  if (cp_size_ <= 1 || flash_meta.dp_reqs.empty()) {
-    return;
-  }
-
-  std::vector<int> seq_lens, skip_lens;
-  seq_lens.reserve(flash_meta.dp_reqs.size());
-  skip_lens.reserve(flash_meta.dp_reqs.size());
-  for (const auto* req_ptr : flash_meta.dp_reqs) {
-    const ForwardRequest& req = *req_ptr;
-    const int skip_len = static_cast<int>(req.GetSkipTokenNum());
-    // new_len must be the NEW-token-only count (excluding the already-cached/prefix-hit prefix), to
-    // match every downstream consumer's "new-token-only zigzag" assumption (see the comment on
-    // ZigzagChunkGeometry's call below). req.forwarding_tokens->size() is the FULL sequence length
-    // (cached prefix + new tokens, see ForwardRequest::forwarding_tokens's doc comment), so it must
-    // not be used directly here: doing so silently zigzag-splits the cached prefix as if it were new
-    // Q/KV rows to write/attend, even though the actual Q/KV buffers this step only hold the new
-    // tokens -- corrupting attention output as soon as a request has any prefix-cache hit
-    // (skip_len > 0). GetInputIdsLength() is forwarding_tokens->size() - GetSkipTokenNum(), exactly
-    // the new-token count.
-    const int new_len = static_cast<int>(req.GetInputIdsLength());
-    seq_lens.push_back(new_len);
-    skip_lens.push_back(skip_len);
-  }
-
-  // cp_reverse_index restores the whole dp batch's all-gathered KV to sequence-major absolute order
-  // (CpCommunicator::AllGatherKv consumes it directly), so it must come from a single PartitionZigzag call
-  // over every sequence's length: the all-gather's per-rank padding stride (max_rank_token) is a
-  // batch-wide quantity, not a per-request one, and computing it per request would silently corrupt the
-  // reverse index whenever more than one request is in the batch.
-  std::vector<int> split_list, cp_reverse_index, per_rank_logical_token, per_rank_actual_token, local_abs_positions;
-  const Status status =
-      CpCoordinator::PartitionZigzag(seq_lens, cp_size_, cp_rank_, split_list, cp_reverse_index, per_rank_logical_token,
-                                     per_rank_actual_token, local_abs_positions);
-  KLLM_CHECK_WITH_INFO(status.OK(), "CpCoordinator::PartitionZigzag failed: " + status.GetMessage());
-
-  // Every entry of per_rank_actual_token is the same padded-to-max value (see PartitionZigzag); the
-  // CpCommunicator all-gather calls below need it to pad this rank's local input to a uniform count.
-  flash_meta.cp_max_rank_tokens = per_rank_actual_token.empty() ? 0 : static_cast<size_t>(per_rank_actual_token[0]);
-  flash_meta.local_abs_position_offsets.push_back(0);
-  flash_meta.slot_q_offsets.clear();
-  flash_meta.slot_kv_offsets.clear();
-  size_t running_q_offset = 0;
-  size_t running_kv_offset = 0;
-  for (size_t req_index = 0; req_index < flash_meta.dp_reqs.size(); ++req_index) {
-    const int seq_len = seq_lens[req_index];
-    const int skip_len = skip_lens[req_index];
-    int low_size = 0, high_size = 0, low_causal_len = 0, high_causal_len = 0;
-    CpCoordinator::ZigzagChunkGeometry(seq_len, cp_size_, cp_rank_, low_size, high_size, low_causal_len,
-                                       high_causal_len);
-    const int low_chunk_start = low_causal_len - low_size;
-    const int high_chunk_start = high_causal_len - high_size;
-    // With new-token-only zigzag (seq_lens[i] = new_len), every position in each chunk is a new
-    // token, so q_size equals the chunk size directly. Slots use full-sequence causal_len
-    // (skip_len + new-token causal end) so the attention kernel applies the correct causal mask.
-    const int low_q_size = low_size;
-    const int high_q_size = high_size;
-    flash_meta.slots.push_back({req_index, low_size, skip_len + low_causal_len});
-    flash_meta.slots.push_back({req_index, high_size, skip_len + high_causal_len});
-    // Both of this request's slots read from the same gathered full-sequence KV (see the
-    // FlashAttentionMeta::slot_kv_offsets comment), so they repeat running_kv_offset; only
-    // running_q_offset advances between them (their query rows are disjoint in the CP-local layout).
-    flash_meta.slot_q_offsets.push_back(running_q_offset);
-    flash_meta.slot_kv_offsets.push_back(running_kv_offset);
-    running_q_offset += low_q_size;
-    flash_meta.slot_q_offsets.push_back(running_q_offset);
-    flash_meta.slot_kv_offsets.push_back(running_kv_offset);
-    running_q_offset += high_q_size;
-    flash_meta.local_abs_position_offsets.push_back(flash_meta.local_abs_position_offsets.back() + low_q_size +
-                                                    high_q_size);
-    // Build local_abs_positions for this rank's new tokens. With new-token-only zigzag, all
-    // positions in each chunk are new tokens -- no skip_len filter needed. ScatterToLocal uses
-    // these indices to select this rank's hidden states from the AllGatherHidden output.
-    const size_t global_offset = running_kv_offset;
-    for (int pos = low_chunk_start; pos < low_causal_len; ++pos) {
-      flash_meta.local_abs_positions.push_back(static_cast<int>(global_offset) + pos);
-    }
-    for (int pos = high_chunk_start; pos < high_causal_len; ++pos) {
-      flash_meta.local_abs_positions.push_back(static_cast<int>(global_offset) + pos);
-    }
-    running_kv_offset += seq_len;
-  }
-
-  // BuildAttentionMetas sized this from the global forwarding_tokens length; PrepareFlashRotary's blocked
-  // branch (always taken for MLA models) uses it to size the rotary position/mask host buffers, so it must
-  // reflect this rank's zigzag-local token count instead.
-  flash_meta.total_dp_input_ids_len = flash_meta.local_abs_positions.size();
-
-  // Stage cp_reverse_index into the persistent shared scratch buffer, following the same
-  // preallocate-once + GetView + advance-write-cursor pattern as rotary_embedding_pos (see
-  // PrepareFlashRotary): this lets every dp group's Build() call within one step write its own
-  // non-overlapping region without a per-step allocation.
-  auto& standard_shared = static_cast<StandardSharedAttentionMeta&>(*this->shared_attention_meta);
-  flash_meta.token_reverse_index = standard_shared.cp_token_reverse_index.GetView(
-      {cp_reverse_index.size()}, standard_shared.cp_token_reverse_index.shape[0]);
-  standard_shared.cp_token_reverse_index.shape[0] += flash_meta.token_reverse_index.GetElementNumber();
-  MemcpyAsync(flash_meta.token_reverse_index.GetPtr<void>(), cp_reverse_index.data(),
-              cp_reverse_index.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
-
-  // Same staging pattern for this rank's local_abs_positions: the inverse-direction index used by
-  // CpCommunicator::ScatterToLocal to select local rows back out of a full-sequence tensor (see
-  // FlashAttentionMeta::local_abs_positions_dev).
-  flash_meta.local_abs_positions_dev = standard_shared.cp_local_abs_positions.GetView(
-      {flash_meta.local_abs_positions.size()}, standard_shared.cp_local_abs_positions.shape[0]);
-  standard_shared.cp_local_abs_positions.shape[0] += flash_meta.local_abs_positions_dev.GetElementNumber();
-  MemcpyAsync(flash_meta.local_abs_positions_dev.GetPtr<void>(), flash_meta.local_abs_positions.data(),
-              flash_meta.local_abs_positions.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
-              context_->device->GetH2DStream());
+  shared_attention_meta.PrepareCpLocalPositions(*flash_meta, page_metas, *builder_config_);
 }
 
 void ModelInput::SetInflightResourceManager(InflightResourceManager* mgr) {
@@ -2160,10 +2044,10 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
       // each request's own span out of the identical full-sequence trunk, which is why the multi-row case
       // is sound for it for exactly the reasons above.
       const bool adaptive_mtp_profile = runtime_config_.enable_adaptive_mtp;
-      KLLM_CHECK_WITH_INFO(supports_multi_row_logits || dspark_draft || adaptive_mtp_profile ||
-                               req.own_logits_row_num <= 1,
-                           "PCP (prefill context parallelism) only supports sampling the last token, not "
-                           "speculative/multi-row logits on this model backend");
+      KLLM_CHECK_WITH_INFO(
+          supports_multi_row_logits || dspark_draft || adaptive_mtp_profile || req.own_logits_row_num <= 1,
+          "PCP (prefill context parallelism) only supports sampling the last token, not "
+          "speculative/multi-row logits on this model backend");
       KLLM_CHECK_WITH_INFO(req.own_logits_row_num <= req.GetInputIdsLength(),
                            "PCP logits rows must belong to the uncached forward input");
       KLLM_CHECK_WITH_INFO(req.logits_custom_length == 0,
@@ -2458,62 +2342,6 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
   StreamSynchronize(GetParseH2DStream());
 #  endif
 #endif
-}
-
-bool ModelInput::PcpMixedStage3Enabled() {
-  static const bool enabled = [] {
-    const char* value = std::getenv("KSANA_DISABLE_PCP_MIXED_OPT");
-    return value == nullptr || std::strcmp(value, "1") != 0;
-  }();
-  return enabled;
-}
-
-size_t ModelInput::BuildCpFullRotaryPosHost(const std::vector<ForwardRequest*>& dp_reqs,
-                                            std::vector<int64_t>& host) {
-  size_t idx = 0;
-  for (const auto* req : dp_reqs) {
-    if (req == nullptr) {
-      continue;
-    }
-    const size_t seq_len = req->forwarding_tokens != nullptr ? req->forwarding_tokens->size() : 0;
-    const size_t extend_len = req->GetInputIdsLength();
-    const size_t prefix_len = SaturatingSub(seq_len, extend_len);
-    for (size_t p = prefix_len; p < seq_len && idx < host.size(); ++p) {
-      host[idx++] = static_cast<int64_t>(p);
-    }
-  }
-  return idx;
-}
-
-Status ModelInput::PrepareCpFullRotaryPos(const Tensor& dst) {
-  ClearCpFullRotaryPos();
-  if (context_ == nullptr || context_->device == nullptr) {
-    return Status();
-  }
-  const auto& flash = GetFlashMeta();
-  if (flash.token_reverse_index.shape.empty()) {
-    return Status();
-  }
-  // Row count is the CP group's full-sequence prefill row space -- the same value the per-layer
-  // fallback builds, so the two uploads are byte-identical.
-  const size_t rows = flash.token_reverse_index.shape[0];
-  if (rows == 0 || dst.GetPtr<void>(false) == nullptr) {
-    return Status();
-  }
-  KLLM_CHECK_WITH_INFO(dst.GetTotalBytes() >= rows * sizeof(int64_t),
-                       fmt::format("CP full rotary scratch too small: {} bytes for {} rows",
-                                   dst.GetTotalBytes(), rows));
-  cp_full_rotary_pos_host_.assign(rows, 0);
-  const size_t filled = BuildCpFullRotaryPosHost(flash.dp_reqs, cp_full_rotary_pos_host_);
-  KLLM_CHECK_WITH_INFO(filled == rows,
-                       fmt::format("PrepareCpFullRotaryPos filled {} rows, expected {}", filled, rows));
-  Tensor view = dst.GetView({rows}, 0);
-  if (filled > 0) {
-    MemcpyAsync(view.GetPtr<void>(), cp_full_rotary_pos_host_.data(), filled * sizeof(int64_t), MEMCPY_HOST_TO_DEVICE,
-                context_->device->GetPrimaryComputeStream());
-  }
-  cp_full_rotary_pos = view;
-  return Status();
 }
 
 void ModelInput::SetGraphCapturing(bool capturing) {

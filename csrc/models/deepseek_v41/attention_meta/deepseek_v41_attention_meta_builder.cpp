@@ -57,15 +57,21 @@ void DeepSeekV41FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Share
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
   auto& dsv41_shared = static_cast<DeepSeekV41SharedAttentionMeta&>(shared_meta);
   auto& stream = config_.context->device->GetH2DStream();
+  std::vector<int> local_positions;
+  const auto& host_positions = meta.local_abs_positions_host;
+  if (host_positions.GetElementNumber() > 0) {
+    const int* positions = host_positions.GetPtr<const int>();
+    local_positions.assign(positions, positions + host_positions.GetElementNumber());
+  }
   PrepareBatchMetadata(dsv41_shared, config_, stream);
 #  ifdef ENABLE_KUNLUN
   if (config_.runtime_config.parallel_basic_config.attn_cp_size > 1) {
     // Every CP rank needs the attend plan, including a rank with no local prefill rows.
-    dsv41_shared.mqa_v41.PreparePcp(meta.local_abs_positions, stream);
+    dsv41_shared.mqa_v41.PreparePcp(local_positions, stream);
     dsv41_shared.shared_compressor_v41.PreparePcp(meta.token_reverse_index.shape[0], config_.cp_size, config_.cp_rank,
                                                   stream);
     if (config_.run_mode == RunMode::kMain) {
-      dsv41_shared.shared_indexer.SetPcpPrefillRows(dsv41_shared.shared_indexer.prefill, meta.local_abs_positions);
+      dsv41_shared.shared_indexer.SetPcpPrefillRows(dsv41_shared.shared_indexer.prefill, local_positions);
     }
   }
 #  endif
@@ -78,8 +84,7 @@ void DeepSeekV41FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Share
       // compressed-KV ranges -- stays global. The full-sequence shared_indexer above is still built every
       // prefill step because the late-layer tail replay derives its own metadata from it
       // (Dsv4IndexerMeta::PrepareReplay).
-      dsv41_shared.shared_indexer_local.SetPcpPrefillRows(dsv41_shared.shared_indexer_local.prefill,
-                                                          meta.local_abs_positions);
+      dsv41_shared.shared_indexer_local.SetPcpPrefillRows(dsv41_shared.shared_indexer_local.prefill, local_positions);
       dsv41_shared.shared_indexer_local.Prepare(dsv41_shared.shared_indexer_local.prefill, stream);
     }
 #  endif

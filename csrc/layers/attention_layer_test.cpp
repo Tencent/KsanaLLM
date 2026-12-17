@@ -1898,7 +1898,7 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerCPZigzagScatterTest) {
 
 // Same shape as FlashDsv4AttentionLayerCPZigzagScatterTest, but at the EXACT scale of the real
 // bug repro: 62 total tokens, rank0 owning the non-contiguous 31-row zigzag share {0..15,47..61}
-// (verbatim from the real service's PCP-DEBUG-IDX local_abs_positions_dev(ALL) log for the 62-token
+// (verbatim from the real service's PCP-DEBUG-IDX local_abs_positions(ALL) log for the 62-token
 // long prompt). The smaller-scale tests above all passed, so this checks whether the discrepancy is
 // specific to this token count / kernel scheduling regime (num_sm_parts, tile scheduling, etc.) that
 // only shows up at production scale.

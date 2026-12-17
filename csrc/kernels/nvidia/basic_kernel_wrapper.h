@@ -221,6 +221,10 @@ void CustomAllReduceRegisterBuffer(void* ptr, void** input_handles, cudaStream_t
 template <typename T>
 void CustomAllReduceRun(void* ptr, void* input, void* result, int data_size, cudaStream_t& stream);
 
+// Input and output must be 16-byte aligned and must not overlap.
+void CustomAllGatherRun(void* ptr, DataType dtype, const void* input, void* output, size_t bytes, int blocks,
+                        cudaStream_t stream, size_t row_bytes = 0);
+
 void AllocTrtAllReduceWorkspace(const int rank, const int max_buffer_size, std::vector<void*>& buffer_d_ptrs,
                                 std::vector<void*>& flag_d_ptrs, std::vector<void*>& workspace_d_ptrs,
                                 cudaStream_t stream);

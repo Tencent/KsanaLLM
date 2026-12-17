@@ -33,6 +33,7 @@
 #include "models/deepseek_v41/deepseek_v41_weight_loader.h"
 #include "modules/attention/dsv41_mqa.h"
 #include "tests/attention_backend_test_helper.h"
+#include "tests/batch_meta_test_helper.h"
 #include "tests/test.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
@@ -282,7 +283,7 @@ class Dsv41MqaTestModel : public CommonModel {
     if (cp && cp_collective_active && !input.GetFlashMeta().dp_reqs.empty() && !pcp_sp) {
       // Mirror DecoderLayer's scatter before entering MQA; decode rows remain local.
       std::vector<c10::BFloat16> local;
-      for (int position : input.GetFlashMeta().local_abs_positions)
+      for (int position : testing_utils::HostValues<int>(input.GetFlashMeta().local_abs_positions_host))
         local.insert(local.end(), host.begin() + position * 512, host.begin() + (position + 1) * 512);
       size_t prefill_rows = 0;
       for (const auto* request : input.GetFlashMeta().dp_reqs) prefill_rows += request->GetInputIdsLength();
@@ -295,11 +296,11 @@ class Dsv41MqaTestModel : public CommonModel {
       ~ContextTokensGuard() { input.dp_context_tokens = full_context_tokens; }
     } guard{input, input.dp_context_tokens};
     if (cp_collective_active && !pcp_sp) {
-      input.dp_context_tokens = input.GetFlashMeta().local_abs_positions.size();
+      input.dp_context_tokens = input.GetFlashMeta().local_abs_positions.shape[0];
       hidden[0].shape[0] = input.dp_context_tokens + input.dp_decode_tokens;
     }
     const size_t output_rows =
-        pcp_sp ? input.GetFlashMeta().local_abs_positions.size() + input.dp_decode_tokens : hidden[0].shape[0];
+        pcp_sp ? input.GetFlashMeta().local_abs_positions.shape[0] + input.dp_decode_tokens : hidden[0].shape[0];
     {
       // The decoder's pre-attention path normally gives hidden1 its logical shape.
       CREATE_BUFFER_SCOPE(scratch, forwarding_context_->GetForwardingBuffers()->hidden_buffer_1);
@@ -323,7 +324,7 @@ class Dsv41MqaTestModel : public CommonModel {
       // Compare direct CP->SP redistribution to the original full restore,
       // including empty SP/CP ranks and replicated mixed decode tails.
       const size_t full_rows = sp->Rows();
-      const size_t local_pref = input.GetFlashMeta().local_abs_positions.size();
+      const size_t local_pref = input.GetFlashMeta().local_abs_positions.shape[0];
       Tensor full_result(LOCATION_DEVICE, TYPE_BF16,
                          {RoundUp(full_rows, runtime_config_.parallel_basic_config.tensor_parallel_size), size_t{512}});
       full_result.shape[0] = full_rows;

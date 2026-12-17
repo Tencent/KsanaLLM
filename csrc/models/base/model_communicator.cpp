@@ -175,6 +175,7 @@ void ModelCommunicator::InitTensorParaCustomAllReduceSumLayer(Tensor* input, con
   // Remember the pointer we just exported, so ReduceSum can tell whether a later forward still
   // passes that same buffer (see the field comment in the header).
   custom_reduce_base_ptr_ = input->GetPtr<void>(false);
+  nccl_all_gather_layer_->SetCustomAllReduce(tp_custom_all_reduce_sum_layer_);
 }
 
 #endif

@@ -88,11 +88,11 @@ static void PrepareChunk(IndexerSharedAttentionMeta& indexer_shared, IndexerAtte
       const int can_take_by_kv = ((compressed_taken + remaining_kv + 1) * compress_ratio - 1) - (prefix_len + taken);
       const int can_take = std::min({remaining, max_chunked_q_tokens - cur_q_tokens, can_take_by_kv});
 
-      KLLM_CHECK_WITH_INFO(can_take > 0,
-                           fmt::format("Indexer chunk cannot advance: request={}, taken={}, remaining={}, prefix={}, "
-                                       "q_tokens={}/{}, kv_tokens={}/{}, ratio={}",
-                                       r, taken, remaining, prefix_len, cur_q_tokens, max_chunked_q_tokens,
-                                       cur_kv_tokens, max_chunked_kv_tokens, compress_ratio));
+      KLLM_CHECK_WITH_INFO(
+          can_take > 0, fmt::format("Indexer chunk cannot advance: request={}, taken={}, remaining={}, prefix={}, "
+                                    "q_tokens={}/{}, kv_tokens={}/{}, ratio={}",
+                                    r, taken, remaining, prefix_len, cur_q_tokens, max_chunked_q_tokens, cur_kv_tokens,
+                                    max_chunked_kv_tokens, compress_ratio));
 
       taken += can_take;
       cur_q_tokens += can_take;
@@ -231,9 +231,8 @@ static void PrepareCompressedSeqLenOffset(IndexerAttentionMeta& indexer_meta,
   indexer_meta.compressed_seq_len_offset_host.assign(1, 0);
   for (const auto* req : dp_reqs) {
     const int seq_len = static_cast<int>(req->forwarding_tokens->size());
-    indexer_meta.compressed_seq_len_offset_host.push_back(
-        indexer_meta.compressed_seq_len_offset_host.back() +
-        static_cast<size_t>(seq_len / compress_ratio));
+    indexer_meta.compressed_seq_len_offset_host.push_back(indexer_meta.compressed_seq_len_offset_host.back() +
+                                                          static_cast<size_t>(seq_len / compress_ratio));
   }
   HostToSharedDevice(indexer_meta.compressed_seq_len_offset_host, indexer_shared.compressed_seq_len_offset_tensor,
                      indexer_meta.compressed_seq_len_offset_tensor, config);
@@ -295,18 +294,18 @@ static void PrepareMaxCompressedSeqLen(IndexerAttentionMeta& indexer_meta, Index
 
 // CP-localized (cp_size > 1) indexer metadata. Builds chunk boundaries and per-token
 // cu_seq_len_k_{start,end}/cu_seq_len_end/batch_indices/[(hierarchical) cu_seq_len_blocks] over THIS
-// rank's zigzag-local tokens only (flash_meta.local_abs_positions), while keeping the K side
+// rank's zigzag-local tokens only (flash_meta.local_abs_positions_host), while keeping the K side
 // (compressed-KV ranges and compressed_seq_len_offset) in the global full-sequence space: the top-k
 // still scores every local Q row against the FULL compressed KV, so K-side metadata must stay global.
-// local_abs_positions is expressed in the new-token-only space (see PrepareCpFlashSlots), so the
+// local_abs_positions is expressed in the new-token-only space (see PrepareCpLocalPositions), so the
 // request walks below map it onto each request's extend range.
 void PrepareCpLocalFlashIndexer(IndexerAttentionMeta& indexer_meta, IndexerSharedAttentionMeta& indexer_shared,
-                               const FlashAttentionMeta& flash_meta, const AttentionBuilderConfig& config) {
+                                const FlashAttentionMeta& flash_meta, const AttentionBuilderConfig& config) {
   const int compress_ratio = indexer_shared.compress_ratio;
   const int max_chunked_q_tokens = indexer_shared.max_chunked_q_tokens;
   const int max_chunked_kv_tokens = indexer_shared.max_chunked_kv_tokens;
   const auto& reqs = flash_meta.dp_reqs;
-  const auto& local_abs = flash_meta.local_abs_positions;
+  const int* local_abs = flash_meta.local_abs_positions_host.GetPtr<const int>(false);
   const int batch_size = static_cast<int>(reqs.size());
   // Hierarchical (candidate-block) top-k runs the same per-row walk: cu_seq_len_blocks is a function
   // of the row's own visible compressed length, so it localizes exactly like cu_seq_len_end.
@@ -315,7 +314,7 @@ void PrepareCpLocalFlashIndexer(IndexerAttentionMeta& indexer_meta, IndexerShare
   const int candidate_group = hierarchical ? static_cast<int>(dsv41_cfg->candidate_block_size) : 0;
 
   // Per-request new-token-space start (extend_start) and global compressed-KV start. local_abs_positions
-  // is expressed in the new-token-only space (see PrepareCpFlashSlots), so extend_start cumulates new
+  // is expressed in the new-token-only space (see PrepareCpLocalPositions), so extend_start cumulates new
   // lengths; compressed_seq_start cumulates full seq_len / compress_ratio in the global K space.
   std::vector<int> extend_start(batch_size + 1, 0);
   std::vector<int> prefix_len(batch_size, 0);
@@ -339,7 +338,7 @@ void PrepareCpLocalFlashIndexer(IndexerAttentionMeta& indexer_meta, IndexerShare
   indexer_meta.batch_indices_host.clear();
   indexer_meta.chunk_max_compressed_seq_lens.clear();
 
-  const size_t local_tokens = local_abs.size();
+  const size_t local_tokens = flash_meta.local_abs_positions_host.GetElementNumber();
   int num_chunks = 0;
   size_t cur_q = 0;
   int chunk_kv_start = 0;
@@ -375,8 +374,8 @@ void PrepareCpLocalFlashIndexer(IndexerAttentionMeta& indexer_meta, IndexerShare
     const int visible = (prefix_len[r] + i) / compress_ratio;
     const int global_k = compressed_seq_start[r] + visible;
 
-    if (cur_q > 0 && (cur_q >= static_cast<size_t>(max_chunked_q_tokens) ||
-                      (global_k - chunk_kv_start) >= max_chunked_kv_tokens)) {
+    if (cur_q > 0 &&
+        (cur_q >= static_cast<size_t>(max_chunked_q_tokens) || (global_k - chunk_kv_start) >= max_chunked_kv_tokens)) {
       CloseChunk(static_cast<int>(idx));
     }
     if (cur_q == 0) {
@@ -438,7 +437,7 @@ void PrepareFlashIndexerLocal(IndexerAttentionMeta& indexer_meta, IndexerSharedA
   indexer_meta.Reset();
   // flash_meta.total_dp_input_ids_len is DELIBERATELY this rank's zigzag-LOCAL count under PCP, which
   // is exactly the Q row count the localized indexer run covers.
-  indexer_meta.total_dp_input_ids_len = flash_meta.local_abs_positions.size();
+  indexer_meta.total_dp_input_ids_len = flash_meta.local_abs_positions_host.GetElementNumber();
   indexer_shared.dp_context_tokens += indexer_meta.total_dp_input_ids_len;
   PrepareCpLocalFlashIndexer(indexer_meta, indexer_shared, flash_meta, config);
 }
@@ -458,14 +457,14 @@ void PrepareFlashIndexer(IndexerAttentionMeta& indexer_meta, IndexerSharedAttent
     // PrepareFlashC4Indexer's dp_context_kv_tokens). The hierarchical (DSV4.1) path is not yet
     // localized, so it falls through to the full-sequence walk below.
     indexer_meta.total_dp_input_ids_len = flash_meta.total_dp_input_ids_len;
-    indexer_shared.dp_context_tokens += flash_meta.local_abs_positions.size();
+    indexer_shared.dp_context_tokens += flash_meta.local_abs_positions_host.GetElementNumber();
     PrepareCpLocalFlashIndexer(indexer_meta, indexer_shared, flash_meta, config);
     return;
   }
 
   // PCP (attn_cp_size > 1): flash_meta.total_dp_input_ids_len is DELIBERATELY this rank's
-  // zigzag-LOCAL token count (= flash_meta.local_abs_positions.size(); see model_input.cpp's
-  // PrepareCpFlashSlots comment -- PrepareFlashRotary's blocked branch needs exactly that local
+  // zigzag-LOCAL token count (= flash_meta.local_abs_positions_host.GetElementNumber(); see PrepareCpLocalPositions
+  // in attention_meta_builder.cpp -- PrepareFlashRotary's blocked branch needs exactly that local
   // count to size its own host buffers). But indexer_shared.dp_context_tokens feeds
   // C4Indexer::Forward's own dp_context_tokens (via IndexerSharedAttentionMeta), which slices the
   // "flash/prefill" region out of a DIFFERENT, CP-FULL-WIDTH tensor: Dsv4Mqa::Forward's

@@ -466,7 +466,7 @@ void PrepareMqaFlash(MqaAttentionMeta& mqa_meta, MqaSharedAttentionMeta& mqa_sha
   // object itself, only which absolute positions this rank owns; see FlashAttentionMeta::
   // local_abs_positions). So under CP, swa_block_indices/c128_block_indices/c128_topk_lengths must
   // be sized and computed for the GLOBAL token count, not flash_meta.total_dp_input_ids_len (which
-  // ModelInput::PrepareCpFlashSlots already narrowed to this rank's local zigzag share) -- Dsv4Mqa::
+  // PrepareCpLocalPositions already narrowed to this rank's local zigzag share) -- Dsv4Mqa::
   // Forward selects this rank's own rows out of them (CpCommunicator::ScatterToLocal) right before
   // the attention-read phase, mirroring how it selects the expanded Q the same way.
   size_t total_dp_input_ids_len_for_indices = flash_meta.total_dp_input_ids_len;

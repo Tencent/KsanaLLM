@@ -10,6 +10,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "csrc/utils/nvidia/cuda_utils.h"
+
 #ifdef ENABLE_FP8
 #  include <cuda_fp8.h>
 #endif
@@ -36,10 +38,14 @@ static_assert(kElementsPerLane == 16, "the eager quantizer consumes 16 elements 
 
 // One CTA per activation row. Every subwarp of two lanes owns one 32-element scale
 // group of the row, so the row is a strided loop over `k / 32` groups.
-template <typename T>
+template <typename T, bool GROUP_MAJOR_INPUT = false>
 __global__ void bmm_grouped_prequant_kernel(const T* __restrict__ input, uint8_t* __restrict__ a_q,
                                             float* __restrict__ a_s, int tokens, int group_num, int group, int k,
-                                            int scale_pitch) {
+                                            int scale_pitch, int grouped_rows = 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
   const int t = static_cast<int>(blockIdx.x);
   const int scale_groups = k / kScaleGroupSize;
   const int subwarp = threadIdx.x / kLanesPerGroup;
@@ -60,9 +66,17 @@ __global__ void bmm_grouped_prequant_kernel(const T* __restrict__ input, uint8_t
     return;
   }
 
-  const T* row = input + (static_cast<int64_t>(t) * group_num + group) * k;
+  const T* row = input;
+  if constexpr (!GROUP_MAJOR_INPUT) {
+    row += (static_cast<int64_t>(t) * group_num + group) * k;
+  }
   for (int c = subwarp; c < scale_groups; c += kSubwarpsPerBlock) {
     const int offset = c * kScaleGroupSize + lane * kElementsPerLane;
+    const T* src = row + offset;
+    if constexpr (GROUP_MAJOR_INPUT) {
+      const int width = k / group_num;
+      src = input + (static_cast<int64_t>(offset / width) * grouped_rows + t) * width + offset % width;
+    }
     // Alias an int4 array (not a T array) so the vector loads stay 16-byte aligned.
     constexpr int kVecsPerLane = kElementsPerLane * sizeof(T) / kVecBytes;
     static_assert(kElementsPerLane * sizeof(T) == kVecsPerLane * kVecBytes, "one lane reads whole int4s");
@@ -70,7 +84,7 @@ __global__ void bmm_grouped_prequant_kernel(const T* __restrict__ input, uint8_t
     T* vals = reinterpret_cast<T*>(raw);
 #  pragma unroll
     for (int v = 0; v < kVecsPerLane; ++v) {
-      raw[v] = reinterpret_cast<const int4*>(row + offset)[v];
+      raw[v] = reinterpret_cast<const int4*>(src)[v];
     }
 
     float local_absmax = kLocalAbsmaxFloor;
@@ -103,9 +117,9 @@ __global__ void bmm_grouped_prequant_kernel(const T* __restrict__ input, uint8_t
 template <typename T>
 void LaunchBmmGroupedPrequant(const void* input, void* a_q, void* a_s, int tokens, int rows, int group_num, int group,
                               int k, cudaStream_t stream) {
-  bmm_grouped_prequant_kernel<T><<<static_cast<unsigned>(rows), kThreadsPerBlock, 0, stream>>>(
-      static_cast<const T*>(input), static_cast<uint8_t*>(a_q), static_cast<float*>(a_s), tokens, group_num, group, k,
-      rows);
+  LAUNCH_KERNEL_WITH_PDL(bmm_grouped_prequant_kernel<T>, dim3(static_cast<unsigned>(rows)), dim3(kThreadsPerBlock),
+                         0, stream, static_cast<const T*>(input), static_cast<uint8_t*>(a_q),
+                         static_cast<float*>(a_s), tokens, group_num, group, k, rows, 0);
 }
 
 // All-group variant: one CTA per (group, row), so a single launch quantizes the whole
@@ -116,6 +130,10 @@ template <typename T>
 __global__ void bmm_all_groups_prequant_kernel(const T* __restrict__ input, uint8_t* __restrict__ a_q,
                                                float* __restrict__ a_s, int* __restrict__ masked_m, int tokens,
                                                int group_num, int k, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
   const int group = blockIdx.y;
   const int t = blockIdx.x;
   const int scale_groups = k / kScaleGroupSize;
@@ -182,9 +200,9 @@ template <typename T>
 void LaunchBmmAllGroupsPrequant(const void* input, void* a_q, void* a_s, int* masked_m, int tokens, int rows,
                                 int group_num, int k, cudaStream_t stream) {
   const dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>(group_num));
-  bmm_all_groups_prequant_kernel<T><<<grid, kThreadsPerBlock, 0, stream>>>(
-      static_cast<const T*>(input), static_cast<uint8_t*>(a_q), static_cast<float*>(a_s), masked_m, tokens, group_num, k,
-      rows);
+  LAUNCH_KERNEL_WITH_PDL(bmm_all_groups_prequant_kernel<T>, grid, dim3(kThreadsPerBlock), 0, stream,
+                         static_cast<const T*>(input), static_cast<uint8_t*>(a_q), static_cast<float*>(a_s), masked_m,
+                         tokens, group_num, k, rows);
 }
 
 // [group_num, rows, n] group-major -> [tokens, group_num, n] token-major. At decode sizes the
@@ -193,6 +211,10 @@ void LaunchBmmAllGroupsPrequant(const void* input, void* a_q, void* a_s, int* ma
 template <typename T>
 __global__ void bmm_unpack_grouped_output_kernel(const T* __restrict__ grouped, T* __restrict__ output, int group_num,
                                                  int n, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
   const int t = blockIdx.x;
   const int group = blockIdx.y;
   const int vecs = n * static_cast<int>(sizeof(T)) / kVecBytes;
@@ -212,8 +234,8 @@ void InvokeBmmGroupedPrequantFp8E4m3(const void* input, void* a_q, void* a_s, in
                                      int group, int k, int block_size, cudaStream_t stream) {
 #ifdef ENABLE_FP8
   if (block_size != kScaleGroupSize) {
-    throw std::runtime_error("The fused grouped Bmm pre-quant only supports block " +
-                             std::to_string(kScaleGroupSize) + " activations, got " + std::to_string(block_size));
+    throw std::runtime_error("The fused grouped Bmm pre-quant only supports block " + std::to_string(kScaleGroupSize) +
+                             " activations, got " + std::to_string(block_size));
   }
   if (tokens <= 0 || rows <= 0 || k <= 0) {
     return;
@@ -234,8 +256,8 @@ void InvokeBmmAllGroupsPrequantFp8E4m3(const void* input, void* a_q, void* a_s, 
                                        int group_num, int k, int block_size, cudaStream_t stream) {
 #ifdef ENABLE_FP8
   if (block_size != kScaleGroupSize) {
-    throw std::runtime_error("The fused grouped Bmm pre-quant only supports block " +
-                             std::to_string(kScaleGroupSize) + " activations, got " + std::to_string(block_size));
+    throw std::runtime_error("The fused grouped Bmm pre-quant only supports block " + std::to_string(kScaleGroupSize) +
+                             " activations, got " + std::to_string(block_size));
   }
   if (tokens <= 0) {
     return;
@@ -246,6 +268,25 @@ void InvokeBmmAllGroupsPrequantFp8E4m3(const void* input, void* a_q, void* a_s, 
                              ", groups=" + std::to_string(group_num));
   }
   LaunchBmmAllGroupsPrequant<T>(input, a_q, a_s, masked_m, tokens, rows, group_num, k, stream);
+#else
+  throw std::runtime_error("FP8 is not supported in this build. Please enable FP8 support.");
+#endif
+}
+
+void InvokeBmmGroupedOutputQuantFp8E4m3(const void* input, void* a_q, void* a_s, int tokens, int rows, int group_num,
+                                        int width, int grouped_rows, cudaStream_t stream) {
+#ifdef ENABLE_FP8
+  if (tokens <= 0) {
+    return;
+  }
+  if (rows < tokens || rows % 4 != 0 || group_num <= 0 || width <= 0 || width % kScaleGroupSize != 0 ||
+      grouped_rows < tokens) {
+    throw std::runtime_error("Invalid group-major Bmm output quantization shape");
+  }
+  constexpr auto kernel = bmm_grouped_prequant_kernel<__nv_bfloat16, true>;
+  LAUNCH_KERNEL_WITH_PDL(kernel, dim3(static_cast<unsigned>(rows)), dim3(kThreadsPerBlock), 0, stream,
+                         static_cast<const __nv_bfloat16*>(input), static_cast<uint8_t*>(a_q),
+                         static_cast<float*>(a_s), tokens, group_num, 0, group_num * width, rows, grouped_rows);
 #else
   throw std::runtime_error("FP8 is not supported in this build. Please enable FP8 support.");
 #endif
@@ -265,14 +306,22 @@ void InvokeBmmUnpackGroupedOutput(const void* grouped, void* output, int tokens,
   }
   const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(group_num));
   constexpr int kUnpackThreads = 128;
-  bmm_unpack_grouped_output_kernel<T><<<grid, kUnpackThreads, 0, stream>>>(
-      static_cast<const T*>(grouped), static_cast<T*>(output), group_num, n, rows);
+  LAUNCH_KERNEL_WITH_PDL(bmm_unpack_grouped_output_kernel<T>, grid, dim3(kUnpackThreads), 0, stream,
+                         static_cast<const T*>(grouped), static_cast<T*>(output), group_num, n, rows);
 #else
   throw std::runtime_error("FP8 is not supported in this build. Please enable FP8 support.");
 #endif
 }
 
-#define INSTANTIATE_BMM_FP8_PREQUANT(T)                                                                                 template void InvokeBmmGroupedPrequantFp8E4m3<T>(const void* input, void* a_q, void* a_s, int tokens, int rows,                                                       int group_num, int group, int k, int block_size,                                                                     cudaStream_t stream);                                                template void InvokeBmmAllGroupsPrequantFp8E4m3<T>(const void* input, void* a_q, void* a_s, int* masked_m,                                                              int tokens, int rows, int group_num, int k, int block_size,                                                          cudaStream_t stream);                                              template void InvokeBmmUnpackGroupedOutput<T>(const void* grouped, void* output, int tokens, int rows,                                                             int group_num, int n, cudaStream_t stream);
+#define INSTANTIATE_BMM_FP8_PREQUANT(T)                                                                           \
+  template void InvokeBmmGroupedPrequantFp8E4m3<T>(const void* input, void* a_q, void* a_s, int tokens, int rows, \
+                                                   int group_num, int group, int k, int block_size,               \
+                                                   cudaStream_t stream);                                          \
+  template void InvokeBmmAllGroupsPrequantFp8E4m3<T>(const void* input, void* a_q, void* a_s, int* masked_m,      \
+                                                     int tokens, int rows, int group_num, int k, int block_size,  \
+                                                     cudaStream_t stream);                                        \
+  template void InvokeBmmUnpackGroupedOutput<T>(const void* grouped, void* output, int tokens, int rows,          \
+                                                int group_num, int n, cudaStream_t stream);
 
 INSTANTIATE_BMM_FP8_PREQUANT(__nv_bfloat16)
 INSTANTIATE_BMM_FP8_PREQUANT(half)

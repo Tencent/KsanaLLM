@@ -11,6 +11,10 @@
 
 #include "configure/context.h"
 #include "configure/environment.h"
+#ifdef ENABLE_CUDA
+#  include "csrc/kernels/nvidia/bmm_fp8_prequant/bmm_fp8_prequant_kernels.h"
+#  include "kernels/nvidia/kernel_wrapper.h"
+#endif
 #include "models/base/base_weight.h"
 #include "models/base/fake_weight_for_test.h"
 #include "tests/test.h"
@@ -193,9 +197,21 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
   void* gpu_buf2 = nullptr;
   cudaError_t err2 = cudaMalloc(&gpu_buf2, byte_size3);
   ASSERT_EQ(err2, cudaSuccess) << "CUDA memory allocation failed for gpu_buf1: " << cudaGetErrorString(err2);
-  Tensor gpu_tensor2(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {tokens, heads, kv_lora_rank}, gpu_buf2);
+  Tensor gpu_tensor2(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {tokens, heads * kv_lora_rank}, gpu_buf2);
+  gpu_tensor2.outer_stride = heads * kv_lora_rank + 17;
 
-  Status status = my_bmm.Forward(gpu_tensor, gpu_tensor2);
+  ASSERT_TRUE(my_bmm.Forward(gpu_tensor, gpu_tensor2).OK());
+  ASSERT_EQ(gpu_tensor2.shape, (std::vector<size_t>{tokens, heads, kv_lora_rank}));
+  ASSERT_EQ(gpu_tensor2.outer_stride, 0);
+  ASSERT_EQ(gpu_tensor2.dtype, GetKsanaDataType<T>());
+  ASSERT_EQ(gpu_tensor2.GetPtr<void>(), gpu_buf2);
+
+  gpu_tensor2.outer_stride = heads * kv_lora_rank + 17;
+  ASSERT_TRUE(my_bmm.ForwardForLinear(gpu_tensor, gpu_tensor2).OK());
+  ASSERT_EQ(gpu_tensor2.shape, (std::vector<size_t>{tokens, heads * kv_lora_rank}));
+  ASSERT_EQ(gpu_tensor2.outer_stride, 0);
+  ASSERT_EQ(gpu_tensor2.dtype, GetKsanaDataType<T>());
+  ASSERT_EQ(gpu_tensor2.GetPtr<void>(), gpu_buf2);
 
   std::vector<T> res(gpu_tensor2.GetElementNumber());
 
@@ -258,9 +274,8 @@ namespace {
 // Runs the grouped blockwise-FP8 BMM for one group count and compares every group
 // against a dequantized FP32 reference.
 void CheckGroupedFp8Bmm(const std::shared_ptr<Context>& ctx, size_t groups, size_t n, size_t k, size_t block,
-                        size_t max_m,
-                        const std::vector<size_t>& rows_per_case, const char* tag,
-                        bool expect_masked_grouped = false) {
+                        size_t max_m, const std::vector<size_t>& rows_per_case, const char* tag,
+                        bool expect_masked_grouped = false, bool group_major_output = false) {
   const size_t scale_rows = n / block;
   const size_t scale_cols = k / block;
   auto dev = torch::Device(torch::kCUDA, 0);
@@ -295,7 +310,7 @@ void CheckGroupedFp8Bmm(const std::shared_ptr<Context>& ctx, size_t groups, size
   buffer_mgr.SetRank(0);
   LayerCreationContext creation_ctx;
   creation_ctx.Init(bmm_weight, ctx, 0, *pipeline_config, runtime_config, &buffer_mgr);
-  Bmm bmm(weight.name, creation_ctx, DEFAULT_LINEAR_BACKEND);
+  Bmm bmm(weight.name, creation_ctx, DEFAULT_LINEAR_BACKEND, group_major_output);
   // The eager gather + quant + scatter instance, built from the same weight/context, is the
   // bit-exact oracle for the fused path: the fusion only removes D2D copies.
   setenv("KSANA_DISABLE_BMM_FP8_FUSION", "1", 1);
@@ -305,9 +320,25 @@ void CheckGroupedFp8Bmm(const std::shared_ptr<Context>& ctx, size_t groups, size
   // Dequantized weight, shared by every case below.
   auto w_deq = w_fp8.to(torch::kFloat32) * w_scales.repeat_interleave(block, 1).repeat_interleave(block, 2);
 
+  // Empty batches also replace stale metadata without borrowing the workspace.
+  Tensor empty_input(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {0, groups, k});
+  Tensor empty_output(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1});
+  void* empty_output_ptr = empty_output.GetPtr<void>();
+  empty_output.outer_stride = 17;
+  ASSERT_TRUE(bmm.Forward(empty_input, empty_output).OK());
+  ASSERT_EQ(empty_output.shape, (std::vector<size_t>{0, groups, n}));
+  ASSERT_EQ(empty_output.outer_stride, 0);
+  ASSERT_EQ(empty_output.dtype, TYPE_BF16);
+  ASSERT_EQ(empty_output.GetPtr<void>(false), empty_output_ptr);
+  empty_output.outer_stride = 17;
+  ASSERT_TRUE(bmm.ForwardForLinear(empty_input, empty_output).OK());
+  ASSERT_EQ(empty_output.shape, (std::vector<size_t>{0, groups * n}));
+  ASSERT_EQ(empty_output.outer_stride, 0);
+  ASSERT_EQ(empty_output.dtype, TYPE_BF16);
+  ASSERT_EQ(empty_output.GetPtr<void>(false), empty_output_ptr);
+
   for (size_t m : rows_per_case) {
-    auto act =
-        torch::randn({static_cast<int64_t>(m), static_cast<int64_t>(groups), static_cast<int64_t>(k)}, bf16);
+    auto act = torch::randn({static_cast<int64_t>(m), static_cast<int64_t>(groups), static_cast<int64_t>(k)}, bf16);
     Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, groups, k});
     MemcpyAsync(input.GetPtr<void>(), act.data_ptr(), input.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
                 ctx->device->GetMemoryManageStream());
@@ -320,21 +351,52 @@ void CheckGroupedFp8Bmm(const std::shared_ptr<Context>& ctx, size_t groups, size
     auto out_storage = torch::full({static_cast<int64_t>(out_bytes + 2 * kCanaryBytes)}, 0xAB,
                                    torch::TensorOptions().dtype(torch::kUInt8).device(dev));
     auto* out_base = out_storage.data_ptr<uint8_t>();
-    Tensor output(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, groups, n}, out_base + kCanaryBytes);
+    Tensor output(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, groups * n}, out_base + kCanaryBytes);
     Tensor eager_output(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, groups, n});
+    output.outer_stride = groups * n + 17;
     ASSERT_TRUE(bmm.Forward(input, output).OK());
+    ASSERT_EQ(output.shape, (std::vector<size_t>{m, groups, n}));
+    ASSERT_EQ(output.outer_stride, 0);
+    ASSERT_EQ(output.dtype, TYPE_BF16);
+    ASSERT_EQ(output.GetPtr<void>(), out_base + kCanaryBytes);
+
+    output.outer_stride = groups * n + 17;
+    ASSERT_TRUE(bmm.ForwardForLinear(input, output).OK());
+    ASSERT_EQ(output.dtype, TYPE_BF16);
+    if (group_major_output) {
+      StreamSynchronize(ctx->device->GetPrimaryComputeStream());
+      ASSERT_EQ(output.shape, (std::vector<size_t>{groups, m, n}));
+      ASSERT_GE(output.outer_stride, m * n);
+      ASSERT_NE(output.GetPtr<void>(), out_base + kCanaryBytes);
+      const std::vector<int64_t> shape{static_cast<int64_t>(groups), static_cast<int64_t>(m), static_cast<int64_t>(n)};
+      auto grouped = torch::from_blob(output.GetPtr<void>(), shape,
+                                      {static_cast<int64_t>(output.outer_stride), static_cast<int64_t>(n), 1}, bf16);
+      auto contiguous =
+          torch::from_blob(out_base + kCanaryBytes,
+                           {static_cast<int64_t>(m), static_cast<int64_t>(groups), static_cast<int64_t>(n)}, bf16);
+      contiguous.copy_(grouped.permute({1, 0, 2}));
+      output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, groups, n}, out_base + kCanaryBytes);
+    } else {
+      ASSERT_EQ(output.shape, (std::vector<size_t>{m, groups * n}));
+      ASSERT_EQ(output.outer_stride, 0);
+      ASSERT_EQ(output.GetPtr<void>(), out_base + kCanaryBytes);
+      output.shape = {m, groups, n};
+    }
+    eager_output.outer_stride = groups * n + 17;
     ASSERT_TRUE(bmm_eager.Forward(input, eager_output).OK());
+    ASSERT_EQ(eager_output.outer_stride, 0);
     StreamSynchronize(ctx->device->GetPrimaryComputeStream());
     ASSERT_EQ(output.shape, (std::vector<size_t>{m, groups, n}));
     ASSERT_EQ(output.dtype, TYPE_BF16);
     EXPECT_TRUE((out_storage.narrow(0, 0, static_cast<int64_t>(kCanaryBytes)) == 0xAB).all().item<bool>())
         << tag << " m=" << m << ": the store ran before the [T, G, N] buffer";
     EXPECT_TRUE((out_storage.narrow(0, static_cast<int64_t>(kCanaryBytes + out_bytes),
-                                   static_cast<int64_t>(kCanaryBytes)) == 0xAB).all().item<bool>())
+                                    static_cast<int64_t>(kCanaryBytes)) == 0xAB)
+                    .all()
+                    .item<bool>())
         << tag << " m=" << m << ": the store ran past the [T, G, N] buffer";
     {
-      const std::vector<int64_t> shaped{static_cast<int64_t>(m), static_cast<int64_t>(groups),
-                                       static_cast<int64_t>(n)};
+      const std::vector<int64_t> shaped{static_cast<int64_t>(m), static_cast<int64_t>(groups), static_cast<int64_t>(n)};
       auto fused_t = torch::from_blob(output.GetPtr<void>(), shaped, bf16);
       auto eager_t = torch::from_blob(eager_output.GetPtr<void>(), shaped, bf16);
       if (!torch::equal(fused_t, eager_t)) {
@@ -348,7 +410,7 @@ void CheckGroupedFp8Bmm(const std::shared_ptr<Context>& ctx, size_t groups, size
         if (expect_masked_grouped) {
           // The masked grouped path accumulates each 32-element K slice through a different
           // block32 promotion (its tile config is chosen per shape), so it rounds partial sums in
-          // a different order than the two dense GEMMs it replaces. Every group is still compared
+          // a different order than the dense GEMMs it replaces. Every group is still compared
           // against the dequantized FP32 reference below, which is the accuracy gate.
           EXPECT_LT(rel, 2e-3) << tag << " m=" << m << ": the masked grouped Bmm drifted from the per-group path";
         } else {
@@ -365,8 +427,8 @@ void CheckGroupedFp8Bmm(const std::shared_ptr<Context>& ctx, size_t groups, size
     auto absmax = std::get<0>(act_blk.abs().max(/*dim=*/-1));
     auto a_scale = absmax.clamp_min(1e-10f) / torch::full_like(absmax, 448.0f);
     auto a_q = ((act_blk / a_scale.unsqueeze(-1)).clamp(-448.0f, 448.0f)).to(torch::kFloat8_e4m3fn).to(torch::kFloat32);
-    auto a_deq = (a_q * a_scale.unsqueeze(-1)).view(
-        {static_cast<int64_t>(m), static_cast<int64_t>(groups), static_cast<int64_t>(k)});
+    auto a_deq = (a_q * a_scale.unsqueeze(-1))
+                     .view({static_cast<int64_t>(m), static_cast<int64_t>(groups), static_cast<int64_t>(k)});
 
     auto out = torch::from_blob(output.GetPtr<void>(),
                                 {static_cast<int64_t>(m), static_cast<int64_t>(groups), static_cast<int64_t>(n)}, bf16)
@@ -380,9 +442,9 @@ void CheckGroupedFp8Bmm(const std::shared_ptr<Context>& ctx, size_t groups, size
       auto w_g = w_deq.select(0, static_cast<int64_t>(g));
       auto ref_g = torch::zeros({static_cast<int64_t>(m), static_cast<int64_t>(n)}, f32);
       for (size_t b = 0; b < k / block; ++b) {
-        ref_g += a_g.narrow(1, static_cast<int64_t>(b * block), static_cast<int64_t>(block))
-                     .matmul(w_g.narrow(1, static_cast<int64_t>(b * block), static_cast<int64_t>(block))
-                                 .transpose(0, 1));
+        ref_g +=
+            a_g.narrow(1, static_cast<int64_t>(b * block), static_cast<int64_t>(block))
+                .matmul(w_g.narrow(1, static_cast<int64_t>(b * block), static_cast<int64_t>(block)).transpose(0, 1));
       }
       auto out_g = out.select(1, static_cast<int64_t>(g));
       const float ref_max = ref_g.abs().max().item<float>();
@@ -393,8 +455,8 @@ void CheckGroupedFp8Bmm(const std::shared_ptr<Context>& ctx, size_t groups, size
       if (ref_max > 0.0f) {
         worst_rel = std::max(worst_rel, abs_diff / static_cast<double>(ref_max));
       }
-      const double cos = (out_g * ref_g).sum().item<double>() /
-                         (out_g.norm().item<double>() * ref_g.norm().item<double>() + 1e-30);
+      const double cos =
+          (out_g * ref_g).sum().item<double>() / (out_g.norm().item<double>() * ref_g.norm().item<double>() + 1e-30);
       worst_cos = std::min(worst_cos, cos);
       // The FP8 block-32 quantization itself is what limits this cosine (relative error ~7e-3
       // against the dequantized fp32 reference); the hard no-loss gate is the bit-exact
@@ -463,6 +525,13 @@ TEST(BmmFp8GroupedTest, MatchesDequantizedReference) {
   CheckGroupedFp8Bmm(ctx, /*groups=*/8, kN, kK, kBlock, kMaxM, rows, "pcp4_g8");
   // G=2 is the decode-TP wo_a, which runs as one masked M-grouped DeepGEMM launch.
   CheckGroupedFp8Bmm(ctx, /*groups=*/2, kN, kK, kBlock, kMaxM, rows, "tp4_g2", /*expect_masked_grouped=*/true);
+  if (compute_capacity == 90) {
+    for (size_t groups : {2, 8}) {
+      torch::manual_seed(0);
+      CheckGroupedFp8Bmm(ctx, groups, kN, kK, kBlock, kMaxM, rows, "group_major",
+                         /*expect_masked_grouped=*/true, /*group_major_output=*/true);
+    }
+  }
 
   env->SetBaseModelConfig(saved_model_config);
   env->schedule_config_parser_.runtime_config_ = saved_runtime_config;
@@ -518,12 +587,13 @@ TEST(BmmFp8GroupedTest, FusedPrequantTimingProbe) {
   auto dev = torch::Device(torch::kCUDA, 0);
   auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(dev);
   auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
-  auto w = torch::randn({static_cast<int64_t>(kGroups), static_cast<int64_t>(kN), static_cast<int64_t>(kK)}, f32) *
-           0.05f;
+  auto w =
+      torch::randn({static_cast<int64_t>(kGroups), static_cast<int64_t>(kN), static_cast<int64_t>(kK)}, f32) * 0.05f;
   auto w_fp8 = w.to(torch::kFloat8_e4m3fn);
-  auto w_scales = torch::rand({static_cast<int64_t>(kGroups), static_cast<int64_t>(kN / kBlock),
-                               static_cast<int64_t>(kK / kBlock)}, f32) *
-                  0.02f;
+  auto w_scales =
+      torch::rand({static_cast<int64_t>(kGroups), static_cast<int64_t>(kN / kBlock), static_cast<int64_t>(kK / kBlock)},
+                  f32) *
+      0.02f;
   Tensor weight(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {kGroups, kN, kK});
   Tensor weight_scales(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kGroups, kN / kBlock, kK / kBlock});
   MemcpyAsync(weight.GetPtr<void>(), w_fp8.data_ptr(), weight.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
@@ -653,13 +723,13 @@ TEST(BmmFp8GroupedTest, MaskedGroupedTimingProbe) {
   auto dev = torch::Device(torch::kCUDA, 0);
   auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(dev);
   auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
-  auto w = torch::randn({static_cast<int64_t>(kGroups), static_cast<int64_t>(kN), static_cast<int64_t>(kK)}, f32) *
-           0.05f;
+  auto w =
+      torch::randn({static_cast<int64_t>(kGroups), static_cast<int64_t>(kN), static_cast<int64_t>(kK)}, f32) * 0.05f;
   auto w_fp8 = w.to(torch::kFloat8_e4m3fn);
-  auto w_scales = torch::rand({static_cast<int64_t>(kGroups), static_cast<int64_t>(kN / kBlock),
-                               static_cast<int64_t>(kK / kBlock)},
-                              f32) *
-                  0.02f;
+  auto w_scales =
+      torch::rand({static_cast<int64_t>(kGroups), static_cast<int64_t>(kN / kBlock), static_cast<int64_t>(kK / kBlock)},
+                  f32) *
+      0.02f;
   Tensor weight(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {kGroups, kN, kK});
   Tensor weight_scales(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kGroups, kN / kBlock, kK / kBlock});
   MemcpyAsync(weight.GetPtr<void>(), w_fp8.data_ptr(), weight.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
@@ -739,6 +809,44 @@ TEST(BmmFp8GroupedTest, MaskedGroupedTimingProbe) {
   env->schedule_config_parser_.runtime_config_ = saved_runtime_config;
 }
 
+TEST(BmmFp8GroupedTest, GroupMajorQuantMatchesUnpackThenQuant) {
+  constexpr int kWidth = 1024;
+  constexpr int kCanaryBytes = 128;
+  const auto bf16 = torch::TensorOptions().device(torch::kCUDA, 0).dtype(torch::kBFloat16);
+  const auto bytes = bf16.dtype(torch::kUInt8);
+  const auto floats = bf16.dtype(torch::kFloat32);
+  for (const int kGroups : {2, 8}) {
+    const int kK = kGroups * kWidth;
+    for (int m : {1, 3, 5, 7, 129, 513, 2048, 4095, 8703}) {
+      const int rows = RoundUp(m, 4);
+      const int grouped_rows = RoundUp(m, 128);
+      auto grouped = torch::randn({kGroups, grouped_rows, kWidth}, bf16);
+      auto contiguous = torch::zeros({rows, kGroups, kWidth}, bf16);
+      contiguous.narrow(0, 0, m).copy_(grouped.narrow(1, 0, m).permute({1, 0, 2}));
+      auto q_storage = torch::full({rows * kK + 2 * kCanaryBytes}, 0xAB, bytes);
+      auto s_storage = torch::full({rows * (kK / 32) + 64}, -123.0f, floats);
+      auto* q = q_storage.data_ptr<uint8_t>() + kCanaryBytes;
+      auto* s = s_storage.data_ptr<float>() + 32;
+      auto ref_q = torch::empty({rows, kK}, bf16.dtype(torch::kFloat8_e4m3fn));
+      auto ref_s = torch::empty({kK / 32, rows}, floats);
+      llm_kernels::nvidia::InvokeBmmGroupedOutputQuantFp8E4m3(grouped.data_ptr(), q, s, m, rows, kGroups, kWidth,
+                                                              grouped_rows, nullptr);
+      InvokePerTokenGroupQuantFp8E4m3<__nv_bfloat16>(contiguous.data_ptr(), ref_q.data_ptr(), ref_s.data_ptr(), rows,
+                                                     kK, true, nullptr, 32);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      EXPECT_TRUE(
+          torch::equal(torch::from_blob(q, {rows, kK}, bytes), torch::from_blob(ref_q.data_ptr(), {rows, kK}, bytes)))
+          << "T=" << m;
+      EXPECT_TRUE(torch::equal(torch::from_blob(s, {kK / 32, rows}, floats).narrow(1, 0, m), ref_s.narrow(1, 0, m)))
+          << "T=" << m;
+      EXPECT_TRUE((q_storage.narrow(0, 0, kCanaryBytes) == 0xAB).all().item<bool>());
+      EXPECT_TRUE((q_storage.narrow(0, kCanaryBytes + rows * kK, kCanaryBytes) == 0xAB).all().item<bool>());
+      EXPECT_TRUE((s_storage.narrow(0, 0, 32) == -123.0f).all().item<bool>());
+      EXPECT_TRUE((s_storage.narrow(0, 32 + rows * (kK / 32), 32) == -123.0f).all().item<bool>());
+    }
+  }
+}
+
 TEST(BmmFp8GroupedTest, EmptyInputShortCircuits) {
   const auto& env = Singleton<Environment>::GetInstance();
   auto saved_model_config = env->GetBaseModelConfig();
@@ -774,8 +882,7 @@ TEST(BmmFp8GroupedTest, EmptyInputShortCircuits) {
   if (compute_capacity != 90 && compute_capacity != 120) {
     env->SetBaseModelConfig(saved_model_config);
     env->schedule_config_parser_.runtime_config_ = saved_runtime_config;
-    GTEST_SKIP() << "Block-32 BMM requires the SM90 or SM120 DeepSeek bridge; current device is SM"
-                 << compute_capacity;
+    GTEST_SKIP() << "Block-32 BMM requires the SM90 or SM120 DeepSeek bridge; current device is SM" << compute_capacity;
   }
 
   constexpr size_t kGroups = 2;

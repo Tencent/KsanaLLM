@@ -73,12 +73,6 @@ struct Dsv4AttnBuffer {
   //   ForwardWriteOnly's fused kernel takes Q and KV together at the same token_num, so Q must be
   //   widened to full-sequence too even though only this rank's local rows end up attended.
   TensorBuffer* cp_full_q_buffer = nullptr;
-  // cp_full_rotary_pos_buffer: full-sequence absolute token positions (int64), used by
-  //   ForwardWriteOnly's fused RoPE. Built directly from dp_reqs on the host (mirrors the
-  //   non-CP iota StandardFlashAttentionMetaBuilder::PrepareFlashRotary already computes) rather
-  //   than gathered via NCCL: CpCommunicator::AllGatherKv/AllGatherHidden are hardcoded to the
-  //   model's float inter_data_type_, not the int64 rotary_embedding_pos dtype -- see Dsv4Mqa::Forward.
-  TensorBuffer* cp_full_rotary_pos_buffer = nullptr;
   // cp_full_expanded_q_buffer: ForwardWriteOnly's expanded-Q output (kMinNumHeads=64-wide) at
   //   full-sequence width; this rank's local rows are selected out of it (ScatterToLocal) into
   //   cp_local_expanded_q_buffer before ForwardAttendOnly.
@@ -108,9 +102,9 @@ struct Dsv4AttnBuffer {
   TensorBuffer* cp_local_swa_block_indices_buffer = nullptr;
   TensorBuffer* cp_local_c128_block_indices_buffer = nullptr;
   TensorBuffer* cp_local_c4_topk_indices_buffer = nullptr;
-  // cp_local_rotary_pos_buffer: this rank's own rows (ScatterToLocal, via local_abs_positions_dev)
+  // cp_local_rotary_pos_buffer: this rank's own rows (ScatterToLocal, via local_abs_positions)
   //   of full_rotary_pos -- the PER-REQUEST-RELATIVE (resets to 0 at each request's own first new
-  //   token) rotary position array built in Dsv4Mqa::Forward's CP branch. Used for
+  //   token) rotary position array uploaded with ModelInput. Used for
   //   ForwardAttendOnly's inverse-RoPE instead of FlashAttentionMeta::rotary_embedding_pos: that
   //   shared-infrastructure field is built by StandardFlashAttentionMetaBuilder::PrepareFlashRotary's
   //   CP branch directly from local_abs_positions, which are GLOBAL batch-concatenated positions (see

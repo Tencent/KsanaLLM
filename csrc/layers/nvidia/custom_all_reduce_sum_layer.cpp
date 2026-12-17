@@ -7,10 +7,14 @@
 #include <unistd.h>
 #include <limits>
 
+#include "csrc/kernels/nvidia/all_gather/custom_all_gather.h"
 #include "csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 
 namespace ksana_llm {
+
+using llm_kernels::nvidia::kCustomAllGatherMaxBytes;
+using llm_kernels::nvidia::kCustomAllGatherRanks;
 
 size_t CustomAllReduceSumLayer::GetSignalBufferBytes(size_t max_message_bytes, uint32_t world_size,
                                                      size_t max_push_message_bytes) {
@@ -25,16 +29,17 @@ size_t CustomAllReduceSumLayer::GetSignalBufferBytes(size_t max_message_bytes, u
   return overhead + quotient + remainder;
 }
 
-bool CustomAllReduceSumLayer::IsValidInput(const Tensor& input) const {
-  if (input.dtype != inter_data_type_ ||
-      (input.dtype != TYPE_FP16 && input.dtype != TYPE_BF16 && input.dtype != TYPE_FP32)) {
+bool CustomAllReduceSumLayer::IsPackedInput(const Tensor& input) const {
+  if (input.dtype != TYPE_FP16 && input.dtype != TYPE_BF16 && input.dtype != TYPE_FP32) {
     return false;
   }
-  const size_t elements = input.GetElementNumber();
-  const size_t element_bytes = input.GetDTypeSize();
-  return input.GetPtr<void>(false) != nullptr && reinterpret_cast<uintptr_t>(input.GetPtr<void>(false)) % 16 == 0 &&
-         elements > 0 && elements <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
-         elements % (16 / element_bytes) == 0;
+  const size_t bytes = input.GetTotalBytes();
+  return input.GetPtr<void>(false) != nullptr && bytes > 0 && bytes % 16 == 0;
+}
+
+bool CustomAllReduceSumLayer::IsValidInput(const Tensor& input) const {
+  return input.dtype == inter_data_type_ && IsPackedInput(input) &&
+         reinterpret_cast<uintptr_t>(input.GetPtr<void>(false)) % 16 == 0;
 }
 
 bool CustomAllReduceSumLayer::SupportsPrivateBuffers() const {
@@ -50,9 +55,7 @@ bool CustomAllReduceSumLayer::CanUse(const Tensor& input, const Tensor* output) 
 }
 
 bool CustomAllReduceSumLayer::CanUseV2(const Tensor& input) const {
-  return max_message_bytes_ > 0 && IsValidInput(input) &&
-         llm_kernels::nvidia::CustomAllreduce::CanUsePush(world_size_, is_full_nvlink_, input.GetTotalBytes(),
-                                                          max_push_message_bytes_);
+  return SupportsPrivateBuffers() && IsValidInput(input) && input.GetTotalBytes() <= max_push_message_bytes_;
 }
 
 Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -66,7 +69,7 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
     return Status();
   }
 
-  int parameter_index = 0;
+  size_t parameter_index = 0;
   void* input = std::any_cast<void*>(parameters[parameter_index++]);
   exported_input_ = input;
   void* signal = std::any_cast<void*>(parameters[parameter_index++]);
@@ -122,6 +125,42 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
   const char* const torch_alloc_config = std::getenv("PYTORCH_CUDA_ALLOC_CONF");
   const std::string torch_alloc_config_str = torch_alloc_config == nullptr ? "" : std::string(torch_alloc_config);
   need_sync_ = torch_alloc_config_str.find("backend:cudaMallocAsync") == std::string::npos;
+  return Status();
+}
+
+bool CustomAllReduceSumLayer::CanAllGather(const Tensor& input) const {
+  if (!SupportsPrivateBuffers() || world_size_ != kCustomAllGatherRanks || root_rank_ != 0 || !IsPackedInput(input)) {
+    return false;
+  }
+  // AllGather needs world_size_ * bytes in a phase of world_size_ * slot_bytes.
+  // GetPushSlotBytes reserves >= kCustomAllGatherMaxBytes per slot, so this per-rank limit fits.
+  return input.GetTotalBytes() <= std::min(kCustomAllGatherMaxBytes, max_push_message_bytes_) && signals_ != nullptr &&
+         std::all_of(signals_, signals_ + world_size_, [](void* signal) { return signal != nullptr; });
+}
+
+void CustomAllReduceSumLayer::InitializeReduceOp() {
+  if (is_init_) return;
+  const auto& sizes = context_->device->ext->GetCustomAllReduceSignalSizes();
+  void** ipc_backup = context_->device->ext->GetCustomAllReduceInputsBackup();
+  for (uint32_t rank = root_rank_; rank < root_rank_ + world_size_; ++rank) {
+    bound_signals_[rank] = signals_[rank];
+    bound_signal_bytes_[rank] = sizes[rank];
+    bound_ipc_inputs_[rank] = ipc_backup[rank] != nullptr ? ipc_backup[rank] : input_handles_[rank];
+  }
+  CustomAllReduceInit(&reduce_op_, rank_data_, rank_data_sz_, rank_, world_size_, is_full_nvlink_, root_rank_,
+                      max_push_message_bytes_);
+  CustomAllReduceRegisterSignalBuffer(reduce_op_, signals_);
+  is_init_ = true;
+}
+
+Status CustomAllReduceSumLayer::AllGather(const Tensor& input, Tensor& output, size_t row_bytes) {
+  if (!CanAllGather(input)) {
+    return Status(RET_INVALID_ARGUMENT, "Custom AllGather requires a prepared TP4 push workspace");
+  }
+  STATUS_CHECK_RETURN(CheckSignalBuffers(GetSignalBufferBytes(0, world_size_, max_push_message_bytes_)));
+  InitializeReduceOp();
+  CustomAllGatherRun(reduce_op_, input.dtype, input.GetPtr<void>(), output.GetPtr<void>(), input.GetTotalBytes(),
+                     context_->device->ext->GetSmCount(), context_->device->GetPrimaryComputeStream().Get(), row_bytes);
   return Status();
 }
 
@@ -182,19 +221,7 @@ Status CustomAllReduceSumLayer::ForwardT(const Tensor& input, Tensor& output) {
     void* result = output.GetPtr<void>();
     int data_size = input.GetElementNumber();
     // Initialize reduce_op and signal buffers only once.
-    if (!is_init_) {
-      const auto& sizes = context_->device->ext->GetCustomAllReduceSignalSizes();
-      void** ipc_backup = context_->device->ext->GetCustomAllReduceInputsBackup();
-      for (uint32_t rank = root_rank_; rank < root_rank_ + world_size_; ++rank) {
-        bound_signals_[rank] = signals_[rank];
-        bound_signal_bytes_[rank] = sizes[rank];
-        bound_ipc_inputs_[rank] = ipc_backup[rank] != nullptr ? ipc_backup[rank] : input_handles_[rank];
-      }
-      CustomAllReduceInit(&reduce_op_, rank_data_, rank_data_sz_, rank_, world_size_, is_full_nvlink_, root_rank_,
-                          max_push_message_bytes_);
-      CustomAllReduceRegisterSignalBuffer(reduce_op_, signals_);
-      is_init_ = true;
-    }
+    InitializeReduceOp();
     // Restore peer IPC device pointers before registering.
     // When NVLS multicast is supported, init_multicast_communication.cpp overwrites
     // input_handles_[peer] with UC VAS before the first ForwardT. The backup array

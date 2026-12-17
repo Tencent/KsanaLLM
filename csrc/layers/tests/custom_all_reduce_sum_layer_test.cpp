@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "csrc/kernels/nvidia/all_gather/custom_all_gather.h"
 #include "csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
 #include "ipc/functions/init_custom_communication.h"
 #include "kernels/nvidia/basic_kernel_wrapper.h"
@@ -26,6 +27,8 @@
 #include "models/base/model_communicator.h"
 
 namespace ksana_llm {
+using llm_kernels::nvidia::kCustomAllGatherMaxBytes;
+
 struct ModelCommunicatorTestPeer {
   static auto Custom(ModelCommunicator& c) { return c.tp_custom_all_reduce_sum_layer_; }
   static auto Trt(ModelCommunicator& c) { return c.tp_trt_all_reduce_sum_layer_; }
@@ -54,6 +57,9 @@ struct ModelCommunicatorTestPeer {
 };
 struct CustomAllReduceTestPeer {
   static bool Initialized(const CustomAllReduceSumLayer& c) { return c.is_init_; }
+  static auto& Operation(CustomAllReduceSumLayer& c) {
+    return *static_cast<llm_kernels::nvidia::CustomAllreduce*>(c.reduce_op_);
+  }
   static bool CanUseV2(const CustomAllReduceSumLayer& c, const Tensor& input) { return c.CanUseV2(input); }
   static void SetExportedInput(CustomAllReduceSumLayer& c, void* input) { c.exported_input_ = input; }
   static void SetMessageContract(CustomAllReduceSumLayer& c, DataType dtype, size_t capacity) {
@@ -65,6 +71,7 @@ struct CustomAllReduceTestPeer {
     c.is_full_nvlink_ = full_nvlink;
     c.max_push_message_bytes_ = capacity;
   }
+  static void SetSignals(CustomAllReduceSumLayer& c, void** signals) { c.signals_ = signals; }
 };
 struct TrtAllReduceTestPeer {
   static bool Initialized(const TrtAllReduceSumLayer& c) { return c.is_init_; }
@@ -183,6 +190,55 @@ TEST(CustomAllReduceCapacityTest, PushAdmissionMatchesKernelWorldSizesAndTopolog
   }
 }
 
+TEST(CustomAllReduceCapacityTest, AllGatherSharesPushAvailabilityAndWorkspace) {
+  using llm_kernels::nvidia::CustomAllreduce;
+  using llm_kernels::nvidia::Signal;
+  EXPECT_EQ(CustomAllreduce::GetPushWorkspaceBytes(4, 0), 0u);
+  EXPECT_EQ(CustomAllreduce::GetPushSlotBytes(4, 16), kCustomAllGatherMaxBytes);
+  EXPECT_EQ(CustomAllreduce::GetPushSlotBytes(4, 8 * kMiB), kCustomAllGatherMaxBytes);
+  EXPECT_EQ(CustomAllreduce::GetPushSlotBytes(4, 40 * kMiB), 20 * kMiB);
+  void* const address = reinterpret_cast<void*>(uintptr_t{16});
+  std::array<void*, 4> signals{address, address, address, address};
+  CustomAllReduceSumLayer layer;
+  CustomAllReduceTestPeer::SetMessageContract(layer, TYPE_FP32, 2 * kMiB);
+  CustomAllReduceTestPeer::SetSignals(layer, signals.data());
+  Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {8}, address);
+  for (const size_t push_limit : {size_t{0}, size_t{16}, size_t{32}, 2 * kMiB}) {
+    for (const bool full_nvlink : {false, true}) {
+      CustomAllReduceTestPeer::SetPushContract(layer, 4, full_nvlink, push_limit);
+      EXPECT_EQ(layer.CanAllGather(input), CustomAllReduceTestPeer::CanUseV2(layer, input));
+      EXPECT_EQ(layer.CanAllGather(input), full_nvlink && push_limit >= 32);
+    }
+  }
+  CustomAllReduceTestPeer::SetPushContract(layer, 4, true, 40 * kMiB);
+  Tensor logits(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {90, 32320}, address);
+  EXPECT_TRUE(layer.CanAllGather(logits));
+  Tensor at_limit(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kCustomAllGatherMaxBytes / 2}, address);
+  EXPECT_TRUE(layer.CanAllGather(at_limit));
+  Tensor over_limit(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {kCustomAllGatherMaxBytes / 2 + 8}, address);
+  EXPECT_FALSE(layer.CanAllGather(over_limit));
+  CustomAllReduceTestPeer::SetPushContract(layer, 4, true, 4 * kMiB);
+  EXPECT_FALSE(layer.CanAllGather(at_limit));
+  CustomAllReduceTestPeer::SetPushContract(layer, 4, true, 2 * kMiB);
+  Tensor unaligned_half(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {16}, reinterpret_cast<void*>(uintptr_t{18}));
+  // Alignment is checked at launch so every rank selects the same communication path.
+  EXPECT_TRUE(layer.CanAllGather(unaligned_half));
+  EXPECT_FALSE(layer.CanUse(unaligned_half));
+  Tensor integers(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {8}, address);
+  EXPECT_FALSE(layer.CanAllGather(integers));
+  Tensor incomplete_pack(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1}, address);
+  EXPECT_FALSE(layer.CanAllGather(incomplete_pack));
+  signals[1] = nullptr;
+  EXPECT_FALSE(layer.CanAllGather(input));
+  signals[1] = address;
+  CustomAllReduceTestPeer::SetPushContract(layer, 2, true, 2 * kMiB);
+  EXPECT_TRUE(CustomAllReduceTestPeer::CanUseV2(layer, input));
+  EXPECT_FALSE(layer.CanAllGather(input));
+  EXPECT_EQ(CustomAllReduceSumLayer::GetSignalBufferBytes(0, 4, 2 * kMiB),
+            alignof(Signal) + 8 * kCustomAllGatherMaxBytes + sizeof(Signal) + 16 * 4);
+  EXPECT_EQ(CustomAllReduceSumLayer::GetSignalBufferBytes(0, 4), sizeof(Signal) + 16 * 4);
+}
+
 #ifdef KSANA_ENABLE_FOUR_GPU_INTEGRATION_TESTS
 // Four-device workers are excluded from the default unit-test binary used by two-GPU CI.
 void Write(const std::filesystem::path& path, const void* data, size_t bytes) {
@@ -240,6 +296,63 @@ void Barrier(const std::filesystem::path& dir, const std::string& tag, int rank)
     Read(dir / (tag + "." + std::to_string(peer)), &received, 1);
   }
 }
+
+void CheckAlternatingPush(ModelCommunicator& comm, const std::shared_ptr<Context>& context, Tensor& reduce_input,
+                          Tensor& reduce_output, int rank) {
+  constexpr size_t gather_bytes = 128 * 1024;
+  Tensor gather_input(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1, gather_bytes / 2});
+  Tensor gather_output(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {4, gather_bytes / 2});
+  std::vector<uint32_t> bits(gather_bytes / 4);
+  for (size_t i = 0; i < bits.size(); ++i) {
+    bits[i] = i % 3 == 0 ? 0u : i % 3 == 1 ? 0x80000000u : 0x7fc01234u + rank;
+  }
+  Memcpy(gather_input.GetPtr<void>(), bits.data(), gather_bytes, MEMCPY_HOST_TO_DEVICE);
+  Tensor small_reduce = reduce_input.GetView({1, 16 * 1024 / 2});
+  Tensor large_reduce = reduce_input.GetView({1, 8 * kMiB / 2});
+  auto stream = context->device->GetPrimaryComputeStream().Get();
+  auto enqueue = [&]() {
+    std::vector<Tensor> gather_in{gather_input}, gather_out{gather_output};
+    std::vector<Tensor> small_in{small_reduce}, large_in{large_reduce}, reduce_out{reduce_output};
+    // Both reductions reuse the gather plane with different source-slot layouts and message sizes.
+    STATUS_CHECK_FAILURE(comm.AllGather(gather_in, gather_out));
+    STATUS_CHECK_FAILURE(comm.ReduceSum(small_in, reduce_out, false, true));
+    STATUS_CHECK_FAILURE(comm.ReduceSum(large_in, reduce_out, false, true));
+    STATUS_CHECK_FAILURE(comm.AllGather(gather_in, gather_out));
+  };
+  enqueue();
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t executable = nullptr;
+  CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  for (int round = 0; round < 8; ++round) enqueue();
+  CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+  CUDA_CHECK(cudaGraphInstantiate(&executable, graph, 0));
+  uint64_t before = 0;
+  Memcpy(&before, context->device->ext->GetCustomAllReduceSignals()[rank], sizeof(before), MEMCPY_DEVICE_TO_HOST);
+  for (int replay = 0; replay < 8; ++replay) CUDA_CHECK(cudaGraphLaunch(executable, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  uint64_t after = 0;
+  Memcpy(&after, context->device->ext->GetCustomAllReduceSignals()[rank], sizeof(after), MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(after - before, uint64_t{8 * 8 * 4} << 32);
+  std::vector<uint32_t> gathered(4 * bits.size());
+  Memcpy(gathered.data(), gather_output.GetPtr<void>(), 4 * gather_bytes, MEMCPY_DEVICE_TO_HOST);
+  for (int peer = 0; peer < 4; ++peer) {
+    for (size_t i = 0; i < bits.size(); ++i) {
+      const uint32_t expected = i % 3 == 0 ? 0x8000u : i % 3 == 1 ? 0x80000000u : 0x7fc01234u + peer;
+      ASSERT_EQ(gathered[peer * bits.size() + i], expected);
+    }
+  }
+  std::vector<bfloat16> reduced(large_reduce.GetElementNumber());
+  Memcpy(reduced.data(), reduce_output.GetPtr<void>(), large_reduce.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  for (size_t i = 0; i < reduced.size(); ++i) {
+    ASSERT_EQ(static_cast<float>(reduced[i]), 10 + (i % 8) * 0.5f);
+  }
+  CUDA_CHECK(cudaGraphExecDestroy(executable));
+  CUDA_CHECK(cudaGraphDestroy(graph));
+}
+
+template <typename T>
+void CheckAllGather(ModelCommunicator& comm, const std::shared_ptr<Context>& context, DataType dtype, int rank);
 
 void V2Worker(int rank, const std::filesystem::path& dir) {
   SetDevice(rank);
@@ -319,6 +432,11 @@ void V2Worker(int rank, const std::filesystem::path& dir) {
     Memcpy(private_input.GetPtr<void>(), host.data(), max_bytes, MEMCPY_HOST_TO_DEVICE);
     Memcpy(input.GetPtr<void>(), host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
     Barrier(dir, type + ".ready", rank);
+    CheckAllGather<bfloat16>(comm, context, TYPE_BF16, rank);
+    CheckAllGather<half>(comm, context, TYPE_FP16, rank);
+    CheckAllGather<float>(comm, context, TYPE_FP32, rank);
+    CheckAlternatingPush(comm, context, private_input, output, rank);
+    Barrier(dir, type + ".shared_push_checked", rank);
     // CP == TP reuses V2 on the primary compute stream, including private in-place buffers.
     // A message above its workspace capacity must use NCCL and leave V2's counter unchanged.
     NCCLSubComm cp_comm;
@@ -440,6 +558,275 @@ void V2Worker(int rank, const std::filesystem::path& dir) {
 }
 
 template <typename T>
+void CheckAllGather(ModelCommunicator& comm, const std::shared_ptr<Context>& context, DataType dtype, int rank) {
+  const bool push_enabled = ModelCommunicatorTestPeer::UsesV2(comm);
+  const size_t capacity = kCustomAllGatherMaxBytes + 16;
+  Tensor input_storage(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {capacity + 16});
+  Tensor output_storage(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {4 * capacity + 16});
+  Tensor permute_storage(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {4 * capacity + 16});
+  const std::array<uint8_t, 16> special{0, 0, 0, 0, 0, 0, 0, 128, 0x34, 0x12, 0xc1, 0x7f, 0x80, 0x7f, 0x80, 0xff};
+  auto fill = [&](size_t bytes, int peer, int round) {
+    std::vector<uint8_t> data(bytes);
+    for (size_t i = 0; i < bytes; ++i) data[i] = static_cast<uint8_t>(i + 29 * peer + 11 * round);
+    for (size_t i = 0; i + special.size() <= bytes; i += 32) {
+      for (size_t j = 0; j < special.size(); ++j) data[i + j] = special[(j + 4 * (round + peer)) % special.size()];
+    }
+    return data;
+  };
+  auto expected_bits = [&](std::vector<uint8_t> data, bool use_push) {
+    if (use_push) {
+      for (size_t i = 0; i < data.size(); i += sizeof(uint32_t)) {
+        uint32_t word;
+        std::memcpy(&word, data.data() + i, sizeof(word));
+        if (word == 0) {
+          word = sizeof(T) == sizeof(float) ? 0x80000000u : 0x8000u;
+          std::memcpy(data.data() + i, &word, sizeof(word));
+        }
+      }
+    }
+    return data;
+  };
+  RuntimeConfig config;
+  config.inter_data_type = dtype == TYPE_FP32 ? TYPE_BF16 : TYPE_FP32;
+  NcclAllGatherLayer layer;
+  ASSERT_TRUE(layer.Init({}, config, context, rank).OK());
+  layer.SetCustomAllReduce(ModelCommunicatorTestPeer::Custom(comm));
+  auto stream = context->device->GetPrimaryComputeStream().Get();
+  for (const size_t bytes : {size_t{16}, size_t{32}, size_t{96}, size_t{1024}, size_t{128 * 1024},
+                             kCustomAllGatherMaxBytes, capacity, size_t{30 * sizeof(T)}}) {
+    for (const size_t rows : {size_t{1}, size_t{2}, size_t{4}}) {
+      if (bytes % (rows * sizeof(T)) != 0) continue;
+      for (const bool dim1 : {false, true}) {
+        const size_t row_bytes = bytes / rows;
+        const bool fused_permute =
+            push_enabled && dim1 && bytes <= kCustomAllGatherMaxBytes && bytes % 16 == 0 && row_bytes % 16 == 0;
+        Tensor local(MemoryLocation::LOCATION_DEVICE, dtype, {rows, row_bytes / sizeof(T)},
+                     input_storage.GetPtr<void>());
+        Tensor output(MemoryLocation::LOCATION_DEVICE, dtype, {4 * rows, row_bytes / sizeof(T)},
+                      output_storage.GetPtr<void>());
+        Tensor permute(MemoryLocation::LOCATION_DEVICE, dtype, {4 * rows, row_bytes / sizeof(T)},
+                       permute_storage.GetPtr<uint8_t>());
+        auto host = fill(bytes, rank, 0);
+        Memcpy(local.GetPtr<void>(), host.data(), bytes, MEMCPY_HOST_TO_DEVICE);
+        CUDA_CHECK(cudaMemset(permute.GetPtr<void>(), 0xa5, 4 * bytes));
+        std::vector<Tensor> in{local}, out{output};
+        if (dim1) in.push_back(permute);
+        ASSERT_TRUE(comm.AllGather(in, out).OK());
+        StreamSynchronize(context->device->GetCommStream());
+        StreamSynchronize(context->device->GetPrimaryComputeStream());
+        output.dtype = config.inter_data_type;
+        permute.dtype = config.inter_data_type;
+        ASSERT_TRUE(layer.Forward(&local, &output, dim1 ? &permute : nullptr).OK());
+        EXPECT_EQ(output.dtype, dtype);
+        const std::vector<size_t> expected_shape = dim1 ? std::vector<size_t>{rows, 4 * row_bytes / sizeof(T)}
+                                                        : std::vector<size_t>{4 * rows, row_bytes / sizeof(T)};
+        EXPECT_EQ(output.shape, expected_shape);
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t executable = nullptr;
+        if (bytes == 128 * 1024 && rows == 4) {
+          CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+          for (int i = 0; i < 32; ++i) ASSERT_TRUE(layer.Forward(&local, &output, dim1 ? &permute : nullptr).OK());
+          CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+          CUDA_CHECK(cudaGraphInstantiate(&executable, graph, 0));
+        }
+        for (int round = 0; round < (executable != nullptr ? 8 : 1); ++round) {
+          if (executable != nullptr) {
+            host = fill(bytes, rank, round + 1);
+            Memcpy(local.GetPtr<void>(), host.data(), bytes, MEMCPY_HOST_TO_DEVICE);
+            CUDA_CHECK(cudaGraphLaunch(executable, stream));
+          }
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+          std::vector<uint8_t> actual(4 * bytes), expected(4 * bytes);
+          Memcpy(actual.data(), output.GetPtr<void>(), actual.size(), MEMCPY_DEVICE_TO_HOST);
+          for (int peer = 0; peer < 4; ++peer) {
+            auto data = expected_bits(fill(bytes, peer, executable != nullptr ? round + 1 : 0),
+                                      push_enabled && bytes <= kCustomAllGatherMaxBytes && bytes % 16 == 0);
+            for (size_t row = 0; row < rows; ++row) {
+              const size_t offset = dim1 ? (row * 4 + peer) * row_bytes : peer * bytes + row * row_bytes;
+              std::copy_n(data.data() + row * row_bytes, row_bytes, expected.data() + offset);
+            }
+          }
+          ASSERT_EQ(actual, expected) << "bytes=" << bytes << " rows=" << rows << " dim1=" << dim1
+                                      << " round=" << round;
+          if (fused_permute) {
+            // The fused path writes the final output without touching the permute buffer.
+            Memcpy(actual.data(), permute.GetPtr<void>(), actual.size(), MEMCPY_DEVICE_TO_HOST);
+            EXPECT_EQ(actual, std::vector<uint8_t>(actual.size(), 0xa5));
+          }
+        }
+        if (executable != nullptr) {
+          CUDA_CHECK(cudaGraphExecDestroy(executable));
+          CUDA_CHECK(cudaGraphDestroy(graph));
+        }
+      }
+    }
+  }
+  if (push_enabled) {
+    auto custom = ModelCommunicatorTestPeer::Custom(comm);
+    ASSERT_TRUE(CustomAllReduceTestPeer::Initialized(*custom));
+    Tensor aligned_input(MemoryLocation::LOCATION_DEVICE, dtype, {32 / sizeof(T)}, input_storage.GetPtr<void>());
+    Tensor aligned_output(MemoryLocation::LOCATION_DEVICE, dtype, {128 / sizeof(T)}, output_storage.GetPtr<void>());
+    Tensor unaligned_input(MemoryLocation::LOCATION_DEVICE, dtype, aligned_input.shape,
+                           input_storage.GetPtr<uint8_t>() + sizeof(T));
+    Tensor unaligned_output(MemoryLocation::LOCATION_DEVICE, dtype, aligned_output.shape,
+                            output_storage.GetPtr<uint8_t>() + sizeof(T));
+    EXPECT_THROW(custom->AllGather(unaligned_input, aligned_output), std::runtime_error);
+    EXPECT_THROW(custom->AllGather(aligned_input, unaligned_output), std::runtime_error);
+    EXPECT_THROW(custom->AllGather(aligned_input, aligned_output, 24), std::runtime_error);
+    EXPECT_THROW(custom->AllGather(aligned_input, aligned_output, 48), std::runtime_error);
+    constexpr size_t residual_bytes = 64;
+    constexpr size_t elements = residual_bytes / sizeof(T);
+    Tensor residual_input(MemoryLocation::LOCATION_DEVICE, dtype, {elements});
+    Tensor residual(MemoryLocation::LOCATION_DEVICE, dtype, {elements});
+    Tensor residual_output(MemoryLocation::LOCATION_DEVICE, dtype, {4 * elements});
+    std::vector<T> input_host(elements), residual_host(elements, static_cast<T>(0.5f));
+    for (size_t i = 0; i < elements; ++i) input_host[i] = static_cast<T>(rank + 1 + (i % 4) * 0.25f);
+    Memcpy(residual_input.GetPtr<void>(), input_host.data(), residual_bytes, MEMCPY_HOST_TO_DEVICE);
+    Memcpy(residual.GetPtr<void>(), residual_host.data(), residual_bytes, MEMCPY_HOST_TO_DEVICE);
+    for (bool dim1 : {false, true}) {
+      CUDA_CHECK(llm_kernels::nvidia::InvokeCustomAllGather<T>(
+          residual_input.GetPtr<void>(), residual_output.GetPtr<void>(), residual_bytes,
+          CustomAllReduceTestPeer::Operation(*custom), context->device->ext->GetSmCount(), stream,
+          dim1 ? residual_bytes / 2 : 0, residual.GetPtr<void>()));
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      std::vector<T> actual(4 * elements);
+      Memcpy(actual.data(), residual_output.GetPtr<void>(), actual.size() * sizeof(T), MEMCPY_DEVICE_TO_HOST);
+      for (size_t peer = 0; peer < 4; ++peer) {
+        for (size_t i = 0; i < elements; ++i) {
+          const size_t offset =
+              dim1 ? ((i / (elements / 2)) * 4 + peer) * (elements / 2) + i % (elements / 2) : peer * elements + i;
+          EXPECT_EQ(static_cast<float>(actual[offset]), peer + 1.5f + (i % 4) * 0.25f);
+        }
+      }
+    }
+  }
+  // Logits gather can reuse the shard's buffer for the full dim1 output.
+  // Exact and partial overlap must gather into the existing temporary buffer first.
+  for (const size_t bytes : {size_t{2 * kMiB}, size_t{3 * kMiB}, kCustomAllGatherMaxBytes}) {
+    if (bytes > kCustomAllGatherMaxBytes) continue;
+    const size_t row_bytes = bytes / 2;
+    for (const size_t offset : {size_t{0}, size_t{16}}) {
+      Tensor local(MemoryLocation::LOCATION_DEVICE, dtype, {2, row_bytes / sizeof(T)},
+                   output_storage.GetPtr<uint8_t>() + offset);
+      Tensor gathered(MemoryLocation::LOCATION_DEVICE, dtype, {2, 4 * row_bytes / sizeof(T)},
+                      output_storage.GetPtr<void>());
+      Tensor temporary(MemoryLocation::LOCATION_DEVICE, dtype, {8, row_bytes / sizeof(T)},
+                       permute_storage.GetPtr<void>());
+      const auto data = fill(bytes, rank, 0);
+      Memcpy(local.GetPtr<void>(), data.data(), bytes, MEMCPY_HOST_TO_DEVICE);
+      CUDA_CHECK(cudaMemset(temporary.GetPtr<void>(), 0xa5, 4 * bytes));
+      CUDA_CHECK(cudaDeviceSynchronize());
+      ASSERT_TRUE(layer.Forward(&local, &gathered, &temporary).OK());
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      std::vector<uint8_t> actual(4 * bytes), staged(4 * bytes);
+      Memcpy(actual.data(), gathered.GetPtr<void>(), actual.size(), MEMCPY_DEVICE_TO_HOST);
+      Memcpy(staged.data(), temporary.GetPtr<void>(), staged.size(), MEMCPY_DEVICE_TO_HOST);
+      if (push_enabled) {
+        EXPECT_EQ(staged, actual);  // Fused output uses the final dim1 layout before copying back.
+      }
+      for (int peer = 0; peer < 4; ++peer) {
+        const auto expected = expected_bits(fill(bytes, peer, 0), push_enabled);
+        if (!push_enabled) {
+          EXPECT_EQ(std::memcmp(staged.data() + peer * bytes, expected.data(), bytes), 0);
+        }
+        for (size_t row = 0; row < 2; ++row) {
+          EXPECT_EQ(
+              std::memcmp(actual.data() + (row * 4 + peer) * row_bytes, expected.data() + row * row_bytes, row_bytes),
+              0);
+        }
+      }
+    }
+  }
+  // NCCL supports an in-place shard; push uses a separate input buffer.
+  constexpr size_t inplace_bytes = 1024;
+  Tensor inplace(MemoryLocation::LOCATION_DEVICE, dtype, {4, inplace_bytes / sizeof(T)}, output_storage.GetPtr<void>());
+  Tensor shard(MemoryLocation::LOCATION_DEVICE, dtype, {1, inplace_bytes / sizeof(T)},
+               push_enabled ? input_storage.GetPtr<void>() : output_storage.GetPtr<uint8_t>() + rank * inplace_bytes);
+  auto local_data = fill(inplace_bytes, rank, 0);
+  Memcpy(shard.GetPtr<void>(), local_data.data(), inplace_bytes, MEMCPY_HOST_TO_DEVICE);
+  ASSERT_TRUE(layer.Forward(&shard, &inplace).OK());
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  std::vector<uint8_t> actual(4 * inplace_bytes);
+  Memcpy(actual.data(), inplace.GetPtr<void>(), actual.size(), MEMCPY_DEVICE_TO_HOST);
+  for (int peer = 0; peer < 4; ++peer) {
+    auto expected = expected_bits(fill(inplace_bytes, peer, 0), push_enabled);
+    EXPECT_EQ(std::memcmp(actual.data() + peer * inplace_bytes, expected.data(), inplace_bytes), 0);
+  }
+  // Dim1 fusion writes directly to the output without using the permute buffer.
+  constexpr size_t inplace_row_bytes = inplace_bytes / 2;
+  Tensor dim1_shard(MemoryLocation::LOCATION_DEVICE, dtype, {2, inplace_row_bytes / sizeof(T)}, shard.GetPtr<void>());
+  Tensor dim1_permute(MemoryLocation::LOCATION_DEVICE, dtype, {8, inplace_row_bytes / sizeof(T)},
+                      permute_storage.GetPtr<void>());
+  Memcpy(dim1_shard.GetPtr<void>(), local_data.data(), inplace_bytes, MEMCPY_HOST_TO_DEVICE);
+  CUDA_CHECK(cudaMemset(dim1_permute.GetPtr<void>(), 0xa5, 4 * inplace_bytes));
+  ASSERT_TRUE(layer.Forward(&dim1_shard, &inplace, &dim1_permute).OK());
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  Memcpy(actual.data(), inplace.GetPtr<void>(), actual.size(), MEMCPY_DEVICE_TO_HOST);
+  for (int peer = 0; peer < 4; ++peer) {
+    auto expected = expected_bits(fill(inplace_bytes, peer, 0), push_enabled);
+    for (size_t row = 0; row < 2; ++row) {
+      EXPECT_EQ(std::memcmp(actual.data() + (row * 4 + peer) * inplace_row_bytes,
+                            expected.data() + row * inplace_row_bytes, inplace_row_bytes),
+                0);
+    }
+  }
+  Memcpy(actual.data(), dim1_permute.GetPtr<void>(), actual.size(), MEMCPY_DEVICE_TO_HOST);
+  if (push_enabled) {
+    EXPECT_EQ(actual, std::vector<uint8_t>(actual.size(), 0xa5));
+  }
+  Memcpy(shard.GetPtr<void>(), local_data.data(), inplace_bytes, MEMCPY_HOST_TO_DEVICE);
+  uint64_t epoch = 0;
+  Memcpy(&epoch, context->device->ext->GetCustomAllReduceSignals()[rank], sizeof(epoch), MEMCPY_DEVICE_TO_HOST);
+  if (push_enabled) {
+    EXPECT_GT(epoch, 0u);  // Verify the integration selected push, rather than only testing NCCL.
+  } else {
+    EXPECT_FALSE(CustomAllReduceTestPeer::Initialized(*ModelCommunicatorTestPeer::Custom(comm)));
+  }
+  NCCLSubComm sub_comm;
+  sub_comm.comm = context->device->ext->GetNCCLParam().nccl_comm;
+  sub_comm.world_size = 4;
+  ASSERT_TRUE(layer.Forward(&shard, &inplace, nullptr, {}, &sub_comm).OK());
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  uint64_t after = 0;
+  Memcpy(&after, context->device->ext->GetCustomAllReduceSignals()[rank], sizeof(after), MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(after, epoch);  // Explicit sub-communicators must stay on NCCL.
+  Tensor integers = shard;
+  integers.dtype = TYPE_INT32;
+  integers.shape = {1, inplace_bytes / sizeof(int32_t)};
+  Tensor integer_output = inplace;
+  integer_output.dtype = TYPE_INT32;
+  integer_output.shape = {4, inplace_bytes / sizeof(int32_t)};
+  ASSERT_TRUE(layer.Forward(&integers, &integer_output).OK());
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  Memcpy(actual.data(), integer_output.GetPtr<void>(), actual.size(), MEMCPY_DEVICE_TO_HOST);
+  for (int peer = 0; peer < 4; ++peer) {
+    auto expected = fill(inplace_bytes, peer, 0);
+    EXPECT_EQ(std::memcmp(actual.data() + peer * inplace_bytes, expected.data(), inplace_bytes), 0);
+  }
+  EXPECT_EQ(integer_output.dtype, TYPE_INT32);
+  Tensor integer_rows = integers;
+  integer_rows.shape = {2, inplace_bytes / (2 * sizeof(int32_t))};
+  Tensor integer_permute = dim1_permute;
+  integer_permute.dtype = TYPE_INT32;
+  integer_permute.shape = {8, integer_rows.shape[1]};
+  Memcpy(integer_rows.GetPtr<void>(), local_data.data(), inplace_bytes, MEMCPY_HOST_TO_DEVICE);
+  ASSERT_TRUE(layer.Forward(&integer_rows, &integer_output, &integer_permute).OK());
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  Memcpy(actual.data(), integer_output.GetPtr<void>(), actual.size(), MEMCPY_DEVICE_TO_HOST);
+  for (int peer = 0; peer < 4; ++peer) {
+    auto expected = fill(inplace_bytes, peer, 0);
+    for (size_t row = 0; row < 2; ++row) {
+      EXPECT_EQ(std::memcmp(actual.data() + (row * 4 + peer) * inplace_row_bytes,
+                            expected.data() + row * inplace_row_bytes, inplace_row_bytes),
+                0);
+    }
+  }
+  EXPECT_EQ(integer_output.dtype, TYPE_INT32);
+  Memcpy(&after, context->device->ext->GetCustomAllReduceSignals()[rank], sizeof(after), MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(after, epoch);
+}
+
+template <typename T>
 void Worker(DataType dtype, int rank, const std::filesystem::path& dir) {
   constexpr size_t slot_bytes = 16 * kMiB;
   std::vector<std::vector<uint8_t>> reference;
@@ -536,6 +923,8 @@ void Worker(DataType dtype, int rank, const std::filesystem::path& dir) {
     for (const size_t bytes : sizes)
       outputs.emplace_back(MemoryLocation::LOCATION_DEVICE, dtype, std::vector<size_t>{1, bytes / sizeof(T)});
     Barrier(dir, tag + ".ready", rank);
+    CheckAllGather<T>(comm, context, dtype, rank);
+    Barrier(dir, tag + ".all_gather_checked", rank);
     for (size_t index = 0; index < sizes.size(); ++index) {
       const size_t slot = index % 2;
       for (int peer = 0; peer < 4; ++peer) {
@@ -550,7 +939,7 @@ void Worker(DataType dtype, int rank, const std::filesystem::path& dir) {
       std::vector<Tensor> in{view}, out{outputs[index]};
       ASSERT_TRUE(comm.ReduceSum(in, out, false, true).OK());
       if (select_by_size && index == 0) {
-        EXPECT_FALSE(CustomAllReduceTestPeer::Initialized(*custom));
+        EXPECT_FALSE(CustomAllReduceTestPeer::Initialized(*custom));  // V2 is disabled; AllGather stays on NCCL.
         EXPECT_FALSE(TrtAllReduceTestPeer::Initialized(*trt));
       }
       if (select_by_size && index == 1) {

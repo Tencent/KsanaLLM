@@ -115,7 +115,7 @@ Status CpCoordinator::PartitionZigzag(const std::vector<int>& seq_lens, int cp_s
   std::vector<int> chunk_size(num_chunks);
   std::vector<int> chunk_start(num_chunks);
   // local_abs_positions is consumed as GLOBAL row indices into the whole batch's request-concatenated
-  // tensor (see CpCommunicator::ScatterToLocal / FlashAttentionMeta::local_abs_positions_dev), not
+  // tensor (see CpCommunicator::ScatterToLocal / FlashAttentionMeta::local_abs_positions), not
   // indices within any one sequence -- so each sequence's positions must be offset by every earlier
   // sequence's length, or the 2nd+ request in a multi-request batch aliases onto the 1st request's
   // rows (chunk_start alone resets to 0 every iteration).

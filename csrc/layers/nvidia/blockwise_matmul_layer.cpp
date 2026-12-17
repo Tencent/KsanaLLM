@@ -11,6 +11,7 @@
 #  include <mutex>
 #  include <unordered_set>
 
+#  include "csrc/kernels/nvidia/bmm_fp8_prequant/bmm_fp8_prequant_kernels.h"
 #  include "kernels/nvidia/kernel_wrapper.h"
 #  include "profiler/timer.h"
 #  include "utils/singleton.h"
@@ -288,9 +289,9 @@ void BlockwiseMatMulLayer::EnablePitchedRowOutput(int output_outer_stride) {
                        "A pitched grouped output requires the bf16 DeepGEMM bridge output");
   KLLM_CHECK_WITH_INFO(output_outer_stride >= static_cast<int>(n_),
                        fmt::format("Pitched grouped output stride {} is narrower than N {}", output_outer_stride, n_));
-  KLLM_CHECK_WITH_INFO((static_cast<size_t>(output_outer_stride) * 2) % 16 == 0,
-                       fmt::format("Pitched grouped output stride {} must keep bf16 rows 16-byte aligned",
-                                   output_outer_stride));
+  KLLM_CHECK_WITH_INFO(
+      (static_cast<size_t>(output_outer_stride) * 2) % 16 == 0,
+      fmt::format("Pitched grouped output stride {} must keep bf16 rows 16-byte aligned", output_outer_stride));
   output_outer_stride_ = output_outer_stride;
   real_row_output_ = true;
 }
@@ -382,8 +383,13 @@ Status BlockwiseMatMulLayer::ForwardT(const Tensor& input, const Tensor& weight,
   if (workspace_size_ > workspace_buffer_->GetTotalBytes()) {
     KLLM_THROW(fmt::format("workspace size {} > buffer size {}", workspace_size_, workspace_buffer_->GetTotalBytes()));
   }
-  const size_t m = input.shape[0];
-  const size_t k = input.shape[1];
+  const bool group_major_input = input.shape.size() == 3 && input.outer_stride != 0;
+  const size_t m = input.shape[group_major_input ? 1 : 0];
+  const size_t k = group_major_input ? input.shape[0] * input.shape[2] : input.shape[1];
+  KLLM_CHECK_WITH_INFO(!group_major_input || (SupportsGroupMajorInput() && input.dtype == TYPE_BF16 && k == k_ &&
+                                              input.shape[2] % 32 == 0 && input.outer_stride % input.shape[2] == 0 &&
+                                              input.outer_stride / input.shape[2] >= m),
+                       "Group-major input requires a BF16 block-32 Linear and a valid [G, T, N] outer stride");
   BlockwiseMatMulLayer::Fp8GemmType gemm_type = PickGemmType(m);
   const size_t cur_m = RoundUp(m, kAlignSize_);
   T* a = static_cast<T*>(input.GetPtr<void>());
@@ -392,12 +398,24 @@ Status BlockwiseMatMulLayer::ForwardT(const Tensor& input, const Tensor& weight,
 
   cudaStream_t compute_stream = GetComputeStream(exec_ctx);
   if (!skip_quant_) {
-    InvokePerTokenGroupQuantFp8E4m3<T>(a, a_q, a_s, cur_m, k_, /*is_column_major*/ true, compute_stream, block_size_,
-                                       PerTokenGroupQuantFusionParams{
-                                           .fuse_silu_mul = (k == 2 * k_),
-                                           .scale_ue8m0 = scale_ue8m0_,
-                                           .swiglu_limit = swiglu_limit_,
-                                       });
+    if (group_major_input) {
+      const auto src = reinterpret_cast<uintptr_t>(a);
+      const auto dst = reinterpret_cast<uintptr_t>(a_q);
+      const size_t src_bytes = ((input.shape[0] - 1) * input.outer_stride + m * input.shape[2]) * sizeof(T);
+      const size_t quant_bytes = cur_m * k_ + cur_m * (k_ / block_size_) * sizeof(float);
+      KLLM_CHECK_WITH_INFO(src >= dst + quant_bytes || src + src_bytes <= dst,
+                           "Group-major input overlaps the Linear quantization workspace");
+      llm_kernels::nvidia::InvokeBmmGroupedOutputQuantFp8E4m3(
+          a, a_q, a_s, static_cast<int>(m), static_cast<int>(cur_m), static_cast<int>(input.shape[0]),
+          static_cast<int>(input.shape[2]), static_cast<int>(input.outer_stride / input.shape[2]), compute_stream);
+    } else {
+      InvokePerTokenGroupQuantFp8E4m3<T>(a, a_q, a_s, cur_m, k_, /*is_column_major*/ true, compute_stream, block_size_,
+                                         PerTokenGroupQuantFusionParams{
+                                             .fuse_silu_mul = (k == 2 * k_),
+                                             .scale_ue8m0 = scale_ue8m0_,
+                                             .swiglu_limit = swiglu_limit_,
+                                         });
+    }
   }
 
   void* b = weight.GetPtr<void>();

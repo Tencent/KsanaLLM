@@ -14,11 +14,15 @@
 
 #include "configure/environment.h"
 #include "configure/model_structures.h"
+#include "layers/matmul_layer.h"
+#include "layers/matmul_layer_factory.h"
+#include "models/base/fake_weight_for_test.h"
 #include "models/deepseek_v41/deepseek_v41_weight_loader.h"
 #include "test.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
+#include "utils/weight_layout.h"
 
 #ifdef ENABLE_DCU
 #  include "layers/hygon/test_dtype_helpers.h"
@@ -242,6 +246,20 @@ TEST(V41OwnedWeightTest, ClaimsEngramAndUnfusedCompressorOnly) {
 
 namespace ksana_llm {
 
+TEST(V41TinyGemmWeightTest, OnlyMeasuredProjectionNamesAndShapes) {
+  EXPECT_TRUE(IsV41TinyGemmWeight("model.layers.0.mlp.gate.weight", {384, 5120}));
+  EXPECT_TRUE(IsV41TinyGemmWeight("model.mtp.0.mlp.gate.weight", {128, 5120}));
+  EXPECT_TRUE(IsV41TinyGemmWeight("model.layers.2.self_attn.indexer.weights_proj.weight", {32, 5120}));
+  EXPECT_TRUE(IsV41TinyGemmWeight("model.layers.2.self_attn.indexer.wk.weight", {128, 512}));
+  EXPECT_FALSE(IsV41TinyGemmWeight("model.layers.0.mlp.gate.weight", {256, 5120}));
+  EXPECT_FALSE(IsV41TinyGemmWeight("model.layers.0.mlp.gate.weight", {384, 4096}));
+  EXPECT_FALSE(IsV41TinyGemmWeight("model.layers.2.self_attn.compressor.wkv.weight", {512, 5120}));
+  EXPECT_FALSE(IsV41TinyGemmWeight("model.layers.2.self_attn.indexer.wq_b.weight", {128, 512}));
+  EXPECT_FALSE(IsV41TinyGemmWeight("model.layers.0.mlp.gate.weight", {}));
+  EXPECT_FALSE(IsV41TinyGemmWeight("model.layers.0.mlp.gate.weight", {384}));
+  EXPECT_FALSE(IsV41TinyGemmWeight("model.layers.0.mlp.gate.weight", {384, 5120, 1}));
+}
+
 // ---------------------------------------------------------------------------
 // Engram wkv column-parallel sharding (DeepSeekV41WeightLoader::ProcessV41OwnedWeights).
 //
@@ -456,6 +474,52 @@ class DeepSeekV41EngramWkvShardTest : public testing::Test {
   ParallelismBasicConfig original_parallel_config_;
   bool original_full_shared_expert_ = false;
 };
+
+#ifdef ENABLE_CUDA
+TEST_F(DeepSeekV41EngramWkvShardTest, TinyGemmKeepsMeasuredWeightLayout) {
+  BuildLoader(1, kHcMult, kHidden);
+  const std::string name = "model.layers.0.mlp.gate.weight";
+  Tensor host(LOCATION_HOST, TYPE_BF16, {384, 5120});
+  std::fill_n(host.GetPtr<bfloat16>(), host.GetElementNumber(), static_cast<bfloat16>(0.125f));
+  std::unordered_map<std::string, Tensor> weights, leftover;
+  ASSERT_TRUE(ProcessWeights(0, {{name, host}}, weights, leftover).OK());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+  ASSERT_EQ(weights.at(name).shape, host.shape);
+  EXPECT_TRUE(IsUntransposedWeight(name));
+  ASSERT_TRUE(weight_loader_->PostProcessModelWeights(weights, 0).OK());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+  EXPECT_EQ(weights.at(name).shape, host.shape);
+  auto base_weight = std::make_shared<FakeWeight>(0);
+  base_weight->weights_map_[name] = weights.at(name);
+  RuntimeConfig runtime;
+  runtime.inter_data_type = TYPE_BF16;
+  MatMulLayerFactory factory(runtime, 0, context_);
+  auto enabled = std::dynamic_pointer_cast<MatMulLayer>(
+      factory.AutoCreateLayer(base_weight, name, TYPE_BF16, TYPE_BF16, TYPE_BF16, DEFAULT_LINEAR_BACKEND, {}));
+  ASSERT_NE(enabled, nullptr);
+  EXPECT_TRUE(enabled->ConsumesUntransposedWeight());
+  EXPECT_EQ(enabled->use_tiny_bf16_gemm_, context_->device->ext->GetComputeCapacity() == 90);
+}
+
+TEST_F(DeepSeekV41EngramWkvShardTest, TinyGemmRewritesDraftRouterName) {
+  BuildLoader(1, kHcMult, kHidden);
+  auto config = std::dynamic_pointer_cast<DeepSeekV41Config>(model_config_);
+  config->moe_config.num_experts = 384;
+  config->dspark_config.dspark_n_routed_experts = 128;
+  const std::string raw_name = "model.mtp.0.mlp.gate.weight";
+  const std::string model_name = "model.layers.4.mlp.gate.weight";
+  Tensor host(LOCATION_HOST, TYPE_BF16, {128, 5120});
+  std::fill_n(host.GetPtr<bfloat16>(), host.GetElementNumber(), static_cast<bfloat16>(0.125f));
+  std::unordered_map<std::string, Tensor> weights, leftover;
+  ASSERT_TRUE(ProcessWeights(0, {{raw_name, host}}, weights, leftover).OK());
+  ASSERT_EQ(weights.count(model_name), 1u);
+  EXPECT_EQ(weights.count(raw_name), 0u);
+  EXPECT_TRUE(IsUntransposedWeight(model_name));
+  ASSERT_TRUE(weight_loader_->PostProcessModelWeights(weights, 0).OK());
+  EXPECT_EQ(weights.at(model_name).shape, host.shape);
+  EXPECT_EQ(ReadDeviceBytes(weights.at(model_name)), HostRowBytes(host, 0, 128));
+}
+#endif
 
 class DeepSeekV41ConfidenceHeadTest : public DeepSeekV41EngramWkvShardTest {};
 

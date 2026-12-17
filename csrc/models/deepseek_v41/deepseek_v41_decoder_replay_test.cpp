@@ -82,7 +82,7 @@ TEST_F(DeepSeekV41DecoderReplayTest, ForwardFP8Test) {
 // positions and the raw_out_loc of the rows the injection writes, so prefill (CP: the whole gathered set
 // every rank replicates) and the late-layer tail (its own compacted rows) each bind their own pair, in the
 // same order and length. The model-level cp_full_rotary_embedding_pos stays on the full meta for the other
-// CP consumers (indexer positions, ModelInput::PrepareCpFullRotaryPos).
+// CP consumers (indexer and attention rotary positions).
 TEST(DeepSeekV41DecoderReplayCpBoundaryTest, InjectKvPositionsFollowTheBatchMetaOwner) {
   // Host Tensors are allocated as pinned memory (cudaHostAlloc) on this backend, which needs a CUDA
   // context: without a visible device the construction below aborts instead of failing a check.
@@ -106,33 +106,6 @@ TEST(DeepSeekV41DecoderReplayCpBoundaryTest, InjectKvPositionsFollowTheBatchMeta
   EXPECT_EQ(tail_shared.mqa_v41.batch.positions_tensor.shape[0], 130u);
   EXPECT_EQ(tail_shared.mqa_v41.batch.raw_out_loc_tensor.shape[0], 130u);
   EXPECT_EQ(tail_shared.cp_full_rotary_embedding_pos.GetPtr<void>(false), nullptr);
-}
-
-TEST(DeepSeekV41DecoderReplayCpBoundaryTest, Stage3RotaryHostMatchesFallbackPositions) {
-  // See the case above: the host Tensors in ModelInput::BuildCpFullRotaryPosHost are pinned.
-  int device_count = 0;
-  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 1) {
-    GTEST_SKIP() << "Host Tensors are pinned and need one visible CUDA device";
-  }
-  std::vector<int> tokens_a(6, 1);
-  std::vector<int> tokens_b(5, 2);
-  std::vector<FlexibleCachedCopyTask> empty_tasks;
-  ForwardRequest req_a{};
-  req_a.forwarding_tokens = std::make_shared<std::vector<int>>(tokens_a);
-  req_a.kv_cached_token_num = 2;
-  req_a.prefix_cache_len = 2;
-  req_a.flexible_cached_copy_tasks = &empty_tasks;
-
-  ForwardRequest req_b{};
-  req_b.forwarding_tokens = std::make_shared<std::vector<int>>(tokens_b);
-  req_b.kv_cached_token_num = 1;
-  req_b.prefix_cache_len = 1;
-  req_b.flexible_cached_copy_tasks = &empty_tasks;
-
-  std::vector<ForwardRequest*> dp_reqs{&req_a, &req_b};
-  std::vector<int64_t> stage3_host(8, -1);
-  EXPECT_EQ(ModelInput::BuildCpFullRotaryPosHost(dp_reqs, stage3_host), 8u);
-  EXPECT_EQ(stage3_host, (std::vector<int64_t>{2, 3, 4, 5, 1, 2, 3, 4}));
 }
 
 }  // namespace

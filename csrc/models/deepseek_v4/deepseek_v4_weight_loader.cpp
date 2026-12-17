@@ -18,6 +18,7 @@
 #include "model_loader/model_loader_utils.h"
 #include "models/base/host_weight_utils.h"
 #include "models/base/weight_status.h"
+#include "models/deepseek_v4/deepseek_v4_weight_utils.h"
 #include "models/weight_method/w4a8_klx_expert_names.h"
 #include "models/weight_method/w4a8_klx_method.h"
 #include "utils/indexer_skip_config.h"
@@ -255,8 +256,7 @@ bool DeepSeekV4WeightLoader::CanAbsorbSharedExpertWeights(std::string* reject_re
                               runtime_config_.enable_full_shared_expert, runtime_config_.enable_load_eplb_config));
   }
   if (runtime_config_.fp4_moe_backend != FP4_MOE_BACKEND_TYPE::FP4HummingW4A8 ||
-      deepseek_v4_config_->quant_config.expert_dtype != "fp4" ||
-      !deepseek_v4_config_->quant_config.is_fp8_blockwise ||
+      deepseek_v4_config_->quant_config.expert_dtype != "fp4" || !deepseek_v4_config_->quant_config.is_fp8_blockwise ||
       deepseek_v4_config_->quant_config.weight_block_size.size() != 2) {
     return reject(fmt::format(
         "incompatible quant/backend (fp4_backend={}, expert_dtype='{}', is_fp8_blockwise={}, block_size_dims={})",
@@ -278,8 +278,8 @@ bool DeepSeekV4WeightLoader::CanAbsorbSharedExpertWeights(std::string* reject_re
   }
   const size_t shared_tp = GetSharedExpertTensorParallelSize();
   if (shared_tp != deepseek_v4_config_->moe_tensor_para_size || deepseek_v4_config_->moe_tensor_para_size == 0) {
-    return reject(fmt::format("TP mismatch (shared_tp={}, moe_tp={})",
-                              shared_tp, deepseek_v4_config_->moe_tensor_para_size));
+    return reject(
+        fmt::format("TP mismatch (shared_tp={}, moe_tp={})", shared_tp, deepseek_v4_config_->moe_tensor_para_size));
   }
   const size_t block_n = deepseek_v4_config_->quant_config.weight_block_size[0];
   const size_t block_k = deepseek_v4_config_->quant_config.weight_block_size[1];
@@ -320,9 +320,9 @@ bool DeepSeekV4WeightLoader::LoadFp4MoeWeight(const std::string& file_weight_nam
 #else
   size_t num_experts_per_rank = DivRoundUp(GetLayerNumRoutedExperts(layer_idx), global_expert_para_size);
 #endif
-  const size_t alloc_experts_per_rank =
-      (CanAbsorbSharedExpertWeights() && (num_experts_per_rank + 1 <= 1024)) ? (num_experts_per_rank + 1)
-                                                                           : num_experts_per_rank;
+  const size_t alloc_experts_per_rank = (CanAbsorbSharedExpertWeights() && (num_experts_per_rank + 1 <= 1024))
+                                            ? (num_experts_per_rank + 1)
+                                            : num_experts_per_rank;
   size_t moe_inter_size = deepseek_v4_config_->moe_config.moe_inter_size;
 #if defined(HAS_SM120) || defined(HAS_SM120A)
   KLLM_CHECK_WITH_INFO(
@@ -1267,25 +1267,14 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
   size_t hc_mult = static_cast<size_t>(deepseek_v4_config_->mhc_config.hc_mult);
 
   for (auto& [origin_file_weight_name, host_weight_tensor] : host_model_weights) {
-    std::string file_weight_name = origin_file_weight_name;
-
-    // Rewrite MTP weight names: model.mtp.<idx>.xxx → model.layers.<num_layer+idx>.xxx
-    // so that MTP weights get unique layer indices and avoid collision with
-    // regular layer-0 weights in GetExpertsIdx.
-    if (auto mtp_pos = file_weight_name.find("model.mtp."); mtp_pos != std::string::npos) {
-      // Skip mtp layers when dsiabled
-      if (num_layers == deepseek_v4_config_->num_layer) {
-        continue;
-      }
-      if (auto dot_pos = file_weight_name.find('.', mtp_pos + strlen("model.mtp.")); dot_pos != std::string::npos) {
-        int mtp_idx = std::stoi(
-            file_weight_name.substr(mtp_pos + strlen("model.mtp."), dot_pos - mtp_pos - strlen("model.mtp.")));
-        int mapped_layer = static_cast<int>(deepseek_v4_config_->num_layer) + mtp_idx;
-        file_weight_name = file_weight_name.substr(0, mtp_pos) + "model.layers." + std::to_string(mapped_layer) + "." +
-                           file_weight_name.substr(dot_pos + 1);
-        KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, MTP rewrite: {} -> {}", dev_rank, origin_file_weight_name,
-                                      file_weight_name);
-      }
+    // The V4.1 tiny-GEMM path uses the same rewrite so draft stages cannot acquire different names.
+    const auto model_weight_name = RewriteV4MtpWeightName(origin_file_weight_name, deepseek_v4_config_->num_layer,
+                                                          num_layers != deepseek_v4_config_->num_layer);
+    if (!model_weight_name) continue;
+    const std::string& file_weight_name = *model_weight_name;
+    if (file_weight_name != origin_file_weight_name) {
+      KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, MTP rewrite: {} -> {}", dev_rank, origin_file_weight_name,
+                                    file_weight_name);
     }
 
     // Skip weights whose layer_idx >= num_layers
@@ -1559,14 +1548,12 @@ Status DeepSeekV4WeightLoader::AbsorbSharedExpertWeights(std::unordered_map<std:
     return Status();
   }
 
-  const int64_t block_n =
-      deepseek_v4_config_->quant_config.weight_block_size.size() == 2
-          ? static_cast<int64_t>(deepseek_v4_config_->quant_config.weight_block_size[0])
-          : 0;
-  const int64_t block_k =
-      deepseek_v4_config_->quant_config.weight_block_size.size() == 2
-          ? static_cast<int64_t>(deepseek_v4_config_->quant_config.weight_block_size[1])
-          : 0;
+  const int64_t block_n = deepseek_v4_config_->quant_config.weight_block_size.size() == 2
+                              ? static_cast<int64_t>(deepseek_v4_config_->quant_config.weight_block_size[0])
+                              : 0;
+  const int64_t block_k = deepseek_v4_config_->quant_config.weight_block_size.size() == 2
+                              ? static_cast<int64_t>(deepseek_v4_config_->quant_config.weight_block_size[1])
+                              : 0;
   const size_t scale_h_blocks = (block_k > 0) ? DivRoundUp(hidden_units, static_cast<size_t>(block_k)) : 0;
   const size_t scale_i_blocks = (block_n > 0) ? DivRoundUp(moe_inter_size_per_rank, static_cast<size_t>(block_n)) : 0;
   const size_t down_scale_h_blocks = (block_n > 0) ? DivRoundUp(hidden_units, static_cast<size_t>(block_n)) : 0;
@@ -1586,8 +1573,8 @@ Status DeepSeekV4WeightLoader::AbsorbSharedExpertWeights(std::unordered_map<std:
     int layer_idx = -1;
     const auto [ptr, ec] = std::from_chars(num_begin, num_end, layer_idx);
     if (ec != std::errc() || ptr != num_end || layer_idx < 0) {
-      KLLM_LOG_WARNING << fmt::format("V4: Dev_rank: {}, [PostProcess] skipping unexpected weight key '{}'",
-                                      dev_rank, wname);
+      KLLM_LOG_WARNING << fmt::format("V4: Dev_rank: {}, [PostProcess] skipping unexpected weight key '{}'", dev_rank,
+                                      wname);
       continue;
     }
     candidate_layers.emplace_back(layer_idx, wname);
@@ -1595,8 +1582,7 @@ Status DeepSeekV4WeightLoader::AbsorbSharedExpertWeights(std::unordered_map<std:
 
   size_t absorbed_layers = 0;
   for (const auto& [layer_idx, up_gate_w_name] : candidate_layers) {
-    const size_t routed_per_rank =
-        (global_ep > 0) ? DivRoundUp(GetLayerNumRoutedExperts(layer_idx), global_ep) : 0;
+    const size_t routed_per_rank = (global_ep > 0) ? DivRoundUp(GetLayerNumRoutedExperts(layer_idx), global_ep) : 0;
     const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
     const std::string up_gate_s_name = layer_prefix + ".mlp.experts.up_gate_proj.weight_scale_inv";
     const std::string down_w_name = layer_prefix + ".mlp.experts.down_proj.weight";
@@ -1630,8 +1616,7 @@ Status DeepSeekV4WeightLoader::AbsorbSharedExpertWeights(std::unordered_map<std:
     };
 
     const bool expert_shapes_ok =
-        block_n > 0 && block_k > 0 &&
-        up_gate_s_it != dev_weights_map.end() && down_w_it != dev_weights_map.end() &&
+        block_n > 0 && block_k > 0 && up_gate_s_it != dev_weights_map.end() && down_w_it != dev_weights_map.end() &&
         down_s_it != dev_weights_map.end() &&
         up_gate_w_it->second.shape ==
             std::vector<size_t>({routed_per_rank + 1, moe_inter_size_per_rank * 2, hidden_units / 2}) &&
@@ -1655,9 +1640,7 @@ Status DeepSeekV4WeightLoader::AbsorbSharedExpertWeights(std::unordered_map<std:
     auto sh_gu_s_it = dev_weights_map.find(sh_gu_s_name);
     auto sh_dn_w_it = dev_weights_map.find(sh_dn_w_name);
     auto sh_dn_s_it = dev_weights_map.find(sh_dn_s_name);
-    auto is_fp8 = [](DataType dt) {
-      return dt == DataType::TYPE_FP8_E4M3 || dt == DataType::TYPE_BLOCK_FP8_E4M3;
-    };
+    auto is_fp8 = [](DataType dt) { return dt == DataType::TYPE_FP8_E4M3 || dt == DataType::TYPE_BLOCK_FP8_E4M3; };
     const bool shared_ok =
         sh_gu_w_it != dev_weights_map.end() && sh_gu_s_it != dev_weights_map.end() &&
         sh_dn_w_it != dev_weights_map.end() && sh_dn_s_it != dev_weights_map.end() &&
@@ -1688,11 +1671,10 @@ Status DeepSeekV4WeightLoader::AbsorbSharedExpertWeights(std::unordered_map<std:
     auto check_quant_status = [&](cudaError_t err, const std::string& w_name, int64_t q_rows, int64_t q_cols,
                                   const std::string& err_detail) -> Status {
       if (err != cudaSuccess) {
-        return Status(RET_RUNTIME_FAILED,
-                      fmt::format("V4: Dev_rank: {}, [PostProcess] FP8->MXFP4 quant failed for {} "
-                                  "(rows={}, cols={}, block={}x{}): {} ({})",
-                                  dev_rank, w_name, q_rows, q_cols, block_n, block_k,
-                                  cudaGetErrorString(err), err_detail));
+        return Status(RET_RUNTIME_FAILED, fmt::format("V4: Dev_rank: {}, [PostProcess] FP8->MXFP4 quant failed for {} "
+                                                      "(rows={}, cols={}, block={}x{}): {} ({})",
+                                                      dev_rank, w_name, q_rows, q_cols, block_n, block_k,
+                                                      cudaGetErrorString(err), err_detail));
       }
       return Status();
     };
@@ -1707,8 +1689,8 @@ Status DeepSeekV4WeightLoader::AbsorbSharedExpertWeights(std::unordered_map<std:
     // Up half [inter_per_rank..2*inter_per_rank)
     qerr = llm_kernels::nvidia::moe::LaunchQuantizeFp8BlockwiseToMxfp4(
         stream, src_gu_w + src_gu_half_w_bytes, src_gu_s + src_gu_half_s_elems, dst_gu_w + gu_half_w_bytes,
-        dst_gu_s + gu_half_s_bytes, static_cast<int64_t>(moe_inter_size_per_rank),
-        static_cast<int64_t>(hidden_units), block_n, block_k, -1, -1, &quant_err);
+        dst_gu_s + gu_half_s_bytes, static_cast<int64_t>(moe_inter_size_per_rank), static_cast<int64_t>(hidden_units),
+        block_n, block_k, -1, -1, &quant_err);
     STATUS_CHECK_RETURN(check_quant_status(qerr, sh_gu_w_name + " [up_half]",
                                            static_cast<int64_t>(moe_inter_size_per_rank),
                                            static_cast<int64_t>(hidden_units), quant_err));
@@ -1728,10 +1710,9 @@ Status DeepSeekV4WeightLoader::AbsorbSharedExpertWeights(std::unordered_map<std:
   if (absorbed_layers > 0) {
     const cudaError_t sync_err = cudaStreamSynchronize(stream);
     if (sync_err != cudaSuccess) {
-      return Status(
-          RET_RUNTIME_FAILED,
-          fmt::format("V4: Dev_rank: {}, [PostProcess] shared-expert quant stream sync failed: {}",
-                      dev_rank, cudaGetErrorString(sync_err)));
+      return Status(RET_RUNTIME_FAILED,
+                    fmt::format("V4: Dev_rank: {}, [PostProcess] shared-expert quant stream sync failed: {}", dev_rank,
+                                cudaGetErrorString(sync_err)));
     }
     KLLM_LOG_INFO << fmt::format(
         "V4: Dev_rank: {}, [PostProcess] absorbed FP8 shared_expert into MXFP4 slot for {} MoE layers", dev_rank,
@@ -1777,19 +1758,18 @@ Status DeepSeekV4WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
           const size_t block_n = has_block_size ? deepseek_v4_config_->quant_config.weight_block_size[0] : 0;
           const size_t block_k = has_block_size ? deepseek_v4_config_->quant_config.weight_block_size[1] : 0;
           auto quant_scale_iter = dev_weights_map.find(weight_scale_name);
-          const bool grouped_fp8_supported =
-              has_block_size && quant_scale_iter != dev_weights_map.end() && block_n == block_k &&
-              (block_k == 32 || block_k == 128) && weight_tensor.shape.size() == 2 &&
-              weight_tensor.shape[1] % block_k == 0 && o_local_groups * o_lora_rank == weight_tensor.shape[0] &&
-              o_lora_rank % block_n == 0;
+          const bool grouped_fp8_supported = has_block_size && quant_scale_iter != dev_weights_map.end() &&
+                                             block_n == block_k && (block_k == 32 || block_k == 128) &&
+                                             weight_tensor.shape.size() == 2 && weight_tensor.shape[1] % block_k == 0 &&
+                                             o_local_groups * o_lora_rank == weight_tensor.shape[0] &&
+                                             o_lora_rank % block_n == 0;
           if (grouped_fp8_supported) {
             Tensor& quant_weight = weight_tensor;
             Tensor& quant_weight_scale = quant_scale_iter->second;
             const size_t k_dim = quant_weight.shape[1];
             const size_t scale_rows = DivRoundUp(o_lora_rank, block_n);
             const size_t scale_cols = DivRoundUp(k_dim, block_k);
-            if (quant_weight_scale.shape.size() == 2 &&
-                quant_weight_scale.shape[0] == o_local_groups * scale_rows &&
+            if (quant_weight_scale.shape.size() == 2 && quant_weight_scale.shape[0] == o_local_groups * scale_rows &&
                 quant_weight_scale.shape[1] == scale_cols) {
               // Shape-only presentation: [o_local_groups * N, K] -> [G, N, K], and the same
               // grouping for the [o_local_groups * N / block_n, K / block_k] scales.

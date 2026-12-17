@@ -511,16 +511,6 @@ python serving_server.py \
 Legacy fixed request bucketing is opt-in through `pp_multibatch_wb_strategy.enable` and cannot be combined with executor build-ahead.
 Note: In the current version, multi-batch inter-node communication requires TCP (`export USE_TCP_DATA_CHANNEL=1`); NCCL support for multi-batch is planned for a future release.
 
-3. Improving Service Startup Speed (Optional):
-
-If you find that the service startup is too slow, you can accelerate the process by configuring the following environment variables to generate a cached model. 
-Upon subsequent service startups, the cached model will be loaded, thereby reducing startup latency.
-```bash
-export ENABLE_MODEL_CACHE=1
-export MODEL_CACHE_PATH=/xxx_cache_model_dir/
-```
-Note: Both the generation and utilization of the cached model require the above environment variables to be set. Additionally, these configurations must be applied on every node.
-
 ##### 4.3.3 Single-Node 8-GPU Execution of the DeepSeek-R1-0528-GPTQ-int4 Model
 
 ```bash
@@ -535,7 +525,6 @@ python serving_server.py \
 --config_file ${GIT_PROJECT_REPO_ROOT}/examples/deepseek_int4_perf.yaml \
 --port service_port
 ```
-Note: The startup of int4 models can also be accelerated by configuring the environment variables for generating cached models as described in Section 4.3.2.
 
 ##### 4.3.4 Performance Stress Testing (General)
 ```bash

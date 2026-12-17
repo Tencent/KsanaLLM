@@ -15,6 +15,7 @@
 
 #include "models/deepseek_v4/deepseek_v4_config.h"
 #include "models/deepseek_v4/deepseek_v4_weight_loader.h"
+#include "models/deepseek_v4/deepseek_v4_weight_utils.h"
 #include "models/weight_method/w4a8_klx_expert_names.h"
 #include "nlohmann/json.hpp"
 #include "test.h"
@@ -58,22 +59,6 @@ void WriteJsonFile(const std::string& path, const nlohmann::json& json) {
 // since it is file-static and not exposed in the header.
 bool IsRawMtpWeightName(const std::string& weight_name) {
   return weight_name.rfind("mtp.", 0) == 0 || weight_name.find("model.mtp.") != std::string::npos;
-}
-
-// Replicate the MTP weight name rewriting logic from ProcessModelWeights.
-// Returns the rewritten name, or the original if not an MTP weight.
-std::string RewriteMtpWeightName(const std::string& origin_name, size_t num_layer) {
-  std::string file_weight_name = origin_name;
-  if (auto mtp_pos = file_weight_name.find("model.mtp."); mtp_pos != std::string::npos) {
-    if (auto dot_pos = file_weight_name.find('.', mtp_pos + strlen("model.mtp.")); dot_pos != std::string::npos) {
-      int mtp_idx =
-          std::stoi(file_weight_name.substr(mtp_pos + strlen("model.mtp."), dot_pos - mtp_pos - strlen("model.mtp.")));
-      int mapped_layer = static_cast<int>(num_layer) + mtp_idx;
-      file_weight_name = file_weight_name.substr(0, mtp_pos) + "model.layers." + std::to_string(mapped_layer) + "." +
-                         file_weight_name.substr(dot_pos + 1);
-    }
-  }
-  return file_weight_name;
 }
 
 }  // namespace
@@ -231,7 +216,7 @@ TEST(MtpWeightRewriteTest, RewriteSingleMtp) {
   size_t num_layer = 61;
   std::string input = "model.mtp.0.attn.wq_a.weight";
   std::string expected = "model.layers.61.attn.wq_a.weight";
-  EXPECT_EQ(RewriteMtpWeightName(input, num_layer), expected);
+  EXPECT_EQ(RewriteV4MtpWeightName(input, num_layer, true), expected);
 }
 
 TEST(MtpWeightRewriteTest, RewriteMultipleMtp) {
@@ -240,36 +225,50 @@ TEST(MtpWeightRewriteTest, RewriteMultipleMtp) {
   std::string input1 = "model.mtp.1.attn.wq_a.weight";
   std::string input2 = "model.mtp.2.attn.wq_a.weight";
 
-  EXPECT_EQ(RewriteMtpWeightName(input0, num_layer), "model.layers.61.attn.wq_a.weight");
-  EXPECT_EQ(RewriteMtpWeightName(input1, num_layer), "model.layers.62.attn.wq_a.weight");
-  EXPECT_EQ(RewriteMtpWeightName(input2, num_layer), "model.layers.63.attn.wq_a.weight");
+  EXPECT_EQ(RewriteV4MtpWeightName(input0, num_layer, true), "model.layers.61.attn.wq_a.weight");
+  EXPECT_EQ(RewriteV4MtpWeightName(input1, num_layer, true), "model.layers.62.attn.wq_a.weight");
+  EXPECT_EQ(RewriteV4MtpWeightName(input2, num_layer, true), "model.layers.63.attn.wq_a.weight");
 }
 
 TEST(MtpWeightRewriteTest, NonMtpWeightUnchanged) {
   size_t num_layer = 61;
   std::string input = "model.layers.0.attn.wq_a.weight";
-  EXPECT_EQ(RewriteMtpWeightName(input, num_layer), input);
+  EXPECT_EQ(RewriteV4MtpWeightName(input, num_layer, true), input);
 
   std::string input2 = "model.embed_tokens.weight";
-  EXPECT_EQ(RewriteMtpWeightName(input2, num_layer), input2);
+  EXPECT_EQ(RewriteV4MtpWeightName(input2, num_layer, true), input2);
 }
 
 TEST(MtpWeightRewriteTest, RewritePreservesSuffix) {
   size_t num_layer = 10;
   std::string input = "model.mtp.3.mlp.experts.0.gate_proj.weight";
   std::string expected = "model.layers.13.mlp.experts.0.gate_proj.weight";
-  EXPECT_EQ(RewriteMtpWeightName(input, num_layer), expected);
+  EXPECT_EQ(RewriteV4MtpWeightName(input, num_layer, true), expected);
 }
 
 TEST(MtpWeightRewriteTest, RewritePreservesPrefix) {
   size_t num_layer = 10;
   // Weight name with a prefix before model.mtp.
   std::string input = "base_model.model.mtp.1.attn.wo_b.weight";
-  std::string result = RewriteMtpWeightName(input, num_layer);
+  const auto result = RewriteV4MtpWeightName(input, num_layer, true);
+  ASSERT_TRUE(result.has_value());
   // The prefix "base_model." should be preserved, and mtp.1 → layers.11
-  EXPECT_NE(result, input);
-  EXPECT_TRUE(result.find("model.layers.11.") != std::string::npos);
-  EXPECT_TRUE(result.find("base_model.") != std::string::npos);
+  EXPECT_EQ(*result, "base_model.model.layers.11.attn.wo_b.weight");
+}
+
+TEST(MtpWeightRewriteTest, DisabledMtpIsSkipped) {
+  EXPECT_EQ(RewriteV4MtpWeightName("model.mtp.0.mlp.gate.weight", 40, false), std::nullopt);
+  EXPECT_EQ(RewriteV4MtpWeightName("base_model.model.mtp.2.attn.wq_a.weight", 40, false), std::nullopt);
+}
+
+TEST(MtpWeightRewriteTest, DisabledMtpKeepsBackboneWeights) {
+  const std::string input = "model.layers.0.mlp.gate.weight";
+  EXPECT_EQ(RewriteV4MtpWeightName(input, 40, false), input);
+}
+
+TEST(MtpWeightRewriteTest, MissingStageSuffixIsUnchanged) {
+  const std::string input = "model.mtp.0";
+  EXPECT_EQ(RewriteV4MtpWeightName(input, 40, true), input);
 }
 
 // ---------------------------------------------------------------------------
@@ -1484,18 +1483,12 @@ TEST_F(DeepSeekV4WeightLoaderIntegrationTest, SharedExpertAbsorbedIntoMxfp4AndFa
 
   // Layer 0 has distinct gate_proj (0x38=1.0 * 0.5 = 0.5) and up_proj (0x40=2.0 * 1.0 = 2.0), down_proj = 0.25;
   // Layer 1 omits shared_expert to test fallback shrink.
-  host_weights["model.layers.0.mlp.shared_expert.gate_proj.weight"] =
-      make_u8({I, H}, DataType::TYPE_FP8_E4M3, 0x38);
-  host_weights["model.layers.0.mlp.shared_expert.gate_proj.weight_scale_inv"] =
-      make_f32({I / 32, H / 32}, 0.5f);
-  host_weights["model.layers.0.mlp.shared_expert.up_proj.weight"] =
-      make_u8({I, H}, DataType::TYPE_FP8_E4M3, 0x40);
-  host_weights["model.layers.0.mlp.shared_expert.up_proj.weight_scale_inv"] =
-      make_f32({I / 32, H / 32}, 1.0f);
-  host_weights["model.layers.0.mlp.shared_expert.down_proj.weight"] =
-      make_u8({H, I}, DataType::TYPE_FP8_E4M3, 0x38);
-  host_weights["model.layers.0.mlp.shared_expert.down_proj.weight_scale_inv"] =
-      make_f32({H / 32, I / 32}, 0.25f);
+  host_weights["model.layers.0.mlp.shared_expert.gate_proj.weight"] = make_u8({I, H}, DataType::TYPE_FP8_E4M3, 0x38);
+  host_weights["model.layers.0.mlp.shared_expert.gate_proj.weight_scale_inv"] = make_f32({I / 32, H / 32}, 0.5f);
+  host_weights["model.layers.0.mlp.shared_expert.up_proj.weight"] = make_u8({I, H}, DataType::TYPE_FP8_E4M3, 0x40);
+  host_weights["model.layers.0.mlp.shared_expert.up_proj.weight_scale_inv"] = make_f32({I / 32, H / 32}, 1.0f);
+  host_weights["model.layers.0.mlp.shared_expert.down_proj.weight"] = make_u8({H, I}, DataType::TYPE_FP8_E4M3, 0x38);
+  host_weights["model.layers.0.mlp.shared_expert.down_proj.weight_scale_inv"] = make_f32({H / 32, I / 32}, 0.25f);
 
   ASSERT_TRUE(weight_loader_->PreProcessModelWeights(host_weights).OK());
   ASSERT_TRUE(weight_loader_->ProcessModelWeights(host_weights, 0, device_weights, left_host_weights).OK());
@@ -1519,11 +1512,11 @@ TEST_F(DeepSeekV4WeightLoaderIntegrationTest, SharedExpertAbsorbedIntoMxfp4AndFa
                   q_stream, sh_gu_w.GetPtr<uint8_t>(), sh_gu_s.GetPtr<float>(), q_gu_w.GetPtr<uint8_t>(),
                   q_gu_s.GetPtr<uint8_t>(), I, H, 32, 32),
               cudaSuccess);
-    ASSERT_EQ(llm_kernels::nvidia::moe::LaunchQuantizeFp8BlockwiseToMxfp4(
-                  q_stream, sh_gu_w.GetPtr<uint8_t>() + src_gu_half_w_bytes,
-                  sh_gu_s.GetPtr<float>() + src_gu_half_s_elems, q_gu_w.GetPtr<uint8_t>() + gu_half_w_bytes,
-                  q_gu_s.GetPtr<uint8_t>() + gu_half_s_bytes, I, H, 32, 32),
-              cudaSuccess);
+    ASSERT_EQ(
+        llm_kernels::nvidia::moe::LaunchQuantizeFp8BlockwiseToMxfp4(
+            q_stream, sh_gu_w.GetPtr<uint8_t>() + src_gu_half_w_bytes, sh_gu_s.GetPtr<float>() + src_gu_half_s_elems,
+            q_gu_w.GetPtr<uint8_t>() + gu_half_w_bytes, q_gu_s.GetPtr<uint8_t>() + gu_half_s_bytes, I, H, 32, 32),
+        cudaSuccess);
     ASSERT_EQ(llm_kernels::nvidia::moe::LaunchQuantizeFp8BlockwiseToMxfp4(
                   q_stream, sh_dn_w.GetPtr<uint8_t>(), sh_dn_s.GetPtr<float>(), q_dn_w.GetPtr<uint8_t>(),
                   q_dn_s.GetPtr<uint8_t>(), H, I, 32, 32),

@@ -191,7 +191,7 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
 
       const size_t full_dp_context_tokens = model_input->dp_context_tokens;
       const size_t dp_decode_tokens_now = model_input->dp_decode_tokens;  // real value, never modified below
-      const size_t local_dp_context_tokens = model_input->flash_meta->local_abs_positions.size();
+      const size_t local_dp_context_tokens = model_input->flash_meta->local_abs_positions.GetElementNumber();
       const size_t combined_tokens = local_dp_context_tokens + dp_decode_tokens_now;
 
       // Build the combined buffer: this rank's CP-local prefill-shard rows first, decode rows second
@@ -204,9 +204,9 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
       Tensor hidden_prefill_dst = hidden_buffer_tensors_0[0].GetView({local_dp_context_tokens, hidden_units}, 0);
       Tensor residual_prefill_dst = residual_buffer[0].GetView({local_dp_context_tokens, hidden_units}, 0);
       STATUS_CHECK_RETURN(cp_communicator_->ScatterToLocal(hidden_prefill_src, hidden_prefill_dst,
-                                                           model_input->flash_meta->local_abs_positions_dev));
+                                                           model_input->flash_meta->local_abs_positions));
       STATUS_CHECK_RETURN(cp_communicator_->ScatterToLocal(residual_prefill_src, residual_prefill_dst,
-                                                           model_input->flash_meta->local_abs_positions_dev));
+                                                           model_input->flash_meta->local_abs_positions));
 
       if (dp_decode_tokens_now > 0) {
         // Decode rows need no CP transform -- relocate them straight from the stash into the slot

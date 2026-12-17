@@ -14,6 +14,46 @@ class Dsv41MqaTest : public Dsv41MqaTestBase {
   void CheckPrefillDecode(uint32_t ratio, DataType state_dtype = kCompressorStateType, bool int8_queries = false);
 };
 
+TEST(Dsv41InputLayoutTest, MixedDtypesAndOptionalFields) {
+  std::vector<size_t> offsets, widths;
+  std::vector<DataType> types;
+  const auto record = [&](auto, DataType dtype, size_t width, size_t offset, size_t) {
+    offsets.push_back(offset);
+    widths.push_back(width);
+    types.push_back(dtype);
+  };
+  EXPECT_EQ(LayoutDsv41InputFields(1, TYPE_BF16, 17, 19, 3, record), 140u);
+  EXPECT_EQ(offsets, (std::vector<size_t>{0, 64, 128}));
+  EXPECT_EQ(widths, (std::vector<size_t>{17, 19, 3}));
+  EXPECT_EQ(types, (std::vector<DataType>{TYPE_BF16, TYPE_BF16, TYPE_FP32}));
+  offsets.clear();
+  EXPECT_EQ(LayoutDsv41InputFields(1, TYPE_FP32, 17, 19, 3, record), 268u);
+  EXPECT_EQ(offsets, (std::vector<size_t>{0, 128, 256}));
+  offsets.clear();
+  EXPECT_EQ(LayoutDsv41InputFields(1, TYPE_BF16, 17, 0, 3, record), 76u);
+  EXPECT_EQ(offsets, (std::vector<size_t>{0, 64}));
+  EXPECT_EQ(LayoutDsv41InputFields(1, TYPE_BF16, 17, 19, 0, record), 102u);
+  EXPECT_EQ(LayoutDsv41InputFields(0, TYPE_BF16, 17, 19, 3, record), 0u);
+}
+
+TEST(Dsv41InputLayoutTest, CapacityCoversAllReservedRowsAndProjectionWidths) {
+  for (size_t rows : {size_t{1}, size_t{3}, size_t{33}}) {
+    // The fixed C2 reservation covers every supported compression ratio.
+    const size_t capacity =
+        LayoutDsv41InputFields(rows, TYPE_BF16, 17, 2 * 19, 3, [](auto, DataType, size_t, size_t, size_t) {});
+    for (size_t ratio : {size_t{0}, size_t{1}, size_t{2}}) {
+      for (size_t index_width : {size_t{0}, size_t{3}}) {
+        const size_t used = LayoutDsv41InputFields(rows, TYPE_BF16, 17, ratio * 19, index_width,
+                                                   [&](auto, DataType, size_t, size_t offset, size_t bytes) {
+                                                     EXPECT_EQ(offset % 64, 0u);
+                                                     EXPECT_LE(offset + bytes, capacity);
+                                                   });
+        EXPECT_LE(used, capacity);
+      }
+    }
+  }
+}
+
 TEST(TensorBufferScopeTest, PreservesExclusiveOwnershipAndUnwindRelease) {
   TensorBuffer buffer;
   EXPECT_FALSE(buffer.IsInUse());

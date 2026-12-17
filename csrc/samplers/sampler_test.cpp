@@ -3,7 +3,6 @@
  * ==============================================================================*/
 
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -421,19 +420,19 @@ TEST_F(SamplerTest, ArgMaxSamplerTest) {
 }
 
 TEST_F(SamplerTest, ArgMaxEqualSamplerTest) {
-  if (std::getenv("ENABLE_NEW_ARGMAX") == nullptr) {
-    return;
-  }
 #ifdef ENABLE_TOPS
   GTEST_SKIP_("ZiXiao not support this test temporary.");
 #endif
-  // If there are multiple maximal values then the indices of the first maximal value are returned.
-  // Refer to
-  // https://pytorch.org/docs/stable/generated/torch.argmax.html
+#ifdef ENABLE_CUDA
+  // NVIDIA preserves the existing 512-thread tree's tie order.
+  constexpr int expected_token = 10;
+#else
+  // Other backends return the first maximal value's index.
+  constexpr int expected_token = 3;
+#endif
   SamplingRequest sample_req = GetSamlingRequest();
 
-  // Assign a value of 1 to the logits for token_id=3 and token_id=10, and the sampler result
-  // should be 3.
+  // Assign equal maximal logits to token_id=3 and token_id=10.
   std::vector<float> logits_buf_cpu(vocab_size_);
   logits_buf_cpu[3] = 1.f;
   logits_buf_cpu[10] = 1.f;
@@ -442,7 +441,7 @@ TEST_F(SamplerTest, ArgMaxEqualSamplerTest) {
 
   sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
   EXPECT_EQ(1, (*sample_req.sampling_result_tokens).size());
-  EXPECT_EQ(3, (*sample_req.sampling_result_tokens).back());
+  EXPECT_EQ(expected_token, (*sample_req.sampling_result_tokens).back());
 }
 
 TEST_F(SamplerTest, TemperatureAutoVerifyTest) {

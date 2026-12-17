@@ -530,15 +530,6 @@ python serving_server.py \
 旧的固定请求分桶通过 `pp_multibatch_wb_strategy.enable` 显式开启，不能与 Executor build-ahead 同时使用。
 备注：当前版本的 multi-batch 节点间通信必须使用 TCP（`export USE_TCP_DATA_CHANNEL=1`），NCCL 支持将在后续版本提供。
 
-3. 提升服务启动速度（可选）:
-
-如果你觉得服务启动过慢，可以通过配置以下环境变量生成cache模型，这样在下一次服务启动的时候会加载cache模型，加快服务启动。
-```bash
-export ENABLE_MODEL_CACHE=1
-export MODEL_CACHE_PATH=/xxx_cache_model_dir/
-```
-备注：生成cache模型和使用cache模型都需配置以上环境变量，且每个节点都需要配置。
-
 ##### 4.3.3 单机8卡H20执行DeepSeek-R1-0528-GPTQ-int4模型
 
 ```bash
@@ -553,7 +544,6 @@ python serving_server.py \
 --config_file ${GIT_PROJECT_REPO_ROOT}/examples/deepseek_int4_perf.yaml \
 --port service_port
 ```
-备注：int4模型的服务启动也可以通过配置4.3.2中的生成cache模型的环境变量来加速
 
 ##### 4.3.4 性能压测（通用）
 ```bash
