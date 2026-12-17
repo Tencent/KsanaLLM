@@ -4,6 +4,8 @@
 
 #include "layers/flash_sparse_mla_attention_layer.h"
 
+#include <type_traits>
+
 #include "csrc/kernels/nvidia/concat/concat.h"
 #include "csrc/kernels/nvidia/flash_sparse_mla/flash_sparse_mla.h"
 #include "csrc/kernels/nvidia/paged_attention/cache_copy_flash_attn_layout.h"
@@ -158,12 +160,25 @@ Status FlashSparseMlaAttentionLayer::ForwardT(const FlashSparseMlaAttentionInput
     workspace_ptr += token_num * dst_pitch;
   }
   // Invoke sparse mla kernel to compute the output [token_num, num_heads_q, kv_lora_rank]
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE>(
-      expanded_q_ptr, kcache_ptr, indices_ptr, tile_scheduler_metadata_ptr, num_splits_ptr,
-      /*sched_meta_initialized*/ tile_scheduler_metadata_tensor.shape[2] != 0,
-      /*batch_size*/ 1, token_num, num_heads, head_size_q, num_blocks, this->block_token_num_, /*num_heads_k*/ 1,
-      /*kcache_batch_stride*/ this->block_size_, topk, this->kv_lora_rank_, this->attn_scale_, stream,
-      reinterpret_cast<float*>(workspace_ptr), expanded_out_ptr));
+  auto invoke_sparse_mla = [&](auto swap_ab_tag) {
+    constexpr bool kUseSwapAb = decltype(swap_ab_tag)::value;
+    CUDA_CHECK_LAST_ERROR((
+        llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE, kUseSwapAb>(
+        expanded_q_ptr, kcache_ptr, indices_ptr, tile_scheduler_metadata_ptr, num_splits_ptr,
+        /*sched_meta_initialized*/ tile_scheduler_metadata_tensor.shape[2] != 0,
+        /*batch_size*/ 1, token_num, num_heads, head_size_q, num_blocks, this->block_token_num_, /*num_heads_k*/ 1,
+        /*kcache_batch_stride*/ this->block_size_, topk, this->kv_lora_rank_, this->attn_scale_, stream,
+        reinterpret_cast<float*>(workspace_ptr), expanded_out_ptr)));
+  };
+  if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
+    if (num_heads == 16) {
+      invoke_sparse_mla(std::true_type{});
+    } else {
+      invoke_sparse_mla(std::false_type{});
+    }
+  } else {
+    invoke_sparse_mla(std::false_type{});
+  }
   if (KV_DTYPE != llm_kernels::utils::KVCacheType::kFp8E4M3 && this->num_heads_ < kMinNumHeads) {
     const size_t dst_pitch = this->num_heads_ * this->kv_lora_rank_ * sizeof(SCALAR_T);
     const size_t src_pitch = kMinNumHeads * this->kv_lora_rank_ * sizeof(SCALAR_T);

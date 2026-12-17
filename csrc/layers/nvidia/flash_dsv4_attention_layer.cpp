@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 
 #include "csrc/kernels/nvidia/flash_sparse_mla/flash_sparse_mla.h"
 #include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/rope.h"
@@ -377,21 +378,39 @@ Status FlashDsv4AttentionLayer::ForwardAttendOnlyT(const Dsv4AttentionInputs& in
   }
 #endif
 
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE>(
-      expanded_q_ptr, kcache_ptr, indices_ptr, tile_scheduler_metadata_ptr, num_splits_ptr,
-      /*sched_meta_initialized, shape[2] is the init flag*/ tile_scheduler_metadata_tensor.shape[2] != 0,
-      /*batch_size*/ 1, token_num, attend_num_heads, this->head_size_, num_blocks, this->block_token_num_,
-      /*num_heads_k*/ 1,
-      /*kcache_batch_stride*/ static_cast<int>(swa_block_size), topk, this->head_size_, this->attn_scale_, stream,
-      reinterpret_cast<float*>(workspace_ptr), expanded_out_ptr,
+  auto invoke_sparse_mla = [&](auto swap_ab_tag) {
+    constexpr bool kUseSwapAb = decltype(swap_ab_tag)::value;
+    CUDA_CHECK_LAST_ERROR((
+        llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE, kUseSwapAb>(
+        expanded_q_ptr, kcache_ptr, indices_ptr, tile_scheduler_metadata_ptr, num_splits_ptr,
+        /*sched_meta_initialized, shape[2] is the init flag*/ tile_scheduler_metadata_tensor.shape[2] != 0,
+        /*batch_size*/ 1, token_num, attend_num_heads, this->head_size_, num_blocks, this->block_token_num_,
+        /*num_heads_k*/ 1,
+        /*kcache_batch_stride*/ static_cast<int>(swa_block_size), topk, this->head_size_, this->attn_scale_, stream,
+        reinterpret_cast<float*>(workspace_ptr), expanded_out_ptr,
 #if defined(HAS_SM120) || defined(HAS_SM120A)
-      swa_topk_length_ptr,
+        swa_topk_length_ptr,
 #else
-      /*topk_length_ptr*/ nullptr,
+        /*topk_length_ptr*/ nullptr,
 #endif
-      attn_sink_ptr, extra_kcache_ptr, extra_indices_ptr, extra_topk_length_ptr, extra_num_blocks,
-      this->compressed_block_token_num_, extra_topk,
-      /*extra_kcache_batch_stride*/ this->block_size_));
+        attn_sink_ptr, extra_kcache_ptr, extra_indices_ptr, extra_topk_length_ptr, extra_num_blocks,
+        this->compressed_block_token_num_, extra_topk,
+        /*extra_kcache_batch_stride*/ this->block_size_)));
+  };
+  if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+    const bool use_swap_ab = !is_sm120_sparse_mla_ && attend_num_heads == 16;
+#else
+    const bool use_swap_ab = attend_num_heads == 16;
+#endif
+    if (use_swap_ab) {
+      invoke_sparse_mla(std::true_type{});
+    } else {
+      invoke_sparse_mla(std::false_type{});
+    }
+  } else {
+    invoke_sparse_mla(std::false_type{});
+  }
   if (squeeze_from_scratch) {
     const size_t dst_pitch = this->num_heads_ * this->head_size_ * sizeof(SCALAR_T);
     const size_t src_pitch = kMaxNumHeads * this->head_size_ * sizeof(SCALAR_T);
@@ -643,22 +662,40 @@ Status FlashDsv4AttentionLayer::ForwardT(const Dsv4AttentionInputs& inputs, Tens
 
   // Invoke sparse mla kernel to compute the output [token_num, num_heads_q, head_dim]
   // primary stride = swa_block_size (SWA pool); extra stride = main KV block_size_ (compressed KV in main pool)
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE>(
-      expanded_q_ptr, kcache_ptr, indices_ptr, tile_scheduler_metadata_ptr, num_splits_ptr,
-      /*sched_meta_initialized, shape[2] is the init flag*/ tile_scheduler_metadata_tensor.shape[2] != 0,
-      /*batch_size*/ 1, token_num, num_heads, this->head_size_, num_blocks, this->block_token_num_,
-      /*num_heads_k*/ 1,
-      /*kcache_batch_stride*/ static_cast<int>(swa_block_size), topk, this->head_size_, this->attn_scale_, stream,
-      reinterpret_cast<float*>(workspace_ptr), expanded_out_ptr,
+  auto invoke_sparse_mla = [&](auto swap_ab_tag) {
+    constexpr bool kUseSwapAb = decltype(swap_ab_tag)::value;
+    CUDA_CHECK_LAST_ERROR((
+        llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE, kUseSwapAb>(
+        expanded_q_ptr, kcache_ptr, indices_ptr, tile_scheduler_metadata_ptr, num_splits_ptr,
+        /*sched_meta_initialized, shape[2] is the init flag*/ tile_scheduler_metadata_tensor.shape[2] != 0,
+        /*batch_size*/ 1, token_num, num_heads, this->head_size_, num_blocks, this->block_token_num_,
+        /*num_heads_k*/ 1,
+        /*kcache_batch_stride*/ static_cast<int>(swa_block_size), topk, this->head_size_, this->attn_scale_, stream,
+        reinterpret_cast<float*>(workspace_ptr), expanded_out_ptr,
 
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
-      /*topk_length_ptr*/ swa_topk_length_ptr, attn_sink_ptr, extra_kcache_ptr, extra_indices_ptr,
-      extra_topk_length_sm120_ptr != nullptr ? extra_topk_length_sm120_ptr : extra_topk_length_ptr,
+        /*topk_length_ptr*/ swa_topk_length_ptr, attn_sink_ptr, extra_kcache_ptr, extra_indices_ptr,
+        extra_topk_length_sm120_ptr != nullptr ? extra_topk_length_sm120_ptr : extra_topk_length_ptr,
 #else
-      /*topk_length_ptr*/ nullptr, attn_sink_ptr, extra_kcache_ptr, extra_indices_ptr, extra_topk_length_ptr,
+        /*topk_length_ptr*/ nullptr, attn_sink_ptr, extra_kcache_ptr, extra_indices_ptr, extra_topk_length_ptr,
 #endif
-      extra_num_blocks, this->compressed_block_token_num_, extra_topk,
-      /*extra_kcache_batch_stride*/ this->block_size_));
+        extra_num_blocks, this->compressed_block_token_num_, extra_topk,
+        /*extra_kcache_batch_stride*/ this->block_size_)));
+  };
+  if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+    const bool use_swap_ab = !is_sm120_sparse_mla_ && num_heads == 16;
+#else
+    const bool use_swap_ab = num_heads == 16;
+#endif
+    if (use_swap_ab) {
+      invoke_sparse_mla(std::true_type{});
+    } else {
+      invoke_sparse_mla(std::false_type{});
+    }
+  } else {
+    invoke_sparse_mla(std::false_type{});
+  }
   if constexpr (KV_DTYPE != llm_kernels::utils::KVCacheType::kFp8E4M3) {
 #if (defined(HAS_SM120) || defined(HAS_SM120A))
     if (expand_heads) {

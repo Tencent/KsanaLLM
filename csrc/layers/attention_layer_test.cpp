@@ -13,10 +13,15 @@
 #  include <pybind11/embed.h>
 #  include <torch/torch.h>
 
+#  include <cmath>
+
 #  include "csrc/kernels/nvidia/flash_sparse_mla/flash_sparse_mla.h"
 #  include "kernels/nvidia/flash_attn_cpp_wrapper.h"
 #  include "layers/dsv4_attention_types.h"
+#  include "csrc/kernels/nvidia/others/sglang/main/deepseek_v4/rope.h"
+#  include "csrc/kernels/nvidia/others/vllm/main/deepseek_v4/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.h"
 #  include "layers/flash_dsv4_attention_layer.h"
+#  include "layers/paged_dsv4_attention_layer.h"
 #  include "layers/gather_first_dim_layer.h"
 #  include "utils/attention_backend/flash_attention_backend.h"
 #endif
@@ -2456,6 +2461,577 @@ TEST_F(LayerTest, FlashDsv4AttentionLayerCPMultiRequestZigzagTest) {
   EXPECT_EQ(mismatch_count, 0) << "two-request (20+15 tokens) CP-zigzag 17-local-row attend diverges from the "
                                << "same rows of the full multi-request attend on " << mismatch_count << "/"
                                << (kLocalRows * row_elems) << " elements";
+#  endif
+}
+
+TEST_F(LayerTest, FlashDsv4AttentionLayerFp8SwapAbEquivalenceTest) {
+#  ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#  else
+  if (!IsHopper()) {
+    GTEST_SKIP() << "SwapAB sparse MLA test requires SM90/90a.";
+  }
+  constexpr int kNumHeads = 16;
+  constexpr int kQkRopeHeadDim = 64;
+  constexpr int kQkNopeHeadDim = 448;
+  constexpr int kHeadDim = kQkRopeHeadDim + kQkNopeHeadDim;
+  constexpr int kBlockTokenNum = 64;
+  constexpr uint32_t kCompressRatio = 2;
+  constexpr int kCompressedBlockTokenNum = kBlockTokenNum / kCompressRatio;
+  constexpr int kMaxPositionEmbeddings = 2048;
+  constexpr int kTokenNum = 24;
+  constexpr int kMinNumHeads = 64;
+  constexpr int kSwaTopk = 128;
+  constexpr int kExtraTopk = 64;
+
+  const size_t swa_block_bytes = static_cast<size_t>(kBlockTokenNum) * kHeadDim;
+  const size_t extra_block_bytes = static_cast<size_t>(kCompressedBlockTokenNum) * kHeadDim;
+
+  runtime_config.inter_data_type = TYPE_BF16;
+  runtime_config.attn_backend_config.block_token_num = kBlockTokenNum;
+  runtime_config.attn_backend_config.block_size = extra_block_bytes;
+  runtime_config.max_step_token_num = 128;
+  runtime_config.max_batch_size = 4;
+
+  auto ToBf16 = [](float f) -> uint16_t {
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return static_cast<uint16_t>(bits >> 16);
+  };
+  auto ToFloat = [](uint16_t bits16) {
+    uint32_t bits = static_cast<uint32_t>(bits16) << 16;
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+  };
+
+  Tensor cos_sin_cache(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                       {static_cast<size_t>(kMaxPositionEmbeddings), static_cast<size_t>(kQkRopeHeadDim)});
+  std::vector<std::any> params = {
+      QuantMode::QUANT_NONE,
+      1e-6f,
+      false,
+      0,
+      1,
+      kMaxPositionEmbeddings,
+      kNumHeads,
+      1,
+      static_cast<uint32_t>(kHeadDim),
+      kNumHeads * kHeadDim,
+      static_cast<size_t>(1),
+      TYPE_FP8_E4M3,
+      1.0f,
+      1.0f,
+      static_cast<uint32_t>(kQkRopeHeadDim),
+      10000.0f,
+      static_cast<uint32_t>(kQkRopeHeadDim),
+      static_cast<uint32_t>(kQkNopeHeadDim),
+      static_cast<uint32_t>(0),
+      static_cast<uint32_t>(0),
+      static_cast<uint32_t>(kHeadDim),
+      false,
+      PositionEncoding::ROPE,
+      std::any(cos_sin_cache.GetPtr<void>()),
+      RoPEScalingFactor{.use_deepseek_rope = true},
+      static_cast<int>(runtime_config.max_batch_size),
+      static_cast<size_t>(0),
+      0.0f,
+      static_cast<size_t>(0),
+      true,
+      Tensor(),
+      false,
+      kCompressRatio,
+  };
+
+  FlashDsv4AttentionLayer layer;
+  ASSERT_TRUE(layer.Init(params, runtime_config, context_, 0).OK());
+  const size_t ws_bytes = layer.GetWorkspaceSize();
+  auto workspace = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, std::vector<size_t>{ws_bytes});
+  layer.SetWorkspaceBuffer(workspace);
+
+  std::vector<uint16_t> q_host(kTokenNum * kNumHeads * kHeadDim);
+  for (size_t i = 0; i < q_host.size(); ++i) {
+    q_host[i] = ToBf16(0.02f * static_cast<float>(static_cast<int>(i % 73) - 36));
+  }
+  std::vector<uint16_t> kv_host(kTokenNum * kHeadDim);
+  for (size_t i = 0; i < kv_host.size(); ++i) {
+    kv_host[i] = ToBf16(0.03f * static_cast<float>(static_cast<int>(i % 59) - 29));
+  }
+
+  Tensor q_dev(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+               {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+  Tensor kv_dev(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                {static_cast<size_t>(kTokenNum), static_cast<size_t>(kHeadDim)});
+  Memcpy(q_dev.GetPtr<void>(), q_host.data(), q_host.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE);
+  Memcpy(kv_dev.GetPtr<void>(), kv_host.data(), kv_host.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE);
+
+  std::vector<int64_t> rotary_pos_host(kTokenNum);
+  std::vector<int32_t> raw_out_loc_host(kTokenNum);
+  for (int i = 0; i < kTokenNum; ++i) {
+    rotary_pos_host[i] = i;
+    raw_out_loc_host[i] = i;
+  }
+  Tensor rotary_pos(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {static_cast<size_t>(kTokenNum)});
+  Tensor raw_out_loc(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kTokenNum)});
+  Memcpy(rotary_pos.GetPtr<void>(), rotary_pos_host.data(), rotary_pos_host.size() * sizeof(int64_t),
+         MEMCPY_HOST_TO_DEVICE);
+  Memcpy(raw_out_loc.GetPtr<void>(), raw_out_loc_host.data(), raw_out_loc_host.size() * sizeof(int32_t),
+         MEMCPY_HOST_TO_DEVICE);
+
+  std::vector<int32_t> swa_indices_host(kTokenNum * kSwaTopk, -1);
+  std::vector<int32_t> extra_indices_host(kTokenNum * kExtraTopk, -1);
+  for (int i = 0; i < kTokenNum; ++i) {
+    for (int j = 0; j <= i; ++j) {
+      swa_indices_host[i * kSwaTopk + (kSwaTopk - 1 - i + j)] = j;
+    }
+    const int comp_len = i / static_cast<int>(kCompressRatio);
+    for (int j = 0; j < comp_len; ++j) {
+      extra_indices_host[i * kExtraTopk + j] = j;
+    }
+  }
+  Tensor swa_indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                     {static_cast<size_t>(kTokenNum), static_cast<size_t>(kSwaTopk)});
+  Tensor extra_indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                       {static_cast<size_t>(kTokenNum), static_cast<size_t>(kExtraTopk)});
+  Memcpy(swa_indices.GetPtr<void>(), swa_indices_host.data(), swa_indices_host.size() * sizeof(int32_t),
+         MEMCPY_HOST_TO_DEVICE);
+  Memcpy(extra_indices.GetPtr<void>(), extra_indices_host.data(), extra_indices_host.size() * sizeof(int32_t),
+         MEMCPY_HOST_TO_DEVICE);
+
+  Tensor attn_sink(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+                   {static_cast<size_t>(kNumHeads), static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> sink_host(kNumHeads * kHeadDim, 0.0f);
+    for (int h = 0; h < kNumHeads; ++h) sink_host[h * kHeadDim] = 0.04f * static_cast<float>((h % 5) - 2);
+    Memcpy(attn_sink.GetPtr<void>(), sink_host.data(), sink_host.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE);
+  }
+
+  constexpr int64_t kNumBlocks = 4;
+  Tensor swa_pool(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
+                  {static_cast<size_t>(kNumBlocks) * swa_block_bytes});
+  Memset(swa_pool.GetPtr<void>(), 0, swa_pool.GetTotalBytes());
+  Tensor swa_ptr_tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(3)});
+  swa_ptr_tensor.GetPtr<int64_t>()[0] = kNumBlocks;
+  swa_ptr_tensor.GetPtr<int64_t>()[1] = static_cast<int64_t>(swa_block_bytes);
+  reinterpret_cast<void**>(swa_ptr_tensor.GetPtr<int64_t>())[2] = swa_pool.GetPtr<void>();
+
+  Tensor extra_pool(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
+                    {static_cast<size_t>(kNumBlocks) * extra_block_bytes});
+  {
+    std::vector<uint8_t> extra_host(extra_pool.GetTotalBytes());
+    for (size_t i = 0; i < extra_host.size(); ++i) {
+      // Deterministic valid small positive/negative fp8_e4m3 encodings (avoid NaN 0x7f/0xff)
+      extra_host[i] = static_cast<uint8_t>((i % 32) + ((i % 3 == 0) ? 0x80 : 0x20));
+    }
+    Memcpy(extra_pool.GetPtr<void>(), extra_host.data(), extra_host.size(), MEMCPY_HOST_TO_DEVICE);
+  }
+  Tensor extra_ptr_tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(3)});
+  extra_ptr_tensor.GetPtr<int64_t>()[0] = kNumBlocks;
+  reinterpret_cast<void**>(extra_ptr_tensor.GetPtr<int64_t>())[1] = extra_pool.GetPtr<void>();
+  reinterpret_cast<void**>(extra_ptr_tensor.GetPtr<int64_t>())[2] = nullptr;
+
+  Tensor tile_sched_meta_swap(
+      MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+      {static_cast<size_t>(llm_kernels::nvidia::GetNumSmParts(kNumHeads, 1)),
+       static_cast<size_t>(llm_kernels::nvidia::GetDecodingSchedMetaSize() / sizeof(int32_t)), 1});
+  tile_sched_meta_swap.shape[2] = 0;
+  Tensor num_splits_swap(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(2)});
+
+  Dsv4AttentionInputs inputs;
+  inputs.rotary_embedding_pos = &rotary_pos;
+  inputs.q = &q_dev;
+  inputs.kv = &kv_dev;
+  inputs.layer_swa_kv_cache = &swa_ptr_tensor;
+  inputs.tile_scheduler_metadata = &tile_sched_meta_swap;
+  inputs.num_splits = &num_splits_swap;
+  inputs.attn_sink = &attn_sink;
+  inputs.raw_out_loc = &raw_out_loc;
+  inputs.swa_indices = &swa_indices;
+  inputs.layer_extra_kv_cache = &extra_ptr_tensor;
+  inputs.extra_indices = &extra_indices;
+
+  Tensor out_swap(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                  {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+  ASSERT_TRUE(layer.Forward(inputs, &out_swap).OK());
+
+  // Also test split ForwardWriteOnly + ForwardAttendOnly under SwapAB
+  Tensor expanded_q_fp8(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
+                        {static_cast<size_t>(kTokenNum), static_cast<size_t>(kMinNumHeads * kHeadDim)});
+  ASSERT_TRUE(layer.ForwardWriteOnly(inputs, &expanded_q_fp8).OK());
+  Tensor tile_sched_meta_split(
+      MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+      {static_cast<size_t>(llm_kernels::nvidia::GetNumSmParts(kNumHeads, 1)),
+       static_cast<size_t>(llm_kernels::nvidia::GetDecodingSchedMetaSize() / sizeof(int32_t)), 1});
+  tile_sched_meta_split.shape[2] = 0;
+  Tensor num_splits_split(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(2)});
+  inputs.tile_scheduler_metadata = &tile_sched_meta_split;
+  inputs.num_splits = &num_splits_split;
+  Tensor out_split(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                   {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+  ASSERT_TRUE(layer.ForwardAttendOnly(inputs, expanded_q_fp8, &out_split).OK());
+
+  // Non-SwapAB direct reference on identical quantized Q and KV pools
+  Tensor tile_sched_meta_ref(
+      MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+      {static_cast<size_t>(llm_kernels::nvidia::GetNumSmParts(kNumHeads, 1)),
+       static_cast<size_t>(llm_kernels::nvidia::GetDecodingSchedMetaSize() / sizeof(int32_t)), 1});
+  tile_sched_meta_ref.shape[2] = 0;
+  Tensor num_splits_ref(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(2)});
+  Tensor ref_ws(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {ws_bytes});
+  Tensor out_ref(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                 {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+  auto stream = context_->device->GetPrimaryComputeStream().Get();
+  const float kSoftmaxScale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+  llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3,
+                                                       false>(
+      expanded_q_fp8.GetPtr<void>(), swa_pool.GetPtr<uint8_t>(), swa_indices.GetPtr<int>(),
+      tile_sched_meta_ref.GetPtr<int>(), num_splits_ref.GetPtr<int>(), false, /*batch_size*/ 1, kTokenNum,
+      kNumHeads, kHeadDim, kNumBlocks, kBlockTokenNum, /*num_heads_k*/ 1, static_cast<int>(swa_block_bytes),
+      kSwaTopk, kHeadDim, kSoftmaxScale, stream, ref_ws.GetPtr<float>(), out_ref.GetPtr<bfloat16>(), nullptr,
+      attn_sink.GetPtr<float>(), extra_pool.GetPtr<uint8_t>(), extra_indices.GetPtr<int>(), nullptr, kNumBlocks,
+      kCompressedBlockTokenNum, kExtraTopk, static_cast<int>(extra_block_bytes));
+  llm_kernels::nvidia::fused_qk_rope(
+      out_ref.GetPtr<bfloat16>() + kQkNopeHeadDim, nullptr, cos_sin_cache.GetPtr<bfloat16>(),
+      rotary_pos.GetPtr<int64_t>(), static_cast<int64_t>(kNumHeads * kHeadDim) * sizeof(bfloat16), 0,
+      static_cast<int64_t>(kHeadDim) * sizeof(bfloat16), 0, kNumHeads, 0u, kTokenNum, stream, /*inverse=*/true);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  const size_t total_elems = static_cast<size_t>(kTokenNum) * kNumHeads * kHeadDim;
+  std::vector<uint16_t> swap_h(total_elems), split_h(total_elems), ref_h(total_elems);
+  Memcpy(swap_h.data(), out_swap.GetPtr<void>(), total_elems * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(split_h.data(), out_split.GetPtr<void>(), total_elems * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(ref_h.data(), out_ref.GetPtr<void>(), total_elems * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+
+  double dot = 0.0, n_swap = 0.0, n_ref = 0.0, max_diff = 0.0;
+  int split_mismatch = 0;
+  for (size_t i = 0; i < total_elems; ++i) {
+    if (swap_h[i] != split_h[i]) ++split_mismatch;
+    double a = ToFloat(swap_h[i]), b = ToFloat(ref_h[i]);
+    ASSERT_TRUE(std::isfinite(a) && std::isfinite(b));
+    max_diff = std::max(max_diff, std::abs(a - b));
+    dot += a * b;
+    n_swap += a * a;
+    n_ref += b * b;
+  }
+  const double cos_sim = dot / (std::sqrt(n_swap) * std::sqrt(n_ref));
+  EXPECT_EQ(split_mismatch, 0);
+  EXPECT_LT(max_diff, 1e-2);
+  EXPECT_GT(cos_sim, 0.9999);
+#  endif
+}
+
+TEST_F(LayerTest, DirectSwapAbVsNonSwapAbKernelIsolationTest) {
+#  ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#  else
+  if (!IsHopper()) GTEST_SKIP();
+  constexpr int kB = 4, kH = 16, kD = 512, kBlkTok = 64, kBlocks = 4, kTopk = 128, kExtraTopk = 64;
+  auto stream = context_->device->GetPrimaryComputeStream().Get();
+  auto ToFloat = [](uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  for (int use_extra : {0, 1}) {
+    for (int sq : {1, 8}) {
+      int b = (sq == 1) ? kB : 1;
+      int ntok = b * sq;
+      Tensor q(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {size_t(ntok * kH * kD)});
+      Tensor kv(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {size_t(kBlocks * kBlkTok * kD)});
+      Tensor ekv(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {size_t(kBlocks * 32 * kD)});
+      std::vector<uint8_t> qh(ntok * kH * kD, 0x38);                  // 1.0 in fp8_e4m3
+      std::vector<uint8_t> kvh(kBlocks * kBlkTok * kD, 0x30);       // 0.5 in fp8_e4m3
+      std::vector<uint8_t> ekvh(kBlocks * 32 * kD, 0x34);           // 0.75 in fp8_e4m3
+      Memcpy(q.GetPtr<void>(), qh.data(), qh.size(), MEMCPY_HOST_TO_DEVICE);
+      Memcpy(kv.GetPtr<void>(), kvh.data(), kvh.size(), MEMCPY_HOST_TO_DEVICE);
+      Memcpy(ekv.GetPtr<void>(), ekvh.data(), ekvh.size(), MEMCPY_HOST_TO_DEVICE);
+      std::vector<int32_t> idxh(ntok * kTopk, -1), eidxh(ntok * kExtraTopk, -1);
+      for (int t = 0; t < ntok; ++t) {
+        for (int j = 0; j < 16; ++j) idxh[t * kTopk + j] = (t * 8 + j) % 128;
+        for (int j = 0; j < 16; ++j) eidxh[t * kExtraTopk + j] = (t * 4 + j) % 64;
+      }
+      Tensor idx(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {size_t(ntok), size_t(kTopk)});
+      Tensor eidx(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {size_t(ntok), size_t(kExtraTopk)});
+      Memcpy(idx.GetPtr<void>(), idxh.data(), idxh.size() * 4, MEMCPY_HOST_TO_DEVICE);
+      Memcpy(eidx.GetPtr<void>(), eidxh.data(), eidxh.size() * 4, MEMCPY_HOST_TO_DEVICE);
+      Tensor sink(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {size_t(kH)});
+      std::vector<float> sinkh(kH, 0.1f);
+      Memcpy(sink.GetPtr<void>(), sinkh.data(), sinkh.size() * 4, MEMCPY_HOST_TO_DEVICE);
+      size_t meta_w = llm_kernels::nvidia::GetDecodingSchedMetaSize() / sizeof(int32_t);
+      size_t meta_h = llm_kernels::nvidia::GetNumSmParts(kH, sq);
+      Tensor m1(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {meta_h, meta_w});
+      Tensor m2(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {meta_h, meta_w});
+      Tensor s1(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {size_t(b + 1)});
+      Tensor s2(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {size_t(b + 1)});
+      Tensor ws(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {size_t(64 * 1024 * 1024)});
+      Tensor out1(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {size_t(ntok * kH * kD)});
+      Tensor out2(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {size_t(ntok * kH * kD)});
+      llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<bfloat16, uint8_t,
+                                                           llm_kernels::utils::KVCacheType::kFp8E4M3, false>(
+          q.GetPtr<void>(), kv.GetPtr<uint8_t>(), idx.GetPtr<int>(), m1.GetPtr<int>(), s1.GetPtr<int>(), false,
+          b, sq, kH, kD, kBlocks, kBlkTok, 1, kBlkTok * kD, kTopk, kD, 0.044194f, stream, ws.GetPtr<float>(),
+          out1.GetPtr<bfloat16>(), nullptr, sink.GetPtr<float>(),
+          use_extra ? ekv.GetPtr<uint8_t>() : nullptr, use_extra ? eidx.GetPtr<int>() : nullptr, nullptr,
+          use_extra ? kBlocks : 0, use_extra ? 32 : 0, use_extra ? kExtraTopk : 0, use_extra ? 32 * kD : -1);
+      llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<bfloat16, uint8_t,
+                                                           llm_kernels::utils::KVCacheType::kFp8E4M3, true>(
+          q.GetPtr<void>(), kv.GetPtr<uint8_t>(), idx.GetPtr<int>(), m2.GetPtr<int>(), s2.GetPtr<int>(), false,
+          b, sq, kH, kD, kBlocks, kBlkTok, 1, kBlkTok * kD, kTopk, kD, 0.044194f, stream, ws.GetPtr<float>(),
+          out2.GetPtr<bfloat16>(), nullptr, sink.GetPtr<float>(),
+          use_extra ? ekv.GetPtr<uint8_t>() : nullptr, use_extra ? eidx.GetPtr<int>() : nullptr, nullptr,
+          use_extra ? kBlocks : 0, use_extra ? 32 : 0, use_extra ? kExtraTopk : 0, use_extra ? 32 * kD : -1);
+      StreamSynchronize(context_->device->GetPrimaryComputeStream());
+      std::vector<uint16_t> h1(ntok * kH * kD), h2(ntok * kH * kD);
+      Memcpy(h1.data(), out1.GetPtr<void>(), h1.size() * 2, MEMCPY_DEVICE_TO_HOST);
+      Memcpy(h2.data(), out2.GetPtr<void>(), h2.size() * 2, MEMCPY_DEVICE_TO_HOST);
+      double md = 0;
+      for (size_t i = 0; i < h1.size(); ++i) {
+        md = std::max(md, std::abs(static_cast<double>(ToFloat(h1[i])) - ToFloat(h2[i])));
+      }
+      EXPECT_LT(md, 1e-2);
+    }
+  }
+#  endif
+}
+
+TEST_F(LayerTest, PagedDsv4AttentionLayerFp8SwapAbEquivalenceTest) {
+#  ifndef ENABLE_CUDA
+  GTEST_SKIP();
+#  else
+  if (!IsHopper()) {
+    GTEST_SKIP() << "SwapAB sparse MLA test requires SM90/90a.";
+  }
+  constexpr int kNumHeads = 16;
+  constexpr int kQkRopeHeadDim = 64;
+  constexpr int kQkNopeHeadDim = 448;
+  constexpr int kHeadDim = kQkRopeHeadDim + kQkNopeHeadDim;
+  constexpr int kBlockTokenNum = 64;
+  constexpr uint32_t kCompressRatio = 2;
+  constexpr int kCompressedBlockTokenNum = kBlockTokenNum / kCompressRatio;
+  constexpr int kMaxPositionEmbeddings = 2048;
+  constexpr int kBatchSize = 4;
+  constexpr int kQSeqLen = 1;
+  constexpr int kTokenNum = kBatchSize * kQSeqLen;
+  constexpr int kSwaTopk = 128;
+  constexpr int kExtraTopk = 64;
+
+  const size_t swa_block_bytes = static_cast<size_t>(kBlockTokenNum) * kHeadDim;
+  const size_t extra_block_bytes = static_cast<size_t>(kCompressedBlockTokenNum) * kHeadDim;
+
+  runtime_config.inter_data_type = TYPE_BF16;
+  runtime_config.attn_backend_config.block_token_num = kBlockTokenNum;
+  runtime_config.attn_backend_config.block_size = extra_block_bytes;
+  runtime_config.max_step_token_num = 128;
+  runtime_config.max_batch_size = 8;
+
+  auto ToBf16 = [](float f) -> uint16_t {
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return static_cast<uint16_t>(bits >> 16);
+  };
+  auto ToFloat = [](uint16_t bits16) {
+    uint32_t bits = static_cast<uint32_t>(bits16) << 16;
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+  };
+
+  Tensor cos_sin_cache(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                       {static_cast<size_t>(kMaxPositionEmbeddings), static_cast<size_t>(kQkRopeHeadDim)});
+  std::vector<std::any> params = {
+      QuantMode::QUANT_NONE,
+      1e-6f,
+      false,
+      0,
+      1,
+      kMaxPositionEmbeddings,
+      kNumHeads,
+      1,
+      static_cast<uint32_t>(kHeadDim),
+      kNumHeads * kHeadDim,
+      static_cast<size_t>(1),
+      TYPE_FP8_E4M3,
+      1.0f,
+      1.0f,
+      static_cast<uint32_t>(kQkRopeHeadDim),
+      10000.0f,
+      static_cast<uint32_t>(kQkRopeHeadDim),
+      static_cast<uint32_t>(kQkNopeHeadDim),
+      static_cast<uint32_t>(0),
+      static_cast<uint32_t>(0),
+      static_cast<uint32_t>(kHeadDim),
+      false,
+      PositionEncoding::ROPE,
+      std::any(cos_sin_cache.GetPtr<void>()),
+      RoPEScalingFactor{.use_deepseek_rope = true},
+      static_cast<int>(runtime_config.max_batch_size),
+      static_cast<size_t>(0),
+      0.0f,
+      static_cast<size_t>(0),
+      true,
+      Tensor(),
+      false,
+      kCompressRatio,
+  };
+
+  PagedDsv4AttentionLayer layer;
+  ASSERT_TRUE(layer.Init(params, runtime_config, context_, 0).OK());
+  const size_t ws_bytes = std::max<size_t>(layer.GetWorkspaceSize(), 32u * 1024u * 1024u);
+  auto workspace = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, std::vector<size_t>{ws_bytes});
+  layer.SetWorkspaceBuffer(workspace);
+
+  std::vector<uint16_t> q_host(kTokenNum * kNumHeads * kHeadDim);
+  for (size_t i = 0; i < q_host.size(); ++i) {
+    q_host[i] = ToBf16(0.02f * static_cast<float>(static_cast<int>(i % 73) - 36));
+  }
+  std::vector<uint16_t> kv_host(kTokenNum * kHeadDim);
+  for (size_t i = 0; i < kv_host.size(); ++i) {
+    kv_host[i] = ToBf16(0.03f * static_cast<float>(static_cast<int>(i % 59) - 29));
+  }
+
+  Tensor q_dev(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+               {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+  Tensor kv_dev(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                {static_cast<size_t>(kTokenNum), static_cast<size_t>(kHeadDim)});
+  Memcpy(q_dev.GetPtr<void>(), q_host.data(), q_host.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE);
+  Memcpy(kv_dev.GetPtr<void>(), kv_host.data(), kv_host.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE);
+
+  std::vector<int64_t> rotary_pos_host = {10, 25, 42, 60};
+  std::vector<int32_t> raw_out_loc_host = {10, 25, 42, 60};
+  Tensor rotary_pos(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {static_cast<size_t>(kTokenNum)});
+  Tensor raw_out_loc(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kTokenNum)});
+  Memcpy(rotary_pos.GetPtr<void>(), rotary_pos_host.data(), rotary_pos_host.size() * sizeof(int64_t),
+         MEMCPY_HOST_TO_DEVICE);
+  Memcpy(raw_out_loc.GetPtr<void>(), raw_out_loc_host.data(), raw_out_loc_host.size() * sizeof(int32_t),
+         MEMCPY_HOST_TO_DEVICE);
+
+  std::vector<int32_t> swa_indices_host(kTokenNum * kSwaTopk, -1);
+  std::vector<int32_t> extra_indices_host(kTokenNum * kExtraTopk, -1);
+  for (int b = 0; b < kBatchSize; ++b) {
+    for (int j = 0; j < 16; ++j) swa_indices_host[b * kSwaTopk + j] = (b * 16 + j) % 64;
+    for (int j = 0; j < 16; ++j) extra_indices_host[b * kExtraTopk + j] = (b * 8 + j) % 64;
+  }
+  Tensor swa_indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                     {static_cast<size_t>(kTokenNum), static_cast<size_t>(kSwaTopk)});
+  Tensor extra_indices(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                       {static_cast<size_t>(kTokenNum), static_cast<size_t>(kExtraTopk)});
+  Memcpy(swa_indices.GetPtr<void>(), swa_indices_host.data(), swa_indices_host.size() * sizeof(int32_t),
+         MEMCPY_HOST_TO_DEVICE);
+  Memcpy(extra_indices.GetPtr<void>(), extra_indices_host.data(), extra_indices_host.size() * sizeof(int32_t),
+         MEMCPY_HOST_TO_DEVICE);
+
+  Tensor attn_sink(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+                   {static_cast<size_t>(kNumHeads), static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> sink_host(kNumHeads * kHeadDim, 0.0f);
+    for (int h = 0; h < kNumHeads; ++h) sink_host[h * kHeadDim] = 0.04f * static_cast<float>((h % 5) - 2);
+    Memcpy(attn_sink.GetPtr<void>(), sink_host.data(), sink_host.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE);
+  }
+
+  constexpr int64_t kNumBlocks = 4;
+  Tensor swa_pool(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
+                  {static_cast<size_t>(kNumBlocks) * swa_block_bytes});
+  {
+    std::vector<uint8_t> swa_host(swa_pool.GetTotalBytes());
+    for (size_t i = 0; i < swa_host.size(); ++i) {
+      swa_host[i] = static_cast<uint8_t>((i % 32) + ((i % 5 == 0) ? 0x80 : 0x20));
+    }
+    Memcpy(swa_pool.GetPtr<void>(), swa_host.data(), swa_host.size(), MEMCPY_HOST_TO_DEVICE);
+  }
+  Tensor swa_ptr_tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(3)});
+  swa_ptr_tensor.GetPtr<int64_t>()[0] = kNumBlocks;
+  swa_ptr_tensor.GetPtr<int64_t>()[1] = static_cast<int64_t>(swa_block_bytes);
+  reinterpret_cast<void**>(swa_ptr_tensor.GetPtr<int64_t>())[2] = swa_pool.GetPtr<void>();
+
+  Tensor extra_pool(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
+                    {static_cast<size_t>(kNumBlocks) * extra_block_bytes});
+  {
+    std::vector<uint8_t> extra_host(extra_pool.GetTotalBytes());
+    for (size_t i = 0; i < extra_host.size(); ++i) {
+      extra_host[i] = static_cast<uint8_t>((i % 32) + ((i % 3 == 0) ? 0x80 : 0x20));
+    }
+    Memcpy(extra_pool.GetPtr<void>(), extra_host.data(), extra_host.size(), MEMCPY_HOST_TO_DEVICE);
+  }
+  Tensor extra_ptr_tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<size_t>(3)});
+  extra_ptr_tensor.GetPtr<int64_t>()[0] = kNumBlocks;
+  reinterpret_cast<void**>(extra_ptr_tensor.GetPtr<int64_t>())[1] = extra_pool.GetPtr<void>();
+  reinterpret_cast<void**>(extra_ptr_tensor.GetPtr<int64_t>())[2] = nullptr;
+
+  Tensor tile_sched_meta_swap(
+      MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+      {static_cast<size_t>(llm_kernels::nvidia::GetNumSmParts(kNumHeads, kQSeqLen)),
+       static_cast<size_t>(llm_kernels::nvidia::GetDecodingSchedMetaSize() / sizeof(int32_t)), 1});
+  tile_sched_meta_swap.shape[2] = 0;
+  Tensor num_splits_swap(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+
+  Dsv4AttentionInputs inputs;
+  inputs.rotary_embedding_pos = &rotary_pos;
+  inputs.q = &q_dev;
+  inputs.kv = &kv_dev;
+  inputs.layer_swa_kv_cache = &swa_ptr_tensor;
+  inputs.tile_scheduler_metadata = &tile_sched_meta_swap;
+  inputs.num_splits = &num_splits_swap;
+  inputs.attn_sink = &attn_sink;
+  inputs.raw_out_loc = &raw_out_loc;
+  inputs.swa_indices = &swa_indices;
+  inputs.layer_extra_kv_cache = &extra_ptr_tensor;
+  inputs.extra_indices = &extra_indices;
+
+  Tensor out_swap(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                  {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+  ASSERT_TRUE(layer.Forward(inputs, &out_swap).OK());
+
+  // Produce quantized Q matching PagedDsv4AttentionLayer's InvokeFusedQNormRopeKVInsert
+  Tensor quant_q_ref(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8,
+                     {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+  auto stream = context_->device->GetPrimaryComputeStream().Get();
+  llm_kernels::nvidia::InvokeFusedQNormRopeKVInsert<llm_kernels::utils::KVCacheType::kFp8E4M3>(
+      q_dev.GetPtr<bfloat16>(), kv_dev.GetPtr<bfloat16>(), quant_q_ref.GetPtr<void>(), swa_pool.GetPtr<uint8_t>(),
+      rotary_pos.GetPtr<int64_t>(), cos_sin_cache.GetPtr<bfloat16>(), raw_out_loc.GetPtr<int>(), 1e-6f, kTokenNum,
+      kNumHeads, swa_block_bytes, /*page_bits*/ 6, /*q_head_norm*/ false, stream);
+
+  Tensor tile_sched_meta_ref(
+      MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+      {static_cast<size_t>(llm_kernels::nvidia::GetNumSmParts(kNumHeads, kQSeqLen)),
+       static_cast<size_t>(llm_kernels::nvidia::GetDecodingSchedMetaSize() / sizeof(int32_t)), 1});
+  tile_sched_meta_ref.shape[2] = 0;
+  Tensor num_splits_ref(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  Tensor ref_ws(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {ws_bytes});
+  Tensor out_ref(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                 {static_cast<size_t>(kTokenNum), static_cast<size_t>(kNumHeads * kHeadDim)});
+  const float kSoftmaxScale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+  llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3,
+                                                       false>(
+      quant_q_ref.GetPtr<void>(), swa_pool.GetPtr<uint8_t>(), swa_indices.GetPtr<int>(),
+      tile_sched_meta_ref.GetPtr<int>(), num_splits_ref.GetPtr<int>(), false, kBatchSize, kQSeqLen, kNumHeads,
+      kHeadDim, kNumBlocks, kBlockTokenNum, /*num_heads_k*/ 1, static_cast<int>(swa_block_bytes), kSwaTopk, kHeadDim,
+      kSoftmaxScale, stream, ref_ws.GetPtr<float>(), out_ref.GetPtr<bfloat16>(), nullptr, attn_sink.GetPtr<float>(),
+      extra_pool.GetPtr<uint8_t>(), extra_indices.GetPtr<int>(), nullptr, kNumBlocks, kCompressedBlockTokenNum,
+      kExtraTopk, static_cast<int>(extra_block_bytes));
+  llm_kernels::nvidia::fused_qk_rope(
+      out_ref.GetPtr<bfloat16>() + kQkNopeHeadDim, nullptr, cos_sin_cache.GetPtr<bfloat16>(),
+      rotary_pos.GetPtr<int64_t>(), static_cast<int64_t>(kNumHeads * kHeadDim) * sizeof(bfloat16), 0,
+      static_cast<int64_t>(kHeadDim) * sizeof(bfloat16), 0, kNumHeads, 0u, kTokenNum, stream, /*inverse=*/true);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  const size_t total_elems = static_cast<size_t>(kTokenNum) * kNumHeads * kHeadDim;
+  std::vector<uint16_t> swap_h(total_elems), ref_h(total_elems);
+  Memcpy(swap_h.data(), out_swap.GetPtr<void>(), total_elems * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(ref_h.data(), out_ref.GetPtr<void>(), total_elems * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+
+  double dot = 0.0, n_swap = 0.0, n_ref = 0.0, max_diff = 0.0;
+  for (size_t i = 0; i < total_elems; ++i) {
+    double a = ToFloat(swap_h[i]), b = ToFloat(ref_h[i]);
+    ASSERT_TRUE(std::isfinite(a) && std::isfinite(b));
+    max_diff = std::max(max_diff, std::abs(a - b));
+    dot += a * b;
+    n_swap += a * a;
+    n_ref += b * b;
+  }
+  const double cos_sim = dot / (std::sqrt(n_swap) * std::sqrt(n_ref));
+  EXPECT_LT(max_diff, 5e-2);
+  EXPECT_GT(cos_sim, 0.9999);
 #  endif
 }
 
