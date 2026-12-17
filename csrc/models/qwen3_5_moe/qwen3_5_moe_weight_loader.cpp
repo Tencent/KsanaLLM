@@ -235,7 +235,19 @@ Status Qwen35MoeWeightLoader::ProcessModelWeights(
             CheckWeightNameMatched(canonical_name, {".gate_proj", ".up_proj"}, MatchMode::PartialMatch);
         const bool is_down_2d = CheckWeightNameMatched(canonical_name, {".down_proj"}, MatchMode::PartialMatch);
         if (is_gate_up || is_down_2d) {
+          const bool channel_scale = IsW8A8() && CheckWeightNameEndMatched(canonical_name, {".weight_scale"});
+          if (channel_scale) {
+            const size_t rows = is_down_2d ? cfg->hidden_units : cfg->moe_config.moe_inter_size;
+            if (host_weight_tensor.shape != std::vector<size_t>{rows, 1}) {
+              return Status(RET_MODEL_LOAD_FAILED, "Invalid per-expert INT8 channel scale: " + canonical_name);
+            }
+          }
           if (global_expert_para_size == 1) {
+            // Every down shard has the same output rows and needs all their channel scales.
+            if (channel_scale && is_down_2d) {
+              device_model_weights[canonical_name] = common_weight_loader_->MoveToDevice(host_weight_tensor, dev_rank);
+              continue;
+            }
             // ep=1：单独加载，PostProcess 合并。
             if (is_gate_up) {
               device_model_weights[canonical_name] = common_weight_loader_->TensorParallelSplit(
@@ -260,7 +272,7 @@ Status Qwen35MoeWeightLoader::ProcessModelWeights(
           const bool is_up = canonical_name.find(".up_proj.") != std::string::npos;
           const std::string experts_base = canonical_name.substr(0, canonical_name.find(".mlp.experts.") + 13);
           const std::string dest_key = experts_base + (is_down_2d ? "down_proj." : "up_gate_proj.") +
-                                       (is_scale ? "weight_scale_inv" : "weight");
+                                       (channel_scale ? "weight_scale" : (is_scale ? "weight_scale_inv" : "weight"));
           const auto& host = host_weight_tensor;
           const size_t elem = GetTypeSize(host.dtype);
 
@@ -282,7 +294,8 @@ Status Qwen35MoeWeightLoader::ProcessModelWeights(
             // down [rows, cols]：列按 moe_tp 切。
             const size_t rows = host.shape[0];
             const size_t cols = host.shape.size() > 1 ? host.shape[1] : 1;
-            const size_t cols_per = cols / moe_tp_size;
+            const size_t cols_per = channel_scale ? cols : cols / moe_tp_size;
+            const size_t first_col = channel_scale ? 0 : moe_tp_rank * cols_per;
             if (device_model_weights.find(dest_key) == device_model_weights.end()) {
               device_model_weights[dest_key] = Tensor(MemoryLocation::LOCATION_DEVICE, host.dtype,
                                                       {num_local_experts, rows, cols_per}, nullptr,
@@ -290,7 +303,7 @@ Status Qwen35MoeWeightLoader::ProcessModelWeights(
             }
             Tensor& down = device_model_weights.at(dest_key);
             Memcpy2DAsync(down.GetPtr<uint8_t>() + local_expert_idx * rows * cols_per * elem, cols_per * elem,
-                          host.GetPtr<uint8_t>() + moe_tp_rank * cols_per * elem, cols * elem, cols_per * elem, rows,
+                          host.GetPtr<uint8_t>() + first_col * elem, cols * elem, cols_per * elem, rows,
                           MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
           }
           continue;
@@ -375,36 +388,49 @@ Status Qwen35MoeWeightLoader::ProcessExpertsProj(
   const bool is_fp8 = fp8_it != device_model_weights.end() &&
                       fp8_it->second.dtype == DataType::TYPE_FP8_E4M3;
 
-  // 逐专家合并 gate_up → [E, 2*moe_inter/tp, hidden]；block scale 同序，fp8 kernel 要求对齐。
-  {
-    const std::string gate_up_proj_name = fmt::format("{}up_gate_proj.", weight_prefix_name);
-    std::vector<std::string> concat_names;
-    for (size_t expert_idx = 0; expert_idx < num_experts; ++expert_idx) {
-      concat_names.push_back(fmt::format("{}{}.gate_proj.weight", weight_prefix_name, expert_idx));
-      concat_names.push_back(fmt::format("{}{}.up_proj.weight", weight_prefix_name, expert_idx));
+  const bool is_int8 = IsW8A8() && fp8_it != device_model_weights.end() && fp8_it->second.dtype == TYPE_INT8;
+  // Keep channel scales and weights in exactly the same expert and gate/up row order.
+  auto merge_projection = [&](const std::string& output, const std::vector<std::string>& parts,
+                              size_t rows, size_t cols) -> Status {
+    std::vector<std::string> weights, scales;
+    std::vector<Tensor> sources;
+    for (size_t expert = 0; expert < num_experts; ++expert) {
+      for (const auto& part : parts) {
+        const std::string key = fmt::format("{}{}.{}.weight", weight_prefix_name, expert, part);
+        weights.push_back(key);
+        if (is_int8) {
+          const auto w = device_model_weights.find(key);
+          const auto s = device_model_weights.find(key + "_scale");
+          if (w == device_model_weights.end() || s == device_model_weights.end() ||
+              w->second.shape != std::vector<size_t>{rows / parts.size(), cols} ||
+              !HasValidQwenInt8ChannelScales(w->second, s->second)) {
+            return Status(RET_MODEL_LOAD_FAILED, "Invalid per-expert INT8 weight/channel scale: " + key);
+          }
+          scales.push_back(s->first);
+          // AutoMergeWeight erases its inputs after scheduling asynchronous device copies.
+          sources.push_back(w->second);
+          sources.push_back(s->second);
+        }
+      }
     }
-    STATUS_CHECK_RETURN(common_weight_loader_->AutoMergeWeight(concat_names, gate_up_proj_name + "weight",
-                                                              device_model_weights, dev_rank));
-    const auto& merged = device_model_weights.at(gate_up_proj_name + "weight");
-    const std::vector<size_t> new_shape = {num_experts, 2 * moe_inter / tp_, hidden};
-    KLLM_CHECK(merged.shape[0] == new_shape[0] * new_shape[1] && merged.shape[1] == new_shape[2]);
-    device_model_weights.at(gate_up_proj_name + "weight").shape = new_shape;
-  }
-
-  // 合并 down → [E, hidden, moe_inter/tp]。
-  {
-    const std::string down_proj_name = fmt::format("{}down_proj.", weight_prefix_name);
-    std::vector<std::string> concat_names;
-    for (size_t expert_idx = 0; expert_idx < num_experts; ++expert_idx) {
-      concat_names.push_back(fmt::format("{}{}.down_proj.weight", weight_prefix_name, expert_idx));
+    const std::string key = weight_prefix_name + output + ".weight";
+    STATUS_CHECK_RETURN(common_weight_loader_->AutoMergeWeight(weights, key, device_model_weights, dev_rank));
+    Tensor& merged = device_model_weights.at(key);
+    KLLM_CHECK(merged.shape == (std::vector<size_t>{num_experts * rows, cols}));
+    merged.shape = {num_experts, rows, cols};
+    if (is_int8) {
+      const Status status =
+          common_weight_loader_->AutoMergeWeight(scales, key + "_scale", device_model_weights, dev_rank);
+      StreamSynchronize(context_->device->GetMemoryManageStream());
+      STATUS_CHECK_RETURN(status);
+      Tensor& scale = device_model_weights.at(key + "_scale");
+      scale.shape = {num_experts, rows, 1};
+      merged.weight_scales = &scale;
     }
-    STATUS_CHECK_RETURN(common_weight_loader_->AutoMergeWeight(concat_names, down_proj_name + "weight",
-                                                              device_model_weights, dev_rank));
-    const auto& merged = device_model_weights.at(down_proj_name + "weight");
-    const std::vector<size_t> new_shape = {num_experts, hidden, moe_inter / tp_};
-    KLLM_CHECK(merged.shape[0] == new_shape[0] * new_shape[1] && merged.shape[1] == new_shape[2]);
-    device_model_weights.at(down_proj_name + "weight").shape = new_shape;
-  }
+    return Status();
+  };
+  STATUS_CHECK_RETURN(merge_projection("up_gate_proj", {"gate_proj", "up_proj"}, 2 * moe_inter / tp_, hidden));
+  STATUS_CHECK_RETURN(merge_projection("down_proj", {"down_proj"}, hidden, moe_inter / tp_));
 
   // 逐专家把各投影 2D block scale 按 dim0 拼接、堆成 3D [E, rows, cols]，指针绑定到合并权重；
   // 顺序与权重合并一致（gate 在前）。

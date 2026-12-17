@@ -68,9 +68,9 @@ from openaiapi.openai_protocol import (
     Function,
     FunctionResponse,
     SglangExtensionInfo,
-    SpecTokensDetails,
     ToolCall,
     ToolChoice,
+    build_spec_tokens_extension,
 )
 from openaiapi.parser.reasoning_parser import ReasoningParser
 from openaiapi.parser.reasoning_parser_names import resolve_reasoning_parser_name
@@ -595,22 +595,6 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         return DeltaMessage(
             content=normal_text or None,
             tool_calls=delta_calls or None,
-        )
-
-    @staticmethod
-    def _build_spec_tokens_extension(outputs: List[Any]) -> SglangExtensionInfo:
-        return SglangExtensionInfo(
-            spec_tokens_details=SpecTokensDetails(
-                spec_num_correct_drafts=sum(
-                    int(getattr(output, "draft_hit_tokens", 0)) for output in outputs
-                ),
-                spec_num_proposed_drafts=sum(
-                    int(getattr(output, "draft_tokens", 0)) for output in outputs
-                ),
-                spec_verify_ct=sum(
-                    int(getattr(output, "draft_verify_ct", 0)) for output in outputs
-                ),
-            )
         )
 
     def _generate_stream_chunk(
@@ -1385,7 +1369,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             times_info = times_obj.model_dump(exclude_none=True)
 
                     sglext_info = (
-                        self._build_spec_tokens_extension([last_output_snapshot])
+                        build_spec_tokens_extension([last_output_snapshot])
                         if (
                             request is not None
                             and request.return_spec_tokens_details
@@ -2342,10 +2326,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 usage=usage,
                 times=times,
                 sglext=(
-                    self._build_spec_tokens_extension(
+                    build_spec_tokens_extension(
                         [output for status, output, _ in all_outputs if status.OK()]
                     )
-                    if request.return_spec_tokens_details
+                    if request is not None and request.return_spec_tokens_details
                     else None
                 ),
             )

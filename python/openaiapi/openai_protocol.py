@@ -1190,9 +1190,36 @@ class TimesInfo(BaseModel):
 
 
 class SpecTokensDetails(BaseModel):
+    spec_accept_rate: Optional[float] = None
+    spec_accept_length: Optional[float] = None
+    # Block-level acceptance length is not tracked by the engine yet; kept unset (None)
+    # so both exclude_none and exclude_unset serializers omit it.
+    spec_block_accept_length: Optional[float] = None
     spec_num_correct_drafts: int = 0
     spec_num_proposed_drafts: int = 0
     spec_verify_ct: int = 0
+
+
+def build_spec_tokens_extension(outputs: List[Any]) -> Optional["SglangExtensionInfo"]:
+    valid_outputs = [o for o in outputs if o is not None]
+    correct = sum(int(getattr(o, "draft_hit_tokens", 0) or 0) for o in valid_outputs)
+    proposed = sum(int(getattr(o, "draft_tokens", 0) or 0) for o in valid_outputs)
+    verify_ct = sum(int(getattr(o, "draft_verify_ct", 0) or 0) for o in valid_outputs)
+    if verify_ct <= 0 or proposed <= 0:
+        return None
+    completion_tokens = sum(
+        sum(len(t) for t in (getattr(o, "output_tokens", None) or []) if t is not None)
+        for o in valid_outputs
+    )
+    return SglangExtensionInfo(
+        spec_tokens_details=SpecTokensDetails(
+            spec_accept_rate=correct / proposed,
+            spec_accept_length=completion_tokens / verify_ct,
+            spec_num_correct_drafts=correct,
+            spec_num_proposed_drafts=proposed,
+            spec_verify_ct=verify_ct,
+        )
+    )
 
 
 class SglangExtensionInfo(BaseModel):
@@ -1273,6 +1300,7 @@ class CompletionRequest(OpenAIRequestModel):
     spaces_between_special_tokens: bool = True
     truncate_prompt_tokens: Optional[Annotated[int, Field(ge=1)]] = None
     prompt_logprobs: Optional[int] = None
+    return_spec_tokens_details: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -1351,6 +1379,7 @@ class CompletionResponse(BaseModel):
     model: str
     choices: List[CompletionResponseChoice]
     usage: UsageInfo
+    sglext: Optional[SglangExtensionInfo] = None
 
 
 class CompletionResponseStreamChoice(BaseModel):
@@ -1367,6 +1396,7 @@ class CompletionStreamResponse(BaseModel):
     model: str
     choices: List[CompletionResponseStreamChoice]
     usage: Optional[UsageInfo] = Field(default=None)
+    sglext: Optional[SglangExtensionInfo] = None
 
 
 class MultimodalEmbeddingInput(BaseModel):

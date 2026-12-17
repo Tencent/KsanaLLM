@@ -29,6 +29,12 @@ enum class HygonKvCacheDtype {
   kFp8E5M2,
 };
 
+// Computes the clamped block count for a DAS 4D KV cache tensor view so
+// total elements stay within INT32_MAX. Returns false for non-positive
+// dimensions or when a single block exceeds INT32_MAX elements.
+bool ComputeDasPagedViewBlocks(int32_t num_kv_blocks, int32_t block_size, int32_t num_kv_heads, int32_t head_size,
+                               const char* caller, int64_t* out_view_blocks);
+
 // Lightweight capability query for callers that must not include the backend's
 // Boost.DLL-dependent header.
 bool HasDasPagedKvContiguous();

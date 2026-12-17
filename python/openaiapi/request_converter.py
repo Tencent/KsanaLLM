@@ -1006,6 +1006,7 @@ class RequestConverter:
         choice_index: int = 0,
         token_ids: Optional[List[int]] = None,
         num_output_top_logprobs: int = 0,
+        sglext: Optional[SglangExtensionInfo] = None,
     ) -> str:
         """格式化Completion流式响应块"""
 
@@ -1025,13 +1026,15 @@ class RequestConverter:
                 finish_reason=finish_reason
             )
 
+            extra_kwargs = {"sglext": sglext} if sglext is not None else {}
             chunk = CompletionStreamResponse(
                 id=request_id,
                 object="text_completion",
                 created=int(time.time()),
                 model=model_name,
                 choices=[choice],
-                usage=usage
+                usage=usage,
+                **extra_kwargs,
             )
 
             return f"data: {orjson.dumps(chunk.model_dump(exclude_unset=True)).decode()}\n\n"
@@ -1049,7 +1052,8 @@ class RequestConverter:
         prompt_tokens: Optional[int] = None,
         echo: bool = False,
         request_logprobs: Optional[int] = None,
-        decode_func: Optional[Callable] = None
+        decode_func: Optional[Callable] = None,
+        sglext: Optional[SglangExtensionInfo] = None,
     ) -> CompletionResponse:
 
         try:
@@ -1100,7 +1104,8 @@ class RequestConverter:
                 created=int(time.time()),
                 model=model_name,
                 choices=[choice],
-                usage=usage
+                usage=usage,
+                sglext=sglext,
             )
 
             return response

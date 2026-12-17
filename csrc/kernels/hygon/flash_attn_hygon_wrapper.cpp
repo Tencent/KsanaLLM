@@ -33,6 +33,7 @@ explicit max_seqlen arguments form part of the graph shape contract.
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -201,6 +202,31 @@ at::Tensor FromKvCacheBlob(void* ptr, at::IntArrayRef sizes, HygonAttnDtype acti
   return torch::from_blob(ptr, sizes, options);
 }
 
+bool FromKvCacheBlobsClamped(void* k_cache_ptr, void* v_cache_ptr, int32_t num_kv_blocks, int32_t block_size,
+                             int32_t num_kv_heads, int32_t head_size, HygonAttnDtype activation_dtype,
+                             HygonKvCacheDtype cache_dtype, int device_rank, const char* caller,
+                             at::Tensor* k_cache_out, at::Tensor* v_cache_out) {
+  const char* caller_name = caller != nullptr ? caller : "<unknown>";
+  if (k_cache_ptr == nullptr || v_cache_ptr == nullptr || k_cache_out == nullptr || v_cache_out == nullptr) {
+    KLLM_LOG_ERROR << "Invalid null KV cache pointer in " << caller_name << ": k_cache_ptr=" << k_cache_ptr
+                   << ", v_cache_ptr=" << v_cache_ptr << ", k_cache_out=" << k_cache_out
+                   << ", v_cache_out=" << v_cache_out << ".";
+    return false;
+  }
+  int64_t view_kv_blocks = 0;
+  if (!ComputeDasPagedViewBlocks(num_kv_blocks, block_size, num_kv_heads, head_size, caller_name, &view_kv_blocks)) {
+    KLLM_LOG_ERROR << "Failed to build DAS KV cache view in " << caller_name << ": num_kv_blocks=" << num_kv_blocks
+                   << ", block_size=" << block_size << ", num_kv_heads=" << num_kv_heads << ", head_size=" << head_size
+                   << ".";
+    return false;
+  }
+  *k_cache_out = FromKvCacheBlob(k_cache_ptr, {view_kv_blocks, block_size, num_kv_heads, head_size}, activation_dtype,
+                                 cache_dtype, device_rank);
+  *v_cache_out = FromKvCacheBlob(v_cache_ptr, {view_kv_blocks, block_size, num_kv_heads, head_size}, activation_dtype,
+                                 cache_dtype, device_rank);
+  return true;
+}
+
 // Strided variant — use when the input is a view into a larger packed buffer
 // (e.g. Q inside a packed QKV block) so the outer stride isn't
 // num_heads*head_size elements but the full packed stride.
@@ -216,6 +242,47 @@ at::Tensor FromBlobInt32(void* ptr, at::IntArrayRef sizes, int device_rank) {
 }
 
 }  // namespace
+
+// Maximum elements representable with 32-bit tensor indexing in DAS.
+// Returns the clamped block count in `out_view_blocks`, or false if the shape
+// is invalid or a single KV block exceeds INT32_MAX elements (caller must fall
+// back rather than construct a 0-page view).
+bool ComputeDasPagedViewBlocks(int32_t num_kv_blocks, int32_t block_size, int32_t num_kv_heads, int32_t head_size,
+                               const char* caller, int64_t* out_view_blocks) {
+  const char* caller_name = caller != nullptr ? caller : "<unknown>";
+  if (out_view_blocks == nullptr || num_kv_blocks <= 0 || block_size <= 0 || num_kv_heads <= 0 || head_size <= 0) {
+    KLLM_LOG_ERROR << "Invalid DAS paged KV view parameters in " << caller_name << ": num_kv_blocks=" << num_kv_blocks
+                   << ", block_size=" << block_size << ", num_kv_heads=" << num_kv_heads << ", head_size=" << head_size
+                   << ", out_view_blocks_null=" << (out_view_blocks == nullptr) << ".";
+    return false;
+  }
+  constexpr int64_t kMaxViewElems = std::numeric_limits<int32_t>::max();
+  if (static_cast<int64_t>(block_size) * num_kv_heads > kMaxViewElems) {
+    KLLM_LOG_ERROR << "DAS paged KV view rejected in " << caller_name
+                   << ": block_size * num_kv_heads exceeds INT32_MAX (block_size=" << block_size
+                   << ", num_kv_heads=" << num_kv_heads << ", head_size=" << head_size
+                   << ", num_kv_blocks=" << num_kv_blocks << "); falling back to non-DAS path.";
+    return false;
+  }
+  const int64_t per_block_elems = static_cast<int64_t>(block_size) * num_kv_heads * head_size;
+  const int64_t max_view_blocks = kMaxViewElems / per_block_elems;
+  if (max_view_blocks <= 0) {
+    KLLM_LOG_ERROR << "DAS paged KV view rejected in " << caller_name << ": per_block_elems=" << per_block_elems
+                   << " exceeds INT32_MAX (num_kv_blocks=" << num_kv_blocks << "); falling back to non-DAS path.";
+    return false;
+  }
+  const int64_t view_kv_blocks = std::min<int64_t>(num_kv_blocks, max_view_blocks);
+  if (view_kv_blocks < num_kv_blocks) {
+    static std::once_flag info_clamp_once;
+    std::call_once(info_clamp_once, [&]() {
+      KLLM_LOG_INFO << "Clamping DAS paged KV cache tensor view in " << caller_name
+                    << ": num_kv_blocks=" << num_kv_blocks << ", per_block_elems=" << per_block_elems
+                    << ", view_kv_blocks=" << view_kv_blocks << ".";
+    });
+  }
+  *out_view_blocks = view_kv_blocks;
+  return true;
+}
 
 bool HasDasPagedKvContiguous() {
   auto* backend = HygonFlashAttentionBackend::GetInstance();
@@ -282,10 +349,12 @@ bool InvokeDasPagedBlockAttention(void* q_ptr, int32_t q_stride_per_token, void*
       return false;
     }
     at::Tensor q = scratch.q.narrow(0, 0, total_tokens).view({batch_size, q_len, num_heads, head_size});
-    at::Tensor kc = FromKvCacheBlob(k_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype,
-                                    cache_dtype, device_rank);
-    at::Tensor vc = FromKvCacheBlob(v_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype,
-                                    cache_dtype, device_rank);
+    at::Tensor kc;
+    at::Tensor vc;
+    if (!FromKvCacheBlobsClamped(k_cache_ptr, v_cache_ptr, num_kv_blocks, block_size, num_kv_heads, head_size, dtype,
+                                 cache_dtype, device_rank, "InvokeDasPagedBlockAttention", &kc, &vc)) {
+      return false;
+    }
     at::Tensor out = FromBlob(out_ptr, {batch_size, q_len, num_heads, head_size}, dtype, device_rank);
     at::Tensor lengths = FromBlobInt32(seqused_k, {batch_size}, device_rank);
     at::Tensor bt = FromBlobInt32(block_table, {batch_size, max_blocks_per_seq}, device_rank);
@@ -320,7 +389,7 @@ bool PrewarmDasPagedAttention(int32_t num_heads, int32_t num_kv_heads, int32_t h
       k = k.to(at::kFloat8_e5m2);
       v = v.to(at::kFloat8_e5m2);
     }
-    at::Tensor out = at::empty({1, num_heads, head_size}, bf16);
+    at::Tensor out = at::empty({1, 1, num_heads, head_size}, bf16);
     at::Tensor bt = at::zeros({1, 1}, i32);
     at::Tensor lengths = at::ones({1}, i32);
     int layout = 2;
@@ -374,10 +443,12 @@ bool InvokeDasPagedKvContiguousVarlenFwd(void* q_ptr, int32_t q_stride_per_token
     if (!graph_capture) scratch.Reserve(required_capacity, num_kv_heads, head_size, batch_size, device_rank);
     at::Tensor q = FromBlobStrided(q_ptr, {total_tokens, num_heads, head_size}, {q_stride_per_token, head_size, 1},
                                    dtype, device_rank);
-    at::Tensor kc = FromKvCacheBlob(k_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype,
-                                    cache_dtype, device_rank);
-    at::Tensor vc = FromKvCacheBlob(v_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype,
-                                    cache_dtype, device_rank);
+    at::Tensor kc;
+    at::Tensor vc;
+    if (!FromKvCacheBlobsClamped(k_cache_ptr, v_cache_ptr, num_kv_blocks, block_size, num_kv_heads, head_size, dtype,
+                                 cache_dtype, device_rank, "InvokeDasPagedKvContiguousVarlenFwd", &kc, &vc)) {
+      return false;
+    }
     at::Tensor cu_q = FromBlobInt32(cu_seqlens_q, {batch_size + 1}, device_rank);
     at::Tensor seq_k = FromBlobInt32(seqused_k, {batch_size}, device_rank);
     at::Tensor bt = FromBlobInt32(block_table, {batch_size, max_blocks_per_seq}, device_rank);
@@ -438,11 +509,13 @@ bool InvokeDasPagedAttention(void* q_ptr, int32_t q_stride_per_token, void* k_ca
       return false;
     }
     q = q.view({batch_size, 1, num_heads, head_size});
-    at::Tensor kc = FromKvCacheBlob(k_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype,
-                                    cache_dtype, device_rank);
-    at::Tensor vc = FromKvCacheBlob(v_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype,
-                                    cache_dtype, device_rank);
-    at::Tensor out = FromBlob(out_ptr, {batch_size, num_heads, head_size}, dtype, device_rank);
+    at::Tensor kc;
+    at::Tensor vc;
+    if (!FromKvCacheBlobsClamped(k_cache_ptr, v_cache_ptr, num_kv_blocks, block_size, num_kv_heads, head_size, dtype,
+                                 cache_dtype, device_rank, "InvokeDasPagedAttention", &kc, &vc)) {
+      return false;
+    }
+    at::Tensor out = FromBlob(out_ptr, {batch_size, 1, num_heads, head_size}, dtype, device_rank);
     at::Tensor lengths = FromBlobInt32(cache_seqlens, {batch_size}, device_rank);
     at::Tensor bt = FromBlobInt32(block_table, {batch_size, max_blocks_per_seq}, device_rank);
     int layout = 2;
@@ -560,11 +633,16 @@ bool InvokeDasHgPrefixPrefillVarlenFwd(void* q_ptr, int32_t q_stride_per_token, 
 
   // HG prefix prefill expects a compact Q tensor. The allocation is managed by
   // ATen and therefore belongs to the program's graph pool during full capture.
+  at::Tensor k_cache;
+  at::Tensor v_cache;
+  if (!FromKvCacheBlobsClamped(k_cache_ptr, v_cache_ptr, num_kv_blocks, block_size, num_kv_heads, head_size, dtype,
+                               HygonKvCacheDtype::kActivation, device_rank, "InvokeDasHgPrefixPrefillVarlenFwd",
+                               &k_cache, &v_cache)) {
+    return false;
+  }
   at::Tensor q = FromBlobStrided(q_ptr, {total_tokens, num_heads, head_size}, {q_stride_per_token, head_size, 1}, dtype,
                                  device_rank)
                      .contiguous();
-  at::Tensor k_cache = FromBlob(k_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype, device_rank);
-  at::Tensor v_cache = FromBlob(v_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype, device_rank);
   at::Tensor cu_q = FromBlobInt32(cu_seqlens_q, {batch_size + 1}, device_rank);
   at::Tensor seq_k = FromBlobInt32(seqused_k, {batch_size}, device_rank);
   at::Tensor bt = FromBlobInt32(block_table, {batch_size, max_blocks_per_seq}, device_rank);
@@ -630,15 +708,19 @@ bool InvokeDasMhaVarlenFwd(void* q_ptr, int32_t q_stride_per_token, void* k_cach
 
   // Q is a strided view into packed QKV. DAS's flash_fwd_splitkv_kernel does
   // NOT tolerate strided Q (empirically VMFaults). Materialize a tight copy.
-  at::Tensor q = FromBlobStrided(q_ptr, {total_tokens, num_heads, head_size}, {q_stride_per_token, head_size, 1}, dtype,
-                                 device_rank)
-                     .contiguous();
   // KV cache layout (from each per-layer pointer) is effectively
   // [num_logical_blocks, block_token_num, num_kv_heads, head_size] contiguous
   // — BuildFlatKVCacheBlkIds multiplies block_id by num_layers*2 so each
   // block_table entry already points into the correct per-layer slot.
-  at::Tensor k = FromBlob(k_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype, device_rank);
-  at::Tensor v = FromBlob(v_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype, device_rank);
+  at::Tensor k;
+  at::Tensor v;
+  if (!FromKvCacheBlobsClamped(k_cache_ptr, v_cache_ptr, num_kv_blocks, block_size, num_kv_heads, head_size, dtype,
+                               HygonKvCacheDtype::kActivation, device_rank, "InvokeDasMhaVarlenFwd", &k, &v)) {
+    return false;
+  }
+  at::Tensor q = FromBlobStrided(q_ptr, {total_tokens, num_heads, head_size}, {q_stride_per_token, head_size, 1}, dtype,
+                                 device_rank)
+                     .contiguous();
   at::Tensor cu_q = FromBlobInt32(cu_seqlens_q, {batch_size + 1}, device_rank);
   at::Tensor cu_k = FromBlobInt32(cu_seqlens_k, {batch_size + 1}, device_rank);
   at::Tensor bt = FromBlobInt32(block_table, {batch_size, max_blocks_per_seq}, device_rank);
@@ -706,11 +788,16 @@ bool InvokeDasMhaFwdKvcache(void* q_ptr, int32_t q_stride_per_token, void* k_cac
   // q: [batch_size, num_heads, head_size] — one new token per sequence,
   // living in packed QKV (stride_per_token elements). Materialize a tight
   // copy to appease DAS's split-k kernel.
+  at::Tensor k_cache;
+  at::Tensor v_cache;
+  if (!FromKvCacheBlobsClamped(k_cache_ptr, v_cache_ptr, num_kv_blocks, block_size, num_kv_heads, head_size, dtype,
+                               HygonKvCacheDtype::kActivation, device_rank, "InvokeDasMhaFwdKvcache", &k_cache,
+                               &v_cache)) {
+    return false;
+  }
   at::Tensor q =
       FromBlobStrided(q_ptr, {batch_size, num_heads, head_size}, {q_stride_per_token, head_size, 1}, dtype, device_rank)
           .contiguous();
-  at::Tensor k_cache = FromBlob(k_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype, device_rank);
-  at::Tensor v_cache = FromBlob(v_cache_ptr, {num_kv_blocks, block_size, num_kv_heads, head_size}, dtype, device_rank);
   at::Tensor cs = FromBlobInt32(cache_seqlens, {batch_size}, device_rank);
   at::Tensor bt = FromBlobInt32(block_table, {batch_size, max_blocks_per_seq}, device_rank);
   at::Tensor cu_q =

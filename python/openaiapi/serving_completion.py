@@ -23,7 +23,7 @@ from openaiapi.openai_adapter import (
     KsanaOpenAIServing, OpenAIConfig
 )
 from openaiapi.openai_protocol import (
-    CompletionRequest
+    CompletionRequest, build_spec_tokens_extension
 )
 from openaiapi.request_converter import RequestConverter
 
@@ -160,6 +160,11 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                 )
             else:
                 # 非流式响应
+                sglext = (
+                    build_spec_tokens_extension([output])
+                    if getattr(completion_request, "return_spec_tokens_details", False)
+                    else None
+                )
                 response = converter.format_completion_response(
                     request_id=request_id,
                     model_name=model_name,
@@ -167,7 +172,8 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                     prompt_text=prompt_inputs[0]["prompt"] if prompt_inputs else "",
                     echo=completion_request.echo,
                     request_logprobs=completion_request.logprobs,
-                    decode_func=self.llm_server.pre_post_processor.decode
+                    decode_func=self.llm_server.pre_post_processor.decode,
+                    sglext=sglext,
                 )
 
                 return JSONResponse(content=response.model_dump(exclude_none=True))
@@ -196,17 +202,27 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
             converter = RequestConverter(self.config, tokenizer=self.tokenizer)
             sent_length = 0
             sent_token_count = 0
+            last_output = None
+            emitted_final = False
 
             async for ksana_python_output in ksana_output_iterator:
                 if ksana_python_output is None:
                     # 结束流
+                    sglext = (
+                        build_spec_tokens_extension([last_output])
+                        if last_output is not None and getattr(request, "return_spec_tokens_details", False)
+                        else None
+                    )
                     yield converter.format_completion_stream_chunk(
                         request_id=request_id,
                         model_name=model_name,
                         content=None,
-                        finish_reason="stop"
+                        finish_reason="stop",
+                        sglext=sglext,
                     )
+                    emitted_final = True
                     break
+                last_output = ksana_python_output
 
                 for request_output in ksana_python_output.output_tokens:
                     try:
@@ -234,6 +250,24 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                     except (UnicodeDecodeError, ValueError, AttributeError) as e:
                         logger.exception(e)
                         continue
+
+            if not emitted_final:
+                sglext = (
+                    build_spec_tokens_extension([last_output])
+                    if last_output is not None and getattr(request, "return_spec_tokens_details", False)
+                    else None
+                )
+                finish_reason = (
+                    converter._determine_finish_reason(last_output)
+                    if last_output is not None else "stop"
+                )
+                yield converter.format_completion_stream_chunk(
+                    request_id=request_id,
+                    model_name=model_name,
+                    content=None,
+                    finish_reason=finish_reason,
+                    sglext=sglext,
+                )
 
             completed = True
         except asyncio.CancelledError:

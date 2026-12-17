@@ -27,10 +27,13 @@
 #include "utils/ret_code.h"
 #include "utils/singleton.h"
 
+#if defined(ENABLE_DCU) || defined(ENABLE_CUDA)
+#  include "device/device_utils.h"
+#endif
+
 #ifdef ENABLE_CUDA
 #  include <torch/torch.h>
 
-#  include "device/device_utils.h"
 #  include "device/nvidia/nccl_utils.h"
 #endif
 
@@ -912,6 +915,124 @@ class Qwen35LoaderCpuBase : public testing::Test {
   std::shared_ptr<Context> context_;
   std::shared_ptr<Qwen35WeightLoader> loader_;
 };
+
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
+class Qwen35MoeInt8LoaderTest : public Qwen35LoaderCpuBase {
+ protected:
+  void SetUp() override {
+    Qwen35LoaderCpuBase::SetUp();
+    ASSERT_TRUE(env_->GetRuntimeConfig(saved_config_).OK());
+    int devices = 0;
+    GetDeviceCount(&devices);
+    if (!devices) GTEST_SKIP() << "Requires a device";
+    context_->device = std::make_shared<DeviceContext>(1);
+    SetPipeline(1, 0, false, 0, 0);
+    env_->SetExpertParallelSize(1);
+    env_->SetTensorParallelSize(2);
+    auto cfg = std::make_shared<Qwen35MoeConfig>();
+    cfg->num_layer = 1;
+    cfg->hidden_units = kHidden;
+    cfg->moe_config.num_experts = kExperts;
+    cfg->moe_config.moe_inter_size = kInter;
+    cfg->has_shared_experts = false;
+    cfg->weight_data_type = TYPE_BF16;
+    cfg->quant_config.method = QUANT_W8A8_DCU;
+    loader_ = std::make_shared<Qwen35MoeWeightLoader>(cfg, env_, context_);
+  }
+
+  void TearDown() override {
+    Qwen35LoaderCpuBase::TearDown();
+    env_->SetRuntimeConfig(saved_config_);
+  }
+
+  static constexpr size_t kExperts = 2;
+  static constexpr size_t kHidden = 6;
+  static constexpr size_t kInter = 4;
+  const std::string prefix_ = "model.layers.0.mlp.experts.";
+  RuntimeConfig saved_config_;
+};
+
+TEST_F(Qwen35MoeInt8LoaderTest, PerExpertInt8ScalesFollowOutputRowsOnBothTpRanks) {
+  std::unordered_map<std::string, Tensor> host;
+  for (size_t e = 0; e < kExperts; ++e) {
+    int base = 1 + 32 * e;
+    for (const std::string proj : {"gate_proj", "up_proj", "down_proj"}) {
+      const auto key = prefix_ + std::to_string(e) + "." + proj + ".weight";
+      const bool down = proj == "down_proj";
+      const size_t rows = down ? kHidden : kInter;
+      host[key] = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT8, {rows, down ? kInter : kHidden});
+      std::memset(host[key].GetPtr<void>(), base, host[key].GetTotalBytes());
+      Tensor scale(MemoryLocation::LOCATION_HOST, TYPE_BF16, {rows, 1});
+      for (size_t row = 0; row < rows; ++row) {
+        scale.GetPtr<uint16_t>()[row] = FloatToBf16Bits(static_cast<float>(base + row));
+      }
+      host[key + "_scale"] = std::move(scale);
+      base += 8;
+    }
+  }
+
+  for (int rank : {0, 1}) {
+    SCOPED_TRACE(rank);
+    std::unordered_map<std::string, Tensor> device, left;
+    ASSERT_TRUE(loader_->ProcessModelWeights(host, rank, device, left).OK());
+    ASSERT_TRUE(left.empty());
+    const auto status = loader_->PostProcessModelWeights(device, rank);
+    ASSERT_TRUE(status.OK()) << status.GetMessage();
+    for (const std::string proj : {"up_gate_proj", "down_proj"}) {
+      const bool down = proj == "down_proj";
+      const size_t rows = down ? kHidden : kInter;
+      const size_t cols = down ? kInter / 2 : kHidden;
+      const auto& weight = device.at(prefix_ + proj + ".weight");
+      const auto& scale = device.at(prefix_ + proj + ".weight_scale");
+      ASSERT_EQ(weight.shape, (std::vector<size_t>{kExperts, rows, cols}));
+      ASSERT_EQ(weight.weight_scales, &scale);
+      ASSERT_EQ(scale.shape, (std::vector<size_t>{kExperts, rows, 1}));
+      ASSERT_EQ(scale.dtype, TYPE_FP32);
+      std::vector<float> actual(kExperts * rows);
+      Memcpy(actual.data(), scale.GetPtr<void>(), actual.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+      for (size_t e = 0; e < kExperts; ++e) {
+        for (size_t row = 0; row < rows; ++row) {
+          const size_t channel = down ? 16 + row : (row / 2) * 8 + 2 * rank + row % 2;
+          EXPECT_FLOAT_EQ(actual[rows * e + row], 1 + 32 * e + channel);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Qwen35MoeInt8LoaderTest, RejectsChannelScaleWithWrongProjectionRows) {
+  for (const std::string proj : {"gate_proj", "up_proj", "down_proj"}) {
+    const auto key = prefix_ + "0." + proj + ".weight_scale";
+    const size_t wrong_rows = proj == "down_proj" ? kInter : kHidden;
+    std::unordered_map<std::string, Tensor> host, device, left;
+    host[key] = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {wrong_rows, 1});
+    const auto status = loader_->ProcessModelWeights(host, 0, device, left);
+    EXPECT_EQ(status.GetCode(), RET_MODEL_LOAD_FAILED) << key;
+    EXPECT_NE(status.GetMessage().find(key), std::string::npos);
+  }
+}
+
+TEST_F(Qwen35MoeInt8LoaderTest, RejectsIncompleteOrMalformedExpertBeforeMerge) {
+  const auto gate = prefix_ + "0.gate_proj.weight";
+  const auto scale = gate + "_scale";
+  std::unordered_map<std::string, Tensor> device;
+  device[prefix_ + "0.down_proj.weight"] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {kHidden, kInter / 2});
+
+  auto expect_invalid_gate = [&] {
+    const auto status = loader_->PostProcessModelWeights(device, 0);
+    EXPECT_EQ(status.GetCode(), RET_MODEL_LOAD_FAILED);
+    EXPECT_NE(status.GetMessage().find(gate), std::string::npos);
+  };
+  expect_invalid_gate();  // Missing weight.
+  device[gate] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {kInter / 2, kHidden});
+  expect_invalid_gate();  // Missing scale.
+  device[scale] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1, kInter / 2});
+  expect_invalid_gate();  // Scale has one column per channel instead of one row.
+  device[scale].shape = {kInter / 2, 1};
+  device[gate].shape = {kHidden, kInter / 2};
+  expect_invalid_gate();  // Weight has the wrong shard shape.
+}
+#endif
 
 // 暴露基类 protected 的 BindFp8WeightScales 供单测使用。
 class Qwen35WeightScaleExpose : public Qwen35WeightLoader {

@@ -30,7 +30,9 @@ Run as:
 #include "kernels/hygon/dflash_context_kv.h"
 #include "kernels/hygon/dflash_grouped_conv.h"
 #include "kernels/hygon/dflash_selector.h"
+#include "kernels/hygon/flash_attn_hygon_wrapper.h"
 #include "kernels/hygon/kernel_wrapper.h"
+#include "utils/attention_backend/hygon/hygon_flash_attention_backend.h"
 #include "layers/hygon/test_dtype_helpers.h"
 #include "test.h"
 
@@ -1094,6 +1096,169 @@ TEST(HygonKernelsTest, AiterAsmMoeFp16WeightShuffle) {
   HIP_OK(hipStreamDestroy(stream));
   HIP_OK(hipFree(d_w1));
   HIP_OK(hipFree(d_w2));
+}
+
+TEST(HygonKernelsTest, ComputeDasPagedViewBlocksClampsAndRejectsZeroPage) {
+  int64_t view_blocks = -1;
+  EXPECT_FALSE(ComputeDasPagedViewBlocks(10, 64, 8, 128, "test", nullptr));
+  EXPECT_FALSE(ComputeDasPagedViewBlocks(0, 64, 8, 128, "test", &view_blocks));
+  EXPECT_FALSE(ComputeDasPagedViewBlocks(-1, 64, 8, 128, "test", &view_blocks));
+  EXPECT_FALSE(ComputeDasPagedViewBlocks(10, 0, 8, 128, "test", &view_blocks));
+  EXPECT_FALSE(ComputeDasPagedViewBlocks(10, 64, 0, 128, "test", &view_blocks));
+  EXPECT_FALSE(ComputeDasPagedViewBlocks(10, 64, 8, 0, "test", &view_blocks));
+  // Intermediate block_size * num_kv_heads > INT32_MAX must not overflow or succeed.
+  EXPECT_FALSE(ComputeDasPagedViewBlocks(4, 65536, 65536, 128, "test", &view_blocks));
+  // per_block_elems > INT32_MAX yields max_view_blocks == 0 and must fail rather than build a 0-page view.
+  EXPECT_FALSE(ComputeDasPagedViewBlocks(4, 64, 262144, 256, "test", &view_blocks));
+
+  ASSERT_TRUE(ComputeDasPagedViewBlocks(1000, 64, 8, 128, "test", &view_blocks));
+  EXPECT_EQ(view_blocks, 1000);
+
+  ASSERT_TRUE(ComputeDasPagedViewBlocks(40000, 64, 8, 128, "test", &view_blocks));
+  EXPECT_EQ(view_blocks, 32767);
+  EXPECT_LE(view_blocks * static_cast<int64_t>(64) * 8 * 128, INT32_MAX);
+}
+
+TEST(HygonKernelsTest, DasPagedWrappersRejectZeroPageAndExecuteClampedKv) {
+  SKIP_IF_NO_DCU();
+  auto* backend = HygonFlashAttentionBackend::GetInstance();
+  ASSERT_NE(backend, nullptr);
+  backend->Initialize();
+
+  hipStream_t stream = nullptr;
+  HIP_OK(hipStreamCreate(&stream));
+
+  constexpr int32_t kBatch = 1;
+  constexpr int32_t kNumHeads = 4;
+  constexpr int32_t kHeadSize256 = 256;
+  constexpr int32_t kHeadSize128 = 128;
+  constexpr int32_t kBlockSize = 64;
+  uint16_t* d_buf = nullptr;
+  int32_t* d_i32 = nullptr;
+  HIP_OK(hipMalloc(&d_buf, static_cast<size_t>(kBatch) * kNumHeads * kHeadSize256 * sizeof(uint16_t)));
+  HIP_OK(hipMemsetAsync(d_buf, 0, static_cast<size_t>(kBatch) * kNumHeads * kHeadSize256 * sizeof(uint16_t), stream));
+  HIP_OK(hipMalloc(&d_i32, 4 * sizeof(int32_t)));
+  HIP_OK(hipMemsetAsync(d_i32, 0, 4 * sizeof(int32_t), stream));
+  HIP_OK(hipStreamSynchronize(stream));
+
+  // Verify every paged KV wrapper falls back (returns false) when per_block_elems > INT32_MAX.
+  constexpr int32_t kTooManyKvHeads = 262144;  // 64 * 262144 * 128 = 2^31 > INT32_MAX
+  if (ReserveDasPagedBlockQScratch(kBatch, kNumHeads, kHeadSize128, 0, stream)) {
+    EXPECT_FALSE(InvokeDasPagedBlockAttention(d_buf, kNumHeads * kHeadSize128, d_buf, d_buf, d_buf, d_i32, d_i32,
+                                              kBatch, kBatch, 1, kBlockSize, kNumHeads, kTooManyKvHeads, kHeadSize128,
+                                              4, kBlockSize, 1, 0.1f, false, HygonAttnDtype::kBf16,
+                                              HygonKvCacheDtype::kActivation, 0, stream, -1));
+  }
+  EXPECT_FALSE(InvokeDasPagedKvContiguousVarlenFwd(
+      d_buf, kNumHeads * kHeadSize128, d_buf, d_buf, d_buf, d_i32, d_i32, d_i32, kBatch, kBatch, 1, kNumHeads,
+      kTooManyKvHeads, kHeadSize128, 1, kBlockSize, 4, kBlockSize, 1, 0.1f, true, false, HygonAttnDtype::kBf16,
+      HygonKvCacheDtype::kActivation, 0, stream, -1));
+  if (PrewarmDasPagedAttention(kNumHeads, 4, kHeadSize256, HygonKvCacheDtype::kActivation, 0, stream)) {
+    EXPECT_FALSE(InvokeDasPagedAttention(d_buf, kNumHeads * kHeadSize256, d_buf, d_buf, d_buf, d_i32, d_i32, kBatch,
+                                         kBlockSize, kNumHeads, kTooManyKvHeads, kHeadSize256, 4, kBlockSize, 1, 0.1f,
+                                         false, HygonAttnDtype::kBf16, HygonKvCacheDtype::kActivation, 0, stream, -1));
+  }
+  EXPECT_FALSE(InvokeDasHgPrefixPrefillVarlenFwd(d_buf, kNumHeads * kHeadSize128, d_buf, d_buf, d_buf, d_i32, d_i32,
+                                                 d_i32, kBatch, kBatch, kNumHeads, kTooManyKvHeads, kHeadSize128, 1,
+                                                 kBlockSize, 4, kBlockSize, 1, 0.1f, true, HygonAttnDtype::kBf16, 0,
+                                                 stream, -1));
+  EXPECT_FALSE(InvokeDasMhaVarlenFwd(d_buf, kNumHeads * kHeadSize128, d_buf, d_buf, d_buf, d_i32, d_i32, d_i32, kBatch,
+                                     kBatch, kNumHeads, kTooManyKvHeads, kHeadSize128, 1, kBlockSize, 4, kBlockSize, 1,
+                                     0.1f, true, HygonAttnDtype::kBf16, 0, stream, -1));
+  EXPECT_FALSE(InvokeDasMhaFwdKvcache(d_buf, kNumHeads * kHeadSize128, d_buf, d_buf, d_buf, d_i32, d_i32, kBatch,
+                                      kBlockSize, kNumHeads, kTooManyKvHeads, kHeadSize128, 4, kBlockSize, 1, 0.1f,
+                                      false, HygonAttnDtype::kBf16, 0, stream, -1));
+  EXPECT_FALSE(InvokeDasMhaFwdKvcache(d_buf, kNumHeads * kHeadSize128, nullptr, d_buf, d_buf, d_i32, d_i32, kBatch,
+                                      kBlockSize, kNumHeads, 4, kHeadSize128, 4, kBlockSize, 1, 0.1f, false,
+                                      HygonAttnDtype::kBf16, 0, stream, -1));
+
+  // If DAS is loaded and sufficient VRAM is free, verify InvokeDasPagedAttention and
+  // InvokeDasMhaFwdKvcache succeed with clamped view (> INT32_MAX elements) while reading blocks >= view_kv_blocks.
+  size_t free_bytes = 0;
+  size_t total_bytes = 0;
+  if (backend->UseDas() && hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess && free_bytes >= (12ULL << 30)) {
+    constexpr int32_t kKvHeads = 4;
+    constexpr int32_t kQHeads = 8;
+    constexpr int32_t kHeadSize = 256;
+    constexpr int32_t kRealBlocks = 33000;  // 33000 * 64 * 4 * 256 = 2,162,688,000 > INT32_MAX
+    constexpr int32_t kTailBlock = 32900;   // Strictly >= view_kv_blocks (32767)
+    const size_t blk_elems = static_cast<size_t>(kBlockSize) * kKvHeads * kHeadSize;
+    const size_t kv_elems = static_cast<size_t>(kRealBlocks) * blk_elems;
+    uint16_t* d_k = nullptr;
+    uint16_t* d_v = nullptr;
+    uint16_t* d_q = nullptr;
+    uint16_t* d_o = nullptr;
+    uint16_t* d_o_ref = nullptr;
+    int32_t* d_seq = nullptr;
+    int32_t* d_bt = nullptr;
+    int32_t* d_bt_ref = nullptr;
+    HIP_OK(hipMalloc(&d_k, kv_elems * sizeof(uint16_t)));
+    HIP_OK(hipMalloc(&d_v, kv_elems * sizeof(uint16_t)));
+    HIP_OK(hipMalloc(&d_q, kQHeads * kHeadSize * sizeof(uint16_t)));
+    HIP_OK(hipMalloc(&d_o, kQHeads * kHeadSize * sizeof(uint16_t)));
+    HIP_OK(hipMalloc(&d_o_ref, kQHeads * kHeadSize * sizeof(uint16_t)));
+    HIP_OK(hipMalloc(&d_seq, sizeof(int32_t)));
+    HIP_OK(hipMalloc(&d_bt, sizeof(int32_t)));
+    HIP_OK(hipMalloc(&d_bt_ref, sizeof(int32_t)));
+
+    std::vector<uint16_t> h_q(kQHeads * kHeadSize, FloatToBf16Bits(1.0f));
+    std::vector<uint16_t> h_k_blk(blk_elems, FloatToBf16Bits(1.0f));
+    std::vector<uint16_t> h_v_blk(blk_elems, FloatToBf16Bits(2.0f));
+    HIP_OK(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_k, h_k_blk.data(), blk_elems * sizeof(uint16_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_v, h_v_blk.data(), blk_elems * sizeof(uint16_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_k + static_cast<size_t>(kTailBlock) * blk_elems, h_k_blk.data(), blk_elems * sizeof(uint16_t),
+                     hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_v + static_cast<size_t>(kTailBlock) * blk_elems, h_v_blk.data(), blk_elems * sizeof(uint16_t),
+                     hipMemcpyHostToDevice));
+    const int32_t h_seq = kBlockSize;
+    const int32_t h_bt_tail = kTailBlock;
+    const int32_t h_bt_zero = 0;
+    HIP_OK(hipMemcpy(d_seq, &h_seq, sizeof(int32_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_bt, &h_bt_tail, sizeof(int32_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_bt_ref, &h_bt_zero, sizeof(int32_t), hipMemcpyHostToDevice));
+
+    if (PrewarmDasPagedAttention(kQHeads, kKvHeads, kHeadSize, HygonKvCacheDtype::kActivation, 0, stream)) {
+      EXPECT_TRUE(InvokeDasPagedAttention(d_q, kQHeads * kHeadSize, d_k, d_v, d_o, d_seq, d_bt, kBatch, kBlockSize,
+                                          kQHeads, kKvHeads, kHeadSize, kRealBlocks, kBlockSize, 1, 0.1f, false,
+                                          HygonAttnDtype::kBf16, HygonKvCacheDtype::kActivation, 0, stream, -1));
+      EXPECT_TRUE(InvokeDasPagedAttention(d_q, kQHeads * kHeadSize, d_k, d_v, d_o_ref, d_seq, d_bt_ref, kBatch,
+                                          kBlockSize, kQHeads, kKvHeads, kHeadSize, 1, kBlockSize, 1, 0.1f, false,
+                                          HygonAttnDtype::kBf16, HygonKvCacheDtype::kActivation, 0, stream, -1));
+      HIP_OK(hipStreamSynchronize(stream));
+      std::vector<uint16_t> h_o(kQHeads * kHeadSize);
+      std::vector<uint16_t> h_o_ref(kQHeads * kHeadSize);
+      HIP_OK(hipMemcpy(h_o.data(), d_o, h_o.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(h_o_ref.data(), d_o_ref, h_o_ref.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+      EXPECT_EQ(h_o, h_o_ref);
+    }
+
+    EXPECT_TRUE(InvokeDasMhaFwdKvcache(d_q, kQHeads * kHeadSize, d_k, d_v, d_o, d_seq, d_bt, kBatch, kBlockSize,
+                                       kQHeads, kKvHeads, kHeadSize, kRealBlocks, kBlockSize, 1, 0.1f, false,
+                                       HygonAttnDtype::kBf16, 0, stream, -1));
+    EXPECT_TRUE(InvokeDasMhaFwdKvcache(d_q, kQHeads * kHeadSize, d_k, d_v, d_o_ref, d_seq, d_bt_ref, kBatch, kBlockSize,
+                                       kQHeads, kKvHeads, kHeadSize, 1, kBlockSize, 1, 0.1f, false,
+                                       HygonAttnDtype::kBf16, 0, stream, -1));
+    HIP_OK(hipStreamSynchronize(stream));
+    std::vector<uint16_t> h_o_mha(kQHeads * kHeadSize);
+    std::vector<uint16_t> h_o_mha_ref(kQHeads * kHeadSize);
+    HIP_OK(hipMemcpy(h_o_mha.data(), d_o, h_o_mha.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(h_o_mha_ref.data(), d_o_ref, h_o_mha_ref.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    EXPECT_EQ(h_o_mha, h_o_mha_ref);
+
+    HIP_OK(hipFree(d_bt_ref));
+    HIP_OK(hipFree(d_bt));
+    HIP_OK(hipFree(d_seq));
+    HIP_OK(hipFree(d_o_ref));
+    HIP_OK(hipFree(d_o));
+    HIP_OK(hipFree(d_q));
+    HIP_OK(hipFree(d_v));
+    HIP_OK(hipFree(d_k));
+  }
+
+  HIP_OK(hipFree(d_i32));
+  HIP_OK(hipFree(d_buf));
+  HIP_OK(hipStreamDestroy(stream));
 }
 
 }  // namespace ksana_llm
