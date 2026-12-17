@@ -44,5 +44,9 @@ TEST(PythonToolingTest, ExistingSubmoduleValidation) {
   ExpectPythonTestPasses("test_existing_submodule.py");
 }
 
+TEST(PythonToolingTest, MockRouterAgentVerification) {
+  ExpectPythonTestPasses("test_mock_router_agent.py");
+}
+
 }  // namespace
 }  // namespace ksana_llm
