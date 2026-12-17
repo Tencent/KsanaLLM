@@ -607,3 +607,153 @@ def test_kmsg_reader_splits_kernel_escaped_newlines():
         assert records == [("first line", 100), ("second line", 100)]
     finally:
         reader.close()
+
+
+class _FakeKlogctlBuffer:
+    """模拟内核环形缓冲：供 _KlogctlReader 单测控制 SYSLOG_ACTION_SIZE_BUFFER/READ_ALL。"""
+
+    def __init__(self, initial_lines, buf_size=4096):
+        self.lines = list(initial_lines)
+        self.buf_size = buf_size
+        self.fail_read = False
+
+    def __call__(self, action, buf, length):
+        if action == monitor_module._SYSLOG_ACTION_SIZE_BUFFER:  # pylint: disable=protected-access
+            return self.buf_size
+        if action == monitor_module._SYSLOG_ACTION_READ_ALL:  # pylint: disable=protected-access
+            if self.fail_read:
+                return -1
+            payload = b"\n".join(self.lines) + (b"\n" if self.lines else b"")
+            if len(payload) > length:
+                # 模拟内核 syslog_print_all：缓冲满时丢掉头部最旧记录，保留尾部最新记录。
+                payload = payload[-length:]
+                nl = payload.find(b"\n")
+                if nl >= 0:
+                    payload = payload[nl + 1:]
+            buf[:len(payload)] = payload
+            return len(payload)
+        return -1
+
+
+def test_klogctl_reader_skips_history_and_reads_incremental_lines():
+    """容器无 /dev/kmsg 退路：启动前历史日志跳过，只返回后续新增行。"""
+    fake_klogctl = _FakeKlogctlBuffer([
+        b"<6>[100.000001][T1] old unrelated boot line",
+        b"<4>[101.000002][T2] " + NOC_IDLE_LINE.encode(),
+    ])
+    reader = monitor_module._KlogctlReader(klogctl_fn=fake_klogctl)  # pylint: disable=protected-access
+    try:
+        # 无新增日志时应走快路径返回空列表，绝不重放历史 NOC 超时。
+        assert reader.read_lines() == []
+        assert reader.alive() is True
+
+        new_line = "<4>[102.000003][T3] " + noc_idle_line(OUR_CARD_PCI_KEY)
+        fake_klogctl.lines.append(new_line.encode())
+        assert reader.read_lines() == [new_line]
+        # 再次读取无新行时返回空。
+        assert reader.read_lines() == []
+    finally:
+        reader.close()
+    assert reader.alive() is False
+
+
+def test_klogctl_reader_handles_wraparound_using_monotonic_timestamp():
+    """环形缓冲覆写导致旧锚点滑出时，按内核单调时间戳过滤，不重放旧告警。"""
+    initial = [f"<6>[{100 + i}.000000][T1] history line {i:04d}".encode() for i in range(40)]
+    fake_klogctl = _FakeKlogctlBuffer(initial, buf_size=4096)
+    reader = monitor_module._KlogctlReader(klogctl_fn=fake_klogctl)  # pylint: disable=protected-access
+    try:
+        # 写入足够多新日志，把旧锚点顶出 4KB 缓冲。
+        expected = []
+        for i in range(120):
+            line = f"<6>[{200 + i}.000000][T2] wrapped line {i:04d} padding-xxxxxxx"
+            fake_klogctl.lines.append(line.encode())
+            expected.append(line)
+        lines = reader.read_lines()
+        assert all("[1" not in line for line in lines)
+        assert expected[-1] in lines
+    finally:
+        reader.close()
+
+
+def test_klogctl_reader_backfills_init_window_from_import_snapshot():
+    """提供 import 期锚点时，只回放 import 之后、start() 之前的新记录。"""
+    fake_klogctl = _FakeKlogctlBuffer([
+        b"<6>[100.000001][T1] pre-import history",
+    ])
+    initial_data = b"<6>[100.000001][T1] pre-import history\n"
+    snapshot = (
+        monitor_module._make_klogctl_anchor(initial_data),  # pylint: disable=protected-access
+        monitor_module._extract_last_klogctl_timestamp(initial_data),  # pylint: disable=protected-access
+    )
+    init_line = "<4>[101.000002][T2] " + noc_idle_line(OUR_CARD_PCI_KEY)
+    fake_klogctl.lines.append(init_line.encode())
+
+    reader = monitor_module._KlogctlReader(  # pylint: disable=protected-access
+        initial_snapshot=snapshot,
+        klogctl_fn=fake_klogctl,
+    )
+    try:
+        assert reader.read_lines() == [init_line]
+    finally:
+        reader.close()
+
+
+def test_klogctl_reader_raises_on_error_and_after_close():
+    """klogctl 读失败或关闭后读取必须抛 OSError，不能静默吞错。"""
+    fake_klogctl = _FakeKlogctlBuffer([b"<6>[100.000001][T1] line"])
+    reader = monitor_module._KlogctlReader(klogctl_fn=fake_klogctl)  # pylint: disable=protected-access
+    fake_klogctl.fail_read = True
+    with pytest.raises(OSError):
+        reader.read_lines()
+    reader.close()
+    with pytest.raises(OSError):
+        reader.read_lines()
+
+
+def test_open_reader_skips_dmesg_follow_when_dev_kmsg_missing(monkeypatch):
+    """无 /dev/kmsg 时走 klogctl；若 klogctl 也不可用，直接返回 None，绝不误起 dmesg -W。"""
+    instance = XpuNocIdleMonitor()
+    monkeypatch.setattr(instance, "_open_kmsg_reader", lambda backfill=True: None)
+    monkeypatch.setattr(instance, "_open_klogctl_reader", lambda backfill=True: None)
+    monkeypatch.setattr(monitor_module.os.path, "exists", lambda path: False)
+
+    popen_called = []
+    monkeypatch.setattr(monitor_module.subprocess, "Popen", lambda *a, **kw: popen_called.append(1))
+
+    assert instance._open_reader(backfill=True) is None  # pylint: disable=protected-access
+    assert popen_called == []
+
+
+def test_poll_loop_handles_failed_rebuild_without_crashing(monkeypatch, cards):
+    """reader 失效且重建返回 None 时，巡检线程不能因 self._reader 为 None 崩溃刷屏。"""
+    monkeypatch.delenv("KSANA_XPU_NOC_IDLE_MONITOR", raising=False)
+    monkeypatch.setattr(monitor_module, "read_xpu_smi_cards", lambda: cards)
+    monkeypatch.setattr(monitor_module, "_POLL_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(monitor_module, "_REBUILD_RETRY_INTERVAL_SECONDS", 60.0)
+
+    class _DeadReader:
+        def read_lines(self):
+            return []
+
+        def alive(self):
+            return False
+
+        def close(self):
+            return None
+
+    open_calls = []
+
+    def _fake_open_reader(backfill=True):
+        open_calls.append(backfill)
+        return _DeadReader() if len(open_calls) == 1 else None
+
+    instance = XpuNocIdleMonitor()
+    monkeypatch.setattr(instance, "_open_reader", _fake_open_reader)
+
+    assert instance.start() is True
+    time.sleep(0.08)
+    assert instance.is_running() is True
+    instance.stop()
+    # 首次启动 1 次 + 失效后重建 1 次；退避期内不应每 100ms 疯狂重连。
+    assert len(open_calls) == 2

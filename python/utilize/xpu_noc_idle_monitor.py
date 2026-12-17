@@ -14,7 +14,8 @@
 工作方式：
   1. 服务启动完成后调 start()：用 `xpu-smi` 采集本机每张卡的 Bus-Id，得到
      “xpu-smi 卡号 ↔ PCI 地址”对照表（日志里会打印，便于现场核对）；
-  2. 后台线程每 100ms 读一次内核日志（优先 /dev/kmsg，退回常驻 `dmesg -W`）；
+  2. 后台线程每 100ms 读一次内核日志（优先 /dev/kmsg，容器内无 /dev/kmsg 时退回
+     klogctl 环形缓冲增量轮询，仅在 /dev/kmsg 存在但无权打开时再尝试 `dmesg -W`）；
   3. 命中 `wait_for_noc_idle() timeout` 就按 PCI 地址定位到卡并打 ERROR 日志；
      命中的卡属于本进程可见集合（受 XPU_VISIBLE_DEVICES 约束）→ os._exit(70)。
 
@@ -27,6 +28,7 @@
 文档：docs/kunlun/noc_idle_monitor.md（日志格式、PCI↔卡号对照、退出决策）
 """
 
+import ctypes
 import logging
 import os
 import re
@@ -35,7 +37,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Callable, List, NamedTuple, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +94,17 @@ _EXIT_CODE = 70
 
 # 读取连续失败多少次就重建日志源（dmesg 常驻进程被杀、fd 失效等）。
 _READER_REBUILD_FAILURES = 3
+
+# 重建失败后的退避间隔（秒），避免日志源彻底不可用时每 100ms 刷屏报错。
+_REBUILD_RETRY_INTERVAL_SECONDS = 5.0
+
+# klogctl(2) 操作码：容器内无 /dev/kmsg 时通过 syslog 系统调用读环形缓冲。
+_SYSLOG_ACTION_READ_ALL = 3
+_SYSLOG_ACTION_SIZE_BUFFER = 10
+
+# klogctl 快照增量定位锚点长度（字节）及内核行时间戳匹配。
+_KLOGCTL_ANCHOR_BYTES = 2048
+_KLOGCTL_TS_PATTERN = re.compile(rb"^<\d+>\[\s*(\d+(?:\.\d+)?)\]")
 
 # init 窗口回放的预算：机器上驱动高频打日志时缓冲一直在滚动，无上限回放会拖慢启动
 # （甚至永远读不到末尾）。给足 20k 条 / 0.5s，回放完再把读位置强制对齐到缓冲末尾。
@@ -355,6 +368,90 @@ def _read_latest_kmsg_seq() -> Optional[int]:
 _IMPORT_SEQ: Optional[int] = _read_latest_kmsg_seq()
 
 
+def _load_klogctl() -> Optional[Callable[[int, Optional[object], int], int]]:
+    """从当前进程 libc 中加载 klogctl；不可用返回 None。"""
+    for lib_name in (None, "libc.so.6"):
+        try:
+            libc = ctypes.CDLL(lib_name, use_errno=True)
+            func = getattr(libc, "klogctl", None)
+            if func is not None:
+                func.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+                func.restype = ctypes.c_int
+                return func
+        except OSError:
+            continue
+    return None
+
+
+def _make_klogctl_anchor(data: bytes) -> bytes:
+    """取 klogctl 快照末尾最多 _KLOGCTL_ANCHOR_BYTES 字节作为下次增量定位的锚点。"""
+    if not data:
+        return b""
+    if len(data) <= _KLOGCTL_ANCHOR_BYTES:
+        return data
+    tail = data[-_KLOGCTL_ANCHOR_BYTES:]
+    # 对齐到完整行起点，避免截断行在缓冲中部误匹配；单行超长时保留原尾巴。
+    newline = tail.find(b"\n")
+    if 0 <= newline < len(tail) - 1:
+        return tail[newline + 1:]
+    return tail
+
+
+def _extract_last_klogctl_timestamp(data: bytes) -> Optional[float]:
+    """从 klogctl 快照末尾倒序提取最后一条可解析的内核单调时间戳。"""
+    for raw_line in reversed(data.splitlines()):
+        match = _KLOGCTL_TS_PATTERN.match(raw_line)
+        if match is not None:
+            try:
+                return float(match.group(1))
+            except ValueError:
+                continue
+    return None
+
+
+def _filter_klogctl_lines_after_timestamp(data: bytes, since_ts: Optional[float]) -> List[str]:
+    """环形缓冲覆写导致锚点丢失时，仅保留时间戳严格大于 since_ts 的记录。"""
+    if since_ts is None:
+        return []
+    result = []
+    current_ts: Optional[float] = None
+    for raw_line in data.splitlines():
+        match = _KLOGCTL_TS_PATTERN.match(raw_line)
+        if match is not None:
+            try:
+                current_ts = float(match.group(1))
+            except ValueError:
+                current_ts = None
+        if current_ts is not None and current_ts > since_ts:
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if text:
+                result.append(text)
+    return result
+
+
+def _read_klogctl_snapshot() -> Optional[Tuple[bytes, Optional[float]]]:
+    """做一次只读 klogctl(3) 快照，返回 (尾部锚点, 末尾时间戳)；不可用返回 None。"""
+    klogctl_fn = _load_klogctl()
+    if klogctl_fn is None:
+        return None
+    buf_size = klogctl_fn(_SYSLOG_ACTION_SIZE_BUFFER, None, 0)
+    if buf_size <= 0:
+        return None
+    buf = ctypes.create_string_buffer(buf_size + 1024)
+    n_bytes = klogctl_fn(_SYSLOG_ACTION_READ_ALL, buf, buf_size)
+    if n_bytes < 0:
+        return None
+    data = buf.raw[:n_bytes]
+    return _make_klogctl_anchor(data), _extract_last_klogctl_timestamp(data)
+
+
+# 容器环境没有 /dev/kmsg（_IMPORT_SEQ 为 None）时，在 import 期顺带记录 klogctl 基线，
+# 用于 start() 时补扫 init 窗口的新增内核日志。
+_IMPORT_KLOGCTL_SNAPSHOT: Optional[Tuple[bytes, Optional[float]]] = (
+    None if _IMPORT_SEQ is not None else _read_klogctl_snapshot()
+)
+
+
 def _monitor_enabled_by_env() -> bool:
     """是否允许开启巡检：未设置视为开启，只有明确的关闭取值才关闭。"""
     raw = os.environ.get(_ENABLE_ENV_NAME)
@@ -428,9 +525,9 @@ class XpuNocIdleMonitor:
             self._thread = threading.Thread(target=self._poll_loop, name="xpu-noc-idle-monitor", daemon=True)
             self._thread.start()
             logger.info(
-                "XPU 内核日志巡检已启动: poll_interval=%.0fms, card_count=%d, "
+                "XPU 内核日志巡检已启动: poll_interval=%.0fms, card_count=%d, reader=%s, "
                 "已回放本进程启动之后的日志、后续只看新记录",
-                _POLL_INTERVAL_SECONDS * 1000, len(self._cards),
+                _POLL_INTERVAL_SECONDS * 1000, len(self._cards), type(self._reader).__name__,
             )
             return True
 
@@ -552,16 +649,22 @@ class XpuNocIdleMonitor:
             )
 
     def _open_reader(self, backfill: bool = True):
-        """/dev/kmsg 优先（100ms 增量读最省）；不可用时退回 dmesg -W 流式读取。
+        """/dev/kmsg 优先；不可用时退回 klogctl 增量轮询；仅在 /dev/kmsg 存在时再试 dmesg -W。
 
-        backfill=True 时把"本进程启动之后、巡检启动之前"的内核日志补扫一遍：模型
-        init（权重上传 + KV cache 分配）是 XPU 负载最重的窗口，如果驱动在那里打了
-        NOC 超时就静默漏掉了。边界取 import 时记下的 kmsg seq（≈进程启动）而非巡检
-        启动，所以上一次崩溃留下的历史日志依然不会被误吃。
+        容器内通常不挂载 /dev/kmsg（ENOENT）。util-linux 的 `dmesg -W` 依赖 /dev/kmsg，
+        缺失时会退化成一次性 dump 全量日志后立即退出，导致反复重建与误读历史日志。
+        因此无 /dev/kmsg 时直接走 klogctl(SYSLOG_ACTION_READ_ALL) + 尾部锚点增量读。
         """
         reader = self._open_kmsg_reader(backfill)
         if reader is not None:
             return reader
+
+        reader = self._open_klogctl_reader(backfill)
+        if reader is not None:
+            return reader
+
+        if not os.path.exists("/dev/kmsg"):
+            return None
 
         reader = _DmesgFollowReader()
         if reader.alive():
@@ -571,7 +674,7 @@ class XpuNocIdleMonitor:
         return None
 
     def _open_kmsg_reader(self, backfill: bool):
-        """/dev/kmsg 读取器；打开/定位失败返回 None（由调用方走 dmesg 退路）。"""
+        """/dev/kmsg 读取器；打开/定位失败返回 None（由调用方走退路）。"""
         fd = None
         try:
             fd = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
@@ -587,13 +690,32 @@ class XpuNocIdleMonitor:
             self._replay_since(reader, since_seq)
             return reader
         except OSError as error:
-            logger.warning("打开 /dev/kmsg 失败（%s），退回 dmesg -W 流式读取", error)
+            logger.warning("打开 /dev/kmsg 失败（%s），尝试 klogctl 退路", error)
             if fd is not None:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
             return None
+
+    def _open_klogctl_reader(self, backfill: bool):
+        """klogctl(3) 环形缓冲增量读取器；不可用时返回 None。"""
+        initial_snapshot = _IMPORT_KLOGCTL_SNAPSHOT if backfill else None
+        try:
+            reader = _KlogctlReader(initial_snapshot=initial_snapshot)
+        except OSError as error:
+            logger.warning("打开 klogctl 内核日志源失败（%s）", error)
+            return None
+
+        if backfill:
+            if initial_snapshot is not None:
+                init_lines = reader.read_lines()
+                for line in init_lines:
+                    self.handle_kernel_line(line)
+                logger.info("init 窗口回放完成(klogctl): 处理 %d 条新记录", len(init_lines))
+            else:
+                logger.warning("取不到启动期的 klogctl 锚点，跳过 init 期间的内核日志回放")
+        return reader
 
     def _replay_since(self, reader, since_seq: int) -> None:
         """回放"本进程启动之后"的内核记录，并把读位置推到缓冲末尾。
@@ -626,8 +748,15 @@ class XpuNocIdleMonitor:
     def _poll_loop(self) -> None:
         """巡检线程主体：每 100ms 读一次新增内核日志；日志源失效时重建，stop 时退出。"""
         failures = 0
+        next_rebuild_at = 0.0
         try:
             while not self._stop_event.is_set():
+                if self._reader is None:
+                    if time.monotonic() >= next_rebuild_at:
+                        self._rebuild_reader()
+                        next_rebuild_at = time.monotonic() + _REBUILD_RETRY_INTERVAL_SECONDS
+                    self._stop_event.wait(_POLL_INTERVAL_SECONDS)
+                    continue
                 try:
                     lines = self._reader.read_lines()
                     failures = 0
@@ -641,6 +770,8 @@ class XpuNocIdleMonitor:
                 if self._reader_needs_rebuild(failures):
                     self._rebuild_reader()
                     failures = 0
+                    if self._reader is None:
+                        next_rebuild_at = time.monotonic() + _REBUILD_RETRY_INTERVAL_SECONDS
                 self._stop_event.wait(_POLL_INTERVAL_SECONDS)
         finally:
             if self._stop_event.is_set():
@@ -659,14 +790,15 @@ class XpuNocIdleMonitor:
         """关掉失效的日志源并重建（重建不做 init 窗口回放，避免重复处理旧记录）。"""
         old_reader = self._reader
         self._reader = None
-        logger.error("内核日志源已失效，重建 reader（旧源=%s）", type(old_reader).__name__)
-        try:
-            old_reader.close()
-        except Exception:  # pylint: disable=broad-except
-            logger.warning("关闭失效的内核日志源时出错", exc_info=True)
+        if old_reader is not None:
+            logger.error("内核日志源已失效，重建 reader（旧源=%s）", type(old_reader).__name__)
+            try:
+                old_reader.close()
+            except Exception:  # pylint: disable=broad-except
+                logger.warning("关闭失效的内核日志源时出错", exc_info=True)
         self._reader = self._open_reader(backfill=False)
         if self._reader is None:
-            logger.error("内核日志源重建失败，巡检暂时空转；下个周期重试")
+            logger.error("内核日志源重建失败，%.0fs 后重试", _REBUILD_RETRY_INTERVAL_SECONDS)
 
 
 class _KmsgReader:
@@ -730,6 +862,102 @@ class _KmsgReader:
             os.close(self._fd)
         except OSError:
             pass
+
+
+class _KlogctlReader:
+    """基于 syslog(2)/klogctl(3) 的增量内核日志读取器（容器内无 /dev/kmsg 时的退路）。
+
+    用固定缓冲区调用 SYSLOG_ACTION_READ_ALL，只对比尾部锚点是否变化：
+    无新日志时仅比对末尾锚点字节，不做整段解码与正则切分；有新日志时通过锚点
+    定位增量区间（缓冲覆写导致锚点滑出时退回内核单调时间戳过滤）。
+    """
+
+    def __init__(
+        self,
+        initial_snapshot: Optional[Tuple[bytes, Optional[float]]] = None,
+        klogctl_fn: Optional[Callable[[int, Optional[object], int], int]] = None,
+    ):
+        self._klogctl = klogctl_fn if klogctl_fn is not None else _load_klogctl()
+        if self._klogctl is None:
+            raise OSError("libc klogctl 不可用")
+        ctypes.set_errno(0)
+        buf_size = self._klogctl(_SYSLOG_ACTION_SIZE_BUFFER, None, 0)
+        if buf_size <= 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err) if err else "SYSLOG_ACTION_SIZE_BUFFER 失败")
+        self._buf_size = buf_size
+        self._buf = ctypes.create_string_buffer(buf_size + 1024)
+        self._closed = False
+        self._anchor = b""
+        self._last_timestamp: Optional[float] = None
+
+        if initial_snapshot is not None:
+            self._anchor, self._last_timestamp = initial_snapshot
+            # 仍探测一次读权限，确保 EPERM 等错误在构造期暴露、不会延迟到后台线程。
+            self._read_raw()
+        else:
+            data = self._read_raw()
+            self._anchor = _make_klogctl_anchor(data)
+            self._last_timestamp = _extract_last_klogctl_timestamp(data)
+
+    def _read_raw(self) -> bytes:
+        """读取一次当前环形缓冲；无变化时走 memoryview 零拷贝快路径。"""
+        ctypes.set_errno(0)
+        n_bytes = self._klogctl(_SYSLOG_ACTION_READ_ALL, self._buf, self._buf_size)
+        if n_bytes < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err) if err else "SYSLOG_ACTION_READ_ALL 失败")
+        return self._buf.raw[:n_bytes]
+
+    def read_lines(self) -> List[str]:
+        """返回自上次读取以来新增的完整内核日志行（跳过历史记录）。"""
+        if self._closed:
+            raise OSError("klogctl reader 已关闭")
+        ctypes.set_errno(0)
+        n_bytes = self._klogctl(_SYSLOG_ACTION_READ_ALL, self._buf, self._buf_size)
+        if n_bytes < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err) if err else "SYSLOG_ACTION_READ_ALL 失败")
+        if n_bytes == 0:
+            self._anchor = b""
+            return []
+
+        anchor = self._anchor
+        if anchor and n_bytes >= len(anchor):
+            view = memoryview(self._buf)[:n_bytes]
+            if bytes(view[n_bytes - len(anchor):n_bytes]) == anchor:
+                return []
+
+        data = self._buf.raw[:n_bytes]
+        if not anchor:
+            new_bytes = data
+        else:
+            pos = data.rfind(anchor)
+            if pos >= 0:
+                new_bytes = data[pos + len(anchor):]
+            else:
+                lines = _filter_klogctl_lines_after_timestamp(data, self._last_timestamp)
+                self._anchor = _make_klogctl_anchor(data)
+                new_ts = _extract_last_klogctl_timestamp(data)
+                if new_ts is not None:
+                    self._last_timestamp = new_ts
+                return lines
+
+        self._anchor = _make_klogctl_anchor(data)
+        new_ts = _extract_last_klogctl_timestamp(data)
+        if new_ts is not None:
+            self._last_timestamp = new_ts
+        if not new_bytes:
+            return []
+        return [line for line in new_bytes.decode("utf-8", errors="replace").splitlines() if line.strip()]
+
+    def alive(self) -> bool:
+        """读取器是否未关闭。"""
+        return not self._closed
+
+    def close(self) -> None:
+        """标记关闭（不收缩缓冲，避免后台线程读期间踩到悬空尺寸）。"""
+        self._closed = True
 
 
 class _DmesgFollowReader:

@@ -52,7 +52,8 @@ XPU 卡映射: xpu_smi_card=2, bus_id=..., pci_key=..., visible_in_this_process=
 | 顺序 | 日志源 | 说明 |
 | --- | --- | --- |
 | 1 | `/dev/kmsg` | 100ms 非阻塞增量读；启动时先回放"本进程启动之后"的记录 |
-| 2 | `dmesg -W --ctime` | 常驻进程流式读取，只收启动之后的新记录 |
+| 2 | `klogctl(SYSLOG_ACTION_READ_ALL)` | 容器内无 `/dev/kmsg` 时的退路：按尾部锚点增量比对环形缓冲，无新日志时零解码开销 |
+| 3 | `dmesg -W --ctime` | 仅当 `/dev/kmsg` 存在但当前进程无直接读权限且 `klogctl` 不可用时再尝试 |
 
 - **init 窗口**：巡检在模型 `initialize()` 之后才启动，而权重上传 / KV cache 分配是 XPU
   负载最重的窗口。模块在**被 import 时**（服务进程启动早期，早于模型 init）记下当时的
