@@ -5,14 +5,7 @@
 #include "models/kimi_k3/attention_meta/kimi_k3_attention_meta_creator.h"
 
 #include "executor/inflight_resource.h"
-
-#ifdef ENABLE_CUDA
-#  include "kernels/nvidia/kda_kernel_wrapper.h"
-#else
-constexpr int kKdaChunkSize = 64;
-#endif
-
-#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_compressor_slot_resource.h"
 
 namespace ksana_llm {
 
@@ -21,23 +14,14 @@ std::unique_ptr<SharedAttentionMeta> KimiK3AttentionMetaCreator::CreateSharedAtt
   InitDeepSeekV3SharedMeta(meta.get());
 
   // Initialize KimiK3-specific shared tensors.
-  meta->Init(config_.model_config, config_.runtime_config, config_.layer_num_on_node, config_.rank,
-             config_.block_cache_layout);
+  meta->Init(config_.runtime_config, config_.layer_num_on_node, config_.rank, config_.block_cache_layout,
+             /*allocate_mamba_state=*/!config_.is_speculative_draft);
 
   return meta;
 }
 
 std::unique_ptr<FlashAttentionMeta> KimiK3AttentionMetaCreator::CreateFlashAttentionMeta() {
-  auto meta = std::make_unique<KimiK3FlashAttentionMeta>();
-  const size_t max_batch_size = config_.runtime_config.max_batch_size;
-  meta->has_initial_state_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BOOL, {max_batch_size});
-
-  // KDA chunked-prefill metadata. Worst-case chunk count = ceil(max_seq_len/BT) * max_batch_size.
-  const size_t max_seq_len = config_.runtime_config.max_seq_len;
-  const size_t max_num_chunks = ((max_seq_len + kKdaChunkSize - 1) / kKdaChunkSize) * max_batch_size;
-  meta->chunk_indices_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_num_chunks, 2});
-  meta->chunk_offsets_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1});
-  return meta;
+  return std::make_unique<KimiK3FlashAttentionMeta>();
 }
 
 std::unique_ptr<PagedAttentionMeta> KimiK3AttentionMetaCreator::CreatePagedAttentionMeta() {
@@ -47,7 +31,17 @@ std::unique_ptr<PagedAttentionMeta> KimiK3AttentionMetaCreator::CreatePagedAtten
 AttentionMetaCreator::MetaArrays KimiK3AttentionMetaCreator::BuildAttentionMetas(
     const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id, SharedAttentionMeta& shared_meta) {
   auto& kimi_shared = static_cast<KimiK3SharedAttentionMeta&>(shared_meta);
+  // Reset shared tensor cursors.
   kimi_shared.state_indices_tensor.shape = {0};
+  kimi_shared.has_initial_state_tensor.shape = {0};
+  kimi_shared.chunk_offsets_tensor.shape = {0};
+  kimi_shared.chunk_indices_tensor.shape = {0};
+  kimi_shared.state_group_indices_tensor.shape = {0};
+  kimi_shared.commit_dst_indices_tensor.shape = {0};
+  kimi_shared.verify_cu_seqlens_tensor.shape = {0};
+  // state 快照任务表每步重建（flash/paged builder 填，KDA 层首/末层消费）。
+  kimi_shared.snapshot_restore_tasks.clear();
+  kimi_shared.snapshot_publish_tasks.clear();
 
   return DeepSeekV3AttentionMetaCreator::BuildAttentionMetas(forward_reqs, attn_dp_group_id, shared_meta);
 }
@@ -67,7 +61,12 @@ void KimiK3AttentionMetaCreator::WireInflightResources(InflightResourceManager* 
     return;
   }
   auto* kimi = static_cast<KimiK3SharedAttentionMeta*>(shared_meta);
-  kimi->slot_resource_ = mgr->GetTypedResource<CompressorSlotResource>("mamba_slot");
+  kimi->slot_resource_ = mgr->GetTypedResource<KimiK3CompressorSlotResource>("mamba_slot");
+  // GetTypedResource 按 dynamic_cast 取资源：注册成基类 CompressorSlotResource 时也会返回 null，
+  // 与"没注册"表现相同，这里把两种情况区分开，避免排查时误判。
+  KLLM_CHECK_WITH_INFO(kimi->slot_resource_ != nullptr,
+                       "mamba_slot must be registered as KimiK3CompressorSlotResource "
+                       "(type mismatch or not registered).");
 }
 
 }  // namespace ksana_llm

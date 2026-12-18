@@ -26,7 +26,7 @@ enum TensorParallelMode {
 class CommonModelWeightLoader {
  public:
   CommonModelWeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
-                          std::shared_ptr<Context> context);
+                          std::shared_ptr<Context> context, bool host_weight_processing = false);
 
   ~CommonModelWeightLoader() = default;
 
@@ -39,17 +39,21 @@ class CommonModelWeightLoader {
   // Careful with this function because it may cause memory issue
   Tensor& GetTempTensor(const std::vector<size_t>& shape, DataType data_type, int dev_rank);
 
-  // Permutation with buffer
+  // Permute into a separate buffer and swap; host processing stages the layout change on CPU.
   Status PermuteWeight(Tensor& input_tensor, const std::vector<size_t>& permutation, int dev_rank);
 
   // Permutation with buffer (auto permutation for 2D tensors)
   Status Permute2D(Tensor& input_tensor, int dev_rank);
 
-  // Split weight along axis = 0, then with param `skip_transpose` to decide whether skip transpose
+  // Split along axis 0, optionally transpose, and place the result on host or device.
   Status SplitOptTrans(const Tensor& host_weight_tensor, Tensor& output_tensor, int dev_rank, size_t para_size,
-                       bool transpose);
+                       bool transpose, MemoryLocation output_location = MemoryLocation::LOCATION_DEVICE);
+
+  // Copy one 2D slice into its row/column slot in the final concatenated device weight.
+  Status ConcatWeightSlice(const Tensor& slice, Tensor& output, size_t axis, size_t index, size_t parts = 2);
 
   // Transpose and split weight along axis = 0, then with param `transpose` to decide whether to transpose back
+  // Host processing requires a host input.
   Status TransSplitOptTrans(const Tensor& host_weight_tensor, Tensor& output_tensor, int dev_rank, size_t para_size,
                             bool transpose);
 
@@ -114,6 +118,7 @@ class CommonModelWeightLoader {
   std::shared_ptr<BaseModelConfig> model_config_;
   std::shared_ptr<Environment> env_;
   std::shared_ptr<Context> context_;
+  bool host_weight_processing_ = false;
 
   std::vector<std::unordered_map<size_t, Tensor>> permute_buffers_;
   std::vector<std::unordered_map<size_t, Tensor>> tensor_buffers_;

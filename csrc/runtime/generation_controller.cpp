@@ -105,6 +105,11 @@ void GenerationController::SetStructuredGeneratorFactory(
 // Update structured generator state after sampling
 void GenerationController::UpdateStructuredGeneratorState(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs) {
   for (auto& req : reqs) {
+    // Engine discards tokens sampled by non-final prefill chunks. Keep the
+    // structured generator aligned with tokens that are actually emitted.
+    if (req->infer_stage == InferStage::kContext && !req->is_last_prefill_step) {
+      continue;
+    }
     if (!req->structured_generator || req->sampling_result_tokens.empty()) {
       continue;
     }

@@ -14,18 +14,24 @@
 #include "models/chatglm/chatglm_model_weight_loader.h"
 #include "models/deepseek_v3/deepseek_v3_weight_loader.h"
 #include "models/deepseek_v4/deepseek_v4_weight_loader.h"
+#include "models/deepseek_v41/deepseek_v41_weight_loader.h"
 #include "models/glm4_moe/glm4_moe_weight_loader.h"
+#include "models/glm5_next/glm5_next_weight_loader.h"
 #include "models/gpt_moe/gpt_moe_weight_loader.h"
-#include "models/hy_v3/hy_v3_weight_loader.h"
 #include "models/hunyuan_turbo/hunyuan_turbo_weight_loader.h"
+#include "models/hy_v3/hy_v3_weight_loader.h"
 #include "models/internlm2/new_internlm2_weight_loader.h"
 #include "models/internlmxcomposer2/new_internlmxcomposer2_weight_loader.h"
 #include "models/kimi_k3/kimi_k3_weight_loader.h"
+#include "models/kimi_linear/kimi_linear_weight_loader.h"
 #include "models/llama/llama_model_weight_loader.h"
 #include "models/mixtral/mixtral_weight_loader.h"
 #include "models/qwen/qwen_weight_loader.h"
 #include "models/qwen2_moe/new_qwen2_moe_weight_loader.h"
+#include "models/qwen3_5/qwen3_5_weight_loader.h"
+#include "models/qwen3_5_moe/qwen3_5_moe_weight_loader.h"
 #include "models/qwen3_moe/qwen3_moe_weight_loader.h"
+#include "models/qwen4_exp/qwen4_exp_weight_loader.h"
 
 namespace ksana_llm {
 
@@ -95,12 +101,36 @@ Status ModelWeightLoaderFactory::CreateModelWeightLoader(ModelArchitecture model
       model_weight_loader = std::make_shared<DeepSeekV4WeightLoader>(model_config, env, context);
       break;
     }
+    case ModelArchitecture::ARCH_DEEPSEEK_V41: {
+      model_weight_loader = std::make_shared<DeepSeekV41WeightLoader>(model_config, env, context);
+      break;
+    }
     case ModelArchitecture::ARCH_KIMI_K3: {
       model_weight_loader = std::make_shared<KimiK3WeightLoader>(model_config, env, context);
       break;
     }
+    case ModelArchitecture::ARCH_KIMI_LINEAR: {
+      model_weight_loader = std::make_shared<KimiLinearWeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_GLM5_NEXT: {
+      model_weight_loader = std::make_shared<Glm5NextWeightLoader>(model_config, env, context);
+      break;
+    }
     case ModelArchitecture::ARCH_GPT_MOE: {
       model_weight_loader = std::make_shared<GptMoeWeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_QWEN3_5: {
+      model_weight_loader = std::make_shared<Qwen35WeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_QWEN3_5_MOE: {
+      model_weight_loader = std::make_shared<Qwen35MoeWeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_QWEN4_EXP: {
+      model_weight_loader = std::make_shared<Qwen4ExpWeightLoader>(model_config, env, context);
       break;
     }
     default: {

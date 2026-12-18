@@ -15,14 +15,17 @@
 #include <vector>
 
 #include "batch_scheduler/planning_workload_estimator.h"
+#include "batch_scheduler/request_admission.h"
 #include "batch_scheduler/request_finish_checker.h"
 #include "cache_manager/prefix_cache_manager.h"
 #include "configure/environment.h"
 #include "configure/schedule_config_parser.h"
 #include "profiler/reporter.h"
+#include "runtime/fast_path_controller.h"
 #include "runtime/schedule_output.h"
 #include "runtime/speculative/common/spec_scheduling_info.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
+#include "utils/clear_cache_stats.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
 #include "utils/singleton.h"
@@ -54,6 +57,8 @@ void EmitEventOnce(ScheduleBackendEventType type, size_t dp_idx, const std::shar
 }
 
 size_t GetMaxRequiredTokenNum(size_t token_num, const SpecSchedulingInfo& info) {
+  KLLM_LOG_DEBUG << "GetMaxRequiredTokenNum: token_num=" << token_num
+                 << " extra_token_capacity=" << info.extra_token_capacity;
   return token_num + info.extra_token_capacity;
 }
 
@@ -62,10 +67,47 @@ bool IsDpBatchFull(const DpBatch& dp_batch, const BatchSchedulerConfig& config) 
   return dp_batch.running_reqs.size() >= static_cast<size_t>(config.max_batch_size);
 }
 
+bool DpBatchHasPrefill(const DpBatch& dp_batch) {
+  for (const auto& item : dp_batch.running_reqs) {
+    if (item.second->GetPlanningTask().workload.prefill_token_num > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 已经拿着 compressor slot 的人数：未停的 decode（含在飞、没进格子的）和已有 KV 的续块。
+// aborted / stopped 不计入：它们和本拍新 prefill 进同一份 ScheduleOutput，executor 先 Free 再 Alloc。
+size_t CountLiveCompressorSlotHolders(const ScheduleContext& context, size_t dp_num) {
+  size_t holding = 0;
+  const size_t row_n = context.GetScheduleStateRowCount();
+  for (size_t row = 0; row < row_n; ++row) {
+    for (size_t dp = 0; dp < dp_num; ++dp) {
+      const DpScheduleState& state = context.GetDpScheduleState(row, dp);
+      for (const auto& req : state.decoding_reqs) {
+        if (req == nullptr || req->aborted || req->IsStopped()) {
+          continue;
+        }
+        ++holding;
+      }
+      for (const auto& req : state.prefilling_reqs) {
+        if (req == nullptr || req->aborted || req->IsStopped() || !IsEdsSplitFuseSlotHolder(*req)) {
+          continue;
+        }
+        ++holding;
+      }
+    }
+  }
+  return holding;
+}
+
 }  // namespace
 
-ContinuousBatchingBackend::ContinuousBatchingBackend(const BatchSchedulerConfig& batch_scheduler_config)
-    : ScheduleBackendInterface(batch_scheduler_config) {
+ContinuousBatchingBackend::ContinuousBatchingBackend(const BatchSchedulerConfig& batch_scheduler_config,
+                                                     const RuntimeConfig& runtime_config)
+    : ScheduleBackendInterface(batch_scheduler_config),
+      runtime_config_(runtime_config),
+      scheduling_info_(GetAggregatedSchedulingInfo()) {
   KLLM_CHECK(batch_scheduler_config.max_pp_batch_num > 0);
 }
 
@@ -74,7 +116,9 @@ SpecSchedulingInfo ContinuousBatchingBackend::GetAggregatedSchedulingInfo() cons
   // Speculative resources from registered decoder profiles.
   auto spec_profile = SpeculativeRegistry::Get().Aggregate(batch_scheduler_config_);
 
-  info.extra_kv_tokens = static_cast<size_t>(spec_profile.workload_multiplier);
+  // Keep KV reservation on the registry's dedicated field; workload_multiplier also includes non-KV work such as
+  // PTP placeholders and therefore cannot safely stand in for cache depth.
+  info.extra_kv_tokens = spec_profile.extra_kv_tokens;
   info.extra_token_capacity = spec_profile.extra_token_capacity;
   info.workload_multiplier = static_cast<size_t>(spec_profile.workload_multiplier);
 
@@ -102,13 +146,72 @@ void ContinuousBatchingBackend::Schedule(const ScheduleContext& context,
   size_t multi_batch_id = context.GetCurrentMultiBatchId();
   KLLM_CHECK(multi_batch_id < planning_batches.size());
   PlanningBatch& planning_batch = *planning_batches[multi_batch_id];
+  for (auto& dp_batch : planning_batch.dp_batches) {
+    dp_batch.arm_prefill_size_join_guard = DpBatchHasPrefill(dp_batch);
+  }
 
   std::unordered_set<uint64_t> emitted_event_keys;
   // pd_v2: scan preprocessing_reqs for client abort (defer stop when awaiting prefill).
   ScanAbortedPreprocessingReqs(context, planning_batch, events, emitted_event_keys);
   std::unordered_set<size_t> blocked_prefill_dps;
   ProcessDecodingQueue(context, planning_batch, blocked_prefill_dps, events, emitted_event_keys);
+  // 窗口拦截使用独立集合，不与 ProcessDecodingQueue 的集合混用，避免依赖调用顺序。
+  std::unordered_set<size_t> interval_blocked_dps;
+  BlockPrefillInDecodeInterval(context, planning_batch, interval_blocked_dps);
+  blocked_prefill_dps.insert(interval_blocked_dps.begin(), interval_blocked_dps.end());
   ProcessPrefillingQueue(context, planning_batch, blocked_prefill_dps, events, emitted_event_keys);
+  ArmPrefillDecodeInterval(context, planning_batch, /*interval_held=*/!interval_blocked_dps.empty());
+}
+
+void ContinuousBatchingBackend::BlockPrefillInDecodeInterval(const ScheduleContext& context,
+                                                             const PlanningBatch& planning_batch,
+                                                             std::unordered_set<size_t>& interval_blocked_dps) {
+  const size_t interval = batch_scheduler_config_.prefill_decode_interval;
+  if (interval == 0 || !last_prefill_schedule_step_.has_value()) {
+    return;
+  }
+  const size_t step = context.GetScheduleStep();
+  const size_t last_prefill_step = *last_prefill_schedule_step_;
+  // 不在窗口内（尚未 admit 过 prefill，或已经走完 interval 个 decode step）时 prefill 正常调度。
+  if (step <= last_prefill_step || step - last_prefill_step > interval) {
+    return;
+  }
+  // 此时 running_reqs 只含本轮已规划的 decode（prefill 尚未加入），即本 step 实际执行的 decode batch。
+  // 只有 decode 真的会执行时才拦截 prefill：否则 step 无法推进，窗口永远不会结束。
+  bool blocked = false;
+  for (size_t dp_idx = 0; dp_idx < planning_batch.dp_batches.size(); ++dp_idx) {
+    const size_t decode_num = planning_batch.dp_batches[dp_idx].running_reqs.size();
+    if (decode_num == 0 || decode_num < batch_scheduler_config_.prefill_decode_interval_min_bs) {
+      continue;
+    }
+    interval_blocked_dps.insert(dp_idx);
+    blocked = true;
+  }
+  if (!blocked) {
+    // decode 数不足 min_bs 或没有 decode 时窗口作废，下一次 prefill 立即放行。
+    last_prefill_schedule_step_.reset();
+    return;
+  }
+  KLLM_LOG_SCHEDULER << "Hold prefill in decode interval, step=" << step << ", last_prefill_step=" << last_prefill_step
+                     << ", interval=" << interval;
+}
+
+void ContinuousBatchingBackend::ArmPrefillDecodeInterval(const ScheduleContext& context,
+                                                         const PlanningBatch& planning_batch, bool interval_held) {
+  if (batch_scheduler_config_.prefill_decode_interval == 0) {
+    return;
+  }
+  // 窗口是全局的：只要本 step 有任一 DP 被拦截 prefill，就不能因为另一个 DP 的 prefill 重新武装窗口，
+  // 否则未被拦截的 DP 会每 step 刷新窗口，被拦截 DP 的 prefill 将无限期推迟。
+  if (interval_held) {
+    return;
+  }
+  for (const auto& dp_batch : planning_batch.dp_batches) {
+    if (DpBatchHasPrefill(dp_batch)) {
+      last_prefill_schedule_step_ = context.GetScheduleStep();
+      return;
+    }
+  }
 }
 
 void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id,
@@ -126,26 +229,40 @@ void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id
     for (const auto& req : generation_output.reqs[dp_idx]) {
       // req should never be nullptr here; otherwise the state machine is broken.
       KLLM_CHECK(req != nullptr);
-
-      // If request is already stopped, do nothing.
-      if (req->IsStopped()) {
+      req->FinishGenerationResult();
+      if (req->IsStopped() || req->finished) {
+        req->generated_tokens.clear();
+        req->accepted_tokens.clear();
+        req->draft_tokens.clear();
+        if (req->HasInflightTask()) {
+          req->ResetInflightTask();
+        }
         continue;
       }
 
       KLLM_LOG_SCHEDULER << "Processing generation result for req_id=" << req->req_id << " dp_idx=" << dp_idx
                          << ", generated_tokens=" << Vector2Str(req->generated_tokens);
 
-      // For non-stopped requests, inflight task must exist here; otherwise the state machine is broken.
-      // We must call ResetInflightTask() BEFORE handling the abort branch — otherwise HasInflightTask()
-      // stays true and ProcessDelayedBackendEvents skips the queued kStopRequest event
-      // forever, leaving aborted reqs running with KV blocks held.
-      KLLM_CHECK(req->HasInflightTask());
-      req->UpdateAfterInflightTaskFinished();
+      const bool already_eos = req->IsEosGenerated();
+      const bool inflight_update_ok = req->UpdateAfterInflightTaskFinished();
+      if (!inflight_update_ok) {
+        req->flexible_cached_copy_tasks.clear();
+        continue;
+      }
+      // Reset before abort handling so delayed stop processing can proceed.
       req->ResetInflightTask();
       req->flexible_cached_copy_tasks.clear();
 
       // Request may become stopped after UpdateAfterInflightTaskFinished(); emit stop event immediately.
       if (req->IsStopped()) {
+        continue;
+      }
+
+      if (!req->finish_status.OK()) {
+        req->finished = true;
+        StampOnce(req->finish_time_us);
+        EmitEventOnce(ScheduleBackendEventType::kStopRequest, dp_idx, req, req->finish_status, events,
+                      emitted_event_keys);
         continue;
       }
 
@@ -162,10 +279,22 @@ void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id
         continue;
       }
 
+      if (already_eos) {
+        continue;
+      }
+
       bool block_merged = false;
+      const bool defer_merged_block_recycle = req->HasInflightTask();
+      // The KDA state is published on prefill step boundaries only, so the recorded hit length has
+      // to end on a block boundary. Per-block validity is tracked by
+      // PrefixCachedBlock::has_linear_attn_snapshot, which is what the hit side matches on,
+      // so the granularity here is the block size (not split_fuse_token_num).
+      const size_t shareable_tokens =
+          LinearAttnShareableTokens(req->kv_cached_token_num, runtime_config_.attn_backend_config.block_token_num,
+                                    runtime_config_.linear_attn_snapshot_enabled);
       const Status update_status = cache_manager->UpdateRequestTokens(
-          req->req_id, req->forwarding_tokens, req->kv_cached_token_num, req->kv_cache_blocks, block_merged,
-          req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets);
+          req->req_id, req->forwarding_tokens, shareable_tokens, req->kv_cache_blocks, block_merged,
+          req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets, defer_merged_block_recycle);
       if (!update_status.OK()) {
         KLLM_LOG_SCHEDULER << "UpdateRequestTokens failed for req_id=" << req->req_id << ", dp_idx=" << dp_idx
                            << ", status=" << update_status.GetMessage()
@@ -178,28 +307,50 @@ void ContinuousBatchingBackend::UpdateWithGenerationResult(size_t multi_batch_id
         continue;
       }
 
-#ifdef CLEAR_CACHE
-      if (req->input_tokens.size() == 2 && req->input_tokens[0] == 0 && req->input_tokens[1] == 0) {
+      // 内部清理请求（仅 /clear_cache 路由设置 clear 标记，正常流量无法设置）。
+      if (req->clear_prefix_cache) {
         size_t freed_fa = 0;
         size_t freed_swa = 0;
+        size_t skipped_active_swa = 0;
         auto* prefix_cache_manager_ptr = dynamic_cast<PrefixCacheManager*>(cache_manager.get());
         if (prefix_cache_manager_ptr != nullptr) {
-          prefix_cache_manager_ptr->ClearAllCachedBlocksForTest(freed_fa, freed_swa);
-          KLLM_LOG_WARNING << "CLEAR_CACHE freed FA blocks=" << freed_fa << ", leftover SWA swept=" << freed_swa;
+          prefix_cache_manager_ptr->ClearAllCachedBlocks(freed_fa, freed_swa, skipped_active_swa);
+          KLLM_LOG_WARNING << "clear cache: freed FA blocks=" << freed_fa << ", swept SWA blocks=" << freed_swa
+                           << ", skipped active SWA blocks=" << skipped_active_swa << ", req_id=" << req->req_id
+                           << ", dp_idx=" << dp_idx;
+          REPORT_COUNTER("clear_cache_freed_fa_blocks", freed_fa);
+          REPORT_COUNTER("clear_cache_freed_swa_blocks", freed_swa);
+          REPORT_COUNTER("clear_cache_skipped_active_swa_blocks", skipped_active_swa);
+          // Publish the numbers for /clear_cache (ServingOp::get_last_clear_cache_stats).
+          {
+            auto& stats = GetClearCacheStats();
+            stats.freed_swa_blocks.store(freed_swa, std::memory_order_relaxed);
+            stats.freed_fa_blocks.store(freed_fa, std::memory_order_relaxed);
+            stats.skipped_active_swa_blocks.store(skipped_active_swa, std::memory_order_relaxed);
+            stats.sequence.fetch_add(1, std::memory_order_release);
+          }
+          // Hand the numbers back to the HTTP layer through req_ctx (see KsanaPythonOutput).
+          if (req->req_ctx != nullptr) {
+            (*req->req_ctx)["clear_cache_freed_fa_blocks"] = std::to_string(freed_fa);
+            (*req->req_ctx)["clear_cache_freed_swa_blocks"] = std::to_string(freed_swa);
+            (*req->req_ctx)["clear_cache_skipped_active_swa_blocks"] = std::to_string(skipped_active_swa);
+          }
         }
       }
-#endif
 
       if (IsRequestFinished(req, batch_scheduler_config_)) {
-        req->finish_status = Status(RET_SUCCESS);
         req->finished = true;
         StampOnce(req->finish_time_us);
-        EmitEventOnce(ScheduleBackendEventType::kStopRequest, dp_idx, req, Status(RET_SUCCESS), events,
+        EmitEventOnce(ScheduleBackendEventType::kStopRequest, dp_idx, req, req->finish_status, events,
                       emitted_event_keys);
         continue;
       }
 
-      req->NotifyStep();
+      // Intermediate split-fuse chunks stay in kContext and do not produce a
+      // generated token. NotifyStep would stamp TTFT at the first chunk.
+      if (!req->is_mock_req && req->infer_stage != InferStage::kContext) {
+        req->NotifyStep();
+      }
     }
   }
 }
@@ -242,7 +393,7 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
   for (const WorkloadQuota& quota : dp_scheduling_order) {
     const size_t dp_idx = quota.dp_idx;
     KLLM_CHECK(dp_idx < planning_batch.dp_batches.size());
-    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetCurrentMultiBatchId(), dp_idx);
+    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetScheduleStateRowIndex(), dp_idx);
     auto& dp_batch = planning_batch.dp_batches[dp_idx];
     auto& cache_manager = context.GetDpCacheManager(dp_idx);
 
@@ -291,8 +442,50 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
       if (req->HasPlanningTask()) {
         continue;
       }
+      if (req->GetNextEligibleScheduleStep() > context.GetScheduleStep()) {
+        continue;
+      }
+      if (req->pd_v2.awaiting_prefill) {
+        continue;
+      }
+      if (req->release_hold) {
+        continue;
+      }
+      // M=1 may plan inflight decode; launch still waits for its result.
+      if (batch_scheduler_config_.max_pp_batch_num > 1 && req->HasInflightTask()) {
+        // A second inflight step is valid only while the first step still has
+        // no materialized result and the fast-path handoff can bridge their
+        // token dependency.
+        const bool predecessor_result_is_pending = req->HasPendingGenerationResult();
+        const bool predecessor_token_is_materialized = !req->generated_tokens.empty();
+        const bool token_handoff_is_disabled = !FastPathController::GetInstance().IsEnabledAtStartup();
+        const bool inflight_capacity_is_exhausted = !req->HasInflightCapacity(InferRequest::kMaxInflightDepth);
+        const bool cannot_build_ahead = predecessor_result_is_pending || predecessor_token_is_materialized ||
+                                        token_handoff_is_disabled || inflight_capacity_is_exhausted;
+        if (cannot_build_ahead) {
+          continue;
+        }
+        // Do not build-ahead a step that depends on a soon-to-finish inflight
+        // step. When that step hits max_new_tokens / max_token_len, head may
+        // wait forever for a handoff token that is never published (PP>1
+        // deadlock under long decode, e.g. sharegpt max_tokens=4096).
+        const size_t generated_num = req->output_tokens.size() > req->input_tokens.size()
+                                         ? req->output_tokens.size() - req->input_tokens.size()
+                                         : 0;
+        const bool has_generation_limit = req->sampling_config.max_new_tokens > 0;
+        const bool would_reach_generation_limit =
+            generated_num + req->GetInflightCount() >= static_cast<size_t>(req->sampling_config.max_new_tokens);
+        if (has_generation_limit && would_reach_generation_limit) {
+          continue;
+        }
+        const bool would_reach_sequence_limit =
+            req->output_tokens.size() + req->GetInflightCount() >= batch_scheduler_config_.max_token_len;
+        if (would_reach_sequence_limit) {
+          continue;
+        }
+      }
 
-      EstimateRequestPlanningWorkload(req, GetAggregatedSchedulingInfo().workload_multiplier);
+      EstimateRequestPlanningWorkload(req, scheduling_info_.workload_multiplier);
 
       agg.has_schedulable_req = true;
       // pd_v2: 允许 kv_from_remote 也就是正在进行decode的请求成为抢占候选。Decode 侧请求都会带 kv_from_remote=true，
@@ -301,10 +494,8 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
       }
 
       // admission 用本步 query token 数，不能用整段序列长度（decode 累计会误拒）。
-      const size_t max_required_token_num =
-          GetMaxRequiredTokenNum(req->GetPlanningSequenceLen(), GetAggregatedSchedulingInfo());
-      const size_t step_query_token_num =
-          GetMaxRequiredTokenNum(req->GetPlanningQueryLen(), GetAggregatedSchedulingInfo());
+      const size_t max_required_token_num = GetMaxRequiredTokenNum(req->GetPlanningSequenceLen(), scheduling_info_);
+      const size_t step_query_token_num = GetMaxRequiredTokenNum(req->GetPlanningQueryLen(), scheduling_info_);
       // decode 一步只算 per-step query (sampling + draft ≈ 3 token), 全局与 per-dp 检查同单位,
       // 故两个参数都传 step_query_token_num。
       const bool request_acceptable = workload_balancer_->IsRequestAcceptable(
@@ -322,11 +513,16 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
         continue;
       }
 
+      KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << ", max_required_token_num=" << max_required_token_num
+                         << ", step_query_token_num=" << step_query_token_num;
       const size_t req_step_block_num = cache_manager->GetRequestStepBlockNumber(req->req_id, max_required_token_num);
       Status status = cache_manager->AllocateRequestBlocks(
           req->req_id, req_step_block_num, req->kv_cache_blocks, req->swa_kv_cache_blocks,
           req->swa_kv_cache_block_idx_offsets, req->mamba_kv_cache_block_id);
+      // -1 on failure: a failed allocation must not keep the previous step's boundary block.
+      req->nextn_boundary_src_block = -1;
       if (status.OK()) {
+        req->nextn_boundary_src_block = cache_manager->GetNextnBoundarySrcBlock(req->req_id);
         agg.has_scheduled_req = true;
         planning_batch.AddRunningReq(dp_idx, req);
         // T4: first entry into the running batch = scheduled (decode compute start on the pd_v2
@@ -351,8 +547,9 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
     // Decode candidates existed but none were scheduled: block Prefill on this DP for
     // the rest of this Schedule() (Apply may free KV later; next PP / retry can proceed).
     blocked_prefill_dps.insert(dp_idx);
-    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetCurrentMultiBatchId(), dp_idx);
-    DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(context.GetCurrentMultiBatchId(), dp_idx);
+    const size_t schedule_state_row_index = context.GetScheduleStateRowIndex();
+    const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
+    DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(schedule_state_row_index, dp_idx);
     auto& dp_batch = planning_batch.dp_batches[dp_idx];
     if (dp_batch.running_reqs.size() != 0 || !in_plan_ops.stop_req_ids.empty() ||
         !in_plan_ops.recompute_req_ids.empty()) {
@@ -362,6 +559,9 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
     for (const auto& prefill_req : dp_state.prefilling_reqs) {
       // 同步排除 aborted 请求：避免把已被客户端取消的请求误选为 recompute 候选。
       if (prefill_req == nullptr || prefill_req->IsStoppedOrAborted()) {
+        continue;
+      }
+      if (prefill_req->release_hold) {
         continue;
       }
       // pd_v2 state-machine invariant check: a req with pd_v2_awaiting_prefill
@@ -417,6 +617,10 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
     Status last_failed_status;
   };
   std::unordered_map<size_t, PrefillDpAggregate> agg_by_dp;
+  std::optional<size_t> live_slot_holders;
+  // 与 CompressorSlotResource::Init 的容量一致。
+  const size_t slot_capacity = static_cast<size_t>(batch_scheduler_config_.max_batch_size) *
+                               static_cast<size_t>(batch_scheduler_config_.max_pp_batch_num);
   // dp_first_seen_order: 保序去重的 dp_idx 索引，与 agg_by_dp 配套使用。
   // 同一 dp_idx 在 dp_scheduling_order 中会出现多次（round-1 small_quota +
   // round-2 large_quota），这里仅在首次遇到某 dp_idx 时记录一次，记录的是它
@@ -435,7 +639,7 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
                          << ", multi_batch_id=" << context.GetCurrentMultiBatchId();
       continue;
     }
-    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetCurrentMultiBatchId(), dp_idx);
+    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetScheduleStateRowIndex(), dp_idx);
 
     auto& dp_batch = planning_batch.dp_batches[dp_idx];
     auto& cache_manager = context.GetDpCacheManager(dp_idx);
@@ -480,8 +684,24 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       if (req->HasPlanningTask()) {
         continue;
       }
+      if (req->GetNextEligibleScheduleStep() > context.GetScheduleStep()) {
+        continue;
+      }
+      if (req->pd_v2.awaiting_prefill) {
+        continue;
+      }
+      // 不依赖上面的 IsInBatch / eligible step：hold 期间 block 仍可能被外部读取，不能再排进本 batch。
+      if (req->release_hold) {
+        continue;
+      }
+      // M>1 still skips inflight prefills so a continuation cannot dual-launch
+      // via IsLaunchable(2). M=1 must still see the queue-head inflight prefill
+      // so its next chunk can be grouped while the current SO is in flight.
+      if (batch_scheduler_config_.max_pp_batch_num > 1 && req->HasInflightTask()) {
+        continue;
+      }
 
-      EstimateRequestPlanningWorkload(req, GetAggregatedSchedulingInfo().workload_multiplier);
+      EstimateRequestPlanningWorkload(req, scheduling_info_.workload_multiplier);
       agg.has_schedulable_req = true;
 
       bool is_first_prefill_step = true;
@@ -514,6 +734,7 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         shared_token_num = planning_workload.prefill_start_offset;
       }
 
+      // Same launch shape as prefix cache off. See ContinuousBatchingStrategy.
       size_t req_step_token_num = seq_token_num - shared_token_num;
       if (batch_scheduler_config_.split_fuse_token_num > 0 &&
           req_step_token_num > batch_scheduler_config_.split_fuse_token_num) {
@@ -527,6 +748,23 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         req_step_token_num = batch_scheduler_config_.split_fuse_token_num;
         req->SetPlanningWorkload(planning_workload);
         seq_token_num = req->GetPlanningSequenceLen();
+      }
+
+      // KDA 快照只在块末发布：把本步截到 64 块边界，尾巴留给下一步，
+      // 这样每一步的步末都落在块边界上（都有 state 快照），radix 才能按 64 token 复用。
+      if (runtime_config_.linear_attn_snapshot_enabled) {
+        const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
+        const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
+        // Leave a tail shorter than one block alone: cutting it would leave a <64-token "middle chunk"
+        // that NextN fill rejects (it needs a following prompt token), and that tail cannot fill a block
+        // anyway, so it gains no snapshot.
+        if (snapshot_boundary > shared_token_num && snapshot_boundary < seq_token_num) {
+          is_last_prefill_step = false;
+          planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
+          req_step_token_num = snapshot_boundary - shared_token_num;
+          req->SetPlanningWorkload(planning_workload);
+          seq_token_num = req->GetPlanningSequenceLen();
+        }
       }
 
       // 首个 prefill step 命中 prefix cache 时，MLA attention kernel 需要按完整
@@ -555,10 +793,33 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         continue;
       }
 
+      // 与准入同一时点：此处 kv 仍是 alloc 前状态。alloc 之后取会把新 prefill 判成续块。
+      const bool consume_slot = !IsEdsSplitFuseSlotHolder(*req);
+      if (consume_slot) {
+        if (!live_slot_holders.has_value()) {
+          live_slot_holders = CountLiveCompressorSlotHolders(context, planning_batch.dp_batches.size());
+        }
+        if (*live_slot_holders >= slot_capacity) {
+          KLLM_LOG_SCHEDULER << "Skip prefilling req_id=" << req->req_id << ", dp_idx=" << dp_idx
+                             << ": compressor slots held=" << *live_slot_holders << ", slot_capacity=" << slot_capacity;
+          continue;
+        }
+      }
+
+      const size_t dp_max_logits_num =
+          batch_scheduler_config_.max_batch_size * batch_scheduler_config_.max_decode_tokens_per_req;
+      SanitizeUserDraftTokens(*req, batch_scheduler_config_, dp_max_logits_num);
+
       // Account for user-provided draft tokens (e.g., ASR custom) not counted in
-      // seq_token_num, plus MTP/DSpark extra KV tokens from aggregated scheduling info.
+      // seq_token_num. Keep model-backed lookahead in the dedicated argument so
+      // input and draft chunks are rounded independently, matching the V1 scheduler
+      // and cache-manager allocation contract.
+      KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << ". seq_token_num:" << seq_token_num
+                         << ", shared_token_num:" << shared_token_num
+                         << ", draft_tokens:" << req->draft_tokens.spec.size()
+                         << ", extra_kv_tokens:" << scheduling_info_.extra_kv_tokens;
       req_step_block_num = cache_manager->GetRequestStepBlockNumber(
-          req->req_id, seq_token_num + req->draft_tokens.spec.size() + GetAggregatedSchedulingInfo().extra_kv_tokens);
+          req->req_id, seq_token_num + req->draft_tokens.spec.size(), scheduling_info_.extra_kv_tokens);
 
       const size_t launch_block_threshold =
           static_cast<size_t>(std::ceil(dp_batch.running_reqs.size() * batch_scheduler_config_.launch_block_threshold));
@@ -571,9 +832,19 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         continue;
       }
 
-      Status status = cache_manager->AllocateRequestBlocks(
-          req->req_id, req_step_block_num, req->kv_cache_blocks, req->swa_kv_cache_blocks,
-          req->swa_kv_cache_block_idx_offsets, req->mamba_kv_cache_block_id);
+      // -1 on failure: a failed allocation must not keep the previous step's boundary block.
+      req->nextn_boundary_src_block = -1;
+      Status status;
+      if (req->encoder_replay_split_prefill) {
+        status = cache_manager->ExtendSwaForEncoderReplay(
+            req->req_id, shared_token_num, seq_token_num + req->draft_tokens.spec.size(),
+            scheduling_info_.extra_kv_tokens, req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets);
+      }
+      if (status.OK()) {
+        status = cache_manager->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks,
+                                                      req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
+                                                      req->mamba_kv_cache_block_id);
+      }
       if (!status.OK()) {
         KLLM_LOG_SCHEDULER << "Failed to allocate blocks for req_id=" << req->req_id
                            << ", required_block_num=" << req_step_block_num
@@ -581,7 +852,13 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         agg.last_failed_status = status;
         continue;
       }
+      req->nextn_boundary_src_block = cache_manager->GetNextnBoundarySrcBlock(req->req_id);
       agg.has_scheduled_req = true;
+
+      // hook 已在准入时写过 persist / fa_cached；此处只覆盖本路径自己 Allocate 的请求。
+      if (!prepared_by_hook) {
+        req->ApplySwaEncoderReplayAfterAllocate(cache_manager, shared_block_num, is_first_prefill_step);
+      }
 
       // Prefix/flexible 命中硬上限 seq-1，shared_token_num 恒小于 seq_token_num，不再走 FullHit 回退。
       if (shared_token_num > 0) {
@@ -606,9 +883,19 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       }
 
       req->SetCacheHitStatus(shared_token_num, planning_workload.prefill_start_offset == 0);
+      if (runtime_config_.enable_decoder_swa_bounded_replay) {
+        planning_workload = req->GetPlanningWorkload();
+        planning_workload.sampling_token_num =
+            is_last_prefill_step ? std::max(size_t{1}, req->logits_custom_length) : 0;
+        req->sampling_token_num = planning_workload.sampling_token_num;
+        req->SetPlanningWorkload(planning_workload);
+      }
       // pd_v2 split-fuse: whether this forward is the final prefill chunk.
       req->is_last_prefill_step = is_last_prefill_step;
       planning_batch.AddRunningReq(dp_idx, req);
+      if (consume_slot) {
+        ++*live_slot_holders;
+      }
       // T4 (aggregate/prefill path): first entry into the running batch = scheduled.
       StampOnce(req->scheduled_time_us);
       KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << ", shared_token_num=" << shared_token_num << ", "
@@ -636,8 +923,9 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
     if (!agg.has_schedulable_req || agg.has_scheduled_req) {
       continue;
     }
-    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetCurrentMultiBatchId(), dp_idx);
-    DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(context.GetCurrentMultiBatchId(), dp_idx);
+    const size_t schedule_state_row_index = context.GetScheduleStateRowIndex();
+    const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
+    DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(schedule_state_row_index, dp_idx);
     auto& dp_batch = planning_batch.dp_batches[dp_idx];
     if (dp_batch.running_reqs.size() != 0 || !dp_state.decoding_reqs.empty() || !in_plan_ops.stop_req_ids.empty() ||
         !in_plan_ops.recompute_req_ids.empty()) {
@@ -650,7 +938,9 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
     size_t survivor_blocks = 0;
     for (const auto& prefill_req : dp_state.prefilling_reqs) {
       // 同步排除 aborted 请求：避免把已被取消的请求选为 survivor。
-      if (prefill_req == nullptr || prefill_req->IsStoppedOrAborted() || prefill_req->kv_cache_blocks.empty()) {
+      // release_hold 的请求资源仍被外部异步读取，不可被 recompute（含 self-recompute），也不参与选择。
+      if (prefill_req == nullptr || prefill_req->IsStoppedOrAborted() || prefill_req->kv_cache_blocks.empty() ||
+          prefill_req->release_hold) {
         continue;
       }
       const size_t blocks = prefill_req->kv_cache_blocks.size();
@@ -667,7 +957,8 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
     std::shared_ptr<InferRequest> recompute_candidate = nullptr;
     for (const auto& prefill_req : dp_state.prefilling_reqs) {
       // 同步排除 aborted 请求：避免把已被取消的请求选为 recompute 候选。
-      if (prefill_req == nullptr || prefill_req->IsStoppedOrAborted() || prefill_req->kv_cache_blocks.empty()) {
+      if (prefill_req == nullptr || prefill_req->IsStoppedOrAborted() || prefill_req->kv_cache_blocks.empty() ||
+          prefill_req->release_hold) {
         continue;
       }
       if (prefill_req->req_id == survivor->req_id) {
@@ -700,8 +991,9 @@ void ContinuousBatchingBackend::ScanAbortedPreprocessingReqs(const ScheduleConte
                                                              std::vector<ScheduleBackendEvent>& events,
                                                              std::unordered_set<uint64_t>& emitted_event_keys) {
   for (size_t dp_idx = 0; dp_idx < planning_batch.dp_batches.size(); ++dp_idx) {
-    const DpScheduleState& dp_state = context.GetDpScheduleState(context.GetCurrentMultiBatchId(), dp_idx);
-    DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(context.GetCurrentMultiBatchId(), dp_idx);
+    const size_t schedule_state_row_index = context.GetScheduleStateRowIndex();
+    const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
+    DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(schedule_state_row_index, dp_idx);
     for (const auto& req_kv : dp_state.preprocessing_reqs) {
       const std::shared_ptr<InferRequest>& req = req_kv.second;
       if (req == nullptr || req->IsStopped() || !req->aborted) {

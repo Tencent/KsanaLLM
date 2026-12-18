@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <list>
 #include <mutex>
 #include <unordered_map>
@@ -15,8 +16,14 @@
 
 namespace ksana_llm {
 
+class CacheEventRing;
+
 class CacheManagerInterface {
  public:
+  virtual void SetCacheEventRing(CacheEventRing* /*ring*/, size_t /*rank*/) {}
+  // Called by the scheduler after requests have drained.
+  virtual bool ClearCacheForEventRecovery() { return true; }
+
   // Initialize all the memory blocks.
   virtual void InitializeCachedBlocks() = 0;
 
@@ -31,17 +38,23 @@ class CacheManagerInterface {
   // Get all used block number
   virtual size_t GetUsedBlockNumber() = 0;
 
+  // Physical blocks reserved by the backend rather than held by requests.
+  virtual size_t GetDummyReservedBlockNumber() const { return 0; }
+
   // Calculate the actual number of unallocated blocks by passing the input length and obtaining the required block
   // number for the specific request.
   //
   // Reservation policy (single source of truth for both V1 and EDS):
-  //   total_blocks = ceil((input_token_lens + 1) / block_token_num)        // +1 for the first sampler-produced
-  //                + ceil(mtp_step_num         / block_token_num)          //   token after prefill, + a separately-
-  //                                                                       //   reserved chunk for MTP lookahead.
-  // The two terms are rounded up INDEPENDENTLY so that MTP always lands on its own block boundary (even when input's
-  // tail block has free slots). This matches the "+1 block" design intent reused by the dispatcher in pd_v2 — Decode
-  // and Prefill must end up with the same block count for the wire contract to hold.
-  virtual size_t GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens, size_t mtp_step_num = 0) = 0;
+  //   accounting_block_token_num = block_token_num
+  //   total_blocks = ceil((input_token_lens + 1) / accounting_block_token_num)  // +1 for the first sampler-produced
+  //                + ceil(draft_token_num      / accounting_block_token_num)    //   token after prefill, + a
+  //                                                                            //   separately-reserved chunk for
+  //                                                                            //   draft lookahead.
+  // The two terms are rounded up INDEPENDENTLY so that the draft tokens always land on their own block boundary (even
+  // when input's tail block has free slots). This matches the "+1 block" design intent reused by the dispatcher in
+  // pd_v2 — Decode and Prefill must end up with the same block count for the wire contract to hold.
+  // draft_token_num covers MTP/DSpark and EAGLE3 alike; see GlobalContext::GetDraftStepNum.
+  virtual size_t GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens, size_t draft_token_num = 0) = 0;
 
   // Get the needed block num for specific request if only one next token.
   virtual size_t GetRequestStepBlockNumberForOneNextToken(int64_t req_id) = 0;
@@ -58,7 +71,8 @@ class CacheManagerInterface {
   // shared_block_num: number of FA blocks matched (= last_fa_valid_idx, which equals last_swa_valid_idx when aligned).
   //                   When SWA is disabled this is simply the full FA-matched count.
   // unique_block_num: remaining FA blocks needed beyond shared_block_num to cover check_token_num.
-  // shared_token_num: shared_block_num * block_token_num.
+  // shared_token_num: 现网等于 shared_block_num * block_token_num；encoder replay
+  //                   为 skip=align_down(FA − window, block)，与 shared_block_num 不再成比例。
   // The request can enter inference immediately after this call.
   virtual Status GetRequestPrefixBlockNumber(int64_t req_id, const std::vector<int>& input_token_ids,
                                              size_t check_token_num, size_t& shared_block_num, size_t& unique_block_num,
@@ -140,9 +154,59 @@ class CacheManagerInterface {
   // mamba_kv_cache_block_id（出参，同 SWA out 参数契约）：mamba working block 物理 ID，
   // 未配置 mamba 或分配失败为 -1；随 FA/SWA 分配原子写回，调用方无需二次查询。
   virtual Status AllocateRequestBlocks(int64_t req_id, size_t block_num, std::vector<int>& req_block_ids,
-                                       std::vector<int>& swa_req_block_ids,
-                                       std::vector<size_t>& swa_block_idx_offsets,
+                                       std::vector<int>& swa_req_block_ids, std::vector<size_t>& swa_block_idx_offsets,
                                        int& mamba_kv_cache_block_id) = 0;
+
+  // 只分配主 KV（FA）块，不绑定任何 SWA 块。供 encoder replay 的首步 prefill 使用。
+  //
+  // 为什么需要单独的入口：SWA 的窗口位置由 skip = align_down(fa_tokens - window, block)
+  // 决定，而 fa_tokens 在全局 cache 查询完成前是未知的。若在分配同时就绑 SWA，只能按
+  // 本地 prefix 命中猜一个窗口，全局 cache 把前缀拉长后这个窗口就错了。所以 replay 下
+  // 把两件事拆开：先按整段 prompt 分 FA（本函数），拿到最终命中长度后再绑 SWA
+  // （BindSwaForEncoderReplay）。
+  //
+  // 与 AllocateRequestBlocks 的差别：
+  //   - minimum_swa_block_num 恒为 0，不做 GetAllocatableSWACache 预检；
+  //   - 不写 swa_window_fa_block_ids / swa_window_block_idxs；
+  //   - 不做私有 SWA 模式的容量预检（那时 SWA 块还不存在）。
+  // mamba_kv_cache_block_id 语义与 AllocateRequestBlocks 一致。
+  //
+  // 默认实现退化为 AllocateRequestBlocks(swa=0)，对 Direct 等没有 SWA 绑定的实现语义等价。
+  // mamba_kv_cache_block_id 与 AllocateRequestBlocks 同语义：调用方必须原样透传到底层，
+  // 不能在外面写死 -1，否则支持 mamba 的实现会在 replay 路径上静默丢失该块。
+  virtual Status AllocateRequestBlocksWithoutSwa(int64_t req_id, size_t block_num, std::vector<int>& req_block_ids,
+                                                 int& mamba_kv_cache_block_id) {
+    std::vector<int> swa_block_ids;
+    std::vector<size_t> swa_offsets;
+    return AllocateRequestBlocks(req_id, block_num, req_block_ids, swa_block_ids, swa_offsets, mamba_kv_cache_block_id);
+  }
+
+  // 在 encoder replay 的命中长度确定后，为 replay 窗口绑定 SWA 块。
+  //
+  // cached_token_num：全局 cache 查询落定后的最终命中长度（token）。窗口
+  //   [align_down(cached - sliding_window, block), align_down(cached, block)) 由实现
+  //   按自身的 sliding_window_size / block_token_num 计算，调用方不需要重复该公式。
+  //
+  // cached_token_num 可以为 0；未命中部分的 SWA 按实际调度步通过 ExtendSwaForEncoderReplay 绑定。
+  //
+  // 幂等：已在 swa_window_fa_block_ids 中的位置会被跳过，因此同一请求重复调用安全。
+  // 分配失败返回 RET_OUT_OF_DEVICE_MEMORY 并回滚本次已绑的块，已绑状态不变。
+  // swa_req_block_ids / swa_block_idx_offsets 按最终窗口全量重建（不是增量追加）。
+  //
+  // 默认实现返回空操作：没有 SWA 分配器的实现（Direct / mock）不需要补绑，
+  // 出参保持不变。
+  virtual Status BindSwaForEncoderReplay(int64_t /*req_id*/, size_t /*cached_token_num*/,
+                                         std::vector<int>& /*swa_req_block_ids*/,
+                                         std::vector<size_t>& /*swa_block_idx_offsets*/) {
+    return Status();
+  }
+
+  // 按本步 token 范围补绑已预分配 FA 的 SWA；新 FA 仍由 AllocateRequestBlocks 处理。
+  virtual Status ExtendSwaForEncoderReplay(int64_t /*req_id*/, size_t /*start_token_num*/, size_t /*end_token_num*/,
+                                           size_t /*extra_kv_tokens*/, std::vector<int>& /*swa_req_block_ids*/,
+                                           std::vector<size_t>& /*swa_block_idx_offsets*/) {
+    return Status();
+  }
 
   virtual void UpdateFlexibleCache(int64_t req_id, const std::vector<int>& token_ids, int shared_token_num,
                                    std::vector<FlexibleCachedCopyTask>& flexible_cached_copy_tasks,
@@ -151,10 +215,12 @@ class CacheManagerInterface {
   // Update the token ids of this request.
   // This method will update request memory blocks if the origin block is merged and set block_merged as true.
   // swa_req_block_ids and swa_block_idx_offsets are updated only when swa_block_allocator_group is configured.
+  // defer_merged_block_recycle keeps merged source blocks alive for an already-issued successor batch.
   virtual Status UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
                                      size_t shareable_kvcache_token_num, std::vector<int>& req_block_ids,
                                      bool& block_merged, std::vector<int>& swa_req_block_ids,
-                                     std::vector<size_t>& swa_block_idx_offsets) = 0;
+                                     std::vector<size_t>& swa_block_idx_offsets,
+                                     bool defer_merged_block_recycle = false) = 0;
 
   // Release the SWA blocks bound to FA block indices below keep_start_block_idx.
   //
@@ -177,6 +243,14 @@ class CacheManagerInterface {
   // No-op returning OK when SWA is not enabled.
   virtual Status DropUnbackedSwaBlocks(int64_t req_id, size_t keep_start_block_idx, std::vector<int>& swa_req_block_ids,
                                        std::vector<size_t>& swa_block_idx_offsets) = 0;
+
+  // 调度在 Allocate 成功后写入：persist[i]=0 时 AppendFilled 不得 SetSWABlockContentFixed。
+  // Direct / mock 默认空实现。
+  virtual void SetSwaBlockPersist(int64_t /*req_id*/, const std::vector<uint8_t>& /*persist*/) {}
+
+  // Memory id of the shared block whose last NextN row a prefix hit must recompute,
+  // or -1 when this request did not take a private copy of that block.
+  virtual int GetNextnBoundarySrcBlock(int64_t /*req_id*/) { return -1; }
 
   // Park SWA blocks that slide out of the window instead of reclaiming them, until EndSwaPutHold.
   //
@@ -201,6 +275,14 @@ class CacheManagerInterface {
   virtual void DestroyFinishedRequest(int64_t req_id) = 0;
 
   virtual bool IsPrefixCachingEnabled() = 0;
+
+  // Retrieve batch shared prefix among the current batch of scheduled requests based on input token IDs.
+  virtual void AddBatchShared(int64_t req_id, const std::vector<int>& input_token_ids, const size_t shared_token_num,
+                              const size_t seq_token_num, const size_t logits_slice_begin,
+                              std::vector<int64_t>& shared_req_ids) = 0;
+
+  // Clear information about the batch shared prefix from the last batch of scheduled requests.
+  virtual void ClearBatchShared() = 0;
 };
 
 }  // namespace ksana_llm

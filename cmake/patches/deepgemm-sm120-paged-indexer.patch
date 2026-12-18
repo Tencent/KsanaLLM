@@ -1,0 +1,114 @@
+--- a/csrc/jit_kernels/impls/sm120_mqa_logits.hpp
++++ b/csrc/jit_kernels/impls/sm120_mqa_logits.hpp
+@@ -415,7 +415,7 @@
+     struct Args {
+         deep_jit::cuda::LaunchOptions options;
+ 
+-        int batch_size, next_n, num_heads, head_dim, block_kv;
++        int batch_size, next_n, num_heads, head_dim, block_kv, page_kv;
+         bool is_context_lens_2d, is_varlen;
+         int block_table_stride, logits_stride;
+         int num_q_stages, num_kv_stages, split_kv;
+@@ -443,11 +443,11 @@
+ 
+ static void __instantiate_kernel() {{
+     auto ptr = reinterpret_cast<void*>(&sm120_fp8_paged_mqa_logits<
+-        {}, {}, {}, {}, {}, {},
++        {}, {}, {}, {}, {}, {}, {},
+         {}, {}, {}, {}, {}, {}
+     >);
+ }};
+-)", args.next_n, args.num_heads, args.head_dim, args.block_kv,
++)", args.next_n, args.num_heads, args.head_dim, args.block_kv, args.page_kv,
+     args.is_context_lens_2d, args.is_varlen ? "true" : "false",
+     args.num_q_stages, args.num_kv_stages, args.split_kv,
+     args.num_tma_threads, args.num_math_threads, to_string(args.logits_dtype)));
+@@ -473,17 +473,18 @@
+     const torch::Tensor& block_table, const torch::Tensor& indices,
+     const torch::Tensor& schedule_meta, const at::ScalarType& logits_dtype,
+     const int& batch_size, const int& next_n, const int& num_heads,
+-    const int& head_dim, const int& num_kv_blocks, const int& block_kv,
++    const int& head_dim, const int& num_kv_blocks, const int& page_kv,
+     const bool& is_context_lens_2d, const bool& is_varlen,
+     const int& logits_stride, const int& block_table_stride,
+     const int& num_sms, const int& split_kv) {
++    constexpr int block_kv = 64;
+     constexpr int num_tma_threads = 128;
+     constexpr int num_math_threads = 256;
+     constexpr int num_q_stages = 2, num_kv_stages = 3;
+     const int num_groups = split_kv / block_kv;
+     const int next_n_atom = (is_varlen or next_n >= 2) ? 2 : 1;
+     DG_HOST_ASSERT(jit->device.get_arch_major() == 12);
+-    DG_HOST_ASSERT(block_kv == 64);
++    DG_HOST_ASSERT(page_kv == 64 or page_kv == 128 or page_kv == 256);
+     DG_HOST_ASSERT(split_kv == 128 and logits_stride % split_kv == 0);
+ 
+     const auto tensor_map_q = make_tma_2d_desc(
+@@ -491,11 +492,11 @@
+         head_dim, next_n_atom * num_heads, static_cast<int>(q.stride(2)),
+         head_dim);
+     const auto tensor_map_kv = make_tma_3d_desc(
+-        kv_cache, head_dim, block_kv, num_kv_blocks,
++        kv_cache, head_dim, page_kv, num_kv_blocks,
+         head_dim, block_kv, 1, static_cast<int>(kv_cache.stride(1)),
+         static_cast<int>(kv_cache.stride(0)), head_dim);
+     const auto tensor_map_kv_scales = make_tma_2d_desc(
+-        kv_cache_scales, block_kv, num_kv_blocks, block_kv, 1,
++        kv_cache_scales, page_kv, num_kv_blocks, block_kv, 1,
+         static_cast<int>(kv_cache_scales.stride(0)), 0);
+     const auto tensor_map_weights = make_tma_2d_desc(
+         weights, num_heads, batch_size * next_n, num_heads, next_n_atom,
+@@ -532,7 +533,7 @@
+             .block_dim = dim3(num_tma_threads + num_math_threads, 1, 1),
+         },
+         .batch_size = batch_size, .next_n = next_n,
+-        .num_heads = num_heads, .head_dim = head_dim, .block_kv = block_kv,
++        .num_heads = num_heads, .head_dim = head_dim, .block_kv = block_kv, .page_kv = page_kv,
+         .is_context_lens_2d = is_context_lens_2d, .is_varlen = is_varlen,
+         .block_table_stride = block_table_stride, .logits_stride = logits_stride,
+         .num_q_stages = num_q_stages, .num_kv_stages = num_kv_stages,
+--- a/deep_gemm/include/deep_gemm/impls/sm120_fp8_paged_mqa_logits.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm120_fp8_paged_mqa_logits.cuh
+@@ -23,7 +23,7 @@
+ namespace deep_gemm {
+ 
+ template <uint32_t kNextN, uint32_t kNumHeads,
+-          uint32_t kHeadDim, uint32_t BLOCK_KV,
++          uint32_t kHeadDim, uint32_t BLOCK_KV, uint32_t PAGE_KV,
+           bool kIsContextLens2D, bool kIsVarlen,
+           uint32_t kNumQStages, uint32_t kNumKVStages,
+           uint32_t SPLIT_KV,
+@@ -46,6 +46,8 @@
+     static constexpr uint32_t MMA_M = FP8_MMA_M;
+     static constexpr uint32_t MMA_N = FP8_MMA_N;
+     static constexpr uint32_t MMA_K = FP8_MMA_K;
++    static constexpr uint32_t kTilesPerPage = PAGE_KV / BLOCK_KV;
++    DG_STATIC_ASSERT(PAGE_KV >= BLOCK_KV and PAGE_KV % BLOCK_KV == 0, "Invalid physical page size");
+     static constexpr uint32_t kKSteps = kHeadDim / MMA_K;
+     static constexpr uint32_t kNTilesPerQ = kNumHeads / MMA_N;
+ 
+@@ -204,9 +206,10 @@
+                 kv_block_idx_ptr = 0;
+                 kv_block_idx_storage = (kv_idx + kv_group_idx + lane_idx * kNumGroups < num_kv ?
+                     block_table[scheduler.atom_to_block_table_row(q_idx) * static_cast<uint64_t>(block_table_stride) +
+-                                (kv_idx + kv_group_idx + lane_idx * kNumGroups)] : 0);
++                                (kv_idx + kv_group_idx + lane_idx * kNumGroups) / kTilesPerPage] : 0);
+             }
+             const auto kv_block_idx = __shfl_sync(0xffffffff, kv_block_idx_storage, kv_block_idx_ptr ++);
++            const auto kv_row_offset = ((kv_idx + kv_group_idx) % kTilesPerPage) * BLOCK_KV;
+ 
+             CUTE_TIE_DECL(get_kv_pipeline(kv_iter_idx ++), kv_stage_idx, kv_phase);
+             empty_kv_barriers[kv_stage_idx]->wait(kv_phase ^ 1);
+@@ -214,10 +217,10 @@
+             if (cute::elect_one_sync()) {
+                 tma::copy<kHeadDim, BLOCK_KV, 0, __nv_fp8_e4m3, true>(
+                     &tensor_map_kv, full_kv_barriers[kv_stage_idx],
+-                    smem_kv[kv_stage_idx], 0, 0, 1, kv_block_idx);
++                    smem_kv[kv_stage_idx], 0, kv_row_offset, 1, kv_block_idx);
+                 tma::copy<BLOCK_KV, 1, 0>(
+                     &tensor_map_kv_scales, full_kv_barriers[kv_stage_idx],
+-                    smem_kv_scales[kv_stage_idx], 0, kv_block_idx);
++                    smem_kv_scales[kv_stage_idx], kv_row_offset, kv_block_idx);
+                 full_kv_barriers[kv_stage_idx]->arrive_and_expect_tx(SMEM_KV_SIZE_PER_STAGE + SMEM_KV_SCALE_SIZE_PER_STAGE);
+             }
+ 

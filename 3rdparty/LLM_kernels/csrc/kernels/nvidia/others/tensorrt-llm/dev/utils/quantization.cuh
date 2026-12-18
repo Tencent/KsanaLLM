@@ -245,6 +245,9 @@ __global__ void perTokenQuantization(QuantT* dst, T const* src, int64_t const nu
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // FP4/MXFP8 Quantization
+//
+// cvt.rn.satfinite.e2m1x2.f32 is available on sm100 and sm120 (SASS F2FP); not on sm90 and below.
+// Unsupported-arch branches `__trap()` instead of returning 0 / no-op.
 
 constexpr int CVT_ELTS_PER_THREAD = 8;
 constexpr int CVT_FP4_THREADS_PER_WARP = 32;
@@ -271,8 +274,7 @@ inline __device__ uint32_t fp32_vec_to_e2m1(float (&array)[8]) {
         "f"(array[7]));
   return val;
 #else
-  // static_assert(false, "not supported.");
-  return 0;
+  __trap();
 #endif
 }
 
@@ -297,8 +299,7 @@ inline __device__ uint32_t fp32_vec_to_e2m1(float2 (&array)[4]) {
         "f"(array[3].x), "f"(array[3].y));
   return val;
 #else
-  // static_assert(false, "not supported.");
-  return 0;
+  __trap();
 #endif
 }
 
@@ -336,8 +337,7 @@ inline __device__ uint64_t fp32_vec_to_e2m1(float2 (&array)[8]) {
         "f"(array[6].x), "f"(array[6].y), "f"(array[7].x), "f"(array[7].y));
   return val;
 #else
-  // static_assert(false, "not supported.");
-  return 0;
+  __trap();
 #endif
 }
 
@@ -456,7 +456,7 @@ __device__ uint32_t cvt_warp_fp16_to_fp4(PackedVec<Type>& vec, float SFScaleVal,
   // Write the e2m1 values to global memory.
   return e2m1Vec;
 #else
-  return 0;
+  __trap();
 #endif
 }
 
@@ -537,7 +537,7 @@ __device__ uint64_t cvt_warp_fp8_to_fp4(PackedVec<Type>& vec, float SFScaleVal, 
   // Write the e2m1 values to global memory.
   return e2m1Vec;
 #else
-  return 0;
+  __trap();
 #endif
 }
 
@@ -600,7 +600,7 @@ __device__ uint64_t cvt_warp_fp16_to_mxfp8(PackedVec<Type>& vec, uint8_t* SFout)
   // Write the e4m3 values to global memory.
   return e4m3Vec;
 #else
-  return 0;
+  __trap();
 #endif
 }
 
@@ -678,8 +678,10 @@ __device__ uint8_t* cvt_quant_get_sf_out_offset(std::optional<int> batchIdx, int
       return nullptr;
     }
   }
-#endif
   return nullptr;
+#else
+  __trap();
+#endif
 }
 
 template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, bool UE8M0_SF>
@@ -771,6 +773,17 @@ quantize_with_block_size(
     }
   }
   asm volatile("griddepcontrol.launch_dependents;");
+#else
+  (void)numbatches;
+  (void)numRows;
+  (void)numCols;
+  (void)numPaddedCols;
+  (void)in;
+  (void)SFScale;
+  (void)out;
+  (void)SFout;
+  (void)layout;
+  __trap();
 #endif
 }
 

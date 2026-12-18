@@ -51,7 +51,8 @@ PytorchSafetensorFileLoader::~PytorchSafetensorFileLoader() {
 DataType GetTensorDataType(const std::string& safetensor_dtype) {
   const std::map<std::string, DataType> type_map = {
       {"F16", TYPE_FP16},  {"F32", TYPE_FP32}, {"BF16", TYPE_BF16}, {"I32", TYPE_INT32}, {"F8_E4M3", TYPE_FP8_E4M3},
-      {"UI8", TYPE_UINT8}, {"U8", TYPE_UINT8}, {"I8", TYPE_INT8},   {"I64", TYPE_INT64}, {"F8_E8M0", TYPE_FP8_E8M0}};
+      {"UI8", TYPE_UINT8}, {"U8", TYPE_UINT8}, {"I8", TYPE_INT8},   {"I64", TYPE_INT64}, {"F8_E8M0", TYPE_FP8_E8M0},
+      {"BOOL", TYPE_BOOL}};
   return type_map.at(safetensor_dtype);
 }
 
@@ -123,7 +124,7 @@ Status PytorchSafetensorFileLoader::LoadModelWeights(const std::vector<std::stri
     const size_t tensor_beg_index = tensor_data["data_offsets"][0];
     const DataType tensor_dtype = GetTensorDataType(tensor_data["dtype"]);
     result[weight_name] = Tensor(MemoryLocation::LOCATION_HOST, tensor_dtype, tensor_shape,
-                                 reinterpret_cast<void*>(data_ptr) + tensor_beg_index);
+                                 reinterpret_cast<void*>(reinterpret_cast<char*>(data_ptr) + tensor_beg_index));
   }
 
   return Status();

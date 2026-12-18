@@ -1,0 +1,162 @@
+// Copyright 2026 Tencent Inc.  All rights reserved.
+//
+// KsanaLLM Router request plane (KsanaLLM-Router <-> KsanaLLM).
+//
+// Simplified from KRTP v1 (ksana.engine.v1.WorkerEngine). Message shapes follow
+// vLLM's gRPC engine service (sgl-model-gateway `VllmEngineClient`), so the Router
+// can share request building / stream handling between KsanaLLM and vLLM.
+//
+// Contract:
+//   * The Router owns chat templating, tokenization and detokenization: the engine
+//     receives token ids and returns token ids.
+//   * One request = one server-streaming Generate call. Cancellation: client cancel
+//     of the stream, or Abort(request_id).
+//   * Errors are gRPC status codes: INVALID_ARGUMENT (bad request), RESOURCE_EXHAUSTED
+//     (engine admission full; retryable), UNAVAILABLE (engine stopping; retryable),
+//     DEADLINE_EXCEEDED, CANCELLED, INTERNAL (engine failure).
+//   * Every Generate / GetServerInfo response carries initial metadata
+//     `x-ksana-instance-epoch: <u64>`; a new value means the engine restarted.
+syntax = "proto3";
+
+package ksana.engine;
+
+service KsanaEngine {
+  rpc Generate(GenerateRequest) returns (stream GenerateResponse);
+  rpc Abort(AbortRequest) returns (AbortResponse);
+  rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
+  rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
+}
+
+// ---------------------------------------------------------------------------
+// Generate
+// ---------------------------------------------------------------------------
+
+message GenerateRequest {
+  // Router attempt id; unique per engine attempt. Used by Abort and by the
+  // engine's state reports (queue request id lists).
+  string request_id = 1;
+  TokenizedInput tokenized = 2;
+  SamplingParams sampling_params = 3;
+  // false: the engine sends a single GenerateComplete per choice (no chunks).
+  bool stream = 4;
+  // Attention data-parallel rank pin. Reserved: accepted but NOT honored yet,
+  // the engine always balances across DP ranks.
+  optional int32 data_parallel_rank = 5;
+  // Reserved: accepted but ignored. GenerateComplete.cached_tokens is always
+  // filled; per-range cache statistics are not exposed by this protocol.
+  bool return_cache_stat = 6;
+}
+
+message TokenizedInput {
+  // For logging / debugging only; never re-tokenized.
+  string original_text = 1;
+  repeated uint32 input_ids = 2;
+}
+
+// Standard sampling parameters (OpenAI / vLLM semantics) with KsanaLLM defaults:
+//   * greedy decoding is top_k == 1 or temperature == 0 (engine normalizes it to
+//     top_k=1, top_p=1, temperature=1, exactly like the Python endpoint);
+//   * top_k == 0 means "not set" and falls back to the engine default (1);
+//   * temperature unset falls back to 0.7 (the Python endpoint's default).
+message SamplingParams {
+  optional float temperature = 1;
+  float top_p = 2;
+  uint32 top_k = 3;
+  float repetition_penalty = 4;
+  // Max new tokens; unset means no per-request limit (bounded by the model's
+  // max sequence length).
+  optional uint32 max_tokens = 5;
+  // Stop strings (matched by the engine, which keeps a tokenizer for this).
+  repeated string stop = 6;
+  repeated uint32 stop_token_ids = 7;
+  bool ignore_eos = 8;
+  // Number of choices; 0 or 1. Larger values are rejected with INVALID_ARGUMENT.
+  uint32 n = 9;
+  // Top logprobs per output token; unset or 0 disables logprobs.
+  optional int32 logprobs = 10;
+  oneof constraint {
+    string json_schema = 11;
+    string regex = 12;
+    string grammar = 13;
+    string structural_tag = 14;
+  }
+  // Where a structured-output constraint starts. true: from the first generated
+  // token; false (default): after the reasoning block when the engine runs a
+  // reasoning model. The engine's only use of "thinking" on the request path is
+  // this grammar start (SamplingConfig.enable_thinking = !grammar_from_first_token);
+  // whether the model thinks at all is decided by the prompt the client rendered.
+  bool grammar_from_first_token = 15;
+}
+
+message GenerateResponse {
+  oneof response {
+    GenerateStreamChunk chunk = 1;
+    GenerateComplete complete = 2;
+  }
+}
+
+message GenerateStreamChunk {
+  // Choice index (0 .. n-1).
+  uint32 index = 1;
+  // Output token offset of token_ids[0] within this choice.
+  uint64 token_offset = 2;
+  repeated uint32 token_ids = 3;
+  uint32 prompt_tokens = 4;
+  uint32 completion_tokens = 5;
+  uint32 cached_tokens = 6;
+  // One entry per token in token_ids when logprobs were requested.
+  repeated TopLogProbs output_logprobs = 7;
+}
+
+// One per choice; the stream ends after the last choice completed.
+message GenerateComplete {
+  uint32 index = 1;
+  // "stop" | "length" | "eos" | "abort"
+  string finish_reason = 2;
+  uint32 prompt_tokens = 3;
+  uint32 completion_tokens = 4;
+  // Locally reused prefix cache tokens of this request.
+  uint32 cached_tokens = 5;
+  // Only for stream == false: every output token of this choice.
+  repeated uint32 output_ids = 6;
+  repeated TopLogProbs output_logprobs = 7;
+}
+
+message TopLogProbs {
+  repeated uint32 token_ids = 1;
+  repeated float values = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Control
+// ---------------------------------------------------------------------------
+
+message AbortRequest {
+  repeated string request_ids = 1;
+}
+
+message AbortResponse {
+  // Request ids that were found and asked to stop.
+  repeated string aborted = 1;
+}
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+  bool healthy = 1;
+  string message = 2;
+  uint64 instance_epoch = 3;
+}
+
+message GetServerInfoRequest {}
+
+message GetServerInfoResponse {
+  // Changes on every engine process start.
+  uint64 instance_epoch = 1;
+  // EngineDescriptor JSON (model_id, data_parallel_size, max_token_len,
+  // block_token_num, tokenizer contract, scheduler, swa, request_plane, ...).
+  string descriptor_json = 2;
+  uint32 active_requests = 3;
+  // "ready" | "draining"
+  string serving_state = 4;
+}

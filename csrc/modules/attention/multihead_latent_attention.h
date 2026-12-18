@@ -3,12 +3,17 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
 #include "configure/environment.h"
 #include "models/common/common_model.h"
 #include "utils/status.h"
 #include "utils/utils.h"
 
 #include "layers/mla_output_gate_layer.h"
+#include "models/communicator/cp_communicator.h"
 #include "models/communicator/tp_communicator.h"
 #include "modules/attention/sparse_mla_indexer.h"
 #include "modules/basic/bmm.h"
@@ -24,6 +29,8 @@
 
 namespace ksana_llm {
 
+class SpCommunicator;
+
 // Buffers used in mla.
 // TODO(robertyuan): Some maybe reused with other modules
 struct MlaBuffers {
@@ -34,16 +41,47 @@ struct MlaBuffers {
   TensorBuffer* q_rope_buffer;
   TensorBuffer* topk_indices_buffer = nullptr;
   TensorBuffer* g_buffer = nullptr;
+
+  // Context parallelism (prefill): scratch for CpCommunicator::AllGatherKv's output, the
+  // full-sequence KV reconstructed from every CP rank's local zigzag shard. Sized for the whole CP
+  // group's worst case (cp_size * max_token_num); zero-sized when cp_size <= 1.
+  TensorBuffer* cp_full_kv_buffer = nullptr;
+  TensorBuffer* cp_full_k_rope_buffer = nullptr;
+  // Dedicated full-sequence destinations for the kv_b_nope_proj_ / v_head_proj_ absorb outputs
+  // computed from cp_full_kv_buffer; see FlashMlaAttention::Forward. Zero-sized when cp_size <= 1.
+  TensorBuffer* cp_full_k_nope_buffer = nullptr;
+  TensorBuffer* cp_full_v_buffer = nullptr;
+
+  // DSA only: dedicated scratch for SparseMlaIndexer's projected indexer Q (see
+  // SparseMlaIndexer::Forward's q_indexer_out). Without it the Q is scratch-written over the indexer's
+  // `x` input, which only fits while index_n_heads * index_head_dim <= hidden_units. Zero-sized otherwise.
+  TensorBuffer* q_indexer_buffer = nullptr;
+
+  // Context parallelism (prefill): the local-row scratch DeepSeekV3DecoderLayer::Forward selects
+  // this rank's zigzag-chunk rows into (from the full-sequence hidden_buffer_tensors_0/residual_buffer)
+  // before calling MultiHeadLatentAttention::Forward and FusedAllReduceNormAdd's post-attn reduce --
+  // both only ever see local-row counts, unchanged from before the trunk carried full-sequence rows.
+  // Sized for one rank's local worst case (max_token_num rows is always >= that); zero-sized when
+  // cp_size <= 1.
+  TensorBuffer* cp_local_hidden_buffer = nullptr;
+  TensorBuffer* cp_local_residual_buffer = nullptr;
+  // Destination for gathering every cp_rank's local (hidden_buffer_0, residual_buffer) pair -- see
+  // cp_local_hidden_buffer/cp_local_residual_buffer above -- back into full-sequence rows, replicated
+  // on every rank. Same sizing convention as cp_full_kv_buffer; reused sequentially for both gathers.
+  // Zero-sized when cp_size <= 1.
+  TensorBuffer* cp_full_attn_output_buffer = nullptr;
 };
 
 class MultiHeadLatentAttention {
  public:
   MultiHeadLatentAttention(int layer_idx, bool is_neox, LayerCreationContext& creation_context,
                            ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers);
+  ~MultiHeadLatentAttention();
 
   Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
-                 std::shared_ptr<TpCommunicator> tp_comm, bool is_multi_token_forward,
-                 ForwardingContext& forwarding_context);
+                 std::shared_ptr<TpCommunicator> tp_comm, std::shared_ptr<CpCommunicator> cp_communicator,
+                 bool is_multi_token_forward, ForwardingContext& forwarding_context,
+                 SpCommunicator* sp_communicator = nullptr);
 
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
                               const RuntimeConfig& runtime_config, MlaBuffers& mla_buffers);
@@ -52,6 +90,11 @@ class MultiHeadLatentAttention {
   const int layer_idx_;
   const size_t tensor_parallel_size_;
   MlaBuffers& mla_buffers_;
+
+  // Context parallelism (prefill): only used to reject unsupported combinations (DSA) up front;
+  // the actual gather is driven by the cp_communicator passed into Forward() each step.
+  int cp_size_ = 1;
+  int cp_rank_ = 0;
 
  protected:
 #ifdef ENABLE_CUDA
@@ -86,10 +129,31 @@ class MultiHeadLatentAttention {
   std::shared_ptr<SparseMlaIndexer> sparse_mla_indexer_;
   std::unique_ptr<MlaOutputGateLayer> mla_output_gate_;
 
+  // True only on the first NextN layer when index_share_for_mtp_iteration is set.
+  // Draft step 0 stores each request's last indexer row; later draft steps reuse it.
+  bool index_share_nextn_steps_ = false;
+  std::unordered_map<int64_t, std::vector<int32_t>> nextn_saved_topk_;
+#ifdef ENABLE_KUNLUN
+  Tensor nextn_saved_topk_dev_;
+  size_t nextn_saved_topk_cols_{0};
+  std::unordered_map<int64_t, size_t> nextn_saved_row_idx_;
+  Event indexer_proj_event_{};
+  Event indexer_done_event_{};
+  bool indexer_events_ready_{false};
+#endif
+
+  Status CaptureNextnIndexShare(const Tensor& indices, ForwardingContext& forwarding_context);
+  Status ReuseNextnIndexShare(Tensor& indices, ForwardingContext& forwarding_context);
+
 #ifdef ENABLE_KUNLUN
   std::shared_ptr<KunlunRmsnormSplitColLayer> rmsnorm_split_col_layer_;
   Tensor q_a_layernorm_weight_;
   Tensor kv_a_layernorm_weight_;
+  // Fast-bf16 (xbfloat16) decode attention switch. When on, the decode absorb bmms run mixed-dtype
+  // (w_uk_t: bf16→xbf16, w_uv: xbf16→bf16), the w_uk_t bmm stride-writes q into a rope-reserved
+  // buffer (no q split), and paged MLA attention runs in xbf16. Upper layer guarantees this is only
+  // true when inter_data_type is bf16.
+  bool enable_fast_xbfp16_attn_ = false;
 #endif
 
   // Use dsa only if input_length > context_dsa_threshold_ for efficiency

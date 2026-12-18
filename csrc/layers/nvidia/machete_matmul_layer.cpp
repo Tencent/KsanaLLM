@@ -141,7 +141,7 @@ size_t MacheteMatMulLayer::GetWorkspaceSize() {
   }
 }
 
-Status MacheteMatMulLayer::Preprocess(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) {
+Status MacheteMatMulLayer::Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
   const size_t record_iters = GetEnvAsPositiveInt("QUANT_PROFILE", 5);
   if (record_iters == 0) {
     KLLM_LOG_INFO << "$QUANT_PROFILE==0, Skipping MacheteMatMulLayer Preprocess";

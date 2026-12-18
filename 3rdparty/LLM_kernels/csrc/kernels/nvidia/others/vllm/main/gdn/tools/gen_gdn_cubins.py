@@ -1,39 +1,52 @@
 #!/usr/bin/env python3
 # Copyright 2026 Tencent Inc. All rights reserved.
 #
-"""GDN cubin 一键生成。用法: python gen_gdn_cubins.py [all|list|<model>|ensure]"""
-import glob
-import hashlib
+"""GDN cubin 生成（由 cmake 的 gdn/CMakeLists.txt 调用）。用法: python gen_gdn_cubins.py <output_dir>"""
 import os
 import subprocess as sp
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 GDN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # gdn/ dir
+sys.path.insert(0, os.path.dirname(GDN))
 
+from gdn.dtype_contract import STATE_DTYPE_TOKEN  # noqa: E402
 
-# Output dir must match triton_wrapper.cpp InitKernelsDir().
-def _resolve_out_dir():
-    env_path = os.environ.get("KSANA_TRITON_KERNEL_PATH")
-    if env_path:
-        return os.path.join(env_path, "triton_kernel_files")
-    home_dir = os.environ.get("HOME")
-    if home_dir:
-        return os.path.join(home_dir, ".cache/KsanaLLM/triton_kernel_files")
-    return "./triton_kernel_files"
-
-
-OUT = _resolve_out_dir()
+OUT = None  # 由 __main__ 从命令行设定；产物平铺写入该目录
 PY = sys.executable
 # Qwen3.5/3.6 GDN 只跑 BF16；FP16 无调用方，不生成。
 DTYPES = ("BF16",)
+# spec 变体按 mtp=1..GEN_MTP_MAX 逐档生成（fused_recurrent 的 SISQ=1+mtp、conv 的
+# SL=KW-1+mtp / NP2=next_pow2(SL)），产物是 mtp=0 基础集合的超集。Qwen3.5 当前
+# mtp_num_hidden_layers=1；上限取 3 为后续多步 draft 预留（运行时 dims 的
+# state_versions/conv_state_len 决定实际查找哪一档）。
+GEN_MTP_MAX = 3
+# rec state 池恒 bf16：产物名末尾的 _SSM_ 段，与 triton_wrapper.cpp 的 SSM 键一致。
+SSM_TOKEN = STATE_DTYPE_TOKEN
 
+# 几何组按 (H_key, HV, D) 去重，同一几何覆盖多个模型：
+#   (16,16):  0.8B / 2B
+#   (16,32):  4B / 9B / 35B-A3B
+#   (16,48):  27B
+#   (16,64):  122B-A10B / 307B-A17B（同几何）
+# TP 切分：H_key/HV 按并行度均分；D = conv_dim = 2*H_key*128 + HV*128 为切分后本地值。
 CONFIGS = {
     "0.8B_tp1": {"H_key": 16, "HV": 16, "D": 6144},
     "0.8B_tp2": {"H_key":  8, "HV":  8, "D": 3072},
-    "27B_tp2":  {"H_key":  8, "HV": 24, "D": 5120},
+    "0.8B_tp4": {"H_key":  4, "HV":  4, "D": 1536},
+    "0.8B_tp8": {"H_key":  2, "HV":  2, "D":  768},
     "27B_tp1":  {"H_key": 16, "HV": 48, "D": 10240},
-    "35B_tp2":  {"H_key":  8, "HV": 16, "D": 4096},
+    "27B_tp2":  {"H_key":  8, "HV": 24, "D": 5120},
+    "27B_tp4":  {"H_key":  4, "HV": 12, "D": 2560},
+    "27B_tp8":  {"H_key":  2, "HV":  6, "D": 1280},
+    "35B_A3B_tp1":  {"H_key": 16, "HV": 32, "D": 8192},
+    "35B_A3B_tp2":  {"H_key":  8, "HV": 16, "D": 4096},
+    "35B_A3B_tp4":  {"H_key":  4, "HV":  8, "D": 2048},
+    "35B_A3B_tp8":  {"H_key":  2, "HV":  4, "D": 1024},
+    "122B_A10B_tp1": {"H_key": 16, "HV": 64, "D": 12288},
+    "122B_A10B_tp2": {"H_key":  8, "HV": 32, "D": 6144},
+    "122B_A10B_tp4": {"H_key":  4, "HV": 16, "D": 3072},
+    "122B_A10B_tp8": {"H_key":  2, "HV":  8, "D": 1536},
 }
 
 def _np2_statelen(sl):
@@ -55,10 +68,7 @@ def run(cmd, gpu_id, quiet=False):
     return r.returncode == 0
 
 
-# ---------------------------------------------------------------------------
-# 命令 + 产物路径成对构建。cubin 文件名模板必须与 cubin_gen/*.py 的
-# kernel_name 一致（每族一个生成器；改生成器命名时必须同步这里）。
-# ---------------------------------------------------------------------------
+# 命令 + 产物路径成对构建；cubin 文件名必须与 cubin_gen/*.py 的 kernel_name 一致。
 
 def _path(*parts):
     return os.path.join(OUT, "".join(parts))
@@ -71,14 +81,15 @@ def _universal_cmds(dts=None):
         if dts and dt not in dts:
             continue
         # 仅 W4（launch test 与生产 prefill/decode 共用此配置；W1 无调用方）。
-        name = (f"rmsnorm_gated_kernel_N_128_BN_128_R_4_W_4_S_3_"
-                f"HB_0_HZ_1_NBG_1_RMS_1_ACT_swish_compute_type_{dt}.cubin")
-        cmds.append((
-            f"{PY} {GDN}/cubin_gen/rmsnorm_gated.py --output_dir {OUT} "
-            f"--N 128 --BLOCK_N 128 --ROWS_PER_BLOCK 4 --num_warps 4 "
-            f"--num_stages 3 --HAS_BIAS False --HAS_Z True --NORM_BEFORE_GATE True "
-            f"--IS_RMS_NORM True --ACTIVATION swish --compute_type {dt}",
-            _path(name)))
+        for activation in ("swish", "sigmoid"):
+            name = (f"rmsnorm_gated_kernel_N_128_BN_128_R_4_W_4_S_3_"
+                    f"HB_0_HZ_1_NBG_1_RMS_1_ACT_{activation}_compute_type_{dt}.cubin")
+            cmds.append((
+                f"{PY} {GDN}/cubin_gen/rmsnorm_gated.py --output_dir {OUT} "
+                f"--N 128 --BLOCK_N 128 --ROWS_PER_BLOCK 4 --num_warps 4 "
+                f"--num_stages 3 --HAS_BIAS False --HAS_Z True --NORM_BEFORE_GATE True "
+                f"--IS_RMS_NORM True --ACTIVATION {activation} --compute_type {dt}",
+                _path(name)))
     return cmds
 
 
@@ -94,7 +105,7 @@ def _model_cmds(H_key, HV, D, mtp, dts=None):
         chunk_h = (
             f"gdn_chunk_gated_delta_rule_fwd_kernel_h_blockdim64_H_{HV}_Hg_"
             f"{H_key}_K_128_V_128_BT_64_BV_64_G_1_GK_0_INIT_1_STORE_1_SAVE_"
-            f"1_VL_1_W_4_S_3_H0OFF_1_compute_type_{dt}.cubin"
+            f"1_VL_1_W_4_S_3_H0OFF_1_compute_type_{dt}_SSM_{SSM_TOKEN}.cubin"
         )
         cmds.append((f"{PY} {GDN}/cubin_gen/chunk_h.py --output_dir {OUT} "
                      f"--H {HV} --Hg {H_key} --K 128 --V 128 --BT 64 --BV 64 --USE_G True "
@@ -109,15 +120,12 @@ def _model_cmds(H_key, HV, D, mtp, dts=None):
                      f"--H {HV} --Hg {H_key} --K 128 --V 128 --BT 64 --BK 64 --BV 64 "
                      f"--USE_G True --IS_VARLEN True --num_warps 4 --num_stages 3 "
                      f"--compute_type {dt}", _path(chunk_o)))
-        for use_g, gval in ((True, 1),):
-            kkt = (
-                f"chunk_scaled_dot_kkt_fwd_kernel_H_{HV}_Hg_{H_key}_K_128_BT_"
-                f"64_BK_64_VL_1_G_{gval}_W_4_S_3_compute_type_{dt}.cubin"
-            )
-            cmds.append((f"{PY} {GDN}/cubin_gen/chunk_scaled_dot_kkt.py --output_dir {OUT} "
-                         f"--H {HV} --Hg {H_key} --K 128 --BT 64 --BK 64 --USE_G {use_g} "
-                         f"--IS_VARLEN True --num_warps 4 --num_stages 3 --compute_type {dt}",
-                         _path(kkt)))
+        kkt = (f"chunk_scaled_dot_kkt_fwd_kernel_H_{HV}_Hg_{H_key}_K_128_BT_64_BK_64_"
+               f"VL_1_G_1_W_4_S_3_compute_type_{dt}.cubin")
+        cmds.append((f"{PY} {GDN}/cubin_gen/chunk_scaled_dot_kkt.py --output_dir {OUT} "
+                     f"--H {HV} --Hg {H_key} --K 128 --BT 64 --BK 64 --USE_G True "
+                     f"--IS_VARLEN True --num_warps 4 --num_stages 3 --compute_type {dt}",
+                     _path(kkt)))
         recompute = (
             f"gdn_recompute_w_u_fwd_kernel_H_{HV}_Hg_{H_key}_K_128_V_128_"
             f"BT_64_BK_64_BV_64_VL_1_W_4_S_3_compute_type_{dt}.cubin"
@@ -167,8 +175,8 @@ def _model_cmds(H_key, HV, D, mtp, dts=None):
         pd = (
             f"fused_recurrent_gated_delta_rule_packed_decode_kernel_SMQ_"
             f"{smq}_SA_{2 * HV}_SB_{2 * HV}_SISQ_1_H_{H_key}_HV_{HV}_K_128_"
-            f"V_128_BK_128_BV_32_SPT_20.0_L2N_1_W_1_S_3_compute_type_"
-            f"{dt}.cubin"
+            f"V_128_BK_128_BV_32_SPT_20_L2N_1_W_1_S_3_compute_type_"
+            f"{dt}_SSM_{SSM_TOKEN}.cubin"
         )
         cmds.append((f"{PY} {GDN}/cubin_gen/packed_decode.py --output_dir {OUT} "
                      f"--B 1 --H {H_key} --HV {HV} --K 128 --V 128 --BK 128 --BV 32 "
@@ -180,7 +188,7 @@ def _model_cmds(H_key, HV, D, mtp, dts=None):
         if mtp > 0:
             rec = (f"fused_recurrent_gated_delta_rule_fwd_kernel_H_{H_key}_HV_{HV}_K_128_V_128_"
                    f"BK_128_BV_32_SISQ_{1 + mtp}_SIT_1_UIS_1_INP_1_IBH_0_L2N_0_VAR_1_CB_1_"
-                   f"SPEC_1_KDA_0_W_1_S_3_compute_type_{dt}.cubin")
+                   f"SPEC_1_KDA_0_W_1_S_3_compute_type_{dt}_SSM_{SSM_TOKEN}.cubin")
             cmds.append((f"{PY} {GDN}/cubin_gen/fused_recurrent_fwd.py --output_dir {OUT} "
                          f"--H {H_key} --HV {HV} --K 128 --V 128 --BK 128 --BV 32 "
                          f"--SISQ {1 + mtp} --num_warps 1 --num_stages 3 --compute_type {dt}",
@@ -235,14 +243,6 @@ def run_cmds(cmds, name, quiet=False):
     return ok, fail
 
 
-def gen_universal(quiet=False):
-    return run_cmds(_universal_cmds(), "universal", quiet)
-
-
-def gen_one(name, cfg, quiet=False, mtp=0):
-    return run_cmds(_model_cmds(cfg["H_key"], cfg["HV"], cfg["D"], mtp), name, quiet)
-
-
 def _kernel_complete(path):
     """cubin 与运行期必需的 json 必须都存在；json 缺失时服务在
     LoadTritonKernelJsonFile 直接 terminate。"""
@@ -250,104 +250,40 @@ def _kernel_complete(path):
     return os.path.exists(path) and os.path.exists(json_path)
 
 
-def gen_ensure(H_key, HV, D, mtp, dts=None):
-    """幂等：全部 cubin+json 存在时静默；否则只编译缺失的，任一失败非零退出。
-    文件锁防并发 TP-rank 重复生成。"""
-    expected = _universal_cmds(dts) + _model_cmds(H_key, HV, D, mtp, dts)
-    missing = [(cmd, path) for cmd, path in expected if not _kernel_complete(path)]
-    if not missing:
-        return
-    # File lock so only one TP rank generates; others wait then re-check.
-    lock_path = os.path.join(OUT, f".gdn_ensure_{D}.lock")
-    os.makedirs(OUT, exist_ok=True)
-    import fcntl
-    with open(lock_path, "w") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        missing = [(cmd, path) for cmd, path in expected if not _kernel_complete(path)]
-        if not missing:
-            return  # another rank generated while we waited
-        print(f"[GDN] ensure: {len(missing)}/{len(expected)} cubins missing "
-              f"(D={D} mtp={mtp}), generating")
-        _, fail = run_cmds(missing, "ensure", quiet=True)
-        if fail:
-            print(f"[GDN] ensure FAILED: {fail}/{len(missing)} kernels did not compile")
-            sys.exit(1)
-        # 后校验：模板若与生成器命名漂移，在这里暴露而非运行时。
-        still_missing = [path for _, path in expected if not _kernel_complete(path)]
-        if still_missing:
-            print(f"[GDN] ensure INCOMPLETE: {len(still_missing)} expected cubins "
-                  f"still missing after generation:")
-            for path in still_missing:
-                print(f"  {path}")
-            sys.exit(1)
-        print(f"[GDN] ensure done: all {len(expected)} cubins present")
+def _all_cmds():
+    # 几何间可能共享 H/HV，chunk 族产物名相同，按路径去重防止并发写同一文件。
+    cmds = _universal_cmds()
+    for cfg in CONFIGS.values():
+        # mtp=0 生成基础产物（与 MTP 无关的 chunk 族/GQA 族/conv 非 spec 变体）；
+        # mtp=1..GEN_MTP_MAX 各档额外生成 spec 变体。基础产物在每档都会重复列出，
+        # 由下方 unique 按路径去重，实际只编译一份。
+        for mtp in range(0, GEN_MTP_MAX + 1):
+            cmds += _model_cmds(cfg["H_key"], cfg["HV"], cfg["D"], mtp)
+    unique = {}
+    for cmd, path in cmds:
+        unique.setdefault(path, cmd)
+    return [(cmd, path) for path, cmd in unique.items()]
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print("usage: gen_gdn_cubins.py <output_dir>", file=sys.stderr)
+        sys.exit(2)
+    OUT = sys.argv[1]
+    os.makedirs(OUT, exist_ok=True)
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "0")
     gpu_list = [int(x.strip()) for x in cvd.split(",")]
 
-    if len(sys.argv) < 2 or sys.argv[1] == "list":
-        for k, v in CONFIGS.items():
-            print(f"  {k}: H_key={v['H_key']} HV={v['HV']} D={v['D']}")
-        sys.exit(0)
-
-    # ensure：幂等预检——按 cubin+json 双文件存在性判断（MD5 缓存不参与）。
-    if sys.argv[1] == "ensure":
-        kv = {}
-        i = 2
-        while i < len(sys.argv) - 1:
-            kv[sys.argv[i].lstrip("-")] = sys.argv[i + 1]
-            i += 2
-        dts = kv.get("dtype")
-        if dts is not None:
-            dts = dts.split(",")  # --dtype 过滤 DTYPES 循环
-        gen_ensure(int(kv["H_key"]), int(kv["HV"]), int(kv["D"]), int(kv.get("mtp", 0)),
-                   dts)
-        sys.exit(0)
-
-    # MD5 cache: skip if all GDN .py sources unchanged since last generation.
-    # 产物被删除但脚本未变时也必须重生成——skip 前按目标集合检查产物完整性。
-    cache_file = os.path.join(OUT, ".gdn_cubin_md5")
-    py_files = sorted(glob.glob(f"{GDN}/**/*.py", recursive=True))
-    py_files.append(__file__)  # include this script
-    h = hashlib.md5()
-    for f in py_files:
-        with open(f, "rb") as fh:
-            h.update(fh.read())
-    current_md5 = h.hexdigest()
-    target = sys.argv[1]
-    if os.path.exists(cache_file):
-        with open(cache_file) as fh:
-            cached_md5 = fh.read().strip()
-        if cached_md5 == current_md5:
-            missing = [(cmd, path) for cmd, path in _universal_cmds() if not _kernel_complete(path)]
-            if target != "all":
-                for name, cfg in CONFIGS.items():
-                    if target == name:
-                        missing += [(c, p) for c, p in _model_cmds(cfg["H_key"], cfg["HV"], cfg["D"], 0)
-                                    if not _kernel_complete(p)]
-            if not missing:
-                print(f"[MD5] {current_md5[:12]} unchanged, skipping cubin generation")
-                sys.exit(0)
-            print(f"[MD5] sources unchanged but {len(missing)} artifacts missing; regenerating")
-    all_fail = 0
-    _, fail = gen_universal()
-    all_fail += fail
-    if target == "all":
-        for name, cfg in CONFIGS.items():
-            _, fail = gen_one(name, cfg)
-            all_fail += fail
-    elif target in CONFIGS:
-        _, fail = gen_one(target, CONFIGS[target])
-        all_fail += fail
-    else:
-        print(f"Unknown: {target}. Try 'list' or 'all'")
+    cmds = _all_cmds()
+    _, fail = run_cmds(cmds, "gdn")
+    if fail:
+        print(f"[GDN] generation FAILED: {fail}/{len(cmds)} kernels did not compile")
         sys.exit(1)
-    if all_fail:
-        print(f"[MD5] generation had {all_fail} failures; NOT saving cache marker")
+    incomplete = [path for _, path in cmds if not _kernel_complete(path)]
+    if incomplete:
+        print(f"[GDN] generation INCOMPLETE: {len(incomplete)} expected cubins missing:")
+        for path in incomplete:
+            print(f"  {path}")
         sys.exit(1)
+    print(f"[GDN] done: {len(cmds)} cubins in {OUT}")
 
-    with open(cache_file, "w") as fh:
-        fh.write(current_md5)
-    print(f"[MD5] saved {current_md5[:12]}")

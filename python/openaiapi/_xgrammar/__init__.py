@@ -1,85 +1,63 @@
 # Copyright 2026 Tencent Inc.  All rights reserved.
 
-"""Pure-Python XGrammar structural-tag API bundled with KsanaLLM.
+"""XGrammar structural-tag builder API, loaded from the vendored copy.
 
-KsanaLLM links XGrammar's C++ runtime directly, so importing the regular
-``xgrammar`` package would unnecessarily require its Python native binding.
-The model structural-tag builders themselves are pure Python.  During a source
-build we load those modules from the pinned FetchContent checkout; ``setup.py``
-copies the same upstream files into this package for installed wheels.
+KsanaLLM links XGrammar's C++ runtime directly into ``libtorch_serving.so``,
+so the serving process must not import the upstream ``xgrammar`` wheel: that
+would load a second copy of the runtime next to the one already exported
+with ``RTLD_GLOBAL`` and corrupt the heap. The model structural-tag builders
+themselves are pure Python (``pydantic`` only), so KsanaLLM vendors them
+from the pinned XGrammar tag under ``python/3rdparty/Xgrammar`` and loads
+them here as ``openaiapi._xgrammar.<module>``. Their relative imports
+resolve inside this package, which is why they are loaded by file path
+instead of being imported from ``3rdparty`` (not a valid package name).
 
-Do not add model templates here.  Keeping the builder modules byte-for-byte
-from the pinned XGrammar source is what lets KsanaLLM inherit XGrammar's model
-support instead of maintaining a second implementation.
+Do not add model templates here. See ``python/3rdparty/Xgrammar/README.md``
+for the pinned version and the upgrade procedure.
 """
 
 from __future__ import annotations
 
 import importlib.util
-import os
 import sys
 from pathlib import Path
 from types import ModuleType
 
-
-_UPSTREAM_MODULES = (
+VENDORED_MODULES = (
     "structural_tag",
     "openai_tool_call_schema",
     "builtin_structural_tag",
 )
 
-
-def _find_upstream_package() -> Path:
-    override = os.getenv("KSANA_XGRAMMAR_PYTHON_PATH")
-    candidates = []
-    if override:
-        candidates.append(Path(override))
-
-    repo_root = Path(__file__).resolve().parents[3]
-    candidates.extend(
-        (
-            repo_root / "build/third_party/xgrammar/python/xgrammar",
-            repo_root / "build/_deps/xgrammar-src/python/xgrammar",
-        )
-    )
-    for candidate in candidates:
-        if all((candidate / f"{name}.py").is_file() for name in _UPSTREAM_MODULES):
-            return candidate
-    raise ImportError(
-        "XGrammar's pure-Python structural-tag modules are unavailable. "
-        "Build KsanaLLM first, or set KSANA_XGRAMMAR_PYTHON_PATH to the "
-        "xgrammar/python/xgrammar directory from the pinned v0.2.5 source."
-    )
+# python/3rdparty/Xgrammar in the source tree; ksana_llm/3rdparty/Xgrammar in
+# a wheel, where setup.py copies both python/openaiapi and python/3rdparty.
+VENDORED_DIR = Path(__file__).resolve().parents[2] / "3rdparty" / "Xgrammar"
 
 
-def _load_upstream_module(name: str, package_dir: Path) -> ModuleType:
+def _load_vendored_module(name: str) -> ModuleType:
     qualified_name = f"{__name__}.{name}"
     existing = sys.modules.get(qualified_name)
     if existing is not None:
         return existing
-    spec = importlib.util.spec_from_file_location(
-        qualified_name, package_dir / f"{name}.py"
-    )
+    path = VENDORED_DIR / f"{name}.py"
+    if not path.is_file():
+        raise ImportError(
+            f"Vendored XGrammar module is missing: {path}. "
+            "python/3rdparty/Xgrammar must ship with KsanaLLM.")
+    spec = importlib.util.spec_from_file_location(qualified_name, path)
     if spec is None or spec.loader is None:
-        raise ImportError(f"Unable to load XGrammar module {name}")
+        raise ImportError(f"无法创建 XGrammar 模块加载器：{path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[qualified_name] = module
     spec.loader.exec_module(module)
     return module
 
 
-try:
-    from .builtin_structural_tag import (  # type: ignore[import-not-found]
-        get_model_structural_tag,
-        normalize_tool_choice,
-    )
-    from .structural_tag import StructuralTag  # type: ignore[import-not-found]
-except ModuleNotFoundError:
-    _package_dir = _find_upstream_package()
-    for _module_name in _UPSTREAM_MODULES:
-        _load_upstream_module(_module_name, _package_dir)
-    from .builtin_structural_tag import get_model_structural_tag, normalize_tool_choice
-    from .structural_tag import StructuralTag
+for _module_name in VENDORED_MODULES:
+    _load_vendored_module(_module_name)
+
+from .builtin_structural_tag import get_model_structural_tag, normalize_tool_choice  # noqa: E402
+from .structural_tag import StructuralTag  # noqa: E402
 
 
 __all__ = ["StructuralTag", "get_model_structural_tag", "normalize_tool_choice"]

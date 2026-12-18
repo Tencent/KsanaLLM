@@ -18,7 +18,7 @@ void PrepareFlashC4Indexer(C4IndexerAttentionMeta& indexer_meta, C4IndexerShared
                             const FlashAttentionMeta& flash_meta, const AttentionBuilderConfig& config);
 
 // Prepare paged (decode) C4 indexer tensors for one batch.
-// Calls PreparePagedIndexer (base), then prepares C4-specific c4_seq_lens and expanded_c4_seq_lens.
+// Calls PreparePagedIndexer (base)
 void PreparePagedC4Indexer(C4IndexerAttentionMeta& indexer_meta, C4IndexerSharedAttentionMeta& indexer_shared,
                             const PagedAttentionMeta& page_meta, const AttentionBuilderConfig& config);
 

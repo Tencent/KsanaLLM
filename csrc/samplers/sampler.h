@@ -3,11 +3,14 @@
 ==============================================================================*/
 #pragma once
 
+#include <functional>
+#include <unordered_map>
+
 #include "configure/environment.h"
+#include "models/base/base_model.h"
 #include "runtime/sampling_request.h"
 #include "samplers/base/base_sampling.h"
 #include "samplers/topk/topk_sampling.h"
-#include "utils/grammar_matcher.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
 
@@ -23,18 +26,52 @@ class Sampler {
   Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int rank, std::shared_ptr<Context> context);
   ~Sampler();
   // slot: 与 ForwardingContext / NewModelInput 同名槽位编号。慢路径恒为 0。
-  // build-ahead 在 0/1 间 ping-pong，使连续两步采样结果落到独立 device/host buffer，
-  // 避免 D2H 竞争与 host 数据被下一步覆盖。slot 1 仅在 build-ahead 启用时分配。
-  Status Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream, size_t slot = 0);
+  // build-ahead 在 0/1 间 ping-pong，使连续两步采样结果落到独立 device buffer。
+  // 普通 sampled-token 的 host finalize 在下一步 sampling 前完成。
+  // Prompt-score 输出使用下方独立的双 host staging，不复用此 slot 身份。
+  // run_mode: 本步采样对应的 forward 模式（来自 NewModelOutput::run_mode）。非 kMain 且已注入
+  // draft token map 时，按 draft 词表采样并把结果映射回 target 词表；默认 kMain 保持原行为。
+  Status Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream, size_t slot = 0,
+                  RunMode run_mode = RunMode::kMain);
+  Status LaunchSampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
+                        std::vector<std::vector<float>>& probs_output, size_t slot = 0,
+                        RunMode run_mode = RunMode::kMain, size_t prompt_score_host_slot = 0,
+                        size_t host_token_offset = 0);
+  Status FinalizeSampling(std::vector<SamplingRequest>& sampling_reqs, std::vector<std::vector<float>>& probs_output,
+                          const std::function<void()>& output_ready_callback = {}, size_t prompt_score_host_slot = 0);
   Status SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_reqs, float* device_logits,
-                                 SamplingDeviceParameter& sampling_device_parameter, Stream& stream, size_t slot = 0);
+                                 SamplingDeviceParameter& sampling_device_parameter, Stream& stream, size_t slot = 0,
+                                 RunMode run_mode = RunMode::kMain);
 
+  // DSpark can retain intermediate D2H results at nonzero offsets without host Finalize.
+  // LaunchSampling protects device-buffer reuse with a stream wait; the final ordinary
+  // Sampling/Finalize must complete before reading these retained host tokens.
+  size_t GetOutputTokensCapacity() const {
+    return batch_schedule_config_.max_batch_size * batch_schedule_config_.max_decode_tokens_per_req;
+  }
+  const uint32_t* GetHostOutputTokensPtr() const { return host_output_tokens_; }
+
+  bool IsCompactPromptScoreBatch(const std::vector<SamplingRequest>& sampling_reqs) const;
+  // Prompt-score host slots are independent of the ModelInput/build-ahead slot.
+  // Launch records D2H completion; Finalize releases device output before copying
+  // the retained host contents into each response.
+  Status LaunchPromptScores(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
+                            size_t prompt_score_host_slot = 0);
+  Status FinalizePromptScores(std::vector<SamplingRequest>& sampling_reqs,
+                              const std::function<void()>& output_ready_callback, size_t prompt_score_host_slot = 0);
   void SamplingParameterToDevice(bool use_top_k, bool use_top_p, bool use_temperature,
                                  SamplingDeviceParameter& sampling_device_parameter, Stream& stream, size_t slot = 0);
 
   Status PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sampling_reqs,
                                          SamplingDeviceParameter& sampling_device_parameter, float*& device_logits,
-                                         Stream& stream, size_t slot = 0);
+                                         Stream& stream, size_t slot = 0, RunMode run_mode = RunMode::kMain);
+
+  // EAGLE3 pruned-draft vocab mapping. The device map (hot_token_id[i] = d2t[i] + i) is injected after weight load;
+  // draft-vocab sampled ids are translated to target ids in SelectTopkTokens, before the TP broadcast and the D2H copy.
+  void SetDraftTokenMap(const int32_t* dev_table, int64_t table_len) {
+    draft_token_map_ = dev_table;
+    draft_token_map_len_ = table_len;
+  }
 
 #ifndef ENABLE_KUNLUN
   // CUDA: dual-slot ping-pong ring.
@@ -79,14 +116,15 @@ class Sampler {
 #endif
 
   // Copies the probabilities from the logits buffer to the output vector for each sampling request.
-  std::function<void()> CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
-                                        std::vector<std::vector<float>>& probs_output);
+  size_t CopyProbsOutput(std::vector<SamplingRequest>& sampling_reqs, Stream& stream,
+                         std::vector<std::vector<float>>& probs_output);
 
   void ApplyRepetitionPenalty(float* logits, std::vector<int>* input_tokens, const std::vector<int>* forwarding_tokens,
                               const int vocab_size, const float repetition_penalty, Stream& stream);
 
   void CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_reqs,
-                                 std::vector<std::vector<float>>& probs_output, Stream& stream, size_t slot = 0);
+                                 std::vector<std::vector<float>>& probs_output,
+                                 const std::function<void()>& output_ready_callback);
 
   void GetNgrams(const int ngram_size, const int cur_output_size, const std::vector<int>* output_tokens,
                  NgramDict* ngram_dict);
@@ -107,22 +145,20 @@ class Sampler {
                                      const std::vector<int>* output_tokens, NgramDict* ngram_dict, const int vocab_size,
                                      size_t last_step_token_num, Stream& stream);
 
-  // Apply grammar constraints to logits for requests with grammar matchers
-  void ApplyGrammarMask(std::vector<SamplingRequest>& sampling_reqs, float* device_logits,
-                        const SamplingDeviceParameter& sampling_device_parameter, Stream& stream);
-
-  // Update grammar state after token selection for grammar-enabled requests
-  void UpdateGrammarState(std::vector<SamplingRequest>& sampling_reqs);
-
   // Apply token bitmask selectively to grammar-enabled requests only
   void ApplyTokenBitmaskSelective(float* logits, void* bitmask_data, int vocab_size,
                                   const std::vector<size_t>& logits_offsets, Stream& stream);
 
   // Get the next tokens based on logits and the sampling parameters.
   void SelectTopkTokens(const SamplingDeviceParameter& sampling_device_parameter, float* const device_logits,
-                        Stream& stream, size_t slot = 0);
+                        Stream& stream, size_t slot = 0, RunMode run_mode = RunMode::kMain);
 
  private:
+  // TP 下只有 rank 0 采样；其他 rank 也在本地使用采样结果时，需要广播 rank 0 的结果：
+  // MTP draft、build-ahead fast path，以及 DFlash2（各 rank 本地 Verify 的结果会作为 draft anchor，
+  // 并决定 target 上下文提交行数）。
+  bool RanksNeedIdenticalSampledTokens() const;
+
   // 选取 slot 对应的 device output tokens 起始指针 (slot 1 未分配时回落 slot 0).
   uint32_t* GetDeviceOutputTokens(size_t slot) {
     return (slot == 1 && device_output_tokens_slot1_ != nullptr) ? device_output_tokens_slot1_ : device_output_tokens_;
@@ -134,32 +170,52 @@ class Sampler {
                                                                       : device_output_tokens_ptrs_;
   }
 
-  // 选取 slot 对应的 host output tokens (slot 1 未分配时回落 slot 0).
-  std::vector<int>& GetHostOutputTokens(size_t slot) {
-    return (slot == 1 && !host_output_tokens_slot1_.empty()) ? host_output_tokens_slot1_ : host_output_tokens_;
-  }
-
   const BatchSchedulerConfig batch_schedule_config_;
   const int rank_;
   TopkSampling* topk_sampling_{nullptr};
   void* device_buffer_{nullptr};
   uint32_t* device_output_tokens_;
+
+  // EAGLE3 pruned-draft hot-token map draft_vocab id -> target_vocab id. A nullptr falls back to no-op.
+  const int32_t* draft_token_map_ = nullptr;
+  int64_t draft_token_map_len_ = 0;
+  // Staging buffer for the d2t mapping.
+  uint32_t* device_token_map_buffer_ = nullptr;
+
   uint32_t* device_offset_;
   int* device_topKs_;
   float* device_topPs_;
   float* device_temperatures_;
   int** device_output_tokens_ptrs_;
   float* device_repetition_processor_;
+#ifdef ENABLE_KUNLUN
+  float* device_repetition_workspace_ = nullptr;
+  bool* device_repetition_negative_mask_ = nullptr;
+#endif
   float* device_prob_;
   float** device_prob_ptrs_;
+  // BatchShared 采样 gather：本批 req_id → sampling_reqs 下标。CopyProbsOutput 用它把共享位置的概率行定位到源请求。
+  std::unordered_map<int64_t, size_t> req_id_to_index_;
   RandState* device_curandstates_{nullptr};
-  std::vector<int> host_output_tokens_;
+  // Pinned host destinations for the asynchronous sampled-token and selected-probability D2H copies.
+  uint32_t* host_output_tokens_{nullptr};
+  float* host_probs_{nullptr};
+  float* host_prompt_scores_{nullptr};
+  float* host_prompt_scores_slot1_{nullptr};
+  Event prompt_score_ready_event_slot0_;
+  Event prompt_score_ready_event_slot1_;
+  Event prompt_score_d2h_done_event_slot0_;
+  Event prompt_score_d2h_done_event_slot1_;
+  size_t max_prompt_scores_num_{0};
+  bool token_id_compact_enabled_{false};
 
-#ifdef ENABLE_KUNLUN
-  // C2 sampler-overlap events: allocated unconditionally for stable class layout; unused now.
+  // LaunchSampling records device sampling and D2H completion. Build-ahead
+  // WriteRing re-records the ready event before the ModelInput slot is released.
+  // FinalizeSampling is the only host wait point.
   Event sampling_tokens_ready_event_;
   Event sampling_d2h_done_event_;
 
+#ifdef ENABLE_KUNLUN
   // Identity int64 slot_map [0,1,...,max_logits_num), allocated once in the ctor.
   // Used by build-ahead WriteRing.
   int64_t* device_identity_slot_map_ = nullptr;
@@ -180,20 +236,21 @@ class Sampler {
   // write_ring kernel (which reads cur_pairs[2*i]) consumes them unchanged. H2D'd inside WriteRing
   // from cur_req_ids_host. Sized 2*ring_entry_capacity int64.
   int64_t* device_write_pairs_ = nullptr;
+  // Host staging for WriteRing MemcpyAsync. Locals would be freed while the DMA
+  // is still in flight on the compute stream.
+  std::vector<int64_t> write_pairs_host_;
+  std::vector<int64_t> evict_ids_staging_host_;
   // Build-ahead slot-1 mirrors. Kunlun uses a single persistent ring (slot1 aliases slot0), so these
-  // stay null/empty here and the unconditional GetDeviceOutputTokens/Ptrs/Host accessors fall back to
-  // slot0/base. Declared in this branch too (not only in the #else) so those accessors resolve on Kunlun.
+  // stay null here and the device accessors fall back to slot0/base.
   void* device_buffer_slot1_{nullptr};
   uint32_t* device_output_tokens_slot1_{nullptr};
   int** device_output_tokens_ptrs_slot1_{nullptr};
-  std::vector<int> host_output_tokens_slot1_;
 #else
   // build-ahead 双实例：slot 1 独立 buffer；慢路径不分配，对原路径零影响。
-  // 物理隔离 device/host 数据，避免相邻 step sampling 互相覆盖。
+  // 物理隔离 device 数据，避免相邻 step sampling 互相覆盖。
   void* device_buffer_slot1_{nullptr};
   uint32_t* device_output_tokens_slot1_{nullptr};
   int** device_output_tokens_ptrs_slot1_{nullptr};
-  std::vector<int> host_output_tokens_slot1_;
 
   // (req_id, token) 配对 ring buffer，各 slot 独立。布局 int64[1 + 2 * max_batch_size]。
   // 仅 build-ahead 启用时分配；否则 nullptr。
@@ -220,10 +277,6 @@ class Sampler {
   std::shared_ptr<Context> context_;
   std::vector<float> repetition_penalties_;
   std::vector<float> norepeat_ngrams_;
-
-  // Grammar-related buffers
-  int32_t* device_vocab_mask_{nullptr};
-  std::vector<int32_t> host_vocab_mask_;
 };
 
 }  // namespace ksana_llm

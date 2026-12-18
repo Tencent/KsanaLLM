@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -25,7 +26,13 @@ class PdV2PrefillEndpoint {
     std::shared_ptr<LocalEndpoint> local_endpoint = nullptr;
     std::shared_ptr<PdV2ConnectorInterface> connector = nullptr;
     std::function<PeerHealth()> snapshot_fn = {};
+    // 本 P 部署每个 attention-DP 组内的 TP 大小。
     uint32_t prefill_attn_tp = 0;
+    uint32_t prefill_pp_world_size = 1;
+    std::chrono::milliseconds overall_timeout{std::chrono::milliseconds::max()};
+    // Forwarded to PdV2PrefillCompletion::Deps::on_kv_settled_fn; same contract
+    // (at most once as dedup only; an unknown req_id is allowed).
+    std::function<void(uint64_t req_id)> on_kv_settled_fn = {};
   };
 
   explicit PdV2PrefillEndpoint(Deps deps);
@@ -39,7 +46,8 @@ class PdV2PrefillEndpoint {
   static void OnIncomingTrampoline(const IncomingPrefillRequest& req, void* ctx);
   void OnIncoming(const IncomingPrefillRequest& req);
 
-  void OnBarrierDone(int64_t req_id, uint8_t status);
+  void OnBarrierDone(int64_t req_id, uint8_t status, uint32_t expected_local_barrier_reports = 0);
+  void OnWorkerKvDone(uint64_t req_id, uint32_t node_rank, uint8_t status);
 
   size_t NumIncomingAdmittedForTest() const;
   size_t NumCompletedForTest() const;

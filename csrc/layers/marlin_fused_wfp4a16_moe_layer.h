@@ -14,7 +14,6 @@
 #include "layers/moe_perf_stats.h"
 #include "layers/topk_softplus_sqrt_layer.h"
 #include "models/base/base_weight.h"
-#include "models/common_moe/moe_config.h"
 
 namespace ksana_llm {
 
@@ -35,7 +34,7 @@ class MarlinFusedWfp4A16MoeLayer : public BaseMoeLayer {
 
   virtual size_t GetWorkspaceSize() override;
 
-  virtual Status Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) override;
+  virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
 
   // eplb_map/e_score_bias/input_ids are nullptr when unused.
   virtual Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
@@ -46,6 +45,10 @@ class MarlinFusedWfp4A16MoeLayer : public BaseMoeLayer {
   // Attach a profiling stats output (nullptr = disabled, default).
   // Non-virtual — MarlinFusedWfp4A16MoeLayer owns this API directly.
   void SetPerfStats(MoePerfStats* stats) { perf_stats_ = stats; }
+
+ protected:
+  // TODO(zezhao): Wire up low-latency dispatch (set low_latency_mode_ in Init like moe_layer.cpp).
+  bool SupportsTokenParallelMoe() const override { return true; }
 
  private:
   template <typename T>
@@ -97,7 +100,6 @@ class MarlinFusedWfp4A16MoeLayer : public BaseMoeLayer {
   size_t c_tmp_size = 0;
 
   size_t global_expert_para_size_;
-  bool using_deepep_ = false;
 
   std::shared_ptr<GroupedTopkLayer> grouped_topk_layer_;
   bool use_topk_softplus_sqrt_ = false;

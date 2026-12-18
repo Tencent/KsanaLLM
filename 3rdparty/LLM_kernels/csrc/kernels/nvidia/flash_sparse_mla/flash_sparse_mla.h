@@ -35,12 +35,23 @@
 namespace llm_kernels {
 namespace nvidia {
 
+// Same SM90a / ENABLE_FLASH_MLA gate as IsFlashMlaSupported() in flash_mla.h.
+bool IsFlashSparseMlaSupported();
+
 int GetNumSmParts(int num_heads_q, int seqlen_q);
 
 int GetDecodingSchedMetaSize();
 
 // Wrapper of run_get_decoding_sched_meta_kernel, run_flash_splitkv_mla_fp8_sparse_kernel and
 // flash_fwd_mla_combine_kernel
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// Byte size of the sm120 decode workspace (mid_lse fp32 + alignment + mid_out
+// bf16) the vendored flashinfer kernel carves out of workspace_ptr. Returns 0
+// when the sm120 path is unavailable (non-sm120a build / device). topk and
+// extra_topk are the per-row candidate widths of the SWA and compressed pools.
+size_t GetFlashSparseMlaSm120DecodeWorkspaceBytes(int max_token_num, int num_heads, int topk, int extra_topk);
+
+#endif
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE, bool USE_SWAP_AB = false>
 void InvokeFlashSparseMlaWithKVCache(
     void* q_ptr,                       // batch_size x seqlen_q x num_heads_q x head_size_k

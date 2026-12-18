@@ -18,6 +18,40 @@ SWACacheManager::SWACacheManager(std::shared_ptr<BlockAllocatorGroupInterface> s
       block_token_num_(block_token_num),
       is_contiguous_swa_mode_(is_contiguous_swa_mode) {}
 
+SWACacheManager::~SWACacheManager() {
+#ifdef ENABLE_KUNLUN
+  if (!reserved_zero_blocks_.empty()) {
+    swa_block_allocator_group_->GetDeviceBlockAllocator(0)->FreeBlocks(reserved_zero_blocks_);
+  }
+#endif
+}
+
+void SWACacheManager::ReserveReplayZeroBlock() {
+#ifdef ENABLE_KUNLUN
+  if (!reserved_zero_blocks_.empty()) {
+    return;
+  }
+  auto allocator = swa_block_allocator_group_->GetDeviceBlockAllocator(0);
+  const size_t free_block_num = allocator->GetFreeBlockNumber();
+  std::vector<int> blocks;
+  const Status status = allocator->AllocateBlocks(free_block_num, blocks);
+  KLLM_CHECK_WITH_INFO(status.OK(), "Kunlun replay failed to probe the SWA free pool for its zero-row block");
+  auto zero = std::find(blocks.begin(), blocks.end(), 0);
+  if (zero == blocks.end()) {
+    // Return the probe allocation before failing: the abort path would otherwise report a misleading
+    // allocator state, and callers that catch the exception must not inherit leaked blocks.
+    if (!blocks.empty()) allocator->FreeBlocks(blocks);
+    KLLM_CHECK_WITH_INFO(false, "Kunlun replay failed to reserve physical SWA block 0 as its zero-row block");
+  }
+  reserved_zero_blocks_.push_back(0);
+  blocks.erase(zero);
+  if (!blocks.empty()) {
+    const Status free_status = allocator->FreeBlocks(blocks);
+    KLLM_CHECK_WITH_INFO(free_status.OK(), "Kunlun replay failed to return non-zero SWA blocks after reservation");
+  }
+#endif
+}
+
 int SWACacheManager::GetAllocatableSWACache(int64_t req_id, size_t cur_fa_block_num, size_t new_fa_block_num,
                                             size_t minimum_swa_block_num, bool disable_swa_block_num_adjust,
                                             std::vector<int>& fa_block_offset,
@@ -59,6 +93,21 @@ int SWACacheManager::GetAllocatableSWACache(int64_t req_id, size_t cur_fa_block_
 }
 
 int SWACacheManager::AllocateSWABlock(int64_t req_id, size_t fa_block_id, size_t prefix_fa_block_num) {
+  if (request_private_mode_) {
+    const int existing = GetSWAMemoryBlockId(req_id, fa_block_id);
+    if (existing >= 0) return existing;
+    std::vector<int> blocks;
+    swa_block_allocator_group_->GetDeviceBlockAllocator(0)->AllocateBlocks(1, blocks);
+    if (blocks.empty()) {
+      KLLM_LOG_ERROR << "Allocate private SWA block failed: req_id=" << req_id << " fa_block_id=" << fa_block_id
+                     << " available=" << GetAvailableBlockCount()
+                     << ". Private replay blocks are released by window slide, truncate, or request finish; "
+                        "they are never evicted while owned.";
+      return -1;
+    }
+    private_blocks_[req_id][fa_block_id] = blocks.front();
+    return blocks.front();
+  }
   // If this FA block already has an associated SWA block, only allow replacement
   // when the existing block is reclaimable (no active requests; FA block reuse path
   // from reusable_cached_blocks_).  A block still held by active requests must not
@@ -113,9 +162,11 @@ int SWACacheManager::AllocateSWABlock(int64_t req_id, size_t fa_block_id, size_t
 void SWACacheManager::SetSWABlockContentFixed(size_t fa_block_id) {
   auto it = swa_blocks_.find(fa_block_id);
   if (it == swa_blocks_.end()) {
+    KLLM_LOG_DEBUG << "set SWA content-fixed skipped missing fa_block_id=" << fa_block_id;
     return;
   }
   it->second->is_content_fixed = true;
+  KLLM_LOG_DEBUG << "set SWA content-fixed fa_block_id=" << fa_block_id;
 }
 
 void SWACacheManager::ReuseSWABlock(int64_t req_id, size_t fa_block_id) {
@@ -126,6 +177,16 @@ void SWACacheManager::ReuseSWABlock(int64_t req_id, size_t fa_block_id) {
 }
 
 void SWACacheManager::SetReclaimable(int64_t req_id, size_t fa_block_id) {
+  if (request_private_mode_) {
+    auto request = private_blocks_.find(req_id);
+    if (request == private_blocks_.end()) return;
+    auto block = request->second.find(fa_block_id);
+    if (block == request->second.end()) return;
+    swa_block_allocator_group_->GetDeviceBlockAllocator(0)->FreeBlocks({block->second});
+    request->second.erase(block);
+    if (request->second.empty()) private_blocks_.erase(request);
+    return;
+  }
   auto it = swa_blocks_.find(fa_block_id);
   if (it == swa_blocks_.end()) {
     return;
@@ -150,6 +211,7 @@ void SWACacheManager::SetReclaimable(int64_t req_id, size_t fa_block_id) {
 }
 
 void SWACacheManager::AcquireSWABlock(int64_t req_id, size_t fa_block_id) {
+  if (request_private_mode_) return;
   auto it = swa_blocks_.find(fa_block_id);
   if (it == swa_blocks_.end()) {
     return;
@@ -194,6 +256,9 @@ void SWACacheManager::IncrementHitCount(size_t fa_block_id) {
 }
 
 size_t SWACacheManager::FreeAllBlocks() {
+  size_t private_count = 0;
+  for (const auto& request : private_blocks_) private_count += request.second.size();
+  while (!private_blocks_.empty()) FreeRequestBlocks(private_blocks_.begin()->first);
   std::vector<size_t> fa_block_ids;
   fa_block_ids.reserve(swa_blocks_.size());
   for (const auto& kv : swa_blocks_) {
@@ -202,7 +267,35 @@ size_t SWACacheManager::FreeAllBlocks() {
   for (size_t fa_block_id : fa_block_ids) {
     FreeSWABlock(fa_block_id);
   }
-  return fa_block_ids.size();
+  return fa_block_ids.size() + private_count;
+}
+
+size_t SWACacheManager::FreeAllReclaimableBlocks(size_t& skipped_active_block_num) {
+  // 私有模式：块按请求持有、由请求 teardown 释放，与 master 的 FreeAllBlocks 一致地一并清掉。
+  size_t private_count = 0;
+  for (const auto& request : private_blocks_) private_count += request.second.size();
+  while (!private_blocks_.empty()) FreeRequestBlocks(private_blocks_.begin()->first);
+  std::vector<size_t> fa_block_ids;
+  fa_block_ids.reserve(swa_blocks_.size());
+  for (const auto& kv : swa_blocks_) {
+    fa_block_ids.push_back(kv.first);
+  }
+  size_t freed_num = 0;
+  skipped_active_block_num = 0;
+  for (size_t fa_block_id : fa_block_ids) {
+    const auto it = swa_blocks_.find(fa_block_id);
+    if (it == swa_blocks_.end()) {
+      continue;
+    }
+    // Still referenced by in-flight requests: keep it mapped, the request teardown frees it later.
+    if (!it->second->IsReclaimable()) {
+      ++skipped_active_block_num;
+      continue;
+    }
+    FreeSWABlock(fa_block_id);
+    ++freed_num;
+  }
+  return freed_num + private_count;
 }
 
 void SWACacheManager::FreeSWABlock(size_t fa_block_id) {
@@ -340,6 +433,56 @@ void SWACacheManager::RemoveFromLfuList(size_t fa_block_id) {
   }
   reclaimable_content_fixed_lfu_.erase(map_it->second);
   lfu_iters_.erase(map_it);
+}
+
+int SWACacheManager::GetSWAMemoryBlockId(int64_t req_id, size_t fa_block_id) const {
+  if (!request_private_mode_) return GetSWAMemoryBlockId(fa_block_id);
+  auto request = private_blocks_.find(req_id);
+  if (request == private_blocks_.end()) return -1;
+  auto block = request->second.find(fa_block_id);
+  return block == request->second.end() ? -1 : block->second;
+}
+
+void SWACacheManager::FreeRequestBlock(int64_t req_id, size_t fa_block_id) {
+  KLLM_CHECK_WITH_INFO(request_private_mode_, "FreeRequestBlock is only valid for request-private SWA rollback");
+  auto request = private_blocks_.find(req_id);
+  if (request == private_blocks_.end()) return;
+  auto block = request->second.find(fa_block_id);
+  if (block == request->second.end()) return;
+  const Status status = swa_block_allocator_group_->GetDeviceBlockAllocator(0)->FreeBlocks({block->second});
+  if (!status.OK()) {
+    // Keep the binding so FreeRequestBlocks(req_id) can still reclaim it; dropping it here would leak the
+    // physical block outside both the private map and the allocator free pool.
+    KLLM_LOG_ERROR << "FreeRequestBlock: failed to release physical SWA block " << block->second << " of request "
+                   << req_id << ": " << status.ToString();
+    return;
+  }
+  request->second.erase(block);
+  if (request->second.empty()) private_blocks_.erase(request);
+}
+
+void SWACacheManager::FreeRequestBlocks(int64_t req_id) {
+  auto request = private_blocks_.find(req_id);
+  if (request == private_blocks_.end()) return;
+  std::vector<int> blocks;
+  for (const auto& block : request->second) blocks.push_back(block.second);
+  swa_block_allocator_group_->GetDeviceBlockAllocator(0)->FreeBlocks(blocks);
+  private_blocks_.erase(request);
+}
+
+bool SWACacheManager::Transfer(int64_t req_id, size_t src_fa_block_id, size_t dst_fa_block_id,
+                               size_t dst_prefix_fa_block_num) {
+  if (!request_private_mode_) return Transfer(src_fa_block_id, dst_fa_block_id, dst_prefix_fa_block_num);
+  auto request = private_blocks_.find(req_id);
+  if (request == private_blocks_.end()) return false;
+  auto source = request->second.find(src_fa_block_id);
+  if (source == request->second.end()) return false;
+  if (src_fa_block_id == dst_fa_block_id) return true;
+  if (request->second.count(dst_fa_block_id)) return false;
+  const int physical = source->second;
+  request->second.erase(source);
+  request->second.emplace(dst_fa_block_id, physical);
+  return true;
 }
 
 bool SWACacheManager::Transfer(size_t src_fa_block_id, size_t dst_fa_block_id, size_t dst_prefix_fa_block_num) {

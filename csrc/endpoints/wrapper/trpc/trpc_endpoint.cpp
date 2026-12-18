@@ -6,6 +6,7 @@
 
 #include "endpoints/local/local_endpoint.h"
 #include "utils/optional_file.h"
+#include "utils/request_packer.h"
 #include "trpc/log/trpc_log.h"
 #include "trpc/robust/trpc_robust_api.h"
 #include "trpc/server/http_service.h"
@@ -43,7 +44,13 @@ void ForwardHandler::Post(const trpc::ServerContextPtr &ctx, const trpc::http::H
 
   // Handle the forward request on the local endpoint.
   Status status = local_endpoint_->HandleForward(request_bytes, req_ctx, response_bytes);
-  rsp->SetMimeType("application/x-msgpack");
+  // Set the response MIME type according to the content type of the request (after normalization),
+  // so that the response header matches the actual encoding of the response body. Requests without
+  // a Content-Type are handled as msgpack by RequestPacker, so msgpack is the default here too.
+  auto content_type_it = req_ctx->find("Content-Type");
+  const std::string content_type = (content_type_it != req_ctx->end()) ? content_type_it->second : "";
+  rsp->SetMimeType(RequestPacker::NormalizeContentType(content_type) == "application/json" ? "application/json"
+                                                                                          : "application/x-msgpack");
   rsp->SetContent(response_bytes);
 
   // Request failed.
@@ -111,10 +118,13 @@ Status TrpcEndpoint::Start() {
 }
 
 Status TrpcEndpoint::Stop() {
+  if (!trpc_server_thread_.joinable()) return Status();
   TRPC_LOG_INFO("Shutdown Trpc endpoint...");
-
-  DestroyRuntime();
+  // WaitForShutdown observes TrpcApp's termination flag. Keep runtime resources
+  // alive until that loop exits and the application Destroy callback completes.
+  Terminate();
   trpc_server_thread_.join();
+  DestroyRuntime();
   return Status();
 }
 

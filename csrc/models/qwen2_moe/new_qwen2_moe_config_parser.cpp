@@ -16,6 +16,7 @@ Status NewQwen2MoeConfigParser::ParseModelConfig(const nlohmann::json &config_js
   model_config = new_qwen2_moe_model_config;
 
   new_qwen2_moe_model_config->weight_data_type = GetModelDataType(config_json);
+  new_qwen2_moe_model_config->type = config_json.value("model_type", "qwen2_moe");
 
   // Reference: https://huggingface.co/Qwen/Qwen2-57B-A14B-Instruct/blob/main/config.json
   new_qwen2_moe_model_config->head_num = config_json.value("num_attention_heads", 28);
@@ -28,6 +29,7 @@ Status NewQwen2MoeConfigParser::ParseModelConfig(const nlohmann::json &config_js
   new_qwen2_moe_model_config->layernorm_eps = config_json.value("rms_norm_eps", 1e-6);
   new_qwen2_moe_model_config->start_id = config_json.value("bos_token_id", 151643);
   new_qwen2_moe_model_config->end_id = config_json.value("eos_token_id", 151643);
+  new_qwen2_moe_model_config->end_ids = std::vector<uint32_t>{new_qwen2_moe_model_config->end_id};
   new_qwen2_moe_model_config->pad_id = config_json.value("pad_token_id", 0);
   new_qwen2_moe_model_config->max_position_embeddings = config_json.value("max_position_embeddings", 32768);
 
@@ -39,9 +41,11 @@ Status NewQwen2MoeConfigParser::ParseModelConfig(const nlohmann::json &config_js
 
   if (config_json.contains("head_dim")) {
     new_qwen2_moe_model_config->size_per_head = config_json.value("head_dim", 128);
-  } else {  // for config.json which doesn't contain head_dim, init size_per_head during weight processing
-    new_qwen2_moe_model_config->size_per_head = 0;
+  } else {
+    new_qwen2_moe_model_config->size_per_head =
+        new_qwen2_moe_model_config->hidden_units / new_qwen2_moe_model_config->head_num;
   }
+  new_qwen2_moe_model_config->rotary_embedding = new_qwen2_moe_model_config->size_per_head;
 
   // Parse MoE config
   ParseMoeConfig(config_json, new_qwen2_moe_model_config);
@@ -51,7 +55,8 @@ Status NewQwen2MoeConfigParser::ParseModelConfig(const nlohmann::json &config_js
 
 Status NewQwen2MoeConfigParser::ParseMoeConfig(const nlohmann::json &config_json,
                                                std::shared_ptr<NewQwen2MoeConfig> new_qwen2_moe_config) {
-  new_qwen2_moe_config->is_moe = true;
+  new_qwen2_moe_config->moe = &new_qwen2_moe_config->moe_config;
+  new_qwen2_moe_config->quant = &new_qwen2_moe_config->quant_config;
 
   // Reference: https://huggingface.co/Qwen/Qwen2-57B-A14B-Instruct/blob/main/config.json
   new_qwen2_moe_config->moe_config.num_experts = config_json.value("num_experts", 64);
@@ -62,6 +67,11 @@ Status NewQwen2MoeConfigParser::ParseMoeConfig(const nlohmann::json &config_json
   new_qwen2_moe_config->has_shared_experts = config_json.contains("shared_expert_intermediate_size");
   if (new_qwen2_moe_config->has_shared_experts) {
     new_qwen2_moe_config->shared_expert_intermediate_size = config_json.value("shared_expert_intermediate_size", 20480);
+    // qwen2-moe reports a single shared expert via shared_expert_intermediate_size (no
+    // num_shared_experts field). Mirror it onto MoeConfig so downstream consumers that
+    // check num_shared_experts/shared_expert_inter_size behave as before.
+    new_qwen2_moe_config->moe_config.num_shared_experts = 1;
+    new_qwen2_moe_config->moe_config.shared_expert_inter_size = new_qwen2_moe_config->shared_expert_intermediate_size;
   }
 
   // Parse routing strategy

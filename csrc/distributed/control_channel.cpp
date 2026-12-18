@@ -3,21 +3,28 @@
 ==============================================================================*/
 #include "distributed/control_channel.h"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <complex>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
+#include "batch_scheduler/global_cache_fetcher.h"
+#include "batch_scheduler/global_cache_put_tracker.h"
 #include "configure/environment.h"
 #include "distributed/control_message.h"
 #include "distributed/node_info.h"
 #include "distributed/packet_util.h"
 #include "distributed/raw_packet.h"
 #include "distributed/raw_socket.h"
+#include "ipc/functions/global_cache_query.h"
+#include "ipc/functions/global_cache_query_done.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"
@@ -68,6 +75,7 @@ ControlChannel::ControlChannel(PacketCreationFunc packet_creation_fn,
 ControlChannel::~ControlChannel() {
   if (!context_->global->IsStandalone()) {
     terminated_ = true;
+    StopGlobalCacheQueryRecv();
 
     if (schedule_output_pool_) {
       schedule_output_pool_->Stop();
@@ -688,7 +696,11 @@ Status ControlChannel::Barrier() {
   return Status();
 }
 
-Status ControlChannel::Frozen() { return raw_socket_->Frozen(); }
+// 只冻 socket。不停查询队列：集群刚就绪就会 Frozen，停队列会让 worker 查询循环立刻退出。
+Status ControlChannel::Frozen() {
+  // 不停查询队列：集群刚就绪就会 Frozen，停队列会让 worker 查询循环立刻退出。
+  return raw_socket_->Frozen();
+}
 
 Status ControlChannel::AddNode() {
   Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_ADD_NODE, 0);
@@ -1180,6 +1192,178 @@ Status ControlChannel::ShutdownCluster() {
   return Status();
 }
 
+// 注入 Fetcher，worker 查询回包走 OnDeviceComplete。channel 不负责 Fetcher 的生命周期。
+void ControlChannel::SetGlobalCacheFetcher(std::shared_ptr<GlobalCacheFetcher> fetcher) {
+  global_cache_fetcher_ = std::move(fetcher);
+}
+
+// 注入 PutTracker；收包线程直接 OnDevicePutDone，不在这里换卡号。
+void ControlChannel::SetGlobalCachePutTracker(std::shared_ptr<GlobalCachePutTracker> tracker) {
+  global_cache_put_tracker_ = std::move(tracker);
+}
+
+// 向每个 worker 发同一份查询。没有 worker 时失败。部分发送失败时继续发其余节点，已成功的写入 sent_node_ranks。
+Status ControlChannel::BroadcastGlobalCacheQuery(const std::vector<uint8_t>& body, std::vector<int>* sent_node_ranks) {
+  if (body.empty()) {
+    return Status(RET_INVALID_ARGUMENT, "BroadcastGlobalCacheQuery empty body");
+  }
+  if (sent_node_ranks != nullptr) {
+    sent_node_ranks->clear();
+  }
+  if (rank_nodes_.empty()) {
+    return Status(RET_RUNTIME_FAILED, "BroadcastGlobalCacheQuery no worker nodes");
+  }
+
+  Status last_error(RET_RUNTIME_FAILED, "BroadcastGlobalCacheQuery failed");
+  bool any_fail = false;
+  for (auto& [rank_id, node_info] : rank_nodes_) {
+    Packet* packet = GetPacketObject(PacketType::CONTROL_REQ_GLOBAL_CACHE_QUERY, body.size());
+    if (packet == nullptr) {
+      any_fail = true;
+      last_error = Status(RET_RUNTIME_FAILED, "BroadcastGlobalCacheQuery allocate packet failed");
+      KLLM_LOG_ERROR << "allocate packet failed, rank=" << rank_id;
+      continue;
+    }
+    memcpy(packet->body, body.data(), body.size());
+    Status status = raw_socket_->Send(node_info, packet);
+    free(packet);
+    if (!status.OK()) {
+      any_fail = true;
+      last_error = status;
+      KLLM_LOG_ERROR << "broadcast global cache query failed, rank=" << rank_id << ", " << status.GetMessage();
+      continue;
+    }
+    if (sent_node_ranks != nullptr) {
+      sent_node_ranks->push_back(rank_id);
+    }
+  }
+  if (any_fail) {
+    return last_error;
+  }
+  return Status();
+}
+
+// worker → master：包里的卡号须已换成全局编号；本函数只转发，不改编号。
+Status ControlChannel::SendGlobalCacheQueryResponse(const std::vector<uint8_t>& body) {
+  Packet* packet = GetPacketObject(PacketType::CONTROL_RSP_GLOBAL_CACHE_QUERY, body.size());
+  if (packet == nullptr) {
+    return Status(RET_RUNTIME_FAILED, "SendGlobalCacheQueryResponse allocate packet failed");
+  }
+  if (!body.empty()) {
+    memcpy(packet->body, body.data(), body.size());
+  }
+  Status status = raw_socket_->Send({master_host_, master_port_}, packet);
+  free(packet);
+  if (!status.OK()) {
+    KLLM_LOG_ERROR << "send global cache query response failed, " << status.GetMessage();
+  }
+  return status;
+}
+
+// 阻塞取查询请求；队列停后返回 nullptr。
+Packet* ControlChannel::GetRecvGlobalCacheQueryPacket() { return global_cache_query_recv_queue_.Get(); }
+
+// 先停入队再排空残留包；Stop 后 Get 不再弹出，必须用 PopFront。
+void ControlChannel::StopGlobalCacheQueryRecv() {
+  global_cache_query_recv_queue_.Stop();
+  Packet* pkt = nullptr;
+  while ((pkt = global_cache_query_recv_queue_.PopFront()) != nullptr) {
+    free(pkt);
+  }
+}
+
+// 只填本机卡号；master 收包后再换成全局卡号。
+Status ControlChannel::ReportGlobalCachePutDone(int node_rank, int local_device_id, int64_t req_id, int fa_put_blocks,
+                                                int swa_put_blocks) {
+  Packet* packet = GetPacketObject(PacketType::CONTROL_REQ_GLOBAL_CACHE_PUT_DONE, 0);
+  if (packet == nullptr) {
+    return Status(RET_RUNTIME_FAILED, "ReportGlobalCachePutDone allocate packet failed");
+  }
+  auto* body = reinterpret_cast<GlobalCachePutDoneControl*>(packet->body);
+  body->node_rank = node_rank;
+  body->local_device_id = local_device_id;
+  body->req_id = req_id;
+  body->fa_put_blocks = fa_put_blocks;
+  body->swa_put_blocks = swa_put_blocks;
+  Status status = raw_socket_->Send({master_host_, master_port_}, packet);
+  free(packet);
+  if (!status.OK()) {
+    KLLM_LOG_ERROR << "report global cache put done failed, req_id=" << req_id << ", " << status.GetMessage();
+  }
+  return status;
+}
+
+// 仅入队；不在收包线程做查询。
+Status ControlChannel::ProcessGlobalCacheQueryRequest(NodeInfo* node_info, Packet* req_packet) {
+  (void)node_info;
+  // 不在收包线程做查询；入队失败必须释放包，否则变长包泄漏。
+  if (!global_cache_query_recv_queue_.Put(req_packet)) {
+    free(req_packet);
+    return Status(RET_SERVICE_TERMINATED, "global cache query recv queue closed");
+  }
+  return Status();
+}
+
+// 卡号已是全局编号。变长包，处理后必须释放。
+Status ControlChannel::ProcessGlobalCacheQueryResponse(NodeInfo* node_info, Packet* rsp_packet) {
+  (void)node_info;
+  std::vector<GlobalCacheQueryResult> results;
+  Status st = DeserializeGlobalCacheQueryResults(rsp_packet->body, rsp_packet->size, &results);
+  if (!st.OK()) {
+    KLLM_LOG_ERROR << "deserialize global cache query response failed, " << st.GetMessage();
+    free(rsp_packet);
+    return st;
+  }
+  if (global_cache_fetcher_) {
+    for (const auto& result : results) {
+      global_cache_fetcher_->OnDeviceComplete(result);
+    }
+  } else {
+    KLLM_LOG_WARNING << "global cache query response dropped, fetcher not set, n=" << results.size();
+  }
+  // GetRawPacket 分配，调用方负责释放。
+  free(rsp_packet);
+  return Status();
+}
+
+// 本机卡号换成全局卡号后再进 tracker；越界卡号丢弃但仍回 ack。
+Status ControlChannel::ProcessGlobalCachePutDoneRequest(NodeInfo* node_info, Packet* req_packet) {
+  auto* body = reinterpret_cast<GlobalCachePutDoneControl*>(req_packet->body);
+  const int tp_size = static_cast<int>(std::max<size_t>(1, context_->global->GetAttentionTensorParallelSize()));
+  const int world_size = static_cast<int>(std::max<size_t>(1, context_->global->GetWorldSize()));
+  if (body->node_rank < 0 || body->node_rank >= world_size || body->local_device_id < 0 ||
+      body->local_device_id >= tp_size) {
+    KLLM_LOG_ERROR << "invalid put done, node_rank=" << body->node_rank << ", local_device_id=" << body->local_device_id
+                   << ", world_size=" << world_size << ", tp_size=" << tp_size;
+  } else if (global_cache_put_tracker_) {
+    // tracker 按「机器数×每机卡数」收齐；IPC 只带本机卡号。
+    const int global_device_id = body->node_rank * tp_size + body->local_device_id;
+    global_cache_put_tracker_->OnDevicePutDone(global_device_id, body->req_id, body->fa_put_blocks,
+                                               body->swa_put_blocks);
+  } else {
+    KLLM_LOG_WARNING << "put done dropped, tracker not set, req_id=" << body->req_id
+                     << ", node_rank=" << body->node_rank << ", local_device_id=" << body->local_device_id;
+  }
+  Packet* rsp = GetPacketObject(PacketType::CONTROL_RSP_GLOBAL_CACHE_PUT_DONE, 0);
+  if (rsp != nullptr) {
+    Status status = raw_socket_->Send(*node_info, rsp);
+    free(rsp);
+    if (!status.OK()) {
+      KLLM_LOG_ERROR << "send put done ack failed, " << status.GetMessage();
+    }
+  }
+  free(req_packet);
+  return Status();
+}
+
+// ack 没有 body，丢掉即可。
+Status ControlChannel::ProcessGlobalCachePutDoneResponse(NodeInfo* node_info, Packet* rsp_packet) {
+  (void)node_info;
+  // ack 没有 body；丢掉即可。
+  free(rsp_packet);
+  return Status();
+}
+
 Status ControlChannel::HandlePacketFromWorker(NodeInfo* node_info, Packet* packet) {
   switch (packet->type) {
     case PacketType::CONTROL_REQ_ADD_NODE: {
@@ -1223,6 +1407,18 @@ Status ControlChannel::HandlePacketFromWorker(NodeInfo* node_info, Packet* packe
     case PacketType::CONTROL_RSP_EXPERT_PARALLEL: {
       return ProcessExpertParallelResponse(node_info, packet);
     }
+    case PacketType::CONTROL_RSP_GLOBAL_CACHE_QUERY: {
+      return ProcessGlobalCacheQueryResponse(node_info, packet);
+    }
+    case PacketType::CONTROL_REQ_GLOBAL_CACHE_PUT_DONE: {
+      return ProcessGlobalCachePutDoneRequest(node_info, packet);
+    }
+    case PacketType::CONTROL_REQ_PD_V2_KV_DONE: {
+      return ProcessPdV2KvDoneRequest(node_info, packet);
+    }
+    case PacketType::CONTROL_REQ_PD_V2_DECODE_TOPOLOGY: {
+      return ProcessPdV2DecodeTopologyRequest(node_info, packet);
+    }
     default: {
       KLLM_LOG_ERROR << "Not supported packet type:" << packet->type;
       return Status(RET_RUNTIME_FAILED, FormatStr("Not supported packet type %d", packet->type));
@@ -1263,6 +1459,12 @@ Status ControlChannel::HandlePacketFromMaster(NodeInfo* node_info, Packet* packe
     case PacketType::CONTROL_REQ_SCHEDULE: {
       return ProcessScheduleRequest(node_info, packet);
     }
+    case PacketType::CONTROL_REQ_GLOBAL_CACHE_QUERY: {
+      return ProcessGlobalCacheQueryRequest(node_info, packet);
+    }
+    case PacketType::CONTROL_RSP_GLOBAL_CACHE_PUT_DONE: {
+      return ProcessGlobalCachePutDoneResponse(node_info, packet);
+    }
     case PacketType::CONTROL_RSP_SAMPLING_OUTPUT: {
       return ProcessSamplingOutputResponse(node_info, packet);
     }
@@ -1272,12 +1474,184 @@ Status ControlChannel::HandlePacketFromMaster(NodeInfo* node_info, Packet* packe
     case PacketType::CONTROL_REQ_EXPERT_PARALLEL: {
       return ProcessExpertParallelRequest(node_info, packet);
     }
+    case PacketType::CONTROL_RSP_PD_V2_DECODE_TOPOLOGY: {
+      return ProcessPdV2DecodeTopologyResponse(node_info, packet);
+    }
     default: {
       KLLM_LOG_ERROR << "Not supported packet type:" << packet->type;
       return Status(RET_RUNTIME_FAILED, FormatStr("Not supported packet type %d", packet->type));
     }
   }
 
+  return Status();
+}
+
+void ControlChannel::SetPdV2KvDoneCallback(
+    std::function<void(uint64_t req_id, uint32_t node_rank, uint8_t status)> cb) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  pd_v2_kv_done_cb_ = std::move(cb);
+}
+
+Status ControlChannel::ReportPdV2KvDone(uint64_t req_id, uint8_t status) {
+  if (raw_socket_ == nullptr) {
+    return Status(RET_RUNTIME_FAILED, "ControlChannel not initialized");
+  }
+  Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_PD_V2_KV_DONE, 0);
+  if (req_packet == nullptr) {
+    return Status(RET_RUNTIME_FAILED, "ControlChannel::ReportPdV2KvDone allocate memory error");
+  }
+  auto* body = reinterpret_cast<PdV2KvDoneRequest*>(req_packet->body);
+  body->req_id = req_id;
+  body->node_rank = static_cast<uint32_t>(node_rank_);
+  body->status = status;
+  Status send_status = raw_socket_->Send({master_host_, master_port_}, req_packet);
+  free(req_packet);
+  return send_status;
+}
+
+Status ControlChannel::ProcessPdV2KvDoneRequest(NodeInfo* /*node_info*/, Packet* req_packet) {
+  auto* body = reinterpret_cast<PdV2KvDoneRequest*>(req_packet->body);
+  std::function<void(uint64_t, uint32_t, uint8_t)> cb;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cb = pd_v2_kv_done_cb_;
+  }
+  if (cb) {
+    cb(body->req_id, body->node_rank, body->status);
+  }
+  free(req_packet);
+  return Status();
+}
+
+// Initialize-only: bound the decode-topology all-gather so a dead/stuck stage
+// cannot hang engine startup forever. Timeout is a hard failure (Initialize
+// returns error), not a partial-topology degrade. Healthy runs finish well
+// under a second once every stage has called in; the 300s budget only covers
+// remaining skew after cluster Barrier (layer-sync and weight load already
+// happened).
+static constexpr std::chrono::seconds kPdV2DecodeTopologyGatherTimeout{300};
+
+Status ControlChannel::SynchronizeDecodeTopology(const char* local_payload, size_t local_size,
+                                                 std::string* aggregated_payload) {
+  if (local_payload == nullptr || aggregated_payload == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "SynchronizeDecodeTopology null argument");
+  }
+  if (local_size > kMaxPdV2TopologyPayloadSize) {
+    return Status(RET_INVALID_ARGUMENT, "SynchronizeDecodeTopology payload too large");
+  }
+  if (world_size_ <= 1 || raw_socket_ == nullptr) {
+    aggregated_payload->assign(local_payload, local_size);
+    return Status();
+  }
+
+  if (node_rank_ != 0) {
+    Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_PD_V2_DECODE_TOPOLOGY, 0);
+    if (req_packet == nullptr) {
+      return Status(RET_RUNTIME_FAILED, "SynchronizeDecodeTopology allocate memory error");
+    }
+    auto* body = reinterpret_cast<PdV2DecodeTopologyRequest*>(req_packet->body);
+    body->node_rank = static_cast<size_t>(node_rank_);
+    body->data_size = local_size;
+    memcpy(body->payload, local_payload, local_size);
+    Status status = raw_socket_->Send({master_host_, master_port_}, req_packet);
+    free(req_packet);
+    if (!status.OK()) return status;
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!pd_v2_decode_topology_cv_.wait_for(lock, kPdV2DecodeTopologyGatherTimeout,
+                                            [this]() { return pd_v2_decode_topology_synchronized_; })) {
+      return Status(RET_RUNTIME_FAILED, "SynchronizeDecodeTopology worker timed out waiting for master aggregation");
+    }
+    *aggregated_payload = aggregated_pd_v2_decode_topology_;
+    return Status();
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    rank_pd_v2_decode_topology_[0] = std::string(local_payload, local_size);
+  }
+  std::unique_lock<std::mutex> lock(mutex_);
+  const bool complete = pd_v2_decode_topology_cv_.wait_for(
+      lock, kPdV2DecodeTopologyGatherTimeout, [this]() { return rank_pd_v2_decode_topology_.size() == world_size_; });
+  if (!complete) {
+    KLLM_LOG_ERROR << "SynchronizeDecodeTopology master timed out: got " << rank_pd_v2_decode_topology_.size() << "/"
+                   << world_size_ << " stages — Initialize fails rather than serving a partial topology";
+    return Status(RET_RUNTIME_FAILED, "SynchronizeDecodeTopology master timed out waiting for all stages");
+  }
+  aggregated_pd_v2_decode_topology_.clear();
+  for (size_t r = 0; r < world_size_; ++r) {
+    auto rit = rank_pd_v2_decode_topology_.find(static_cast<int>(r));
+    if (rit == rank_pd_v2_decode_topology_.end()) {
+      return Status(RET_RUNTIME_FAILED, "SynchronizeDecodeTopology missing stage in complete gather");
+    }
+    const std::string& blob = rit->second;
+    uint32_t n = static_cast<uint32_t>(blob.size());
+    aggregated_pd_v2_decode_topology_.append(reinterpret_cast<const char*>(&n), sizeof(n));
+    aggregated_pd_v2_decode_topology_.append(blob);
+  }
+  for (size_t r = 1; r < world_size_; ++r) {
+    auto nit = rank_nodes_.find(static_cast<int>(r));
+    if (nit == rank_nodes_.end()) {
+      return Status(RET_RUNTIME_FAILED, "SynchronizeDecodeTopology missing node address for a reported stage");
+    }
+    Packet* rsp_packet = GetPacketObject(PacketType::CONTROL_RSP_PD_V2_DECODE_TOPOLOGY, 0);
+    if (rsp_packet == nullptr) {
+      return Status(RET_RUNTIME_FAILED, "SynchronizeDecodeTopology allocate rsp error");
+    }
+    auto* body = reinterpret_cast<PdV2DecodeTopologyResponse*>(rsp_packet->body);
+    body->node_rank = r;
+    body->data_size = aggregated_pd_v2_decode_topology_.size();
+    if (body->data_size > kMaxPdV2TopologyPayloadSize) {
+      free(rsp_packet);
+      return Status(RET_INVALID_ARGUMENT, "aggregated decode topology too large");
+    }
+    memcpy(body->payload, aggregated_pd_v2_decode_topology_.data(), body->data_size);
+    Status status = raw_socket_->Send(nit->second, rsp_packet);
+    free(rsp_packet);
+    if (!status.OK()) return status;
+  }
+  *aggregated_payload = aggregated_pd_v2_decode_topology_;
+  return Status();
+}
+
+Status ControlChannel::ProcessPdV2DecodeTopologyRequest(NodeInfo* /*node_info*/, Packet* req_packet) {
+  auto* body = reinterpret_cast<PdV2DecodeTopologyRequest*>(req_packet->body);
+  // Bound the wire-supplied size before reading the fixed-capacity payload[]:
+  // a version-mismatched/corrupt peer could otherwise trigger an OOB read.
+  // The send side is already bounded (kMaxPdV2TopologyPayloadSize); mirror it here.
+  if (body->data_size > static_cast<size_t>(kMaxPdV2TopologyPayloadSize)) {
+    KLLM_LOG_ERROR << "PdV2DecodeTopology request data_size=" << body->data_size << " exceeds capacity "
+                   << kMaxPdV2TopologyPayloadSize << " from rank " << body->node_rank << "; dropping";
+    free(req_packet);
+    return Status(RET_INVALID_ARGUMENT, "PdV2DecodeTopology request payload too large");
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    rank_pd_v2_decode_topology_[static_cast<int>(body->node_rank)] = std::string(body->payload, body->data_size);
+    if (rank_pd_v2_decode_topology_.size() == world_size_) {
+      pd_v2_decode_topology_cv_.notify_all();
+    }
+  }
+  free(req_packet);
+  return Status();
+}
+
+Status ControlChannel::ProcessPdV2DecodeTopologyResponse(NodeInfo* /*node_info*/, Packet* rsp_packet) {
+  auto* body = reinterpret_cast<PdV2DecodeTopologyResponse*>(rsp_packet->body);
+  // Bound the wire-supplied size before reading the fixed-capacity payload[]
+  // (symmetric with the send side and the request handler above).
+  if (body->data_size > static_cast<size_t>(kMaxPdV2TopologyPayloadSize)) {
+    KLLM_LOG_ERROR << "PdV2DecodeTopology response data_size=" << body->data_size << " exceeds capacity "
+                   << kMaxPdV2TopologyPayloadSize << "; dropping";
+    free(rsp_packet);
+    return Status(RET_INVALID_ARGUMENT, "PdV2DecodeTopology response payload too large");
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    aggregated_pd_v2_decode_topology_.assign(body->payload, body->data_size);
+    pd_v2_decode_topology_synchronized_ = true;
+    pd_v2_decode_topology_cv_.notify_all();
+  }
+  free(rsp_packet);
   return Status();
 }
 

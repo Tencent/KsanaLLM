@@ -96,7 +96,8 @@ __global__ __launch_bounds__(kBlockSize, 16) void fused_rope_quant_scale_kernel(
   const auto work_id = blockIdx.x * kNumWarps + warp_id;
 
   const bool is_rope_lane =
-      (kRopeLaneStart == 0) ? (lane_id < kRopeLaneEnd) : (lane_id >= kRopeLaneStart && lane_id < kRopeLaneEnd);
+      (params.freqs_cis != nullptr) &&
+      ((kRopeLaneStart == 0) ? (lane_id < kRopeLaneEnd) : (lane_id >= kRopeLaneStart && lane_id < kRopeLaneEnd));
 
   const uint32_t total_works = params.batch_size * params.num_heads;
   if (work_id >= total_works) [[unlikely]]
@@ -105,7 +106,8 @@ __global__ __launch_bounds__(kBlockSize, 16) void fused_rope_quant_scale_kernel(
   const uint32_t batch_id = work_id / params.num_heads;
   const auto input_ptr = static_cast<const DType*>(params.q) + work_id * kHeadDim;
   const auto position = static_cast<const int64_t*>(params.positions)[batch_id];
-  const auto* freq_base = static_cast<const DType*>(params.freqs_cis) + position * kRopeDim;
+  const auto* freq_base =
+      (params.freqs_cis != nullptr) ? (static_cast<const DType*>(params.freqs_cis) + position * kRopeDim) : nullptr;
 
   PDLWaitPrimary<kUsePDL>();
   Float4 data;

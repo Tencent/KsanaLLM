@@ -2,7 +2,7 @@
 
 ==============================================================================*/
 
-#include "ksana_llm/layers/gather_first_dim_layer.h"
+#include "layers/gather_first_dim_layer.h"
 
 namespace ksana_llm {
 

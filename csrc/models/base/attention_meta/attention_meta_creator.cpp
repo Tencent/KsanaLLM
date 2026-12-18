@@ -4,31 +4,89 @@
 
 #include "models/base/attention_meta/attention_meta_creator.h"
 
+#include <algorithm>
 #include <vector>
 
 #include "models/base/attention_meta/flash_attention_meta_builder.h"
 #include "models/base/attention_meta/paged_attention_meta_builder.h"
+#ifdef ENABLE_DCU
+#  include "device/hygon/graph/dcu_graph_eligibility.h"
+#endif
 
 namespace ksana_llm {
+
+void AttentionMetaCreator::ConfigureBuilder(AttentionBuilderConfig& config) {
+#ifdef ENABLE_DCU
+  ConfigureDcuAttentionBuilder(config);
+#endif
+}
 
 void AttentionMetaCreator::InitStandardSharedAttentionMeta(StandardSharedAttentionMeta& shared_meta) {
   const RuntimeConfig& runtime_config = config_.runtime_config;
   const int layer_num_on_node = config_.layer_num_on_node;
+  const int layer_num_per_block = runtime_config.attn_backend_config.layer_num_per_block > 0
+                                      ? static_cast<int>(runtime_config.attn_backend_config.layer_num_per_block)
+                                      : layer_num_on_node;
   const size_t max_table_block_num = config_.max_table_block_num;
   const size_t max_token_num = config_.max_token_num;
-  const size_t decode_token_num_threshold = config_.decode_token_num_threshold;
   const size_t max_batch_size = runtime_config.max_batch_size;
 
-  shared_meta.input_length = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size});
-  shared_meta.kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
-                               {static_cast<size_t>(layer_num_on_node), max_table_block_num, 2});
+  // Sized for the B×N request-major metas produced by DCP+MTP splitting (same pattern as
+  // kv_cache_offset): each of the B×N metas writes one input_length slot via the running-offset-view.
+  shared_meta.input_length =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * (config_.decode_token_num_threshold + 1)});
+#ifndef ENABLE_KUNLUN
+  // Match PrepareKVCacheBlocks: DSv4 uses pool base pointers and block IDs.
+  if (config_.model_config.dsv4_attn == nullptr) {
+    shared_meta.kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
+                                 {static_cast<size_t>(layer_num_per_block), max_table_block_num, 2});
+    // Sized for the kNextN verify worst case (multiple q buckets accumulate offsets into this
+    // single buffer within one BuildModelInput), not just a single max_batch_size bucket.
+    shared_meta.kv_cache_offset = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                         {attention_meta_builder_detail::GetKVCacheOffsetCapacity(runtime_config)});
+  }
+#endif
   shared_meta.layer_kv_cache_ptr =
-      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(layer_num_on_node * 2)});
-  shared_meta.kv_cache_offset =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1 + decode_token_num_threshold});
+      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(layer_num_per_block * 2)});
   shared_meta.rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
   shared_meta.rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
-  shared_meta.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * max_table_block_num});
+  shared_meta.cp_token_reverse_index = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  shared_meta.cp_local_abs_positions = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  shared_meta.cp_local_abs_positions_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {max_token_num});
+  shared_meta.cp_full_rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
+  if (runtime_config.parallel_basic_config.IsAddCardDpGrouping()) {
+    shared_meta.decode_group_offsets_host.resize(runtime_config.parallel_basic_config.attn_cp_size);
+    shared_meta.decode_group_reverse_index_host.reserve(max_token_num);
+    shared_meta.decode_group_reverse_index = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+    shared_meta.decode_group_token_capacity = max_token_num;
+  }
+  shared_meta.decode_rotary_mask_ones_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
+  const bool use_standard_block_table = config_.model_config.dsv41_attn == nullptr;
+  size_t block_table_capacity = 0;
+  if (use_standard_block_table) {
+    block_table_capacity =
+        attention_meta_builder_detail::GetStandardBlockTableCapacity(config_.model_config, runtime_config);
+#ifdef ENABLE_DCU
+    if (config_.context && config_.context->global) {
+      block_table_capacity =
+          GetDcuBlockTableCapacity(config_.model_config, runtime_config, config_.context->global->IsStandalone());
+    }
+#endif
+    shared_meta.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {block_table_capacity});
+    shared_meta.block_table_capacity = shared_meta.block_table.GetElementNumber();
+  }
+  if (config_.runtime_config.eagle3_step_num > 0) {
+    // Draft-local cache index is always zero, so both pointer tables contain
+    // one physical layer regardless of its logical execution index.
+    shared_meta.eagle3_draft_kv_list =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER, {1, max_table_block_num, 2});
+    if (use_standard_block_table) {
+      shared_meta.eagle3_draft_block_table =
+          Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {block_table_capacity});
+      shared_meta.eagle3_draft_block_table_capacity = shared_meta.eagle3_draft_block_table.GetElementNumber();
+    }
+    shared_meta.eagle3_draft_layer_kv_cache_ptr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {3});
+  }
 
   if (runtime_config.enable_flexible_caching) {
     shared_meta.dp_flexible_rotary_embedding_mask =
@@ -71,31 +129,53 @@ AttentionMetaCreator::MetaArrays AttentionMetaCreator::BuildAttentionMetas(
   MetaArrays result;
   result.flash_meta = CreateFlashAttentionMeta();
   auto& flash_meta = *result.flash_meta;
+#ifdef ENABLE_KUNLUN
+  // V4.1 Kunlun consumes request-major decode queries of different widths.
+  const bool merge_paged = config_.model_config.dsv41_attn != nullptr;
+#else
+  constexpr bool merge_paged = false;
+#endif
+
+  // Prefill is GLOBAL only under add-card CP (every rank carries the full prefill sequence and
+  // splits it via zigzag); other configs filter prefill by attn_dp_group_id like decode.
+  const bool prefill_global = config_.runtime_config.parallel_basic_config.IsAddCardDpGrouping();
 
   for (const auto& req : forward_reqs) {
     const size_t input_ids_len = req.GetInputIdsLength();
     if (req.GetType() == ForwardRequestType::kFlash) {
+      // multi_token_request_num stays global (it drives is_multi_token_forward); only
+      // dp_multi_token_request_num and dp_reqs are filtered by the routing group.
       ++result.multi_token_request_num;
-      if (req.attn_dp_group_id == attn_dp_group_id) {
-        ++result.dp_multi_token_request_num;
-        flash_meta.dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
-        flash_meta.total_dp_input_ids_len += input_ids_len;
+      if (!prefill_global && req.attn_dp_group_id != attn_dp_group_id) {
+        continue;
       }
+      ++result.dp_multi_token_request_num;
+      flash_meta.dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
+      flash_meta.total_dp_input_ids_len += input_ids_len;
     } else {  // ForwardRequestType::kPage
       ++result.single_token_request_num;
       if (req.attn_dp_group_id == attn_dp_group_id) {
         ++result.dp_single_token_request_num;
-        if (result.page_metas.empty() || result.page_metas.back()->q_seq_len != input_ids_len) {
-          // Requests in the same dp group are sorted in descending order by token count,
-          // so a new bucket is always created when q_seq_len decreases.
-          result.page_metas.emplace_back(CreatePagedAttentionMeta());
-          result.page_metas.back()->q_seq_len = input_ids_len;
-          // For odd q_seq_len, fold into q_seq_len batches with q_seq_len=1.
-          // For even q_seq_len, fold into q_seq_len/2 batches with q_seq_len=2.
-          result.page_metas.back()->expanded_batch_size = (input_ids_len & 1 ? input_ids_len : input_ids_len >> 1);
+        if (merge_paged) {
+          if (result.page_metas.empty()) result.page_metas.emplace_back(CreatePagedAttentionMeta());
+          auto& meta = *result.page_metas.front();
+          meta.dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
+          meta.total_dp_input_ids_len += input_ids_len;
+          meta.q_seq_len = std::max(meta.q_seq_len, input_ids_len);
+        } else {
+          if (result.page_metas.empty() || result.page_metas.back()->q_seq_len != input_ids_len) {
+            // Requests in the same dp group are sorted in descending order by token count,
+            // so a new bucket is always created when q_seq_len decreases.
+            result.page_metas.emplace_back(CreatePagedAttentionMeta());
+            result.page_metas.back()->q_seq_len = input_ids_len;
+            // Group queries only when the backend's row limit divides this bucket evenly.
+            constexpr size_t max_queries_per_row = DSAAttentionMeta::kMaxQueriesPerBlockTableRow;
+            const size_t queries_per_row = input_ids_len % max_queries_per_row == 0 ? max_queries_per_row : 1;
+            result.page_metas.back()->expanded_batch_size = input_ids_len / queries_per_row;
+          }
+          result.page_metas.back()->dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
+          result.page_metas.back()->total_dp_input_ids_len += input_ids_len;
         }
-        result.page_metas.back()->dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
-        result.page_metas.back()->total_dp_input_ids_len += input_ids_len;
       }
     }
   }
@@ -106,10 +186,31 @@ AttentionMetaCreator::MetaArrays AttentionMetaCreator::BuildAttentionMetas(
 }
 
 bool AttentionMetaCreator::ShouldFlashUseCache(const FlashAttentionMeta& flash_meta) const {
+  return ShouldFlashUseCacheForLayout(flash_meta, config_.enable_blocked_multi_token_forwarding_kv,
+                                      /*requires_complete_prefill=*/false);
+}
+
+bool AttentionMetaCreator::ShouldFlashUseCacheForLayout(const FlashAttentionMeta& flash_meta,
+                                                        bool blocked_forward_requires_cache,
+                                                        bool requires_complete_prefill) const {
   if (config_.runtime_config.enable_prefix_caching || config_.runtime_config.enable_flexible_caching ||
-      config_.runtime_config.separate_prefill_decode || config_.enable_blocked_multi_token_forwarding_kv ||
+      config_.runtime_config.separate_prefill_decode || blocked_forward_requires_cache ||
       config_.runtime_config.attn_backend_config.use_flashinfer_for_decode) {
     return true;
+  }
+
+  if (requires_complete_prefill) {
+    bool one_shot_prefill_only = !flash_meta.dp_reqs.empty();
+    for (const auto* dp_req : flash_meta.dp_reqs) {
+      if (dp_req->sampling_config == nullptr || dp_req->sampling_config->max_new_tokens != 1 ||
+          !dp_req->is_last_prefill_step || dp_req->kv_cached_token_num != 0 || dp_req->prefix_cache_len != 0) {
+        one_shot_prefill_only = false;
+        break;
+      }
+    }
+    // Chunked prefill must preserve KV for every chunk, including the final
+    // chunk. Only a complete one-shot prompt can use the cache-free kernel.
+    return !one_shot_prefill_only;
   }
 
   // Multi-token requests always use the cache when they will emit more than one token.

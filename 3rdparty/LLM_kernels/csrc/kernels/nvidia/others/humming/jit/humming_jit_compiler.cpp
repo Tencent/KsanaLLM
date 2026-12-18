@@ -10,6 +10,9 @@
 
 #include "csrc/kernels/nvidia/others/humming/jit/humming_jit_compiler.h"
 #include "csrc/kernels/nvidia/others/humming/jit/process_utils.h"
+#include "csrc/utils/nvidia/jit_cache_dir.h"
+
+#include <cuda_runtime.h>
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -19,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -252,6 +256,49 @@ std::string FindNvcc() {
 
   // Fallback: hope it's in PATH
   return "nvcc";
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+}
+
+/// Target SM for JIT-generated kernels. WGMMA is sm90a-only; SM120 (no wgmma)
+/// uses the mma.sync path. Query the current device; never substitute SM90.
+static int JitTargetSmVersion() {
+  int device = 0, major = 0, minor = 0;
+  KLLM_KERNEL_CHECK(cudaGetDevice(&device) == cudaSuccess);
+  KLLM_KERNEL_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess);
+  KLLM_KERNEL_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess);
+  return major * 10 + minor;
+}
+
+/// nvcc -gencode arch string for the JIT target ("90a" / "120a").
+static std::string JitTargetArchSuffix() {
+  return std::to_string(JitTargetSmVersion()) + "a";
+}
+
+/// Max dynamic shared memory per block (opt-in) of the JIT target device.
+/// sm120 caps at 101376 B (99 KB) vs sm90's 227 KB.
+static int DeviceMaxDynamicSmem() {
+  int device = 0, smem = 0;
+  KLLM_KERNEL_CHECK(cudaGetDevice(&device) == cudaSuccess);
+  KLLM_KERNEL_CHECK(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess);
+  return smem;
+}
+
+// Use exactly the Python generator's identity for fallback and normal keys.
+static std::string HummingCacheIdentity(const std::string& tool_path) {
+  const auto result =
+      ExecuteCommand({"python3", "-c",
+                      "import runpy,sys; print(runpy.run_path(sys.argv[1])['_sm120_cache_identity']())", tool_path},
+                     30);
+  KLLM_KERNEL_CHECK_WITH_INFO(result.Ok(), "Cannot determine Humming source identity: %s", result.stderr_data.c_str());
+  std::string identity = result.stdout_data;
+  const size_t end = identity.find_last_not_of("\r\n");
+  KLLM_KERNEL_CHECK_WITH_INFO(end != std::string::npos && identity.rfind("hv", 0) == 0 &&
+                                  identity.find("_src") != std::string::npos &&
+                                  identity.find("unknown") == std::string::npos,
+                              "Invalid Humming source identity");
+  identity.resize(end + 1);
+  return identity;
+#endif
 }
 
 /// Derive default humming_tool.py path from compile-time source file location.
@@ -302,12 +349,12 @@ std::string ResolveLocalIncludeDir() {
 // ════════════════════════════════════════════════════════════════════════════════
 
 std::string GetKernelCacheRootDir() {
+  // Engine-specific full-path override first, then the shared JIT base dir.
   const char* cache_env = std::getenv("KSANA_HUMMING_KERNEL_PATH");
   if (cache_env && cache_env[0] != '\0') {
     return std::string(cache_env);
   }
-  const char* home = std::getenv("HOME");
-  return std::string(home ? home : "/tmp") + "/.cache/KsanaLLM/humming_kernel_files";
+  return llm_kernels::nvidia::GetJitKernelCacheBaseDir() + "/humming_kernel_files";
 }
 
 // ════════════════════════════════════════════════════════════════════════════════
@@ -336,9 +383,13 @@ HummingJitCompiler::HummingJitCompiler() : nvcc_path_(FindNvcc()), force_regener
   // Sentinel check: verify the local headers are actually present.
   KLLM_KERNEL_CHECK_WITH_INFO(FileExists(include_dir_ + "/humming/kernel/humming.cuh"),
                               "Local humming include directory '%s' does not contain "
-                              "humming/kernel/humming.cuh. Expected the 0.1.5 .cuh headers under "
-                              "<base_dir>/include/humming/. Set $HUMMING_INCLUDE_DIR to override.",
-                              include_dir_.c_str());
+                              "humming/kernel/humming.cuh. Expected the vendored humming %s .cuh "
+                              "headers under <base_dir>/include/humming/. Set $HUMMING_INCLUDE_DIR "
+                              "to override.",
+                              include_dir_.c_str(), kHummingTargetVersion);
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  source_cache_identity_ = HummingCacheIdentity(humming_tool_path_);
+#endif
 
   // ── 3. Cache dir: shared resolver (KSANA_HUMMING_KERNEL_PATH env, or default) ──
   cache_dir_ = GetKernelCacheRootDir();
@@ -590,7 +641,7 @@ void HummingJitCompiler::CompileKernels(int64_t size_n, int64_t size_k, int64_t 
 }
 
 const KernelMeta* HummingJitCompiler::SelectKernel(int64_t size_m, int64_t size_n, int64_t size_k, GemmType gemm_type,
-                                                   ComputeDtype compute_dtype) const {
+                                                   ComputeDtype compute_dtype, int64_t num_experts) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
   const KernelMeta* best = nullptr;
@@ -599,6 +650,7 @@ const KernelMeta* HummingJitCompiler::SelectKernel(int64_t size_m, int64_t size_
   for (const auto& meta : kernel_table_) {
     // Must match problem dimensions (N, K), gemm type, and compute dtype
     if (meta.size_n != size_n || meta.size_k != size_k) continue;
+    if (num_experts > 0 && meta.num_experts != num_experts) continue;
     if (meta.gemm_type != gemm_type) continue;
     if (meta.compute_dtype != compute_dtype) continue;
 
@@ -662,6 +714,10 @@ void HummingJitCompiler::GenerateSources(const std::vector<const KernelConfig*>&
     entry["use_mbarrier"] = config->use_mbarrier;
     entry["use_warp_spec"] = config->use_warp_spec;
     entry["use_f16_accum"] = config->use_f16_accum;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    entry["reduce_overlap_last_stage_only"] = config->reduce_overlap_last_stage_only;
+    entry["sm_version"] = JitTargetSmVersion();
+#endif
     entry["output"] = dir + "/kernel.cu";
     kernels.push_back(entry);
   }
@@ -683,8 +739,15 @@ void HummingJitCompiler::GenerateSources(const std::vector<const KernelConfig*>&
   // NOTE: no flock here.  Concurrent .cu writes by sibling ranks are made
   // safe by tmp-file + atomic rename on the python side; a reader (nvcc)
   // holding the old inode is unaffected by a rename.
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  const CommandResult result =
+      ExecuteCommand({"python3", humming_tool_path_, "generate-batch", "--manifest", manifest_path,
+                      "--sm_version", std::to_string(JitTargetSmVersion())},
+                     1800);
+#else
   const CommandResult result =
       ExecuteCommand({"python3", humming_tool_path_, "generate-batch", "--manifest", manifest_path}, 1800);
+#endif
   unlink(manifest_path.c_str());
 
   size_t generated = 0, failed = 0;
@@ -734,27 +797,36 @@ void HummingJitCompiler::CompileCubin(const std::string& source_path, const std:
   // partially-written cubin when double-checking the cache.
   std::string tmp_path = cubin_path + ".tmp";
 
-  // nvcc flags from humming's NVCCCompiler.get_flags():
+  // nvcc flags from humming 0.1.13 NVCCCompiler.get_flags():
   // -cubin -std=c++17 -O3 --use_fast_math
   // --ptxas-options=--register-usage-level=10
   // --expt-relaxed-constexpr --expt-extended-lambda
   // -gencode=arch=compute_90a,code=sm_90a
   // --compiler-options=-fPIC,-O3,-Wno-deprecated-declarations,-Wno-abi
-  // --diag-suppress=39,161,174,177,940
+  // --diag-suppress=39,161,174,177,940,1444  (1444 added in 0.1.13)
   std::vector<std::string> cmd = {nvcc_path_,
                                   source_path,
                                   "-o",
                                   tmp_path,
                                   "-cubin",
                                   "-std=c++17",
+#if defined(HAS_SM120A)
+                                  "-DHAS_SM120A=1",
+#elif defined(HAS_SM120)
+                                  "-DHAS_SM120=1",
+#endif
                                   "-O3",
                                   "--use_fast_math",
                                   "--ptxas-options=--register-usage-level=10",
                                   "--expt-relaxed-constexpr",
                                   "--expt-extended-lambda",
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+                                  "-gencode=arch=compute_" + JitTargetArchSuffix() + ",code=sm_" + JitTargetArchSuffix(),
+#else
                                   "-gencode=arch=compute_90a,code=sm_90a",
+#endif
                                   "--compiler-options=-fPIC,-O3,-Wno-deprecated-declarations,-Wno-abi",
-                                  "--diag-suppress=39,161,174,177,940",
+                                  "--diag-suppress=39,161,174,177,940,1444",
                                   "-I" + include_dir};
 
   CommandResult result = ExecuteCommand(cmd, 1800);
@@ -826,10 +898,12 @@ void HummingJitCompiler::LoadAndRegister(const KernelConfig& config, const std::
   KernelMeta meta;
   meta.func = func;
   meta.kernel_name = kernel_symbol;
+  meta.source_cache_key = config.cache_key;
   meta.smem_size = static_cast<int>(ReadCubinUint32(cubin_path, "SMEM_SIZE"));
   meta.num_threads = static_cast<int>(ReadCubinUint32(cubin_path, "NUM_THREADS"));
   meta.size_n = static_cast<int64_t>(ReadCubinUint32(cubin_path, "PROBLEM_SHAPE_N"));
   meta.size_k = static_cast<int64_t>(ReadCubinUint32(cubin_path, "PROBLEM_SHAPE_K"));
+  meta.num_experts = config.num_experts;
   meta.block_m = static_cast<int>(ReadCubinUint32(cubin_path, "BLOCK_SHAPE_M"));
   meta.block_n = static_cast<int>(ReadCubinUint32(cubin_path, "BLOCK_SHAPE_N"));
   meta.block_k = static_cast<int>(ReadCubinUint32(cubin_path, "BLOCK_SHAPE_K"));
@@ -847,6 +921,25 @@ void HummingJitCompiler::LoadAndRegister(const KernelConfig& config, const std::
   meta.gemm_type = static_cast<GemmType>(gemm_type_id);
   meta.compute_dtype = config.compute_dtype;
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // Step 4.5: Drop configs whose dynamic smem exceeds the device opt-in limit.
+  // The variant generator deliberately probes large tiles (e.g. 16x256x256 on
+  // sm120 → 118784 B > 101376 B cap) expecting "over-budget combos are
+  // dropped" (humming_tool.py); nvcc accepts them (dynamic smem is data, not
+  // code), so the drop must happen here — skip without registering, same
+  // semantics as the per-config compile-failure skip in Phase 3b.
+  if (meta.smem_size > DeviceMaxDynamicSmem()) {
+    {
+      std::lock_guard<std::mutex> _ll(log_mutex_);
+      std::cerr << "[HUMMING JIT] WARNING: skip config smem=" << meta.smem_size
+                << " > device opt-in limit " << DeviceMaxDynamicSmem() << ": " << cubin_path << std::endl;
+    }
+    cuModuleUnload(module);
+    modules_.erase(std::find(modules_.begin(), modules_.end(), module));
+    return;
+  }
+
+#endif
   // Step 5: Set shared memory attribute
   cu_ret = cuFuncSetAttribute(func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, meta.smem_size);
   KLLM_KERNEL_CHECK_WITH_INFO(cu_ret == CUDA_SUCCESS, "cuFuncSetAttribute (smem=%d) failed (CUresult=%d) for: %s",
@@ -872,22 +965,81 @@ void HummingJitCompiler::LoadAndRegister(const KernelConfig& config, const std::
 // Public: QueryKernelConfigs
 // ════════════════════════════════════════════════════════════════════════════════
 
+std::vector<HummingJitCompiler::KernelConfig> HummingJitCompiler::BuildFallbackConfigs(
+    int64_t size_n, int64_t size_k, int64_t num_experts, ComputeDtype compute_dtype, GemmType gemm_type) {
+  // Valid humming 0.1.13 INDEXED config: no TMA (indexed GEMM asserts tma_a/c/as
+  // off), warp_n=32 (block_n/warp_n=4 four-warp WGMMA group), S3 (WGMMA
+  // asserts num_stages >= 3).  Cache key embeds the target humming version
+  // (mirrors the Python-side hv<version> tag) so stale cubins from another
+  // humming version are never reused.  Key is generated from cfg fields, not
+  // a hardcoded literal, so it can never drift from the field values.
+  std::vector<KernelConfig> configs;
+  for (int bm : {64, 128}) {
+    KernelConfig cfg;
+    cfg.size_n = size_n;
+    cfg.size_k = size_k;
+    cfg.num_experts = num_experts;
+    cfg.gemm_type = gemm_type;
+    cfg.compute_dtype = compute_dtype;
+    cfg.block_m = bm;
+    cfg.min_shape_m = (bm == 64) ? 1 : 65;
+    cfg.max_shape_m = (bm == 64) ? 64 : INT64_MAX;
+    cfg.block_n = 128;
+    cfg.block_k = 64;
+    cfg.warp_shape = {16, 32, 64};
+    cfg.use_stream_k = true;
+    cfg.num_stages = 3;
+    cfg.num_ctas_per_sm = 1;
+    cfg.use_tma_a = false;
+    cfg.use_tma_b = false;
+    cfg.use_tma_c = false;
+    cfg.use_tma_bs = false;
+    cfg.use_mbarrier = false;
+    cfg.use_warp_spec = false;
+    cfg.use_f16_accum = false;
+    cfg.is_heuristic = true;
+    std::ostringstream oss;
+    oss << "hv" << kHummingTargetVersion << "_n" << cfg.size_n << "_k" << cfg.size_k << "_e" << cfg.num_experts
+        << "_dt" << static_cast<int>(cfg.compute_dtype) << "_gt" << static_cast<int>(cfg.gemm_type) << "_bm"
+        << cfg.block_m << "_bn" << cfg.block_n << "_bk" << cfg.block_k << "_wp" << cfg.warp_shape[0] << "x"
+        << cfg.warp_shape[1] << "x" << cfg.warp_shape[2] << "_sk" << (cfg.use_stream_k ? 1 : 0) << "_stages"
+        << cfg.num_stages << "_ctas" << cfg.num_ctas_per_sm << "_tma" << cfg.use_tma_a << cfg.use_tma_b
+        << cfg.use_tma_c << cfg.use_tma_bs << "_mbar" << cfg.use_mbarrier << "_wspec" << cfg.use_warp_spec
+        << "_f16acc" << cfg.use_f16_accum;
+    cfg.cache_key = oss.str();
+    configs.push_back(cfg);
+  }
+  return configs;
+}
+
 std::vector<HummingJitCompiler::KernelConfig> HummingJitCompiler::QueryKernelConfigs(int64_t size_n, int64_t size_k,
                                                                                      int64_t num_experts,
                                                                                      ComputeDtype compute_dtype,
                                                                                      GemmType gemm_type) {
   // Call Python script to query humming heuristic + generate variants
-  std::vector<std::string> cmd = {"python3",
-                                  humming_tool_path_,
-                                  "query-configs",
-                                  "--size_n",
-                                  std::to_string(size_n),
-                                  "--size_k",
-                                  std::to_string(size_k),
-                                  "--num_experts",
-                                  std::to_string(num_experts),
-                                  "--compute_dtype",
-                                  std::to_string(static_cast<int>(compute_dtype))};
+  std::vector<std::string> cmd = {
+      "python3",
+      humming_tool_path_,
+      "query-configs",
+      "--size_n",
+      std::to_string(size_n),
+      "--size_k",
+      std::to_string(size_k),
+      "--num_experts",
+      std::to_string(num_experts),
+      "--compute_dtype",
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      std::to_string(static_cast<int>(compute_dtype)),
+      "--sm_version",
+      std::to_string(JitTargetSmVersion())};
+#else
+      std::to_string(static_cast<int>(compute_dtype))};
+#endif
+
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  cmd.push_back("--gemm_type");
+  cmd.push_back(std::to_string(static_cast<int>(gemm_type)));
+#endif
 
   if (verbose_) {
     std::lock_guard<std::mutex> _ll(log_mutex_);
@@ -932,6 +1084,9 @@ std::vector<HummingJitCompiler::KernelConfig> HummingJitCompiler::QueryKernelCon
     cfg.use_mbarrier = item.at("use_mbarrier").get<bool>();
     cfg.use_warp_spec = item.at("use_warp_spec").get<bool>();
     cfg.use_f16_accum = item.at("use_f16_accum").get<bool>();
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    cfg.reduce_overlap_last_stage_only = item.value("reduce_overlap_last_stage_only", false);
+#endif
     cfg.cache_key = item.at("cache_key").get<std::string>();
     cfg.is_heuristic = item.at("is_heuristic").get<bool>();
     return cfg;
@@ -939,12 +1094,18 @@ std::vector<HummingJitCompiler::KernelConfig> HummingJitCompiler::QueryKernelCon
 
   std::vector<KernelConfig> configs;
 
-  if (ret != 0 || output.empty()) {
-    // Fallback: use default block_m={64, 128}
-    if (verbose_) {
-      std::lock_guard<std::mutex> _ll(log_mutex_);
-      std::cout << "[HUMMING JIT]   query-configs failed (exit=" << ret << "), using fallback" << std::endl;
-    }
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // Fallback configs for when the python heuristic query fails.  FP4 (MXMMA)
+  // needs its own shape: 4-bit activations require warp_shape[2] >= 128
+  // (HummingKernel.check_shape) and block_k*4 bits >= 512 (loader_a.cuh:28),
+  // and the launcher does not build FP4 TMA descriptors yet — so block_k=128,
+  // warp {bm,32,128}, all TMA off, 2 stages (no WGMMA >= 3-stage constraint).
+  // BF16/FP8 (dt=0/1) must mirror humming_tool.py's fallback: 0.1.13 forbids
+  // warp_shape[1] > 64 and (INDEXED) TMA A/C, and sm90 WGMMA needs
+  // block_n/warp_n % 4 == 0 — block 128x128x64, warp {16,32,64}, TMA B/BS on
+  // (INDEXED-correct descriptors; implies mbarrier), 3 stages (WGMMA >= 3).
+  auto make_fallback_configs = [&]() {
+    const bool is_fp4 = compute_dtype == ComputeDtype::FP4;
     for (int bm : {64, 128}) {
       KernelConfig cfg;
       cfg.size_n = size_n;
@@ -956,26 +1117,53 @@ std::vector<HummingJitCompiler::KernelConfig> HummingJitCompiler::QueryKernelCon
       cfg.min_shape_m = (bm == 64) ? 1 : 65;
       cfg.max_shape_m = (bm == 64) ? 64 : INT64_MAX;
       cfg.block_n = 128;
-      cfg.block_k = 64;
-      cfg.warp_shape = {16, 128, 64};
+      cfg.block_k = is_fp4 ? 128 : 64;
+      cfg.warp_shape = is_fp4 ? std::array<int, 3>{bm, 32, 128} : std::array<int, 3>{16, 32, 64};
       cfg.use_stream_k = true;
-      cfg.num_stages = 3;
+      cfg.num_stages = is_fp4 ? 2 : 3;
       cfg.num_ctas_per_sm = 1;
-      cfg.use_tma_a = true;
-      cfg.use_tma_b = true;
-      cfg.use_tma_c = true;
-      cfg.use_tma_bs = true;
-      cfg.use_mbarrier = true;
+      cfg.use_tma_a = false;
+      cfg.use_tma_b = !is_fp4;
+      cfg.use_tma_c = false;
+      cfg.use_tma_bs = !is_fp4;
+      cfg.use_mbarrier = !is_fp4;
       cfg.use_warp_spec = false;
       cfg.use_f16_accum = false;
       cfg.is_heuristic = true;
       std::ostringstream oss;
-      oss << "n" << size_n << "_k" << size_k << "_e" << num_experts << "_dt" << static_cast<int>(compute_dtype) << "_gt"
-          << static_cast<int>(gemm_type) << "_bm" << bm
-          << "_bn128_bk64_wp16x128x64_sk1_stages3_ctas1_tma1111_mbar1_wspec0_f16acc0";
+      // Match the generator's version/content identity and final config fields.
+      oss << "sm" << JitTargetSmVersion() << "_" << source_cache_identity_ << "_n" << size_n << "_k" << size_k << "_e"
+          << num_experts << "_dt" << static_cast<int>(compute_dtype) << "_gt" << static_cast<int>(gemm_type) << "_bm"
+          << bm;
+      if (is_fp4) {
+        oss << "_bn128_bk128_wp" << bm << "x32x128_sk1_stages2_ctas1_tma0000_mbar0_wspec0_f16acc0_ro0";
+      } else {
+        oss << "_bn128_bk64_wp16x32x64_sk1_stages3_ctas1_tma0101_mbar1_wspec0_f16acc0_ro0";
+      }
       cfg.cache_key = oss.str();
       configs.push_back(cfg);
     }
+  };
+
+#endif
+  if (ret != 0 || output.empty()) {
+#if !defined(HAS_SM120) && !defined(HAS_SM120A)
+    // Fallback: use default block_m={64, 128}
+    // Valid humming 0.1.13 INDEXED config: no TMA (indexed asserts tma_a/c/as
+    // off), warp_n=32 (block_n/warp_n=4 four-warp WGMMA group), S3 (WGMMA
+    // asserts num_stages >= 3).  Cache key embeds the target humming version
+    // (mirrors the Python-side hv<version> tag) so stale cubins from another
+    // humming version are never reused.
+#endif
+    if (verbose_) {
+      std::lock_guard<std::mutex> _ll(log_mutex_);
+      std::cout << "[HUMMING JIT]   query-configs failed (exit=" << ret << "), using fallback" << std::endl;
+    }
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    make_fallback_configs();
+#else
+    configs = BuildFallbackConfigs(size_n, size_k, num_experts, compute_dtype, gemm_type);
+#endif
     return configs;
   }
 
@@ -997,43 +1185,17 @@ std::vector<HummingJitCompiler::KernelConfig> HummingJitCompiler::QueryKernelCon
                 << std::endl;
     }
   } catch (const nlohmann::json::exception& e) {
-    // JSON parse error — fallback
+    // JSON parse error — fallback (same valid 0.1.13 INDEXED config as above)
     if (verbose_) {
       std::lock_guard<std::mutex> _ll(log_mutex_);
       std::cout << "[HUMMING JIT]   JSON parse error: " << e.what() << ", using fallback" << std::endl;
       std::cerr << "[HUMMING JIT]   query-configs stderr: " << result.stderr_data << std::endl;
     }
-    for (int bm : {64, 128}) {
-      KernelConfig cfg;
-      cfg.size_n = size_n;
-      cfg.size_k = size_k;
-      cfg.num_experts = num_experts;
-      cfg.gemm_type = gemm_type;
-      cfg.compute_dtype = compute_dtype;
-      cfg.block_m = bm;
-      cfg.min_shape_m = (bm == 64) ? 1 : 65;
-      cfg.max_shape_m = (bm == 64) ? 64 : INT64_MAX;
-      cfg.block_n = 128;
-      cfg.block_k = 64;
-      cfg.warp_shape = {16, 128, 64};
-      cfg.use_stream_k = true;
-      cfg.num_stages = 3;
-      cfg.num_ctas_per_sm = 1;
-      cfg.use_tma_a = true;
-      cfg.use_tma_b = true;
-      cfg.use_tma_c = true;
-      cfg.use_tma_bs = true;
-      cfg.use_mbarrier = true;
-      cfg.use_warp_spec = false;
-      cfg.use_f16_accum = false;
-      cfg.is_heuristic = true;
-      std::ostringstream oss;
-      oss << "n" << size_n << "_k" << size_k << "_e" << num_experts << "_dt" << static_cast<int>(compute_dtype) << "_gt"
-          << static_cast<int>(gemm_type) << "_bm" << bm
-          << "_bn128_bk64_wp16x128x64_sk1_stages3_ctas1_tma1111_mbar1_wspec0_f16acc0";
-      cfg.cache_key = oss.str();
-      configs.push_back(cfg);
-    }
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    make_fallback_configs();
+#else
+    configs = BuildFallbackConfigs(size_n, size_k, num_experts, compute_dtype, gemm_type);
+#endif
   }
 
   return configs;

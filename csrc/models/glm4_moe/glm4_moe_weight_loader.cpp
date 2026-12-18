@@ -55,7 +55,7 @@ Glm4MoeWeightLoader::Glm4MoeWeightLoader(std::shared_ptr<BaseModelConfig> model_
   // Get quant config from model config
   std::shared_ptr<Glm4MoeConfig> glm4_moe_config = std::dynamic_pointer_cast<Glm4MoeConfig>(model_config);
 
-  if (glm4_moe_config && glm4_moe_config->is_quant) {
+  if (glm4_moe_config && glm4_moe_config->quant != nullptr) {
     // Use WeightMethod with QuantConfig for FP8 quantization support
     weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_, glm4_moe_config->quant_config);
     // GLM4-MoE enforces TP=EP: routed expert weights are NOT split along inter_size.
@@ -172,14 +172,14 @@ Status Glm4MoeWeightLoader::PreProcessModelWeights(const std::unordered_map<std:
   std::shared_ptr<Glm4MoeConfig> glm4_moe_config = std::dynamic_pointer_cast<Glm4MoeConfig>(model_config_);
 
   // Determine quantization mode
-  bool use_fp8 = glm4_moe_config && glm4_moe_config->is_quant &&
+  bool use_fp8 = glm4_moe_config && glm4_moe_config->quant != nullptr &&
                  (glm4_moe_config->quant_config.method == QUANT_FP8_E4M3 ||
                   glm4_moe_config->quant_config.method == QUANT_BLOCK_FP8_E4M3);
-  bool use_w4a8 = glm4_moe_config && glm4_moe_config->is_quant && glm4_moe_config->quant_config.enable_moe_int4;
+  bool use_w4a8 = glm4_moe_config && glm4_moe_config->quant != nullptr && glm4_moe_config->quant_config.enable_moe_int4;
 
   KLLM_LOG_DEBUG << fmt::format("PreProcessModelWeights: use_fp8={}, use_w4a8={}, is_quant={}, quant_method={}",
-                               use_fp8, use_w4a8, glm4_moe_config ? glm4_moe_config->is_quant : false,
-                               glm4_moe_config ? static_cast<int>(glm4_moe_config->quant_config.method) : -1);
+                                use_fp8, use_w4a8, glm4_moe_config ? glm4_moe_config->quant != nullptr : false,
+                                glm4_moe_config ? static_cast<int>(glm4_moe_config->quant_config.method) : -1);
 
 #define REGISTER_COMMON(key, weight_name)                                                        \
   weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetCommonMethod().get(), \

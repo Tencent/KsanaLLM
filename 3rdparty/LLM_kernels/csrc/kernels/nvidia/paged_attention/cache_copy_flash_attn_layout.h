@@ -32,6 +32,11 @@ template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType K
 void ConvertToCacheType(SCALAR_T* qkv_src, CACHE_T* qkv_dst, int total_len, int num_heads, int head_size,
                         int stride_size, float qkv_scale, cudaStream_t stream);
 
+// Source and destination may use different token strides, e.g. an Eagle3 QKV view copied into compact Q storage.
+template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
+void ConvertToCacheType(SCALAR_T* src, CACHE_T* dst, int total_len, int num_heads, int head_size, int src_stride_size,
+                        int dst_stride_size, float scale, cudaStream_t stream);
+
 template <typename CACHE_T>
 void FP8WithPrefixReverseCacheCopyFlashAttnLayout(CACHE_T* k_src, CACHE_T* v_src, void** k_list, void** v_list,
                                                   size_t* input_offsets, int* block_offsets, int block_size, int bs,

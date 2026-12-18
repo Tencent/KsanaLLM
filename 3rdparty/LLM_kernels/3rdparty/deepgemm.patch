@@ -1,3 +1,387 @@
+diff --git a/csrc/apis/gemm.hpp b/csrc/apis/gemm.hpp
+index 991eabc..ed722be 100644
+--- a/csrc/apis/gemm.hpp
++++ b/csrc/apis/gemm.hpp
+@@ -108,12 +108,17 @@ static void fp8_fp4_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
+ 
+     // Dispatch into different implements
+     if (arch_major == 9 and sfa.scalar_type() == torch::kFloat) {
++        // SM90 kernels read one activation scale per row.
++        const int gran_m = recipe.has_value() ? std::get<0>(recipe.value()) : std::get<0>(recipe_a.value());
+         const int gran_n = recipe.has_value() ? std::get<1>(recipe.value()) : std::get<0>(recipe_b.value());
++        DG_HOST_ASSERT(gran_m == 1);
++        DG_HOST_ASSERT(gran_k_a == gran_k_b);
++        DG_HOST_ASSERT((gran_n == 32 and gran_k_a == 32) or (gran_k_a == 128 and (gran_n == 1 or gran_n == 128)));
+         if (gran_n == 1) {
+             sm90_fp8_gemm_1d1d(a.first, sfa, b.first, sfb, c, d, m, n, k, major_a, major_b, compiled_dims);
+         } else {
+             const auto major_sfb = get_major_type_ab(sfb);
+-            sm90_fp8_gemm_1d2d(a.first, sfa, b.first, sfb, c, d, m, n, k, major_a, major_b, major_sfb, compiled_dims);
++            sm90_fp8_gemm_1d2d(a.first, sfa, b.first, sfb, c, d, m, n, k, major_a, major_b, major_sfb, compiled_dims, std::nullopt, gran_k_a);
+         }
+     } else if (arch_major == 10 and sfa.scalar_type() == torch::kInt) {
+         sm100_fp8_fp4_gemm_1d1d(a.first, sfa, b.first, sfb, c, d, m, n, k, gran_k_a, gran_k_b,
+@@ -218,6 +223,7 @@ static void m_grouped_fp8_fp4_gemm_nt_contiguous(const std::pair<torch::Tensor,
+ 
+     // Dispatch implementation
+     if (arch_major == 9 and sfa.scalar_type() == torch::kFloat) {
++        DG_HOST_ASSERT(gran_k_a == 128 and gran_k_b == 128);
+         const auto major_sfb = get_major_type_ab(sfb);
+         sm90_m_grouped_fp8_gemm_contiguous_1d2d(a.first, sfa, b.first, sfb, d, grouped_layout,
+                                                 num_groups, m, n, k, major_a, major_b, major_sfb,
+@@ -284,9 +290,12 @@ static void m_grouped_fp8_fp4_gemm_nt_masked(const std::pair<torch::Tensor, torc
+ 
+     // Dispatch implementation
+     if (arch_major == 9 and sfa.scalar_type() == torch::kFloat) {
++        DG_HOST_ASSERT(gran_k_a == gran_k_b);
++        DG_HOST_ASSERT(gran_k_a == 128 or (gran_k_a == 32 and n % 8 == 0 and k % 32 == 0));
+         const auto major_sfb = get_major_type_ab(sfb);
+         sm90_m_grouped_fp8_gemm_masked_1d2d(a.first, sfa, b.first, sfb, d, masked_m,
+-                                            num_groups, m, n, k, expected_m, major_a, major_b, major_sfb, compiled_dims);
++                                            num_groups, m, n, k, expected_m, major_a, major_b, major_sfb, compiled_dims,
++                                            gran_k_a);
+     } else if (arch_major == 10 and sfa.scalar_type() == torch::kInt) {
+         sm100_m_grouped_fp8_fp4_gemm_masked_1d1d(a.first, sfa, b.first, sfb, d, masked_m,
+                                                  num_groups, m, n, k, expected_m, gran_k_a, gran_k_b,
+diff --git a/csrc/apis/layout.hpp b/csrc/apis/layout.hpp
+index 800484d..ddfe17d 100644
+--- a/csrc/apis/layout.hpp
++++ b/csrc/apis/layout.hpp
+@@ -37,12 +37,12 @@ static torch::Tensor transform_sf_into_required_layout(const torch::Tensor& sf,
+     // Pre-transform checks
+     check_sf_layout(sf, mn, k, gran_mn, gran_k, num_groups);
+ 
+-    // (FP32, 1, 128) on SM90: transform to TMA-aligned and MN-major
+-    if (sf.scalar_type() == torch::kFloat and gran_mn == 1 and gran_k == 128 and (arch_major == 9 or disable_ue8m0_cast))
++    // (FP32, 1, 128) or (FP32, 1, 32) on SM90: transform to TMA-aligned and MN-major
++    if (sf.scalar_type() == torch::kFloat and gran_mn == 1 and (gran_k == 128 or gran_k == 32) and (arch_major == 9 or disable_ue8m0_cast))
+         return get_mn_major_tma_aligned_tensor(sf);
+ 
+-    // (FP32, 128, 128) on SM90: no need to transform, check SFB requirements
+-    if (sf.scalar_type() == torch::kFloat and gran_mn == 128 and gran_k == 128 and (arch_major == 9 or disable_ue8m0_cast))
++    // (FP32, 128, 128) or (FP32, 32, 32) on SM90: no need to transform, check SFB requirements
++    if (sf.scalar_type() == torch::kFloat and ((gran_mn == 128 and gran_k == 128) or (gran_mn == 32 and gran_k == 32)) and (arch_major == 9 or disable_ue8m0_cast))
+         return check_sf_layout(sf, mn, k, gran_mn, gran_k, num_groups, false, true, torch::kFloat);
+ 
+     // (FP32, x, gran_k) on SM100: transform to (INT, 1, gran_k), TMA-aligned and MN-major
+diff --git a/csrc/jit_kernels/heuristics/config.hpp b/csrc/jit_kernels/heuristics/config.hpp
+index fe40777..e3021eb 100644
+--- a/csrc/jit_kernels/heuristics/config.hpp
++++ b/csrc/jit_kernels/heuristics/config.hpp
+@@ -25,6 +25,9 @@ struct GemmDesc {
+     // SM100 m-grouped psum layout padding contract
+     bool ensure_zero_padding = true;
+ 
++    // Scale granularity along K (32: block32 fine-grained, 128: default)
++    int max_gran_k = 128;
++
+     // Shape for heuristic generation
+     int expected_m = 0, expected_n = 0, expected_k = 0, expected_num_groups = 0;
+     int get_expected_m() const { return expected_m > 0 ? expected_m : m; }
+diff --git a/csrc/jit_kernels/heuristics/sm90.hpp b/csrc/jit_kernels/heuristics/sm90.hpp
+index c411fb7..b514b08 100644
+--- a/csrc/jit_kernels/heuristics/sm90.hpp
++++ b/csrc/jit_kernels/heuristics/sm90.hpp
+@@ -14,6 +14,16 @@ struct SM90ArchSpec {
+     static constexpr int smem_capacity = 232448;
+ 
+     static std::vector<Layout> get_layout_candidates(const GemmDesc& desc) {
++        constexpr int short_k_stages = 8;
++        // Block K is always in a fixed manner
++        const int block_k = 128 / get_element_size(desc.get_mma_kind());
++        const bool block32 = desc.kernel_type == KernelType::Kernel1D2D and desc.max_gran_k == 32;
++        const int n_tile_multiple = block32 ? desc.max_gran_k : 16;
++        const int max_1d2d_block_n = block32 ? block_k : 192;
++        const int short_k = short_k_stages * block_k;
++        const int max_block_m = desc.k <= short_k ? 2 * block_k : block_k;
++        const bool allow_small_m = not block32 or desc.k <= 2 * short_k;
++
+         // Block M candidates
+         std::vector<int> block_m_candidates;
+         if (desc.gemm_type == GemmType::Normal or
+@@ -22,8 +32,8 @@ struct SM90ArchSpec {
+             // TODO: check 256's performance
+             block_m_candidates = {64, 128};
+             // NOTES: smaller block M can avoid TMA L2 OOB bound
+-            if (desc.m <= 16) block_m_candidates.push_back(16);
+-            if (desc.m <= 32) block_m_candidates.push_back(32);
++            if (desc.m <= 16 and allow_small_m) block_m_candidates.push_back(16);
++            if (desc.m <= 32 and allow_small_m) block_m_candidates.push_back(32);
+ 
+             // BF16 output GEMM supports 256
+             if (desc.cd_dtype != torch::kFloat)
+@@ -37,7 +47,7 @@ struct SM90ArchSpec {
+ 
+         // Block N candidates
+         std::vector<int> block_n_candidates;
+-        int step = std::lcm(16, heuristics_runtime->get_block_n_multiple_of());
++        int step = std::lcm(n_tile_multiple, heuristics_runtime->get_block_n_multiple_of());
+         int start = step;
+         // Avoid bank conflicts for 1D1D kernel FP32 output
+         if (desc.kernel_type == KernelType::Kernel1D1D and desc.cd_dtype == torch::kFloat) {
+@@ -49,22 +59,19 @@ struct SM90ArchSpec {
+         // Register spills
+         int end = 256;
+         if (desc.kernel_type == KernelType::Kernel1D2D)
+-            end = 192;
++            end = max_1d2d_block_n;
+         if (desc.kernel_type == KernelType::Kernel1D1D)
+             end = 160;
+         // Enumerate
+         for (int i = start; i <= end; i += step)
+             block_n_candidates.push_back(i);
+ 
+-        // Block K is always in a fixed manner
+-        const int block_k = 128 / get_element_size(desc.get_mma_kind());
+-
+         // Disable multicast for performance
+         const bool disable_multicast =
+             // The number of k-groups is large (a heuristic)
+             (desc.gemm_type == GemmType::KGroupedContiguous and desc.num_groups > 4) or
+             // Not supported
+-            (desc.gemm_type == GemmType::Batched);
++            (desc.gemm_type == GemmType::Batched) or block32;
+ 
+         // Enumerate all candidates
+         std::vector<Layout> candidates;
+@@ -80,6 +87,11 @@ struct SM90ArchSpec {
+ 
+                 for (int block_m: block_m_candidates) {
+                     for (int block_n: block_n_candidates) {
++                        // Long K favors overlapping wide single-wave tiles; short K can
++                        // amortize B loads across two M waves without spilling.
++                        if (block32 and block_m > max_block_m)
++                            continue;
++
+                         // 1D2D kernel unroll requirement
+                         if (desc.kernel_type == KernelType::Kernel1D2D and block_n > block_k and (block_n % (block_n - block_k) != 0 and block_k % (block_n - block_k) != 0))
+                             continue;
+@@ -147,6 +159,11 @@ struct SM90ArchSpec {
+ 
+     static PipelineConfig get_pipeline_config(const GemmDesc& desc, const Layout& layout, const StorageConfig& storage_config) {
+         constexpr int kNumMaxStages = 16;
++        const bool block32 = desc.kernel_type == KernelType::Kernel1D2D and desc.max_gran_k == 32;
++        const int scale_gran_k = block32 ? desc.max_gran_k : layout.block_k;
++        const int scales_per_stage = layout.block_k / scale_gran_k;
++        const int scale_b_rows = block32 ? layout.block_n / scale_gran_k :
++            (layout.block_k % layout.block_n == 0 ? 1 : 2);
+ 
+         // TODO: consider swap AB
+         // C/D for TMA stores
+@@ -161,14 +178,13 @@ struct SM90ArchSpec {
+ 
+         // Calculate SF A/B per stages
+         const int smem_sfa_per_stage = desc.kernel_type == KernelType::KernelNoSF ?
+-            0 : align(layout.block_m * static_cast<int>(sizeof(float)), 128);
++            0 : align(layout.block_m * scales_per_stage * static_cast<int>(sizeof(float)), 128);
+         const int smem_sfb_per_stage = desc.kernel_type != KernelType::Kernel1D1D ?
+             0 : align(layout.block_n * static_cast<int>(sizeof(float)), 128);
+ 
+         // Extra SFB sizes for 1D2D kernels
+-        const int use_uniform_sfb = layout.block_k % layout.block_n == 0 ? 1 : 2;
+         const int smem_extra_sfb = desc.kernel_type != KernelType::Kernel1D2D ?
+-            0 : align<int>(ceil_div(desc.k, layout.block_k) * static_cast<int>(sizeof(float)) * use_uniform_sfb, 8);
++            0 : align<int>(ceil_div(desc.k, scale_gran_k) * scale_b_rows * static_cast<int>(sizeof(float)), 8);
+ 
+         // Extra tensormap for 1D1D kernels
+         const int smem_tensormap =
+diff --git a/csrc/jit_kernels/impls/sm90_fp8_gemm_1d2d.hpp b/csrc/jit_kernels/impls/sm90_fp8_gemm_1d2d.hpp
+index 892edae..c22b7eb 100644
+--- a/csrc/jit_kernels/impls/sm90_fp8_gemm_1d2d.hpp
++++ b/csrc/jit_kernels/impls/sm90_fp8_gemm_1d2d.hpp
+@@ -29,6 +29,10 @@ public:
+         CUtensorMap tensor_map_b;
+         CUtensorMap tensor_map_d;
+         CUtensorMap tensor_map_sfa;
++        int sf_granularity = 128;
++        // Row pitch of `sfb` in elements: larger than `ceil(k / sf_granularity)` when the weights are
++        // consumed in place as a column shard of a wider tensor. 0 keeps the packed layout.
++        uint32_t stride_n_sfb = 0;
+     };
+ 
+     static std::string generate_impl(const Args& args) {
+@@ -49,7 +53,7 @@ static void __instantiate_kernel() {{
+         {}, {},
+         {}, {},
+         {},
+-        {}
++        {}, {}
+     >);
+ }};
+ )",
+@@ -65,7 +69,7 @@ static void __instantiate_kernel() {{
+         args.gemm_config.layout.get_cluster_size(), args.gemm_config.layout.cluster_n > 1,
+         args.gemm_config.launch_config.num_sms, to_string(args.gemm_desc.gemm_type),
+         to_string(args.gemm_desc.cd_dtype),
+-        get_default_epilogue_type(args.epilogue_type));
++        get_default_epilogue_type(args.epilogue_type), args.sf_granularity);
+     }
+ 
+     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
+@@ -74,7 +78,7 @@ static void __instantiate_kernel() {{
+             args.sfb, args.grouped_layout,
+             args.gemm_desc.m, args.gemm_desc.n, args.gemm_desc.k,
+             args.tensor_map_a, args.tensor_map_b,
+-            args.tensor_map_d, args.tensor_map_sfa));
++            args.tensor_map_d, args.tensor_map_sfa, args.stride_n_sfb));
+     }
+ };
+ 
+@@ -85,10 +89,18 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
+                                const int& m, const int& n, const int& k,
+                                const cute::UMMA::Major& major_a, const cute::UMMA::Major& major_b, const cute::UMMA::Major& major_sfb,
+                                const std::string& compiled_dims,
+-                               const std::optional<std::string>& epilogue_type = std::nullopt) {
++                               const std::optional<std::string>& epilogue_type = std::nullopt,
++                               const int sf_granularity = 128) {
+     DG_HOST_ASSERT(not c.has_value() and d.scalar_type() == torch::kBFloat16);
++    DG_HOST_ASSERT(sf_granularity == 128 or sf_granularity == 32);
++    DG_HOST_ASSERT(sf_granularity != 32 or (n % 8 == 0 and k % 32 == 0));
+     DG_HOST_ASSERT(major_a == cute::UMMA::Major::K and major_b == cute::UMMA::Major::K);
++    // Only the K-major scale layout lets the kernel walk `sfb` row by row, so require unit innermost
++    // stride there; the row pitch itself may be wider than this GEMM's K (a zero-copy weight shard).
++    DG_HOST_ASSERT(major_sfb != cute::UMMA::Major::K or sfb.stride(-1) == 1);
+ 
++    // Specialize fixed N/K to simplify scale indexing for block32; keep M dynamic.
++    const std::string spec_dims = (sf_granularity == 32 and compiled_dims.empty()) ? "nk" : compiled_dims;
+     const auto desc = GemmDesc {
+         .gemm_type = GemmType::Normal,
+         .kernel_type = KernelType::Kernel1D2D,
+@@ -98,7 +110,8 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
+         .major_a = major_a, .major_b = major_b,
+         .with_accumulation = c.has_value(),
+         .num_sms = device_runtime->get_num_sms(),
+-        .tc_util = device_runtime->get_tc_util(), .compiled_dims = compiled_dims
++        .tc_util = device_runtime->get_tc_util(), .compiled_dims = spec_dims,
++        .max_gran_k = sf_granularity
+     };
+     const auto config = get_best_config<SM90ArchSpec>(desc);
+ 
+@@ -121,7 +134,8 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
+                                                static_cast<int>(d.stride(-2)), 1,
+                                                config.storage_config.swizzle_cd_mode);
+     const auto tensor_map_sfa = make_tma_sf_desc(cute::UMMA::Major::MN, sfa, m, k,
+-                                                 config.layout.block_m, config.layout.block_k, 1, 0);
++                                                 config.layout.block_m, sf_granularity, 1, 0, 0, false,
++                                                 config.layout.block_k / sf_granularity);
+ 
+     // Launch
+     const SM90FP8Gemm1D2DRuntime::Args& args = {
+@@ -138,6 +152,8 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
+         .tensor_map_b = tensor_map_b,
+         .tensor_map_d = tensor_map_d,
+         .tensor_map_sfa = tensor_map_sfa,
++        .sf_granularity = sf_granularity,
++        .stride_n_sfb = static_cast<uint32_t>(sfb.stride(-2)),
+     };
+     const auto code = SM90FP8Gemm1D2DRuntime::generate(args);
+     const auto runtime = compiler->build("sm90_fp8_gemm_1d2d", code);
+@@ -215,6 +231,7 @@ static void sm90_m_grouped_fp8_gemm_contiguous_1d2d(const torch::Tensor& a, cons
+         .tensor_map_b = tensor_map_b,
+         .tensor_map_d = tensor_map_d,
+         .tensor_map_sfa = tensor_map_sfa,
++        .stride_n_sfb = static_cast<uint32_t>(sfb.stride(-2)),
+     };
+     const auto code = SM90FP8Gemm1D2DRuntime::generate(args);
+     const auto runtime = compiler->build("sm90_m_grouped_fp8_gemm_contiguous_1d2d", code);
+@@ -228,10 +245,17 @@ static void sm90_m_grouped_fp8_gemm_masked_1d2d(const torch::Tensor& a, const to
+                                                 const int& num_groups, const int& m, const int& n, const int& k,
+                                                 const int& expected_m,
+                                                 const cute::UMMA::Major& major_a, const cute::UMMA::Major& major_b, const cute::UMMA::Major& major_sfb,
+-                                                const std::string& compiled_dims) {
++                                                const std::string& compiled_dims,
++                                                const int sf_granularity = 128) {
+     DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
+     DG_HOST_ASSERT(major_a == cute::UMMA::Major::K and major_b == cute::UMMA::Major::K);
++    // Block32 needs no per-group rework: `sfa` is indexed by the scale TMA's group stride and
++    // `sfb` by the scheduler's per-group offset, and both are already granularity agnostic.
++    DG_HOST_ASSERT(sf_granularity == 128 or sf_granularity == 32);
++    DG_HOST_ASSERT(sf_granularity != 32 or (n % 8 == 0 and k % 32 == 0));
+ 
++    // Specialize fixed N/K to simplify scale indexing for block32; keep M dynamic.
++    const std::string spec_dims = (sf_granularity == 32 and compiled_dims.empty()) ? "nk" : compiled_dims;
+     const auto desc = GemmDesc {
+         .gemm_type = GemmType::MGroupedMasked,
+         .kernel_type = KernelType::Kernel1D2D,
+@@ -241,7 +265,8 @@ static void sm90_m_grouped_fp8_gemm_masked_1d2d(const torch::Tensor& a, const to
+         .major_a = major_a, .major_b = major_b,
+         .with_accumulation = false,
+         .num_sms = device_runtime->get_num_sms(),
+-        .tc_util = device_runtime->get_tc_util(), .compiled_dims = compiled_dims,
++        .tc_util = device_runtime->get_tc_util(), .compiled_dims = spec_dims,
++        .max_gran_k = sf_granularity,
+         .expected_m = expected_m, .expected_n = n, .expected_k = k, .expected_num_groups = num_groups
+     };
+     const auto config = get_best_config<SM90ArchSpec>(desc);
+@@ -264,8 +289,11 @@ static void sm90_m_grouped_fp8_gemm_masked_1d2d(const torch::Tensor& a, const to
+                                                config.storage_config.store_block_n,
+                                                static_cast<int>(d.stride(-2)), num_groups,
+                                                config.storage_config.swizzle_cd_mode);
++    // Each group owns `ceil(k / sf_granularity)` scale rows above `align(m, 4)` MN-major
++    // entries, and one TMA stage carries `block_k / sf_granularity` of them.
+     const auto tensor_map_sfa = make_tma_sf_desc(cute::UMMA::Major::MN, sfa, m, k,
+-                                                 config.layout.block_m, config.layout.block_k, num_groups, 0);
++                                                 config.layout.block_m, sf_granularity, num_groups, 0, 0, false,
++                                                 config.layout.block_k / sf_granularity);
+ 
+     // Launch
+     const SM90FP8Gemm1D2DRuntime::Args& args = {
+@@ -282,6 +310,8 @@ static void sm90_m_grouped_fp8_gemm_masked_1d2d(const torch::Tensor& a, const to
+         .tensor_map_b = tensor_map_b,
+         .tensor_map_d = tensor_map_d,
+         .tensor_map_sfa = tensor_map_sfa,
++        .sf_granularity = sf_granularity,
++        .stride_n_sfb = static_cast<uint32_t>(sfb.stride(-2)),
+     };
+     const auto code = SM90FP8Gemm1D2DRuntime::generate(args);
+     const auto runtime = compiler->build("sm90_fp8_m_grouped_gemm_masked_1d2d", code);
+@@ -353,6 +383,7 @@ static void sm90_fp8_bmm(const torch::Tensor& a, const torch::Tensor& sfa,
+         .tensor_map_b = tensor_map_b,
+         .tensor_map_d = tensor_map_d,
+         .tensor_map_sfa = tensor_map_sfa,
++        .stride_n_sfb = static_cast<uint32_t>(sfb.stride(-2)),
+     };
+     const auto code = SM90FP8Gemm1D2DRuntime::generate(args);
+     const auto runtime = compiler->build("sm90_fp8_gemm_1d2d", code);
+diff --git a/csrc/jit_kernels/impls/sm90_fp8_mqa_logits.hpp b/csrc/jit_kernels/impls/sm90_fp8_mqa_logits.hpp
+index a2b9e0f..7793791 100644
+--- a/csrc/jit_kernels/impls/sm90_fp8_mqa_logits.hpp
++++ b/csrc/jit_kernels/impls/sm90_fp8_mqa_logits.hpp
+@@ -332,6 +332,8 @@ static void sm90_fp8_paged_mqa_logits(const torch::Tensor& q,
+     constexpr int num_q_stages = 3, num_kv_stages = 3;
+     DG_HOST_ASSERT(device_runtime->get_arch_major() == 9);
+     DG_HOST_ASSERT(split_kv % mma_m == 0 and logits_stride % split_kv == 0);
++    // A page larger than `mma_m` is processed in `mma_m`-token chunks inside the kernel.
++    DG_HOST_ASSERT(block_kv % mma_m == 0 and block_kv >= mma_m and block_kv <= 256);
+ 
+     const int next_n_atom = (is_varlen or next_n >= 2) ? 2 : 1;
+     const auto tensor_map_q = make_tma_2d_desc(q, head_dim, batch_size * next_n * num_heads,
+@@ -339,12 +341,12 @@ static void sm90_fp8_paged_mqa_logits(const torch::Tensor& q,
+                                                static_cast<int>(q.stride(2)),
+                                                head_dim);
+     const auto tensor_map_kv = make_tma_3d_desc(kv_cache, head_dim, block_kv, num_kv_blocks,
+-                                                head_dim, block_kv, 1,
++                                                head_dim, mma_m, 1,
+                                                 static_cast<int>(kv_cache.stride(1)),
+                                                 static_cast<int>(kv_cache.stride(0)),
+                                                 head_dim);
+     const auto tensor_map_kv_scales = make_tma_2d_desc(kv_cache_scales, block_kv, num_kv_blocks,
+-                                                       block_kv, 1,
++                                                       mma_m, 1,
+                                                        static_cast<int>(kv_cache_scales.stride(0)), 0);
+     const auto tensor_map_weights = make_tma_2d_desc(weights, num_heads, batch_size * next_n,
+                                                      num_heads, next_n_atom,
+@@ -354,8 +356,8 @@ static void sm90_fp8_paged_mqa_logits(const torch::Tensor& q,
+     const int smem_q_size_per_stage = next_n * num_heads * head_dim * static_cast<int>(q.element_size());
+     const int aligned_smem_weight_size_per_stage = align(next_n * num_heads * static_cast<int>(weights.element_size()), swizzle_alignment);
+     const int smem_q_pipe_size = num_q_stages * (smem_q_size_per_stage + aligned_smem_weight_size_per_stage) + align(num_q_stages * 8 * 2, swizzle_alignment);
+-    const int smem_kv_size_per_stage = block_kv * head_dim * static_cast<int>(kv_cache.element_size());
+-    const int aligned_smem_kv_scale_size_per_stage = align(block_kv * static_cast<int>(kv_cache_scales.element_size()), swizzle_alignment);
++    const int smem_kv_size_per_stage = mma_m * head_dim * static_cast<int>(kv_cache.element_size());
++    const int aligned_smem_kv_scale_size_per_stage = align(mma_m * static_cast<int>(kv_cache_scales.element_size()), swizzle_alignment);
+     const int smem_kv_pipe_size = num_kv_stages * (smem_kv_size_per_stage + aligned_smem_kv_scale_size_per_stage) + align(num_kv_stages * 8 * 2, swizzle_alignment);
+     const int smem_umma_barriers = num_math_warp_groups * 2 * 8;
+     const int smem_tmem_ptr = 4;
 diff --git a/csrc/utils/lazy_init.hpp b/csrc/utils/lazy_init.hpp
 index 386b1b4..7d04a76 100644
 --- a/csrc/utils/lazy_init.hpp
@@ -13,3 +397,606 @@ index 386b1b4..7d04a76 100644
  private:
      std::shared_ptr<T> ptr;
      std::function<std::shared_ptr<T>()> factory;
+diff --git a/deep_gemm/include/deep_gemm/impls/sm90_fp8_gemm_1d2d.cuh b/deep_gemm/include/deep_gemm/impls/sm90_fp8_gemm_1d2d.cuh
+index 5a61743..5976dd2 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm90_fp8_gemm_1d2d.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm90_fp8_gemm_1d2d.cuh
+@@ -45,17 +45,26 @@ template <cute::UMMA::Major kMajorSFB,
+           uint32_t kNumTMAMulticast, bool kIsTMAMulticastOnA,
+           uint32_t kNumSMs, GemmType kGemmType,
+           typename cd_dtype_t,
+-          typename epilogue_type_t>
++          typename epilogue_type_t, uint32_t SF_GRAN = 128>
+ CUTLASS_GLOBAL __launch_bounds__(kNumTMAThreads + kNumMathThreads, 1) void
+ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+                         uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
+                         const __grid_constant__ cute::TmaDescriptor tensor_map_a,
+                         const __grid_constant__ cute::TmaDescriptor tensor_map_b,
+                         const __grid_constant__ cute::TmaDescriptor tensor_map_d,
+-                        const __grid_constant__ cute::TmaDescriptor tensor_map_sfa) {
++                        const __grid_constant__ cute::TmaDescriptor tensor_map_sfa,
++                        uint32_t sfb_row_stride) {
+ #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900)) or defined(__CLION_IDE__)
+     // Scaling checks
+-    DG_STATIC_ASSERT(BLOCK_K == 128, "Only support per-128-channel FP8 scaling");
++    DG_STATIC_ASSERT(BLOCK_K == 128, "TMA stages use K=128");
++    DG_STATIC_ASSERT(SF_GRAN == 32 or SF_GRAN == 128, "Unsupported scale granularity");
++    // Block32 keeps one activation scale per 32-element K slice and one B-scale row per
++    // 32-wide N slice; neither depends on the block scheduler, so the masked M-grouped layout
++    // (whose per-group base offsets and `masked_m` row limits live in the scheduler and the TMA
++    // descriptors) supports it as well.
++    DG_STATIC_ASSERT(SF_GRAN != 32 or (BLOCK_N % 32 == 0 and
++                     (kGemmType == GemmType::Normal or kGemmType == GemmType::MGroupedMasked)),
++                     "Block32 supports dense GEMM and masked M-grouped GEMM with aligned N tiles");
+     DG_STATIC_ASSERT(
+         math::constexpr_ceil_div(BLOCK_N, BLOCK_K) == 1 or
+         (math::constexpr_gcd(BLOCK_N, BLOCK_K) == BLOCK_N - BLOCK_K), "Too much B scales in a single block");
+@@ -67,6 +76,21 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+     using WGMMA = typename mma::sm90::FP8MMASelector<BLOCK_N>::type;
+     using Barrier = cutlass::arch::ClusterTransactionBarrier;
+     DG_STATIC_ASSERT(BLOCK_M % WGMMA::M == 0 or BLOCK_M < WGMMA::M, "Invalid block size");
++    constexpr bool kIsBlock32 = SF_GRAN == 32;
++    constexpr uint32_t kScaleGroupsPerStage = BLOCK_K / SF_GRAN;
++    constexpr uint32_t WAVE_BLOCK_M = BLOCK_M <= WGMMA::M ? BLOCK_M : WGMMA::M * 2;
++    DG_STATIC_ASSERT(BLOCK_M % WAVE_BLOCK_M == 0, "Invalid block sizes");
++    constexpr uint32_t kFourBankMaxBlockN = 64;
++    // Multiple M waves reuse B with one bank; narrower single-wave tiles can
++    // hold every partial, while wider tiles overlap promotion with two banks.
++    constexpr uint32_t kAccumBanks = [] {
++        if constexpr (not kIsBlock32 or BLOCK_M > WAVE_BLOCK_M)
++            return 1u;
++        if constexpr (BLOCK_N <= kFourBankMaxBlockN)
++            return kScaleGroupsPerStage;
++        return 2u;
++    }();
++    constexpr bool kOverlapPromotion = kIsBlock32 and kAccumBanks == 2;
+ 
+     // Overwrite shape constants if the compiler gives
+     shape_m = SHAPE_M != 0 ? SHAPE_M : shape_m;
+@@ -78,11 +102,12 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+     static constexpr uint32_t SMEM_D_SIZE = math::constexpr_align(BLOCK_M * BLOCK_N * static_cast<uint32_t>(sizeof(__nv_bfloat16)), 1024u);
+     static constexpr uint32_t SMEM_A_SIZE_PER_STAGE = BLOCK_M * BLOCK_K * sizeof(__nv_fp8_e4m3);
+     static constexpr uint32_t SMEM_B_SIZE_PER_STAGE = BLOCK_N * BLOCK_K * sizeof(__nv_fp8_e4m3);
+-    static constexpr uint32_t SMEM_SFA_SIZE_PER_STAGE = BLOCK_M * sizeof(float);
++    static constexpr uint32_t SMEM_SFA_SIZE_PER_STAGE = BLOCK_M * kScaleGroupsPerStage * sizeof(float);
+     static constexpr uint32_t ALIGNED_SMEM_SFA_SIZE_PER_STAGE = math::constexpr_align(SMEM_SFA_SIZE_PER_STAGE, 128u);
+-    const uint32_t shape_k_scales = math::ceil_div(shape_k, BLOCK_K);
+-    const uint32_t shape_n_sfb = math::ceil_div(shape_n, BLOCK_K);
+-    const uint32_t smem_sfb_size = math::align<uint32_t>(shape_k_scales * (kMustUseUniformedScaleB ? 1 : 2) * sizeof(float), sizeof(Barrier));
++    const uint32_t shape_k_scales = math::ceil_div(shape_k, SF_GRAN);
++    const uint32_t shape_n_sfb = math::ceil_div(shape_n, SF_GRAN);
++    constexpr uint32_t kScaleBRows = kIsBlock32 ? BLOCK_N / SF_GRAN : (kMustUseUniformedScaleB ? 1 : 2);
++    const uint32_t smem_sfb_size = math::align<uint32_t>(shape_k_scales * kScaleBRows * sizeof(float), sizeof(Barrier));
+ 
+     // NOTES: Make sure we have enough shared memory for WGMMA padding
+     static constexpr uint32_t WGMMA_A_SIZE_PER_STAGE = WGMMA::M * BLOCK_K * sizeof(__nv_fp8_e4m3);
+@@ -194,8 +219,8 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+                     tma::copy<BLOCK_K, BLOCK_M, kSwizzleAMode, __nv_fp8_e4m3, kIsBatchedMM>(&tensor_map_a, &full_barrier,
+                              smem_a[stage_idx], k_idx, scheduler.get_global_idx<kWithGroupOffsetA>(shape_m, BLOCK_M, m_block_idx),
+                              num_tma_multicast_a, batch_idx);
+-                    tma::copy<BLOCK_M, BLOCK_K, 0>(&tensor_map_sfa, &full_barrier,
+-                             smem_sfa[stage_idx], m_block_idx * BLOCK_M, scheduler.template get_global_idx<kWithGroupOffsetA, sched::IndexType::SF_K>(shape_k_scales, 1, k_block_idx),
++                    tma::copy<BLOCK_M, kScaleGroupsPerStage, 0>(&tensor_map_sfa, &full_barrier,
++                             smem_sfa[stage_idx], m_block_idx * BLOCK_M, scheduler.template get_global_idx<kWithGroupOffsetA, sched::IndexType::SF_K>(shape_k_scales, 1, k_block_idx * kScaleGroupsPerStage),
+                              num_tma_multicast_a);
+ 
+                     // Issue TMA B
+@@ -234,26 +259,38 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+                 num_former_iters = min(BLOCK_N, BLOCK_K - n_block_idx * BLOCK_N % BLOCK_K) / 8;
+                 num_full_iters = min(shape_n - n_block_idx * BLOCK_N, BLOCK_N) / 8;
+             }
+-            uint32_t num_sfb = shape_k_scales * (num_former_iters >= num_full_iters ? 1 : 2);
++            uint32_t num_sfb = shape_k_scales * kScaleBRows;
++            if constexpr (not kIsBlock32)
++                num_sfb = shape_k_scales * (num_former_iters >= num_full_iters ? 1 : 2);
+ 
+             // Load B scales with math warp-groups
+             // NOTES: except the first warp, we want to overlap loading B scales with TMA stores between tasks
+             if (threadIdx.x >= 32) {
+                 auto previous_group_offset = scheduler.template get_global_idx<true, sched::IndexType::SF_K>(shape_n_sfb * shape_k_scales, 0, 0, m_block_idx);
+-                const uint32_t stride_n_sfb = kMajorSFB == cute::UMMA::Major::MN ? 1 : shape_k_scales;
++                // `sfb_row_stride` is the caller's SFB row pitch: it is wider than `shape_k_scales` when the
++                // weight scales are read in place from a column shard of a wider tensor; 0 means packed.
++                const uint32_t stride_n_sfb = kMajorSFB == cute::UMMA::Major::MN ? 1 :
++                                              (sfb_row_stride != 0 ? sfb_row_stride : shape_k_scales);
+                 const uint32_t stride_k_sfb = kMajorSFB == cute::UMMA::Major::MN ? shape_n_sfb : 1;
+-                auto local_sfb = sfb + previous_group_offset + ((n_block_idx * BLOCK_N) / BLOCK_K) * stride_n_sfb;
+-
+-                #pragma unroll
+-                for (uint32_t i = threadIdx.x - 32; i < num_sfb; i += kNumMathThreads - 32)
+-                    ptx::st_shared(smem_sfb + i, i < shape_k_scales ? local_sfb[i * stride_k_sfb] : local_sfb[(i - shape_k_scales) * stride_k_sfb + stride_n_sfb]);
++                auto local_sfb = sfb + previous_group_offset + ((n_block_idx * BLOCK_N) / SF_GRAN) * stride_n_sfb;
++
++                if constexpr (kIsBlock32) {
++                    #pragma unroll
++                    for (uint32_t i = threadIdx.x - 32; i < num_sfb; i += kNumMathThreads - 32) {
++                        const auto row = i / shape_k_scales, col = i % shape_k_scales;
++                        const bool valid = n_block_idx * BLOCK_N / SF_GRAN + row < shape_n_sfb;
++                        ptx::st_shared(smem_sfb + i, valid ? local_sfb[row * stride_n_sfb + col * stride_k_sfb] : 0.0f);
++                    }
++                } else {
++                    #pragma unroll
++                    for (uint32_t i = threadIdx.x - 32; i < num_sfb; i += kNumMathThreads - 32)
++                        ptx::st_shared(smem_sfb + i, i < shape_k_scales ? local_sfb[i * stride_k_sfb] : local_sfb[(i - shape_k_scales) * stride_k_sfb + stride_n_sfb]);
++                }
+             }
+             cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
+ 
+             // Accumulation for WGMMA or CUDA promotion
+-            constexpr uint32_t WAVE_BLOCK_M = BLOCK_M <= WGMMA::M ? BLOCK_M : WGMMA::M * 2;
+-            DG_STATIC_ASSERT(BLOCK_M % WAVE_BLOCK_M == 0, "Invalid block sizes");
+-            float accum[WGMMA::kNumAccum], final_accum[WGMMA::kNumAccum * (BLOCK_M / WAVE_BLOCK_M)] = {0};
++            float accum[WGMMA::kNumAccum * kAccumBanks], final_accum[WGMMA::kNumAccum * (BLOCK_M / WAVE_BLOCK_M)] = {0};
+             
+             // Pick threads whose WGMMA results are to be stored in shared memory
+             DG_STATIC_ASSERT(BLOCK_M >= 64 or kNumMathThreads == 128, "Only one math warp group for `BLOCK_M < 64`");
+@@ -273,7 +310,7 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+             // Skip useless computations
+             if (scheduler.is_computation_valid(m_block_idx, math_wg_idx * WGMMA::M)) {
+                 // The compiler must know the dynamic variable `num_former_iters`'s real value
+-                constexpr bool kShouldOptimize = BLOCK_K / math::constexpr_gcd(BLOCK_K, BLOCK_N) <= 4 and not kMustUseUniformedScaleB;
++                constexpr bool kShouldOptimize = not kIsBlock32 and BLOCK_K / math::constexpr_gcd(BLOCK_K, BLOCK_N) <= 4 and not kMustUseUniformedScaleB;
+                 constexpr uint32_t kGap = math::constexpr_gcd(BLOCK_K, BLOCK_N) / 8;
+                 constexpr uint32_t kEnd = kShouldOptimize ? BLOCK_K / 8 : 0;
+ 
+@@ -284,66 +321,151 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
+                         const auto a_desc_base_lo = a_desc_lo + stage_idx * (SMEM_A_SIZE_PER_STAGE / 16);
+                         const auto b_desc_base_lo = b_desc_lo + stage_idx * (SMEM_B_SIZE_PER_STAGE / 16);
+ 
+-                        // Read B scales
+-                        float scale_b_0 = ptx::ld_shared(smem_sfb + k_block_idx), scale_b_1;
+-                        // NOTES: even some blocks do not need to read the second row, but we still load one to align with other blocks
+-                        if constexpr (not kMustUseUniformedScaleB)
+-                            scale_b_1 = ptx::ld_shared(smem_sfb + k_block_idx + shape_k_scales);
+-
+-                        // Wait TMA arrivals
+-                        full_barriers[stage_idx]->wait(phase);
+-
+-                        // TODO: remove some useless computation for unaligned Ms
+-                        #pragma unroll
+-                        for (uint32_t local_idx = 0; local_idx < BLOCK_M / WAVE_BLOCK_M; ++ local_idx) {
+-                            auto m_offset = local_idx * WAVE_BLOCK_M;
+-
+-                            // Read A scales
+-                            // NOTES: all shared memory read must be prior to `warpgroup_arrive` to avoid next scheduled block polluting the results
+-                            auto scale_a_0 = do_wgmma_store ? ptx::ld_shared(smem_sfa[stage_idx] + r_0 + m_offset) : 0;
+-                            auto scale_a_1 = do_wgmma_store ? ptx::ld_shared(smem_sfa[stage_idx] + r_1 + m_offset) : 0;
+-
+-                            // Commit WGMMA instructions
++                        if constexpr (kIsBlock32) {
++                            full_barriers[stage_idx]->wait(phase);
+                             #pragma unroll
+-                            for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)
+-                                ptx::warpgroup_fence_operand(accum[i]);
+-                            ptx::warpgroup_arrive();
+-                            #pragma unroll
+-                            for (uint32_t k = 0; k < BLOCK_K / WGMMA::K; ++ k) {
+-                                a_desc.reg32_[0] = a_desc_base_lo + (m_offset * BLOCK_K + k * WGMMA::K) / 16;
+-                                b_desc.reg32_[0] = b_desc_base_lo + k * WGMMA::K / 16;
+-                                WGMMA::wgmma(a_desc, b_desc, accum, k);
++                            for (uint32_t local_idx = 0; local_idx < BLOCK_M / WAVE_BLOCK_M; ++ local_idx) {
++                                const auto m_offset = local_idx * WAVE_BLOCK_M;
++                                auto shifted_accum = final_accum + WGMMA::kNumAccum * local_idx;
++                                float sa0[kScaleGroupsPerStage], sa1[kScaleGroupsPerStage], sb[kScaleGroupsPerStage][kScaleBRows];
++                                // Capture all scales before arrive: non-storing warps can preload
++                                // the next tile immediately after the final WGMMA retires.
++                                #pragma unroll
++                                for (uint32_t sub_k = 0; sub_k < kScaleGroupsPerStage; ++ sub_k) {
++                                    const auto sf_a = smem_sfa[stage_idx] + sub_k * BLOCK_M + m_offset;
++                                    const uint32_t sf_k = k_block_idx * kScaleGroupsPerStage + sub_k;
++                                    sa0[sub_k] = do_wgmma_store ? ptx::ld_shared(sf_a + r_0) : 0;
++                                    sa1[sub_k] = do_wgmma_store ? ptx::ld_shared(sf_a + r_1) : 0;
++                                    #pragma unroll
++                                    for (uint32_t i = 0; i < kScaleBRows; ++ i)
++                                        sb[sub_k][i] = do_wgmma_store and sf_k < shape_k_scales ?
++                                            ptx::ld_shared(smem_sfb + i * shape_k_scales + sf_k) : 0;
++                                }
++                                auto promote = [&](const uint32_t sub_k, float* partial) {
++                                    if (not do_wgmma_store) return;
++                                    #pragma unroll
++                                    for (uint32_t i = 0; i < WGMMA::kNumAccum / 4; ++ i) {
++                                        const float scale0 = sa0[sub_k] * sb[sub_k][i / 4];
++                                        const float scale1 = sa1[sub_k] * sb[sub_k][i / 4];
++                                        shifted_accum[i * 4 + 0] += scale0 * partial[i * 4 + 0];
++                                        shifted_accum[i * 4 + 1] += scale0 * partial[i * 4 + 1];
++                                        shifted_accum[i * 4 + 2] += scale1 * partial[i * 4 + 2];
++                                        shifted_accum[i * 4 + 3] += scale1 * partial[i * 4 + 3];
++                                    }
++                                };
++                                if constexpr (kOverlapPromotion) {
++                                    #pragma unroll
++                                    for (uint32_t sub_k = 0; sub_k < kScaleGroupsPerStage; ++ sub_k) {
++                                        auto partial = accum + (sub_k % kAccumBanks) * WGMMA::kNumAccum;
++                                        #pragma unroll
++                                        for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)
++                                            ptx::warpgroup_fence_operand(partial[i]);
++                                        ptx::warpgroup_arrive();
++                                        a_desc.reg32_[0] = a_desc_base_lo + (m_offset * BLOCK_K + sub_k * SF_GRAN) / 16;
++                                        b_desc.reg32_[0] = b_desc_base_lo + sub_k * SF_GRAN / 16;
++                                        WGMMA::wgmma(a_desc, b_desc, partial, 0);
++                                        ptx::warpgroup_commit_batch();
++                                        #pragma unroll
++                                        for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)
++                                            ptx::warpgroup_fence_operand(partial[i]);
++                                        if (sub_k > 0) {
++                                            ptx::warpgroup_wait<1>();
++                                            promote(sub_k - 1, accum + ((sub_k - 1) % kAccumBanks) * WGMMA::kNumAccum);
++                                        }
++                                    }
++                                    ptx::warpgroup_wait<0>();
++                                    if (local_idx == BLOCK_M / WAVE_BLOCK_M - 1)
++                                        empty_barrier_arrive();
++                                    promote(kScaleGroupsPerStage - 1, accum + (kAccumBanks - 1) * WGMMA::kNumAccum);
++                                } else {
++                                    #pragma unroll
++                                    for (uint32_t batch = 0; batch < kScaleGroupsPerStage / kAccumBanks; ++ batch) {
++                                        #pragma unroll
++                                        for (uint32_t i = 0; i < WGMMA::kNumAccum * kAccumBanks; ++ i)
++                                            ptx::warpgroup_fence_operand(accum[i]);
++                                        ptx::warpgroup_arrive();
++                                        #pragma unroll
++                                        for (uint32_t bank = 0; bank < kAccumBanks; ++ bank) {
++                                            const auto sub_k = batch * kAccumBanks + bank;
++                                            a_desc.reg32_[0] = a_desc_base_lo + (m_offset * BLOCK_K + sub_k * SF_GRAN) / 16;
++                                            b_desc.reg32_[0] = b_desc_base_lo + sub_k * SF_GRAN / 16;
++                                            WGMMA::wgmma(a_desc, b_desc, accum + bank * WGMMA::kNumAccum, 0);
++                                        }
++                                        ptx::warpgroup_commit_batch();
++                                        #pragma unroll
++                                        for (uint32_t i = 0; i < WGMMA::kNumAccum * kAccumBanks; ++ i)
++                                            ptx::warpgroup_fence_operand(accum[i]);
++                                        ptx::warpgroup_wait<0>();
++                                        if (batch == kScaleGroupsPerStage / kAccumBanks - 1 and local_idx == BLOCK_M / WAVE_BLOCK_M - 1)
++                                            empty_barrier_arrive();
++                                        #pragma unroll
++                                        for (uint32_t bank = 0; bank < kAccumBanks; ++ bank)
++                                            promote(batch * kAccumBanks + bank, accum + bank * WGMMA::kNumAccum);
++                                    }
++                                }
+                             }
+-                            ptx::warpgroup_commit_batch();
+-                            #pragma unroll
+-                            for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)
+-                                ptx::warpgroup_fence_operand(accum[i]);
+-                            ptx::warpgroup_wait<0>();
+-
+-                            // Notify barrier arrival at the last warpgroup wave
+-                            if (local_idx == BLOCK_M / WAVE_BLOCK_M - 1)
+-                                empty_barrier_arrive();
+-
+-                            // Skip promotion for the unfilled parts
+-                            if (not do_wgmma_store)
+-                                continue;
+-
+-                            // Promote with scales
+-                            // NOTES: making it as predicates is very important for performance, comparing to two loops
+-                            float scale_0_0 = scale_a_0 * scale_b_0, scale_1_0 = scale_a_1 * scale_b_0;
+-                            float scale_0_1, scale_1_1;
++                        } else {
++                            // Read B scales
++                            float scale_b_0 = ptx::ld_shared(smem_sfb + k_block_idx), scale_b_1;
++                            // NOTES: even some blocks do not need to read the second row, but we still load one to align with other blocks
+                             if constexpr (not kMustUseUniformedScaleB)
+-                                scale_0_1 = scale_a_0 * scale_b_1, scale_1_1 = scale_a_1 * scale_b_1;
++                                scale_b_1 = ptx::ld_shared(smem_sfb + k_block_idx + shape_k_scales);
++
++                            // Wait TMA arrivals
++                            full_barriers[stage_idx]->wait(phase);
+ 
+-                            auto shifted_accum = final_accum + WGMMA::kNumAccum * local_idx;
++                            // TODO: remove some useless computation for unaligned Ms
+                             #pragma unroll
+-                            for (uint32_t i = 0; i < WGMMA::kNumAccum / 4; ++ i) {
+-                                // NOTES: for unrolled `num_former_iters` cases, we expect the compiler to automatically make it a constant
+-                                const bool predicate = kMustUseUniformedScaleB or i < num_former_iters;
+-                                shifted_accum[i * 4 + 0] += (predicate ? scale_0_0 : scale_0_1) * accum[i * 4 + 0];
+-                                shifted_accum[i * 4 + 1] += (predicate ? scale_0_0 : scale_0_1) * accum[i * 4 + 1];
+-                                shifted_accum[i * 4 + 2] += (predicate ? scale_1_0 : scale_1_1) * accum[i * 4 + 2];
+-                                shifted_accum[i * 4 + 3] += (predicate ? scale_1_0 : scale_1_1) * accum[i * 4 + 3];
++                            for (uint32_t local_idx = 0; local_idx < BLOCK_M / WAVE_BLOCK_M; ++ local_idx) {
++                                auto m_offset = local_idx * WAVE_BLOCK_M;
++
++                                // Read A scales
++                                // NOTES: all shared memory read must be prior to `warpgroup_arrive` to avoid next scheduled block polluting the results
++                                auto scale_a_0 = do_wgmma_store ? ptx::ld_shared(smem_sfa[stage_idx] + r_0 + m_offset) : 0;
++                                auto scale_a_1 = do_wgmma_store ? ptx::ld_shared(smem_sfa[stage_idx] + r_1 + m_offset) : 0;
++
++                                // Commit WGMMA instructions
++                                #pragma unroll
++                                for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)
++                                    ptx::warpgroup_fence_operand(accum[i]);
++                                ptx::warpgroup_arrive();
++                                #pragma unroll
++                                for (uint32_t k = 0; k < BLOCK_K / WGMMA::K; ++ k) {
++                                    a_desc.reg32_[0] = a_desc_base_lo + (m_offset * BLOCK_K + k * WGMMA::K) / 16;
++                                    b_desc.reg32_[0] = b_desc_base_lo + k * WGMMA::K / 16;
++                                    WGMMA::wgmma(a_desc, b_desc, accum, k);
++                                }
++                                ptx::warpgroup_commit_batch();
++                                #pragma unroll
++                                for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)
++                                    ptx::warpgroup_fence_operand(accum[i]);
++                                ptx::warpgroup_wait<0>();
++
++                                // Notify barrier arrival at the last warpgroup wave
++                                if (local_idx == BLOCK_M / WAVE_BLOCK_M - 1)
++                                    empty_barrier_arrive();
++
++                                // Skip promotion for the unfilled parts
++                                if (not do_wgmma_store)
++                                    continue;
++
++                                // Promote with scales
++                                // NOTES: making it as predicates is very important for performance, comparing to two loops
++                                float scale_0_0 = scale_a_0 * scale_b_0, scale_1_0 = scale_a_1 * scale_b_0;
++                                float scale_0_1, scale_1_1;
++                                if constexpr (not kMustUseUniformedScaleB)
++                                    scale_0_1 = scale_a_0 * scale_b_1, scale_1_1 = scale_a_1 * scale_b_1;
++
++                                auto shifted_accum = final_accum + WGMMA::kNumAccum * local_idx;
++                                #pragma unroll
++                                for (uint32_t i = 0; i < WGMMA::kNumAccum / 4; ++ i) {
++                                    // NOTES: for unrolled `num_former_iters` cases, we expect the compiler to automatically make it a constant
++                                    const bool predicate = kMustUseUniformedScaleB or i < num_former_iters;
++                                    shifted_accum[i * 4 + 0] += (predicate ? scale_0_0 : scale_0_1) * accum[i * 4 + 0];
++                                    shifted_accum[i * 4 + 1] += (predicate ? scale_0_0 : scale_0_1) * accum[i * 4 + 1];
++                                    shifted_accum[i * 4 + 2] += (predicate ? scale_1_0 : scale_1_1) * accum[i * 4 + 2];
++                                    shifted_accum[i * 4 + 3] += (predicate ? scale_1_0 : scale_1_1) * accum[i * 4 + 3];
++                                }
+                             }
+                         }
+                     }
+diff --git a/deep_gemm/include/deep_gemm/impls/sm90_fp8_paged_mqa_logits.cuh b/deep_gemm/include/deep_gemm/impls/sm90_fp8_paged_mqa_logits.cuh
+index f388b98..b78fea8 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm90_fp8_paged_mqa_logits.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm90_fp8_paged_mqa_logits.cuh
+@@ -42,6 +42,15 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+     using WGMMA = typename mma::sm90::FP8MMASelector<kNextN * kNumHeads>::type;
+     using Barrier = cutlass::arch::ClusterTransactionBarrier;
+ 
++    // A cache page (BLOCK_KV compressed tokens) is processed in fixed 64-token
++    // chunks: the SM90 FP8 WGMMA has a hard-coded M dimension of 64, so every
++    // math warpgroup consumes one 64-token chunk per task, and larger pages
++    // (128/256) are covered via the chunk's row offset inside its page, both in
++    // the block-table lookup and in the TMA coordinates.
++    static constexpr uint32_t kMmaM = 64;
++    DG_STATIC_ASSERT(BLOCK_KV == 64 or BLOCK_KV == 128 or BLOCK_KV == 256, "Invalid `BLOCK_KV`");
++    static constexpr uint32_t kChunksPerPage = BLOCK_KV / kMmaM;
++
+     // NOTES: use `__shfl_sync` to encourage NVCC to use unified registers
+     const auto warp_idx = __shfl_sync(0xffffffff, threadIdx.x / 32, 0);
+     const auto warpgroup_idx = warp_idx / 4;
+@@ -50,7 +59,7 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+     // Prefetch TMA descriptors
+     static constexpr uint32_t kNumMathWarpGroups = kNumMathThreads / 128;
+     DG_STATIC_ASSERT(kNumTMAThreads == 128 and kNumMathThreads % 128 == 0, "Invalid threads");
+-    DG_STATIC_ASSERT(SPLIT_KV == BLOCK_KV * kNumMathWarpGroups, "Invalid `SPLIT_KV`");
++    DG_STATIC_ASSERT(SPLIT_KV == kMmaM * kNumMathWarpGroups, "Invalid `SPLIT_KV`");
+     if (warp_idx == kNumMathThreads / 32 and cute::elect_one_sync()) {
+         cute::prefetch_tma_descriptor(&tensor_map_q);
+         cute::prefetch_tma_descriptor(&tensor_map_kv);
+@@ -67,8 +76,8 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+     static constexpr uint32_t SMEM_Q_PIPE_SIZE = kNumQStages * (SMEM_Q_SIZE_PER_STAGE + ALIGNED_SMEM_WEIGHT_SIZE_PER_STAGE) +
+                                                  math::constexpr_align(kNumQStages * 8 * 2, kSwizzleAlignment);
+ 
+-    static constexpr uint32_t SMEM_KV_SIZE_PER_STAGE = BLOCK_KV * kHeadDim * sizeof(__nv_fp8_e4m3);
+-    static constexpr uint32_t SMEM_KV_SCALE_SIZE_PER_STAGE = BLOCK_KV * sizeof(float);
++    static constexpr uint32_t SMEM_KV_SIZE_PER_STAGE = kMmaM * kHeadDim * sizeof(__nv_fp8_e4m3);
++    static constexpr uint32_t SMEM_KV_SCALE_SIZE_PER_STAGE = kMmaM * sizeof(float);
+     static constexpr uint32_t ALIGNED_SMEM_KV_SCALE_SIZE_PER_STAGE = math::constexpr_align(SMEM_KV_SCALE_SIZE_PER_STAGE, kSwizzleAlignment);
+     static constexpr uint32_t SMEM_KV_PIPE_SIZE = kNumKVStages * (SMEM_KV_SIZE_PER_STAGE + ALIGNED_SMEM_KV_SCALE_SIZE_PER_STAGE) +
+                                                   math::constexpr_align(kNumKVStages * 8 * 2, kSwizzleAlignment);
+@@ -135,9 +144,9 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+     cudaGridDependencySynchronize();
+ 
+     // Scheduler
+-    auto scheduler = sched::SM90PagedMQALogitsScheduler<kNextN, kIsContextLens2D, kIsVarlen, BLOCK_KV, kNumMathWarpGroups, 1>(
++    auto scheduler = sched::SM90PagedMQALogitsScheduler<kNextN, kIsContextLens2D, kIsVarlen, kMmaM, kNumMathWarpGroups, 1>(
+         blockIdx.x, batch_size, context_lens, schedule_meta, indices);
+-    DG_STATIC_ASSERT(SPLIT_KV % BLOCK_KV == 0, "Unaligned SPLIT_KV");
++    DG_STATIC_ASSERT(SPLIT_KV % kMmaM == 0, "Unaligned SPLIT_KV");
+ 
+     // Q and KV pipeline
+     const auto get_q_pipeline = [=](const uint32_t& q_iter_idx) -> cute::tuple<uint32_t, uint32_t> {
+@@ -193,7 +202,7 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+             if (kv_idx == 0 or kv_block_idx_ptr == 32) {
+                 kv_block_idx_ptr = 0;
+                 kv_block_idx_storage = (kv_idx + kv_group_idx + lane_idx * kNumMathWarpGroups < num_kv ?
+-                    block_table[q_idx * static_cast<uint64_t>(block_table_stride) + (kv_idx + kv_group_idx + lane_idx * kNumMathWarpGroups)] : 0);
++                    block_table[q_idx * static_cast<uint64_t>(block_table_stride) + (kv_idx + kv_group_idx + lane_idx * kNumMathWarpGroups) / kChunksPerPage] : 0);
+             }
+             const auto kv_block_idx = __shfl_sync(0xffffffff, kv_block_idx_storage, kv_block_idx_ptr ++);
+ 
+@@ -203,10 +212,12 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+ 
+             // Issue TMA KV
+             if (cute::elect_one_sync()) {
+-                tma::copy<kHeadDim, BLOCK_KV, 0, __nv_fp8_e4m3, true>(&tensor_map_kv, full_kv_barriers[kv_stage_idx],
+-                                                                      smem_kv[kv_stage_idx], 0, 0, 1, kv_block_idx);
+-                tma::copy<BLOCK_KV, 1, 0>(&tensor_map_kv_scales, full_kv_barriers[kv_stage_idx],
+-                                          smem_kv_scales[kv_stage_idx], 0, kv_block_idx);
++                // Row offset of this 64-token chunk inside its cache page.
++                const auto kv_row_offset = ((kv_idx + kv_group_idx) % kChunksPerPage) * kMmaM;
++                tma::copy<kHeadDim, kMmaM, 0, __nv_fp8_e4m3, true>(&tensor_map_kv, full_kv_barriers[kv_stage_idx],
++                                                                    smem_kv[kv_stage_idx], 0, kv_row_offset, 1, kv_block_idx);
++                tma::copy<kMmaM, 1, 0>(&tensor_map_kv_scales, full_kv_barriers[kv_stage_idx],
++                                        smem_kv_scales[kv_stage_idx], kv_row_offset, kv_block_idx);
+                 full_kv_barriers[kv_stage_idx]->arrive_and_expect_tx(SMEM_KV_SIZE_PER_STAGE + SMEM_KV_SCALE_SIZE_PER_STAGE);
+             }
+ 
+@@ -252,15 +263,14 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
+             kv_idx = next_kv_idx;
+ 
+             // Calculate KV offset in advance
+-            auto kv_offset = q_idx * kNextN * static_cast<uint64_t>(logits_stride) + ((kv_idx + kv_group_idx) * BLOCK_KV + sub_warp_offset);
++            auto kv_offset = q_idx * kNextN * static_cast<uint64_t>(logits_stride) + ((kv_idx + kv_group_idx) * kMmaM + sub_warp_offset);
+ 
+-            // Compute `[kNextN * kNumHeads, kHeadDim] @ [BLOCK_KV, kHeadDim] -> [kNextN, BLOCK_KV]`
++            // Compute `[kNextN * kNumHeads, kHeadDim] @ [kMmaM, kHeadDim] -> [kNextN, kMmaM]`
+             // Wait TMA KV arrival
+             CUTE_TIE_DECL(get_kv_pipeline(kv_iter_idx ++), kv_stage_idx, kv_phase);
+             full_kv_barriers[kv_stage_idx]->wait(kv_phase);
+ 
+             // Issue WGMMA
+-            DG_STATIC_ASSERT(BLOCK_KV == 64, "Invalid block size");
+             DG_STATIC_ASSERT(kHeadDim % WGMMA::K == 0, "Invalid head dim");
+             #pragma unroll
+             for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)
+diff --git a/tests/test_fp8_fp4.py b/tests/test_fp8_fp4.py
+index 048d70c..72a513d 100644
+--- a/tests/test_fp8_fp4.py
++++ b/tests/test_fp8_fp4.py
+@@ -1,5 +1,10 @@
+ import numpy as np
++import os
+ import random
++import re
++import sys
++import tempfile
++
+ import torch
+ 
+ import deep_gemm
+@@ -235,6 +240,137 @@ def test_k_grouped_gemm_contiguous() -> None:
+     print()
+ 
+ 
++def _ceil_div(a: int, b: int) -> int:
++    return (a + b - 1) // b
++
++
++def _sm90_run(a, sa, b, sb, *, capture_config=False, **recipe):
++    out = torch.empty((a.shape[0], b.shape[0]), device="cuda", dtype=torch.bfloat16)
++    config_log = ""
++    if capture_config:
++        sys.stdout.flush()
++        with tempfile.TemporaryFile(mode="w+") as trace:
++            stdout_fd = os.dup(1)
++            try:
++                os.dup2(trace.fileno(), 1)
++                deep_gemm.fp8_fp4_gemm_nt((a, sa), (b, sb), out, **recipe)
++            finally:
++                os.dup2(stdout_fd, 1)
++                os.close(stdout_fd)
++            trace.seek(0)
++            config_log = trace.read()
++    else:
++        deep_gemm.fp8_fp4_gemm_nt((a, sa), (b, sb), out, **recipe)
++    torch.cuda.synchronize()
++    return out, config_log
++
++
++def _sm90_reference(a, sa, b, sb):
++    # Independent FP32 dequantized reference: each K32 product has its own scales.
++    n, k = b.shape
++    out = torch.zeros((a.shape[0], n), device="cuda", dtype=torch.float32)
++    for group in range(_ceil_div(k, 32)):
++        start, end = group * 32, min((group + 1) * 32, k)
++        b_scale = sb[:, group].repeat_interleave(32)[:n]
++        product = a[:, start:end].float() @ b[:, start:end].float().T
++        out += product * sa[:, group, None] * b_scale[None, :]
++    return out.to(torch.bfloat16)
++
++
++def _sm90_selected_banks(config_log):
++    match = re.search(r"block_m=(\d+), block_n=(\d+)", config_log)
++    assert match is not None, f"SM90 did not report a selected tile: {config_log}"
++    block_m, block_n = map(int, match.groups())
++    # WGMMA M=64; the kernel uses a 128-row wave for larger M tiles.
++    wave_m = min(block_m, 128)
++    banks = 1 if block_m > wave_m else 4 if block_n <= 64 else 2
++    return banks, block_m, block_n
++
++
++def _check_sm90_invalid_activation_granularity():
++    m = n = 32
++    k = 128
++    a = torch.ones((m, k), device="cuda").to(torch.float8_e4m3fn)
++    b = torch.ones((n, k), device="cuda").to(torch.float8_e4m3fn)
++    invalid = (
++        (32, 32, 32, False),
++        (32, 32, 32, True),
++        (128, 128, 128, False),
++        (128, 128, 128, True),
++        (128, 1, 128, False),
++    )
++    for gran_m, gran_n, gran_k, separate in invalid:
++        # Allocate enough backing for every row if the guard regresses.
++        backing = torch.ones((m, _ceil_div(k, gran_k)), device="cuda")
++        sa = backing[:_ceil_div(m, gran_m)]
++        sb = torch.ones((_ceil_div(n, gran_n), _ceil_div(k, gran_k)), device="cuda")
++        recipe = (dict(recipe_a=(gran_m, gran_k), recipe_b=(gran_n, gran_k))
++                  if separate else dict(recipe=(gran_m, gran_n, gran_k)))
++        try:
++            _sm90_run(a, sa, b, sb, **recipe)
++        except RuntimeError as error:
++            assert "gran_m == 1" in str(error), (recipe, str(error))
++        else:
++            raise AssertionError(f"SM90 accepted unsupported A-scale granularity: {recipe}")
++
++
++def _check_sm90_block32_correctness():
++    # Cover K128-stage fragments, M/N tails, and both physical B-scale layouts.
++    # The remaining shapes select all three bank schedules on H200; fallbacks
++    # keep this check useful when another Hopper selects different tiles.
++    cases = (
++        (1, 8, 32, False, False, False),
++        (17, 40, 96, True, True, False),
++        (65, 72, 160, False, True, False),
++        (129, 96, 224, True, False, False),
++        (128, 32, 2048, False, False, True),
++        (2048, 1024, 512, True, True, True),
++        (2048, 2048, 512, False, False, True),
++        (2048, 1024, 2048, True, True, True),
++        (4096, 2048, 512, False, False, True),
++    )
++    observed_banks = set()
++    for m, n, k, transpose_sb, separate_recipe, check_banks in cases:
++        a = torch.randint(0, 4, (m, k), device="cuda").float().to(torch.float8_e4m3fn)
++        b = torch.randint(0, 4, (n, k), device="cuda").float().to(torch.float8_e4m3fn)
++        sa = torch.pow(2.0, torch.randint(-3, 1, (m, _ceil_div(k, 32)), device="cuda").float())
++        sb = torch.pow(2.0, torch.randint(-3, 1, (_ceil_div(n, 32), _ceil_div(k, 32)), device="cuda").float())
++        if transpose_sb:
++            sb = sb.T.contiguous().T
++        recipe = (dict(recipe_a=(1, 32), recipe_b=(32, 32))
++                  if separate_recipe else dict(recipe=(1, 32, 32)))
++        actual, config_log = _sm90_run(a, sa, b, sb, capture_config=check_banks, **recipe)
++        expected = _sm90_reference(a, sa, b, sb)
++        assert torch.equal(actual, expected), (
++            f"block32 mismatch at {m=}, {n=}, {k=}, {transpose_sb=}, {separate_recipe=}; "
++            f"max error={(actual.float() - expected.float()).abs().max().item()}")
++        bank_note = ""
++        if check_banks:
++            banks, block_m, block_n = _sm90_selected_banks(config_log)
++            observed_banks.add(banks)
++            bank_note = f" banks={banks} tile=({block_m},{block_n})"
++        print(f"PASS block32 M={m} N={n} K={k} transposed_B_scales={transpose_sb}{bank_note}", flush=True)
++        if observed_banks == {1, 2, 4}:
++            break
++    assert observed_banks == {1, 2, 4}, observed_banks
++
++
++def test_sm90_block32() -> None:
++    if get_arch_major() != 9:
++        return
++    previous_print_configs = os.environ.get("DG_PRINT_CONFIGS")
++    os.environ["DG_PRINT_CONFIGS"] = "1"
++    try:
++        torch.manual_seed(32)
++        _check_sm90_invalid_activation_granularity()
++        _check_sm90_block32_correctness()
++    finally:
++        if previous_print_configs is None:
++            os.environ.pop("DG_PRINT_CONFIGS", None)
++        else:
++            os.environ["DG_PRINT_CONFIGS"] = previous_print_configs
++
++
+ if __name__ == '__main__':
+     torch.manual_seed(0)
+     random.seed(0)
+@@ -246,3 +382,4 @@ if __name__ == '__main__':
+     test_m_grouped_gemm_contiguous()
+     test_m_grouped_gemm_masked()
+     test_k_grouped_gemm_contiguous()
++    test_sm90_block32()

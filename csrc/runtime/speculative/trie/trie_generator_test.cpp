@@ -277,32 +277,6 @@ TEST_F(TrieGeneratorTest, HitRateTest) {
 }
 
 // Tests for LlmRuntime::DraftTokenFilter
-// Mock GrammarMatcherWrapper for testing
-class MockGrammarMatcher : public GrammarMatcherWrapper {
- public:
-  explicit MockGrammarMatcher(const std::vector<int>& accepted_tokens)
-      : GrammarMatcherWrapper(nullptr), accepted_tokens_(accepted_tokens) {}
-
-  bool FillNextTokenBitmask(void* bitmask_data, int batch_index = 0) override { return true; }
-  bool IsTerminated() const override { return false; }
-  bool IsCompleted() const override { return false; }
-  bool IsInitialized() const override { return true; }
-
-  void Reset() override {}
-
-  void Rollback(int rollback_token_num) override {
-    // Mock implementation: do nothing for testing
-  }
-
-  bool AcceptToken(int token_id) override {
-    // 只接受在 accepted_tokens_ 列表中的 token
-    return std::find(accepted_tokens_.begin(), accepted_tokens_.end(), token_id) != accepted_tokens_.end();
-  }
-
- private:
-  std::vector<int> accepted_tokens_;
-};
-
 class DraftTokenFilterTest : public testing::Test {
  protected:
   void SetUp() override {
@@ -313,8 +287,7 @@ class DraftTokenFilterTest : public testing::Test {
 
   std::shared_ptr<ExecutorInferRequest> CreateMockInferRequest(
       const std::vector<int>& draft_tokens_mtp, const std::vector<int>& draft_tokens_trie,
-      const std::vector<int>& sampling_result_tokens, const std::vector<int>& stop_token_ids = {},
-      std::shared_ptr<GrammarMatcherWrapper> grammar_matcher = nullptr) {
+      const std::vector<int>& sampling_result_tokens, const std::vector<int>& stop_token_ids = {}) {
     auto executor_req = std::make_shared<ExecutorInferRequest>();
 
     executor_req->req_id = 1;
@@ -324,7 +297,6 @@ class DraftTokenFilterTest : public testing::Test {
     executor_req->sampling_config.stop_token_ids = stop_token_ids;
     executor_req->finished = false;
     executor_req->aborted = false;
-    executor_req->grammar_matcher = grammar_matcher;
 
     executor_req->spec_state.draft_tokens.mtp = draft_tokens_mtp;
     executor_req->spec_state.draft_tokens.spec = draft_tokens_trie;
@@ -338,48 +310,6 @@ class DraftTokenFilterTest : public testing::Test {
   std::shared_ptr<Context> context_;
 };
 
-TEST_F(DraftTokenFilterTest, GrammarMatcherRejectsNewToken) {
-  // 测试 grammar_matcher 拒绝新生成 token 的情况
-  std::vector<int> draft_mtp = {10};
-  std::vector<int> draft_trie = {20, 30};
-  std::vector<int> sampling_result = {10, 20, 30, 40};
-
-  auto grammar_matcher = std::make_shared<MockGrammarMatcher>(std::vector<int>{20});
-  auto req = CreateMockInferRequest(draft_mtp, draft_trie, sampling_result, {}, grammar_matcher);
-  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req};
-
-  // 调用 DefaultFilterDraftTokens 来处理 draft tokens
-  size_t accepted_num = DefaultFilterDraftTokens(req);
-
-  EXPECT_EQ(accepted_num, 1);  // 只有第一个 draft token (10) 被接受
-  EXPECT_EQ(req->spec_state.accepted_tokens.size(), 1);
-  EXPECT_EQ(req->spec_state.accepted_tokens[0], 10);
-  EXPECT_EQ(req->generated_tokens.size(), 1);
-  EXPECT_EQ(req->generated_tokens[0], 20);
-}
-
-TEST_F(DraftTokenFilterTest, GrammarMatcherAcceptsAllTokens) {
-  // 测试 grammar_matcher 接受所有 tokens 的情况
-  std::vector<int> draft_mtp = {10};
-  std::vector<int> draft_trie = {20, 30};
-  std::vector<int> sampling_result = {10, 20, 30, 40};
-
-  auto grammar_matcher = std::make_shared<MockGrammarMatcher>(std::vector<int>{20, 30, 40});
-  auto req = CreateMockInferRequest(draft_mtp, draft_trie, sampling_result, {}, grammar_matcher);
-  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req};
-
-  // 调用 DefaultFilterDraftTokens 来处理 draft tokens
-  size_t accepted_num = DefaultFilterDraftTokens(req);
-
-  EXPECT_EQ(accepted_num, 3);  // 所有 3 个 draft tokens 都被接受
-  EXPECT_EQ(req->spec_state.accepted_tokens.size(), 3);
-  EXPECT_EQ(req->spec_state.accepted_tokens[0], 10);
-  EXPECT_EQ(req->spec_state.accepted_tokens[1], 20);
-  EXPECT_EQ(req->spec_state.accepted_tokens[2], 30);
-  EXPECT_EQ(req->generated_tokens.size(), 1);
-  EXPECT_EQ(req->generated_tokens[0], 40);
-}
-
 // Tests for DefaultFilterDraftTokens.
 class DefaultFilterTest : public testing::Test {
  protected:
@@ -387,8 +317,7 @@ class DefaultFilterTest : public testing::Test {
 
   std::shared_ptr<ExecutorInferRequest> CreateMockInferRequest(
       const std::vector<int>& draft_tokens_mtp, const std::vector<int>& draft_tokens_trie,
-      const std::vector<int>& sampling_result_tokens, const std::vector<int>& stop_token_ids = {},
-      std::shared_ptr<GrammarMatcherWrapper> grammar_matcher = nullptr) {
+      const std::vector<int>& sampling_result_tokens, const std::vector<int>& stop_token_ids = {}) {
     auto executor_req = std::make_shared<ExecutorInferRequest>();
 
     executor_req->req_id = 1;
@@ -398,7 +327,6 @@ class DefaultFilterTest : public testing::Test {
     executor_req->sampling_config.stop_token_ids = stop_token_ids;
     executor_req->finished = false;
     executor_req->aborted = false;
-    executor_req->grammar_matcher = grammar_matcher;
 
     executor_req->spec_state.draft_tokens.mtp = draft_tokens_mtp;
     executor_req->spec_state.draft_tokens.spec = draft_tokens_trie;
@@ -426,24 +354,6 @@ TEST_F(DefaultFilterTest, FilterDraftTokensWithoutGenerator) {
   EXPECT_EQ(req->spec_state.accepted_tokens[2], 30);
   EXPECT_EQ(req->generated_tokens.size(), 1);
   EXPECT_EQ(req->generated_tokens[0], 40);
-}
-
-TEST_F(DefaultFilterTest, FilterDraftTokensWithGrammarMatcher) {
-  // 测试带 grammar_matcher 的过滤
-  std::vector<int> draft_mtp = {10};
-  std::vector<int> draft_trie = {20, 30};
-  std::vector<int> sampling_result = {10, 20, 30, 40};
-
-  auto grammar_matcher = std::make_shared<MockGrammarMatcher>(std::vector<int>{20});
-  auto req = CreateMockInferRequest(draft_mtp, draft_trie, sampling_result, {}, grammar_matcher);
-  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req};
-
-  DefaultFilterDraftTokens(req);
-
-  EXPECT_EQ(req->spec_state.accepted_tokens.size(), 1);
-  EXPECT_EQ(req->spec_state.accepted_tokens[0], 10);
-  EXPECT_EQ(req->generated_tokens.size(), 1);
-  EXPECT_EQ(req->generated_tokens[0], 20);
 }
 
 TEST_F(DefaultFilterTest, FilterDraftTokensMultipleRequests) {

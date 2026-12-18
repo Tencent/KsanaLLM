@@ -12,17 +12,22 @@
      ./bin/kunlun_layer_test --gtest_filter=*FlashAttention*
 ==============================================================================*/
 
+#include <infer_ops.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 #include "device/common_device.h"
 #include "device/device_types.h"
+#include "kernels/kunlun/attention_kernel_wrapper.h"
+#include "kernels/kunlun/basic_kernel_wrapper.h"
+#include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #include "layers/flash_attention_layer.h"
-#include "layers/kunlun/host_fp_helpers.h"
+#include "layers/layer_workspace_manager.h"
 #include "layers/paged_attention_layer.h"
 #include "test.h"
 #include "utils/logger.h"
@@ -48,8 +53,34 @@ static constexpr int kMaxBlockNum = 64;
 static constexpr int kSlotMappingDim = kTotalTokenNum;
 
 // ── Testable subclass ─────────────────────────────────────────────────────────
-class TestableFlashAttentionLayer : public FlashAttentionLayer {
+template <typename Layer>
+class TestableAttentionRopeLayer : public Layer {
  public:
+  Status SetNeoxCacheForTest(Tensor& cache) {
+    kunlun::RotaryEmbeddingParam params;
+    params.rotary_dim = this->head_size_;
+    params.max_position_embeddings = this->max_position_embeddings_ = cache.shape[1];
+    params.base = this->base_;
+    params.cache_layout = kunlun::CosSinCacheLayout::kNeox;
+    this->rotary_embedding_klx_.emplace();
+    this->rotary_embedding_klx_->SetConfig(cache.GetPtr<void>(), params);
+    return this->rotary_embedding_klx_->InitCosSinCache(this->inter_data_type_,
+                                                        this->context_->device->GetMemoryManageStream());
+  }
+
+  std::vector<uint16_t> ReadSplitKeysForTest(size_t tokens) {
+    std::vector<uint16_t> keys(tokens * this->num_kv_heads_ * this->head_size_);
+    const auto* src =
+        this->workspace_buffer_->template GetPtr<float16>() + tokens * this->num_heads_ * this->head_size_;
+    Memcpy(keys.data(), src, keys.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST);
+    return keys;
+  }
+};
+
+class TestableFlashAttentionLayer : public TestableAttentionRopeLayer<FlashAttentionLayer> {
+ public:
+  void SetLayerIndexForTest(size_t layer_idx) { layer_index_ = layer_idx; }
+
   void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype, bool use_qk_norm = false) {
     context_ = ctx;
     rank_ = 0;
@@ -78,8 +109,7 @@ class TestableFlashAttentionLayer : public FlashAttentionLayer {
     k_scale_ = 1.0f;
     v_scale_ = 1.0f;
     is_causal_ = true;
-    no_rope_ = false;
-    cos_sin_cache_ptr_ = nullptr;  // RoPE skipped (cos_sin_cache nullptr branch)
+    rotary_embedding_klx_.reset();  // RoPE skipped without a configured cache.
 
     mm_quant_mode_ = QUANT_NONE;
     q_lora_rank_ = 0;
@@ -120,6 +150,37 @@ static std::vector<uint16_t> ToFloat16(const std::vector<float>& f) {
   std::vector<uint16_t> h(f.size());
   for (size_t i = 0; i < f.size(); ++i) h[i] = Fp32ToHalf<float16>(f[i]);
   return h;
+}
+
+// Compare the fused QK-norm + RoPE output with the separately normalized keys
+// rotated on the CPU. Nonzero positions catch reading the wrong cache layout.
+static void ExpectNeoxRotatedKeys(const std::vector<uint16_t>& normalized, const std::vector<uint16_t>& rotated,
+                                  const std::vector<int64_t>& positions) {
+  for (size_t token = 0; token < positions.size(); ++token) {
+    for (int head = 0; head < kNumKvHeads; ++head) {
+      for (int dim = 0; dim < kHeadDim / 2; ++dim) {
+        const size_t index = (token * kNumKvHeads + head) * kHeadDim + dim;
+        const float angle = positions[token] / std::pow(1000000.0f, 2.0f * dim / kHeadDim);
+        const float first = HalfToFp32<float16>(normalized[index]);
+        const float second = HalfToFp32<float16>(normalized[index + kHeadDim / 2]);
+        EXPECT_NEAR(HalfToFp32<float16>(rotated[index]), first * std::cos(angle) - second * std::sin(angle), 0.005f);
+        EXPECT_NEAR(HalfToFp32<float16>(rotated[index + kHeadDim / 2]),
+                    second * std::cos(angle) + first * std::sin(angle), 0.005f);
+      }
+    }
+  }
+}
+
+// The caller has already run Forward without RoPE. Re-run it with a NeoX cache
+// and compare the keys against a CPU rotation of that normalized baseline.
+template <typename Layer, typename Forward>
+static void ExpectForwardNeoxRope(Layer& layer, Tensor& cache, Stream& stream, const std::vector<int64_t>& positions,
+                                  Forward forward) {
+  const auto normalized = layer.ReadSplitKeysForTest(positions.size());
+  ASSERT_TRUE(layer.SetNeoxCacheForTest(cache).OK());
+  ASSERT_TRUE(forward().OK());
+  StreamSynchronize(stream);
+  ExpectNeoxRotatedKeys(normalized, layer.ReadSplitKeysForTest(positions.size()), positions);
 }
 
 // ── Test ──────────────────────────────────────────────────────────────────────
@@ -168,21 +229,6 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16) {
                  {static_cast<size_t>(kMaxBlockNum), static_cast<size_t>(kBlockTokenNum),
                   static_cast<size_t>(kNumKvHeads), static_cast<size_t>(kHeadDim)});
 
-  // ── input[5]: seq_len_host [batch_size], int32, HOST ─────────────────────
-  Tensor seq_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize)});
-  {
-    int32_t* p = seq_len_host.GetPtr<int32_t>();
-    p[0] = kSeqLen0;
-    p[1] = kSeqLen1;
-  }
-
-  // ── input[6]: forward_shape (CUDA 13D + Kunlun [13]) ────────────────────
-  // Flash test: 2 flash requests, no decode, no prefix.
-  // shape[7] = dp_multi_token_request_num = kBatchSize (read by FlashAttentionLayer).
-  Tensor forward_shape(MemoryLocation::LOCATION_HOST, TYPE_INT32,
-                       {static_cast<size_t>(kBatchSize), static_cast<size_t>(kTotalTokenNum), 0, 0, 0, 0, 0,
-                        static_cast<size_t>(kBatchSize), static_cast<size_t>(kTotalTokenNum), 0, 0, 0, 0, 0});
-
   // ── input[7]: atb_attention_attr [2], uint64, HOST ────────────────────────
   Tensor atb_attr(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
   {
@@ -197,9 +243,22 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16) {
 
   StreamSynchronize(context_->device->GetMemoryManageStream());
 
-  // input[8], input[9]: placeholders (MLA qk_norm weights, unused here)
-  Tensor placeholder8(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {0});
-  Tensor placeholder9(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {0});
+  // input[8], input[9]: well-formed QK-norm weights (identity, all 1.0f) — no placeholders,
+  // the layer expects non-null norm inputs.
+  Tensor q_norm_w(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> fw(kHeadDim, 1.0f);
+    auto h = ToFloat16(fw);
+    MemcpyAsync(q_norm_w.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  Tensor k_norm_w(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> fw(kHeadDim, 1.0f);
+    auto h = ToFloat16(fw);
+    MemcpyAsync(k_norm_w.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
 
   // input[10]: qlod_host_tensor [batch_size+1], int32, HOST — cumulative token offsets
   Tensor qlod_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
@@ -209,6 +268,15 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16) {
     p[1] = kSeqLen0;
     p[2] = kSeqLen0 + kSeqLen1;
   }
+
+  // Device mirror of qlod (REQUIRED: the layer dereferences qlod_device unconditionally).
+  Tensor qlod_dev(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    std::vector<int32_t> lod = {0, kSeqLen0, kSeqLen0 + kSeqLen1};
+    MemcpyAsync(qlod_dev.GetPtr<void>(), lod.data(), lod.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  StreamSynchronize(context_->device->GetMemoryManageStream());
 
   TestableFlashAttentionLayer layer;
   layer.SetupForTest(context_, TYPE_FP16);
@@ -222,14 +290,17 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16) {
   params.layers_slot_mapping = &slot_mapping;
   params.k_cache_blocks_base = &k_cache;
   params.v_cache_blocks_base = &v_cache;
-  params.seq_len_host = &seq_len_host;
   params.batch_size = kBatchSize;
   params.max_tokens = kTotalTokenNum;
+  params.max_seq_q = kSeqLen1;
+  params.max_seq_kv = kSeqLen1;
   params.layer_block_num = 0;
   params.atb_attention_attr = &atb_attr;
-  params.query_layernorm_weight = &placeholder8;
-  params.key_layernorm_weight = &placeholder9;
+  params.query_layernorm_weight = &q_norm_w;
+  params.key_layernorm_weight = &k_norm_w;
   params.qlod = &qlod_host;
+  params.qlod_device = &qlod_dev;
+  params.use_cache = true;
 
   Status status = layer.Forward(params, &output_tensor);
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -305,20 +376,6 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16WithQkNorm) {
                  {static_cast<size_t>(kMaxBlockNum), static_cast<size_t>(kBlockTokenNum),
                   static_cast<size_t>(kNumKvHeads), static_cast<size_t>(kHeadDim)});
 
-  // input[5]: seq_len_host
-  Tensor seq_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize)});
-  {
-    int32_t* p = seq_len_host.GetPtr<int32_t>();
-    p[0] = kSeqLen0;
-    p[1] = kSeqLen1;
-  }
-
-  // input[6]: forward_shape (CUDA 13D + Kunlun [13])
-  // Flash test with qk_norm: 2 flash requests, no decode, no prefix.
-  Tensor forward_shape(MemoryLocation::LOCATION_HOST, TYPE_INT32,
-                       {static_cast<size_t>(kBatchSize), static_cast<size_t>(kTotalTokenNum), 0, 0, 0, 0, 0,
-                        static_cast<size_t>(kBatchSize), static_cast<size_t>(kTotalTokenNum), 0, 0, 0, 0, 0});
-
   // input[7]: atb_attention_attr
   Tensor atb_attr(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
   {
@@ -362,6 +419,15 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16WithQkNorm) {
     p[2] = kSeqLen0 + kSeqLen1;
   }
 
+  // Device mirror of qlod (REQUIRED: the layer dereferences qlod_device unconditionally).
+  Tensor qlod_dev(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    std::vector<int32_t> lod = {0, kSeqLen0, kSeqLen0 + kSeqLen1};
+    MemcpyAsync(qlod_dev.GetPtr<void>(), lod.data(), lod.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
   TestableFlashAttentionLayer layer;
   layer.SetupForTest(context_, TYPE_FP16, /*use_qk_norm=*/true);
 
@@ -371,14 +437,17 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16WithQkNorm) {
   params.layers_slot_mapping = &slot_mapping;
   params.k_cache_blocks_base = &k_cache;
   params.v_cache_blocks_base = &v_cache;
-  params.seq_len_host = &seq_len_host;
   params.batch_size = kBatchSize;
   params.max_tokens = kTotalTokenNum;
+  params.max_seq_q = kSeqLen1;
+  params.max_seq_kv = kSeqLen1;
   params.layer_block_num = 0;
   params.atb_attention_attr = &atb_attr;
   params.query_layernorm_weight = &q_norm_w;
   params.key_layernorm_weight = &k_norm_w;
   params.qlod = &qlod_host;
+  params.qlod_device = &qlod_dev;
+  params.use_cache = true;
 
   Status status = layer.Forward(params, &output_tensor);
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -401,6 +470,555 @@ TEST_F(KunlunFlashAttentionTest, ForwardFloat16WithQkNorm) {
   EXPECT_GT(nonzero_count, 0) << "All outputs zero — QK-norm FA path likely not running";
   KLLM_LOG_INFO << "FlashAttentionLayer::Forward() FP16 qk_norm=true: tokens=" << kTotalTokenNum
                 << " nonzero=" << nonzero_count;
+
+  Tensor neox_cache(LOCATION_DEVICE, TYPE_FP16, {2, 8, kHeadDim});
+  ASSERT_NO_FATAL_FAILURE(ExpectForwardNeoxRope(layer, neox_cache, context_->device->GetPrimaryComputeStream(),
+                                                {0, 1, 2, 0, 1, 2, 3, 4},
+                                                [&] { return layer.Forward(params, &output_tensor); }));
+
+  params.query_layernorm_weight = nullptr;
+  EXPECT_FALSE(layer.Forward(params, &output_tensor).OK());
+}
+
+// ── use_cache gating: KV scatter must be skipped when use_cache=false ────────
+// Pre-fills k_cache/v_cache with a sentinel (7.0f), runs Forward with use_cache=false,
+// then asserts the sentinel is intact (XpuReshapeCachedKV skipped) while the attention
+// output itself is still valid (FA is NOT gated by use_cache).
+TEST_F(KunlunFlashAttentionTest, KVScatterSkippedWhenUseCacheFalse) {
+  constexpr int kQkvDim = (kNumHeads + 2 * kNumKvHeads) * kHeadDim;
+  constexpr int kOutDim = kNumHeads * kHeadDim;
+
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+
+  Tensor qkv_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                    {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kQkvDim)});
+  {
+    std::vector<float> f(kTotalTokenNum * kQkvDim);
+    for (auto& v : f) v = dist(rng);
+    auto h = ToFloat16(f);
+    MemcpyAsync(qkv_tensor.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor rotary_pos(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {static_cast<size_t>(kTotalTokenNum)});
+  {
+    std::vector<int64_t> positions = {0, 1, 2, 0, 1, 2, 3, 4};
+    MemcpyAsync(rotary_pos.GetPtr<void>(), positions.data(), positions.size() * sizeof(int64_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor slot_mapping(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kLayerNum * kSlotMappingDim)});
+  {
+    std::vector<int32_t> slots(kLayerNum * kSlotMappingDim);
+    for (int l = 0; l < kLayerNum; ++l)
+      for (int t = 0; t < kSlotMappingDim; ++t) slots[l * kSlotMappingDim + t] = t;
+    MemcpyAsync(slot_mapping.GetPtr<void>(), slots.data(), slots.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor k_cache(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                 {static_cast<size_t>(kMaxBlockNum), static_cast<size_t>(kBlockTokenNum),
+                  static_cast<size_t>(kNumKvHeads), static_cast<size_t>(kHeadDim)});
+  Tensor v_cache(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                 {static_cast<size_t>(kMaxBlockNum), static_cast<size_t>(kBlockTokenNum),
+                  static_cast<size_t>(kNumKvHeads), static_cast<size_t>(kHeadDim)});
+  // Sentinel: 7.0f is exactly representable in fp16 and far outside the (-0.3, 0.3) input range,
+  // so any K/V scatter write would be distinguishable from the sentinel.
+  const size_t cache_elems = static_cast<size_t>(kMaxBlockNum) * kBlockTokenNum * kNumKvHeads * kHeadDim;
+  const uint16_t sentinel = Fp32ToHalf<float16>(7.0f);
+  {
+    std::vector<uint16_t> s(cache_elems, sentinel);
+    MemcpyAsync(k_cache.GetPtr<void>(), s.data(), s.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    MemcpyAsync(v_cache.GetPtr<void>(), s.data(), s.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor atb_attr(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
+  {
+    uint64_t* p = atb_attr.GetPtr<uint64_t>();
+    p[0] = static_cast<uint64_t>(kSlotMappingDim);
+    p[1] = 4;
+  }
+
+  Tensor output_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                       {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kOutDim)});
+
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  // Well-formed QK-norm weights (identity, all 1.0f) — no placeholders.
+  Tensor q_norm_w(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> fw(kHeadDim, 1.0f);
+    auto h = ToFloat16(fw);
+    MemcpyAsync(q_norm_w.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  Tensor k_norm_w(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> fw(kHeadDim, 1.0f);
+    auto h = ToFloat16(fw);
+    MemcpyAsync(k_norm_w.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor qlod_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    int32_t* p = qlod_host.GetPtr<int32_t>();
+    p[0] = 0;
+    p[1] = kSeqLen0;
+    p[2] = kSeqLen0 + kSeqLen1;
+  }
+
+  // Device mirror of qlod (REQUIRED: the layer dereferences qlod_device unconditionally).
+  Tensor qlod_dev(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    std::vector<int32_t> lod = {0, kSeqLen0, kSeqLen0 + kSeqLen1};
+    MemcpyAsync(qlod_dev.GetPtr<void>(), lod.data(), lod.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  TestableFlashAttentionLayer layer;
+  layer.SetupForTest(context_, TYPE_FP16);
+
+  FlashAttentionLayer::KunlunForwardParams params;
+  params.qkv = &qkv_tensor;
+  params.rotary_embedding_pos = &rotary_pos;
+  params.layers_slot_mapping = &slot_mapping;
+  params.k_cache_blocks_base = &k_cache;
+  params.v_cache_blocks_base = &v_cache;
+  params.batch_size = kBatchSize;
+  params.max_tokens = kTotalTokenNum;
+  params.max_seq_q = kSeqLen1;
+  params.max_seq_kv = kSeqLen1;
+  params.layer_block_num = 0;
+  params.atb_attention_attr = &atb_attr;
+  params.query_layernorm_weight = &q_norm_w;
+  params.key_layernorm_weight = &k_norm_w;
+  params.qlod = &qlod_host;
+  params.qlod_device = &qlod_dev;
+  params.use_cache = false;  // the flag under test
+
+  Status status = layer.Forward(params, &output_tensor);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  ASSERT_TRUE(status.OK()) << "FlashAttentionLayer::Forward(use_cache=false) failed: " << status.ToString();
+
+  // Attention output must still be valid (FA itself is NOT gated by use_cache).
+  std::vector<uint16_t> out_f16(kTotalTokenNum * kOutDim);
+  MemcpyAsync(out_f16.data(), output_tensor.GetPtr<void>(), out_f16.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  int nonzero_count = 0;
+  for (size_t i = 0; i < out_f16.size(); ++i) {
+    float v = HalfToFp32<float16>(out_f16[i]);
+    ASSERT_TRUE(std::isfinite(v)) << "NaN/Inf at output[" << i << "]";
+    if (std::fabs(v) > 1e-7f) ++nonzero_count;
+  }
+  EXPECT_GT(nonzero_count, 0) << "FA output must be unaffected by use_cache=false";
+
+  // KV cache sentinel must be intact: XpuReshapeCachedKV was skipped.
+  std::vector<uint16_t> k_back(cache_elems), v_back(cache_elems);
+  MemcpyAsync(k_back.data(), k_cache.GetPtr<void>(), cache_elems * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  MemcpyAsync(v_back.data(), v_cache.GetPtr<void>(), cache_elems * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  for (size_t i = 0; i < cache_elems; ++i) {
+    ASSERT_EQ(k_back[i], sentinel) << "k_cache overwritten at " << i << " despite use_cache=false";
+    ASSERT_EQ(v_back[i], sentinel) << "v_cache overwritten at " << i << " despite use_cache=false";
+  }
+
+  KLLM_LOG_INFO << "KVScatterSkippedWhenUseCacheFalse: sentinel intact, FA nonzero=" << nonzero_count;
+}
+
+// ── device lod path: wrapper output with qlod_device must match the nullptr fallback ─
+// Calls XpuFlashAttentionContext directly (bypassing the layer, which REQUIRES a non-null
+// qlod_device): run A passes nullptr (legacy kernel-internal H2D), run B passes the
+// pre-uploaded device mirror. The xfa kernel is deterministic on identical inputs, so
+// the outputs must match bit-exactly.
+TEST_F(KunlunFlashAttentionTest, LodDevicePtrPathMatchesFallback) {
+  constexpr int kOutDim = kNumHeads * kHeadDim;
+  constexpr int kMaxSeqLen = kSeqLen1;  // max(kSeqLen0, kSeqLen1)
+
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+
+  // Packed BLHD inputs consumed directly by the wrapper (already split, no RoPE):
+  //   q: [total_tokens, num_heads, head_dim], k/v: [total_tokens, num_kv_heads, head_dim]
+  Tensor q_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                  {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kNumHeads), static_cast<size_t>(kHeadDim)});
+  Tensor k_tensor(
+      MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+      {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kNumKvHeads), static_cast<size_t>(kHeadDim)});
+  Tensor v_tensor(
+      MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+      {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kNumKvHeads), static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> fq(kTotalTokenNum * kNumHeads * kHeadDim);
+    for (auto& v : fq) v = dist(rng);
+    auto hq = ToFloat16(fq);
+    MemcpyAsync(q_tensor.GetPtr<void>(), hq.data(), hq.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+
+    std::vector<float> fk(kTotalTokenNum * kNumKvHeads * kHeadDim);
+    for (auto& v : fk) v = dist(rng);
+    auto hk = ToFloat16(fk);
+    MemcpyAsync(k_tensor.GetPtr<void>(), hk.data(), hk.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+
+    std::vector<float> fv(kTotalTokenNum * kNumKvHeads * kHeadDim);
+    for (auto& v : fv) v = dist(rng);
+    auto hv = ToFloat16(fv);
+    MemcpyAsync(v_tensor.GetPtr<void>(), hv.data(), hv.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor out_fallback(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                      {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kOutDim)});
+  Tensor out_device(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                    {static_cast<size_t>(kTotalTokenNum), static_cast<size_t>(kOutDim)});
+
+  // Host lod + device mirror (same content).
+  std::vector<int32_t> qlod_host = {0, kSeqLen0, kSeqLen0 + kSeqLen1};
+  Tensor qlod_dev(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  MemcpyAsync(qlod_dev.GetPtr<void>(), qlod_host.data(), qlod_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  void* stream = context_->device->GetPrimaryComputeStream().Get();
+  xdnn::Context* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream));
+
+  float16* q_ptr = q_tensor.GetPtr<float16>();
+  float16* k_ptr = k_tensor.GetPtr<float16>();
+  float16* v_ptr = v_tensor.GetPtr<float16>();
+  int32_t* qlod_dev_ptr = qlod_dev.GetPtr<int32_t>();
+  const int lod_len = static_cast<int>(qlod_host.size());
+
+  // Run A: legacy fallback (nullptr → kernel-internal H2D).
+  int ret_a = XpuFlashAttentionContext<float16, float16, int32_t>(
+      xctx, q_ptr, k_ptr, v_ptr,
+      /*k_cache=*/nullptr, /*v_cache=*/nullptr, out_fallback.GetPtr<float16>(), kBatchSize, kMaxSeqLen, kMaxSeqLen,
+      /*max_seq_cache=*/0, kNumHeads, kNumKvHeads, kHeadDim, /*is_causal=*/true, /*softmax_scale=*/1.0f,
+      qlod_host.data(), lod_len, qlod_host.data(), lod_len,
+      /*cachelod=*/nullptr, /*cachelod_len=*/0,
+      /*block_table=*/nullptr, /*block_size=*/-1, /*max_blocks_per_seq=*/-1,
+      /*qlod_device=*/nullptr, /*kvlod_device=*/nullptr);
+  ASSERT_EQ(ret_a, 0) << "XpuFlashAttentionContext(fallback lod) failed, ret=" << ret_a;
+
+  // Run B: pre-uploaded device mirror.
+  int ret_b = XpuFlashAttentionContext<float16, float16, int32_t>(
+      xctx, q_ptr, k_ptr, v_ptr,
+      /*k_cache=*/nullptr, /*v_cache=*/nullptr, out_device.GetPtr<float16>(), kBatchSize, kMaxSeqLen, kMaxSeqLen,
+      /*max_seq_cache=*/0, kNumHeads, kNumKvHeads, kHeadDim, /*is_causal=*/true, /*softmax_scale=*/1.0f,
+      qlod_host.data(), lod_len, qlod_host.data(), lod_len,
+      /*cachelod=*/nullptr, /*cachelod_len=*/0,
+      /*block_table=*/nullptr, /*block_size=*/-1, /*max_blocks_per_seq=*/-1,
+      /*qlod_device=*/qlod_dev_ptr, /*kvlod_device=*/qlod_dev_ptr);
+  ASSERT_EQ(ret_b, 0) << "XpuFlashAttentionContext(device lod) failed, ret=" << ret_b;
+
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  std::vector<uint16_t> fb(kTotalTokenNum * kOutDim), dv(kTotalTokenNum * kOutDim);
+  MemcpyAsync(fb.data(), out_fallback.GetPtr<void>(), fb.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  MemcpyAsync(dv.data(), out_device.GetPtr<void>(), dv.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  for (size_t i = 0; i < fb.size(); ++i) {
+    ASSERT_EQ(fb[i], dv[i]) << "device-lod path diverges from fallback at output[" << i << "]";
+  }
+
+  KLLM_LOG_INFO << "LodDevicePtrPathMatchesFallback: bit-exact match over " << fb.size() << " elements";
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FlashAttentionLayer EXTEND path (EAGLE3 draft, draft_step=0): q_seq_len != kv_seq_len.
+// Sets kvlod/kvlod_device/block_table so ForwardT takes the extend branch: kv = cached prefix
+// (pre-filled in the paged draft pool, addressed by block_table) + new tokens; q = new tokens.
+// This is the layer-level counterpart to the numeric kernel oracle in
+// kunlun_attention_kernel_test.cpp (FlashAttentionContextExtend*Consistency). Here we assert the
+// wiring runs end-to-end (extend branch selection, max_seq_q from qlod deltas, block_size/
+// max_blocks) and that step-4 KV scatter wrote exactly the Σnew new-token slots (no overrun).
+// ─────────────────────────────────────────────────────────────────────────────
+TEST_F(KunlunFlashAttentionTest, ForwardFloat16Extend) {
+  constexpr int kQkvDim = (kNumHeads + 2 * kNumKvHeads) * kHeadDim;
+  constexpr int kOutDim = kNumHeads * kHeadDim;
+
+  // Extend geometry: per-seq (prefix, new). Prefix already in the draft pool; q = new tokens.
+  constexpr int kPrefix0 = 5, kNew0 = 3;    // seq0 full = 8
+  constexpr int kPrefix1 = 2, kNew1 = 2;    // seq1 full = 4
+  constexpr int kNewTotal = kNew0 + kNew1;  // 5  (== qkv->shape[0])
+  constexpr int kFull0 = kPrefix0 + kNew0;  // 8
+  constexpr int kFull1 = kPrefix1 + kNew1;  // 4
+  static_assert(kNewTotal <= kTotalTokenNum, "SetupForTest sizes workspace for kTotalTokenNum tokens");
+
+  // Prefix occupies one block per seq (prefix <= block_token_num=16):
+  //   seq0 prefix -> block 0 slots {0..4};  seq1 prefix -> block 1 slots {16,17}
+  // New tokens continue in the same block AFTER the prefix:
+  //   seq0 new -> slots {5,6,7};            seq1 new -> slots {18,19}
+  const std::vector<int32_t> kPrefixSlots0 = {0, 1, 2, 3, 4};
+  const std::vector<int32_t> kPrefixSlots1 = {16, 17};
+  const std::vector<int32_t> kNewSlots = {5, 6, 7, 18, 19};
+  constexpr int kMaxBlocksPerSeq = 1;  // prefix <= 16 => 1 block/seq
+
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+
+  // k/v_cache physical layout (what reshape_and_cache writes / the FA kernel reads):
+  //   [num_blocks, num_kv_heads, block_token_num, head_dim]  (head-major within a block).
+  //   slot s -> block = s / block_token_num, pos = s % block_token_num.
+  // See kunlun_attention_kernel_test.cpp lines 419-420, 481, 502 for the authoritative index.
+  auto cache_idx = [](int slot, int h, int d) {
+    int blk = slot / kBlockTokenNum;
+    int pos = slot % kBlockTokenNum;
+    return ((static_cast<size_t>(blk) * kNumKvHeads + h) * kBlockTokenNum + pos) * kHeadDim + d;
+  };
+  const size_t kCacheElems = static_cast<size_t>(kMaxBlockNum) * kBlockTokenNum * kNumKvHeads * kHeadDim;
+
+  std::vector<uint16_t> qkv_host;
+  std::vector<uint16_t> prefix_k_host;
+  std::vector<uint16_t> prefix_v_host;
+  // ── qkv: NEW tokens only [kNewTotal, qkv_dim] ────────────────────────────
+  Tensor qkv_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                    {static_cast<size_t>(kNewTotal), static_cast<size_t>(kQkvDim)});
+  {
+    std::vector<float> f(kNewTotal * kQkvDim);
+    for (auto& v : f) v = dist(rng);
+    qkv_host = ToFloat16(f);
+    const auto& h = qkv_host;
+    MemcpyAsync(qkv_tensor.GetPtr<void>(), h.data(), h.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  // ── rotary_embedding_pos [kNewTotal] (RoPE skipped: cos_sin_cache nullptr) ─
+  Tensor rotary_pos(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {static_cast<size_t>(kNewTotal)});
+  {
+    std::vector<int64_t> positions = {kPrefix0, kPrefix0 + 1, kPrefix0 + 2, kPrefix1, kPrefix1 + 1};
+    MemcpyAsync(rotary_pos.GetPtr<void>(), positions.data(), positions.size() * sizeof(int64_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  // ── slot_mapping [layer_num * slot_mapping_dim_1], dim_1 = kNewTotal ──────
+  const int kSlotDim = kNewTotal;
+  Tensor slot_mapping(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kLayerNum * kSlotDim)});
+  {
+    std::vector<int32_t> slots(kLayerNum * kSlotDim);
+    for (int layer = 0; layer < kLayerNum; ++layer)
+      for (int t = 0; t < kSlotDim; ++t) slots[layer * kSlotDim + t] = kNewSlots[t];
+    MemcpyAsync(slot_mapping.GetPtr<void>(), slots.data(), slots.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  // ── k_cache / v_cache: zero-init, prefix slots pre-filled with random KV ──
+  // Physical layout [num_blocks, num_kv_heads, block_token_num, head_dim] (see cache_idx above).
+  Tensor k_cache(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                 {static_cast<size_t>(kMaxBlockNum), static_cast<size_t>(kNumKvHeads),
+                  static_cast<size_t>(kBlockTokenNum), static_cast<size_t>(kHeadDim)});
+  Tensor v_cache(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                 {static_cast<size_t>(kMaxBlockNum), static_cast<size_t>(kNumKvHeads),
+                  static_cast<size_t>(kBlockTokenNum), static_cast<size_t>(kHeadDim)});
+  {
+    std::vector<float> fk(kCacheElems, 0.0f), fv(kCacheElems, 0.0f);
+    auto fill_prefix = [&](const std::vector<int32_t>& slots) {
+      for (int slot : slots)
+        for (int h = 0; h < kNumKvHeads; ++h)
+          for (int d = 0; d < kHeadDim; ++d) {
+            fk[cache_idx(slot, h, d)] = dist(rng);
+            fv[cache_idx(slot, h, d)] = dist(rng);
+          }
+    };
+    fill_prefix(kPrefixSlots0);
+    fill_prefix(kPrefixSlots1);
+    prefix_k_host = ToFloat16(fk);
+    prefix_v_host = ToFloat16(fv);
+    const auto& hk = prefix_k_host;
+    const auto& hv = prefix_v_host;
+    MemcpyAsync(k_cache.GetPtr<void>(), hk.data(), hk.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    MemcpyAsync(v_cache.GetPtr<void>(), hv.data(), hv.size() * sizeof(uint16_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  // ── atb_attention_attr [2]: [0]=slot_mapping_dim_1, [1]=max_blocks_per_seq ─
+  Tensor atb_attr(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
+  {
+    uint64_t* p = atb_attr.GetPtr<uint64_t>();
+    p[0] = static_cast<uint64_t>(kSlotDim);
+    p[1] = static_cast<uint64_t>(kMaxBlocksPerSeq);
+  }
+
+  // ── qlod: new-token cumsum; kvlod: full cumsum (prefix_len = kvlod-qlod) ──
+  Tensor qlod_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    int32_t* p = qlod_host.GetPtr<int32_t>();
+    p[0] = 0;
+    p[1] = kNew0;
+    p[2] = kNew0 + kNew1;
+  }
+  Tensor qlod_dev(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    std::vector<int32_t> lod = {0, kNew0, kNew0 + kNew1};
+    MemcpyAsync(qlod_dev.GetPtr<void>(), lod.data(), lod.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+  Tensor kvlod_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    int32_t* p = kvlod_host.GetPtr<int32_t>();
+    p[0] = 0;
+    p[1] = kFull0;
+    p[2] = kFull0 + kFull1;
+  }
+  Tensor kvlod_dev(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kBatchSize + 1)});
+  {
+    std::vector<int32_t> lod = {0, kFull0, kFull0 + kFull1};
+    MemcpyAsync(kvlod_dev.GetPtr<void>(), lod.data(), lod.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  // ── block_table [batch, max_blocks_per_seq] DEVICE int32: prefix blocks ───
+  Tensor block_table(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                     {static_cast<size_t>(kBatchSize), static_cast<size_t>(kMaxBlocksPerSeq)});
+  {
+    std::vector<int32_t> bt = {0, 1};  // seq0 -> block 0, seq1 -> block 1
+    MemcpyAsync(block_table.GetPtr<void>(), bt.data(), bt.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+  }
+
+  Tensor output_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                       {static_cast<size_t>(kNewTotal), static_cast<size_t>(kOutDim)});
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  TestableFlashAttentionLayer layer;
+  layer.SetupForTest(context_, TYPE_FP16);
+
+  FlashAttentionLayer::KunlunForwardParams params;
+  params.qkv = &qkv_tensor;
+  params.rotary_embedding_pos = &rotary_pos;
+  params.layers_slot_mapping = &slot_mapping;
+  params.k_cache_blocks_base = &k_cache;
+  params.v_cache_blocks_base = &v_cache;
+  params.batch_size = kBatchSize;
+  params.max_tokens = kNewTotal;
+  params.max_seq_q = kNew0;
+  params.max_seq_kv = kFull0;
+  params.max_blocks_per_seq = kMaxBlocksPerSeq;
+  params.layer_block_num = 0;
+  params.atb_attention_attr = &atb_attr;
+  params.query_layernorm_weight = nullptr;  // this draft path has no QK-norm
+  params.key_layernorm_weight = nullptr;
+  params.qlod = &qlod_host;
+  params.qlod_device = &qlod_dev;
+  params.kvlod = &kvlod_host;  // <-- extend geometry (full-length cumsum)
+  params.kvlod_device = &kvlod_dev;
+  params.block_table = &block_table;  // <-- extend = (block_table != nullptr)
+  params.use_cache = true;
+
+  Status status = layer.Forward(params, &output_tensor);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  ASSERT_TRUE(status.OK()) << "FlashAttentionLayer::Forward() extend failed: " << status.ToString();
+
+  EXPECT_EQ(output_tensor.shape[0], static_cast<size_t>(kNewTotal));
+  EXPECT_EQ(output_tensor.shape[1], static_cast<size_t>(kOutDim));
+
+  // Output: finite + nonzero (extend attention actually ran over prefix+new).
+  std::vector<uint16_t> out_f16(kNewTotal * kOutDim);
+  MemcpyAsync(out_f16.data(), output_tensor.GetPtr<void>(), out_f16.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  int nonzero_count = 0;
+  for (size_t i = 0; i < out_f16.size(); ++i) {
+    float v = HalfToFp32<float16>(out_f16[i]);
+    ASSERT_TRUE(std::isfinite(v)) << "NaN/Inf at extend output[" << i << "]";
+    if (std::fabs(v) > 1e-7f) ++nonzero_count;
+  }
+  EXPECT_GT(nonzero_count, 0) << "All extend outputs zero — extend FA likely not running";
+  const int prefix_lengths[] = {kPrefix0, kPrefix1};
+  const int new_lengths[] = {kNew0, kNew1};
+  int query_offset = 0;
+  for (int seq = 0; seq < kBatchSize; ++seq) {
+    for (int token = 0; token < new_lengths[seq]; ++token) {
+      const int visible_tokens = prefix_lengths[seq] + token + 1;
+      for (int head = 0; head < kNumHeads; ++head) {
+        const int kv_head = head / (kNumHeads / kNumKvHeads);
+        auto kv_value = [&](bool is_value, int kv_token, int dim) {
+          if (kv_token < prefix_lengths[seq]) {
+            const auto& cache = is_value ? prefix_v_host : prefix_k_host;
+            return HalfToFp32<float16>(cache[cache_idx(seq * kBlockTokenNum + kv_token, kv_head, dim)]);
+          }
+          const int input_row = query_offset + kv_token - prefix_lengths[seq];
+          const int head_offset = (kNumHeads + (is_value ? kNumKvHeads : 0) + kv_head) * kHeadDim;
+          return HalfToFp32<float16>(qkv_host[input_row * kQkvDim + head_offset + dim]);
+        };
+        std::vector<float> scores(visible_tokens);
+        for (int kv_token = 0; kv_token < visible_tokens; ++kv_token) {
+          float score = 0;
+          for (int dim = 0; dim < kHeadDim; ++dim) {
+            const float query = HalfToFp32<float16>(qkv_host[(query_offset + token) * kQkvDim + head * kHeadDim + dim]);
+            score += query * kv_value(false, kv_token, dim);
+          }
+          scores[kv_token] = score / std::sqrt(static_cast<float>(kHeadDim));
+        }
+        const float max_score = *std::max_element(scores.begin(), scores.end());
+        float weight_sum = 0;
+        for (float& score : scores) {
+          score = std::exp(score - max_score);
+          weight_sum += score;
+        }
+        for (int dim = 0; dim < kHeadDim; ++dim) {
+          float expected = 0;
+          for (int kv_token = 0; kv_token < visible_tokens; ++kv_token) {
+            expected += scores[kv_token] * kv_value(true, kv_token, dim) / weight_sum;
+          }
+          const int output_idx = (query_offset + token) * kOutDim + head * kHeadDim + dim;
+          EXPECT_NEAR(HalfToFp32<float16>(out_f16[output_idx]), expected, 0.003f)
+              << "seq=" << seq << " token=" << token << " head=" << head << " dim=" << dim;
+        }
+      }
+    }
+    query_offset += new_lengths[seq];
+  }
+
+  Tensor layer_tables(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2, kBatchSize, kMaxBlocksPerSeq});
+  const std::vector<int32_t> layered_blocks = {2, 3, 0, 1};
+  MemcpyAsync(layer_tables.GetPtr<void>(), layered_blocks.data(), layered_blocks.size() * sizeof(int32_t),
+              MEMCPY_HOST_TO_DEVICE, context_->device->GetPrimaryComputeStream());
+  params.block_table = &layer_tables;
+  params.atb_attention_attr->GetPtr<uint64_t>()[1] = 7;
+  layer.SetLayerIndexForTest(1);
+  ASSERT_TRUE(layer.Forward(params, &output_tensor).OK());
+  std::vector<uint16_t> layer_one_output(out_f16.size());
+  MemcpyAsync(layer_one_output.data(), output_tensor.GetPtr<void>(), layer_one_output.size() * sizeof(uint16_t),
+              MEMCPY_DEVICE_TO_HOST, context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  for (size_t idx = 0; idx < out_f16.size(); ++idx) {
+    EXPECT_EQ(layer_one_output[idx], out_f16[idx]) << "Layer-specific cached Flash table mismatch at " << idx;
+  }
+
+  // Step-4 scatter: exactly the Σnew new-token slots must have been written (they were zero
+  // pre-Forward), while a slot outside {prefix ∪ new} must remain zero (scatter did not overrun).
+  std::vector<uint16_t> k_after(kCacheElems);
+  MemcpyAsync(k_after.data(), k_cache.GetPtr<void>(), k_after.size() * sizeof(uint16_t), MEMCPY_DEVICE_TO_HOST,
+              context_->device->GetPrimaryComputeStream());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  auto slot_nonzero = [&](int slot) {
+    for (int h = 0; h < kNumKvHeads; ++h)
+      for (int d = 0; d < kHeadDim; ++d)
+        if (std::fabs(HalfToFp32<float16>(k_after[cache_idx(slot, h, d)])) > 1e-7f) return true;
+    return false;
+  };
+  for (int slot : kNewSlots) {
+    EXPECT_TRUE(slot_nonzero(slot)) << "new-token slot " << slot << " not written by step-4 scatter";
+  }
+  const int kUntouchedSlot = 10;  // block 0, past seq0's {0..7}: neither prefix nor new
+  EXPECT_FALSE(slot_nonzero(kUntouchedSlot)) << "scatter overran into untouched slot " << kUntouchedSlot;
+
+  KLLM_LOG_INFO << "FlashAttentionLayer::Forward() FP16 EXTEND: new_tokens=" << kNewTotal << " prefix=[" << kPrefix0
+                << "," << kPrefix1 << "] nonzero_out=" << nonzero_count;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -414,7 +1032,7 @@ static constexpr int kDecodeBlockSize = 4;  // block_token_num
 static constexpr int kDecodeNumBlocks = 4;
 static constexpr int kDecodeMaxBlocks = 2;  // max blocks per sequence
 
-class TestablePagedAttentionLayer : public PagedAttentionLayer {
+class TestablePagedAttentionLayer : public TestableAttentionRopeLayer<PagedAttentionLayer> {
  public:
   void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype, bool use_qk_norm = false) {
     context_ = ctx;
@@ -444,8 +1062,7 @@ class TestablePagedAttentionLayer : public PagedAttentionLayer {
     k_scale_ = 1.0f;
     v_scale_ = 1.0f;
     is_causal_ = true;
-    no_rope_ = false;
-    cos_sin_cache_ptr_ = nullptr;
+    rotary_embedding_klx_.reset();
 
     mm_quant_mode_ = QUANT_NONE;
     q_lora_rank_ = 0;
@@ -557,11 +1174,12 @@ static void BuildPagedAttnInputs(std::shared_ptr<Context> ctx, std::vector<Tenso
                 ctx->device->GetMemoryManageStream());
   }
 
-  // input[6]: seq_len_host [batch_size], HOST — total tokens per seq after decode
-  Tensor seq_len_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<size_t>(kDecodeBatch)});
+  // input[6]: context_len_device [batch_size], DEVICE — total tokens per seq after decode
+  Tensor context_len_device(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(kDecodeBatch)});
   {
-    int32_t* p = seq_len_host.GetPtr<int32_t>();
-    for (int i = 0; i < kDecodeBatch; ++i) p[i] = kDecodeSeqLen;
+    std::vector<int32_t> lens(kDecodeBatch, kDecodeSeqLen);
+    MemcpyAsync(context_len_device.GetPtr<void>(), lens.data(), lens.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
+                ctx->device->GetMemoryManageStream());
   }
 
   // input[7]: forward_shape (CUDA 13D + Kunlun [13]), HOST
@@ -581,7 +1199,7 @@ static void BuildPagedAttnInputs(std::shared_ptr<Context> ctx, std::vector<Tenso
 
   StreamSynchronize(ctx->device->GetMemoryManageStream());
 
-  inputs = {qkv, pos, slot_mapping, block_table, k_cache, v_cache, seq_len_host, forward_shape, atb_attr};
+  inputs = {qkv, pos, slot_mapping, block_table, k_cache, v_cache, context_len_device, forward_shape, atb_attr};
 
   output_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
                          {static_cast<size_t>(kDecodeBatch), static_cast<size_t>(kOutDim)});
@@ -603,7 +1221,7 @@ TEST_F(KunlunPagedAttentionTest, ForwardFloat16) {
   pa_inputs.layers_block_table = &inputs[3];
   pa_inputs.k_cache_blocks_base = &inputs[4];
   pa_inputs.v_cache_blocks_base = &inputs[5];
-  pa_inputs.seq_len_host = &inputs[6];
+  pa_inputs.context_len_device = &inputs[6];
   pa_inputs.forward_shape = &inputs[7];
   pa_inputs.atb_attention_attr = &inputs[8];
 
@@ -672,7 +1290,7 @@ TEST_F(KunlunPagedAttentionTest, ForwardFloat16WithQkNorm) {
   pa_inputs.layers_block_table = &inputs[3];
   pa_inputs.k_cache_blocks_base = &inputs[4];
   pa_inputs.v_cache_blocks_base = &inputs[5];
-  pa_inputs.seq_len_host = &inputs[6];
+  pa_inputs.context_len_device = &inputs[6];
   pa_inputs.forward_shape = &inputs[7];
   pa_inputs.atb_attention_attr = &inputs[8];
   pa_inputs.query_layernorm_weight = &inputs[9];
@@ -698,78 +1316,81 @@ TEST_F(KunlunPagedAttentionTest, ForwardFloat16WithQkNorm) {
   }
   EXPECT_GT(nonzero, 0) << "All outputs zero — QK-norm paged attention path likely not running";
   KLLM_LOG_INFO << "PagedAttentionLayer::Forward() FP16 qk_norm=true: batch=" << kDecodeBatch << " nonzero=" << nonzero;
+
+  Tensor neox_cache(LOCATION_DEVICE, TYPE_FP16, {2, 8, kHeadDim});
+  ASSERT_NO_FATAL_FAILURE(ExpectForwardNeoxRope(layer, neox_cache, context_->device->GetPrimaryComputeStream(),
+                                                {kDecodeSeqLen - 1, kDecodeSeqLen - 1},
+                                                [&] { return layer.Forward(pa_inputs, outputs); }));
+
+  pa_inputs.query_layernorm_weight = nullptr;
+  EXPECT_FALSE(layer.Forward(pa_inputs, outputs).OK());
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-// cos_sin_cache_ptr construction tests
-//
-// Exercises AttentionLayer::Init()'s cos_sin_cache / neox_cache build logic
-// (attention_layer.cpp lines 143–306) without running the full Forward path.
-// We call FlashAttentionLayer::Init (which delegates to AttentionLayer::Init)
-// with a hand-crafted parameter vector, then read back the device-side cache
-// and verify:
-//   • cos/sin values match the expected math (default + YARN)
-//   • standalone cache layout [max_pos, rotary_dim] = [cos_half | sin_half]
-//   • neox cache layout [2, max_pos, rotary_dim] = [cos_plane | sin_plane] with
-//     each frequency duplicated across both halves
-//   • DeepSeek YARN uses FP32 and skips neox cache
-//   • NO_ROPE / nullptr cos_sin_cache_ptr skip cache construction
-// ═════════════════════════════════════════════════════════════════════════════
-
-// ── Testable subclass exposing protected cos_sin_cache members ──────────────
+// AttentionLayer::Init binds and fills caller-owned compact or NeoX cos/sin tables.
 class TestableAttentionLayerForCache : public FlashAttentionLayer {
  public:
-  void* GetCosSinCachePtr() { return cos_sin_cache_ptr_; }
-  void* GetCosSinCacheNeoxPtr() { return cos_sin_cache_neox_ptr_; }
-  bool GetNoRope() { return no_rope_; }
+  const std::optional<kunlun::RotaryEmbedding>& Rotary() const { return rotary_embedding_klx_; }
+  bool NoRope() const { return no_rope_; }
 };
 
-// ── Helper: build the std::any parameter vector for AttentionLayer::Init ────
-//
-// Parameter order must match attention_layer.cpp Init() exactly.
-// We use small max_position_embeddings to keep the test fast.
-static std::vector<std::any> BuildCacheInitParams(int max_pos, int rotary_dim, float theta, bool use_qk_norm,
-                                                  bool is_neox, PositionEncoding pos_enc, void* cos_sin_cache_ptr,
-                                                  RoPEScalingFactor rope_scaling, bool enable_qk_pre_norm = false) {
-  std::vector<std::any> params;
-  params.push_back(std::any(QUANT_NONE));                                // mm_quant_mode_
-  params.push_back(std::any(1e-6f));                                     // layernorm_eps_
-  params.push_back(std::any(use_qk_norm));                               // use_qk_norm_
-  params.push_back(std::any(0));                                         // layer_index_
-  params.push_back(std::any(kLayerNum));                                 // layer_num_
-  params.push_back(std::any(max_pos));                                   // max_position_embeddings_
-  params.push_back(std::any(kNumHeads));                                 // num_heads_
-  params.push_back(std::any(kNumKvHeads));                               // num_kv_heads_
-  params.push_back(std::any(kHeadDim));                                  // head_size_
-  params.push_back(std::any((kNumHeads + 2 * kNumKvHeads) * kHeadDim));  // stride_size_
-  params.push_back(std::any(size_t{1}));                                 // tensor_para_size_
-  params.push_back(std::any(DataType::TYPE_FP16));                       // kv_cache_dtype_
-  params.push_back(std::any(1.0f));                                      // k_scale_
-  params.push_back(std::any(1.0f));                                      // v_scale_
-  params.push_back(std::any(rotary_dim));                                // rotary_dim (Init extracts as const int)
-  params.push_back(std::any(theta));                                     // base_
-  params.push_back(std::any(static_cast<uint32_t>(0)));                  // qk_rope_head_dim_
-  params.push_back(std::any(static_cast<uint32_t>(0)));                  // qk_nope_head_dim_
-  params.push_back(std::any(static_cast<uint32_t>(0)));                  // q_lora_rank_
-  params.push_back(std::any(static_cast<uint32_t>(0)));                  // kv_lora_rank_
-  params.push_back(std::any(static_cast<uint32_t>(0)));                  // v_head_dim_
-  params.push_back(std::any(is_neox));                                   // is_neox
-  params.push_back(std::any(pos_enc));                                   // position_encoding
-  params.push_back(std::any(cos_sin_cache_ptr));                         // cos_sin_cache_ptr (void*)
-  params.push_back(std::any(rope_scaling));                              // rope_scaling_factor_config
-  params.push_back(std::any(size_t{1}));                                 // max_batch_size
-  params.push_back(std::any(size_t{0}));                                 // attn_temperature_tuning
-  params.push_back(std::any(0.0f));                                      // attn_scale_ (overwritten for yarn)
-  params.push_back(std::any(size_t{0}));                                 // floor_scale_
-  params.push_back(std::any(false));                                     // is_multi_token_forward
-  // mrope/xdrope section ptr (consumed but not any_cast by Init)
-  params.push_back(std::any(nullptr));
-  // enable_qk_pre_norm_before_rotary_pos
-  params.push_back(std::any(enable_qk_pre_norm));
-  return params;
+struct CacheInitOptions {
+  int max_pos = 64;
+  int rotary_dim = 128;
+  float theta = 10000.0f;
+  bool use_qk_norm = false;
+  bool enable_qk_pre_norm = false;
+  bool is_neox = true;
+  PositionEncoding position_encoding = PositionEncoding::ROPE;
+  uint32_t head_dim = kHeadDim;
+  uint32_t rope_head_dim = 0;
+  uint32_t nope_head_dim = 0;
+  RoPEScalingFactor rope;
+};
+
+// Keep the positional Init interface in one place; test cases use named options.
+static std::vector<std::any> BuildCacheInitParams(const CacheInitOptions& c, void* cache) {
+  return {QUANT_NONE,
+          1e-6f,
+          c.use_qk_norm,
+          0,
+          kLayerNum,
+          c.max_pos,
+          kNumHeads,
+          kNumKvHeads,
+          c.head_dim,
+          static_cast<int>((kNumHeads + 2 * kNumKvHeads) * c.head_dim),
+          size_t{1},
+          TYPE_FP16,
+          1.0f,
+          1.0f,
+          static_cast<uint32_t>(c.rotary_dim),
+          c.theta,
+          c.rope_head_dim,
+          c.nope_head_dim,
+          uint32_t{0},
+          uint32_t{0},
+          uint32_t{0},
+          c.is_neox,
+          c.position_encoding,
+          cache,
+          c.rope,
+          size_t{1},
+          size_t{0},
+          0.0f,
+          size_t{0},
+          false,
+          nullptr,
+          c.enable_qk_pre_norm};
 }
 
-// ── Helper: compute reference cos/sin on host ───────────────────────────────
+static RoPEScalingFactor YarnConfig(float factor) {
+  RoPEScalingFactor rope;
+  rope.type = "yarn";
+  rope.factor = factor;
+  rope.original_max_position_embeddings = 4096;
+  return rope;
+}
+
 static void ComputeRefCosSin(int max_pos, int rotary_dim, float theta, std::vector<float>& cos_vals,
                              std::vector<float>& sin_vals, const RoPEScalingFactor& rope_scaling = {}) {
   int half_dim = rotary_dim / 2;
@@ -831,399 +1452,249 @@ static void ComputeRefCosSin(int max_pos, int rotary_dim, float theta, std::vect
   }
 }
 
-// ── Test fixture for cos_sin_cache tests ─────────────────────────────────────
 class KunlunCosSinCacheTest : public testing::Test {
  protected:
   void SetUp() override {
     context_ = std::make_shared<Context>();
     context_->device = std::make_shared<DeviceContext>(1);
-    // BaseLayer::Init accesses context_->global->GetTensorParallelSize() and
-    // runtime_config.parallel_basic_config; both must be initialized to avoid segfault.
-    context_->global = std::make_shared<GlobalContext>(/*tp=*/1, /*attn_dp=*/1, /*max_batch=*/1, /*env=*/nullptr);
-    ReleaseNeoxCosSinCache();  // ensure clean state between tests
+    context_->global = std::make_shared<GlobalContext>(1, 1, 1, nullptr);
+    runtime_.inter_data_type = TYPE_FP16;
+    runtime_.attn_backend_config.block_token_num = kBlockTokenNum;
+    runtime_.attn_backend_config.block_size = kBlockTokenNum * kNumKvHeads * kHeadDim * sizeof(uint16_t);
   }
-  void TearDown() override { ReleaseNeoxCosSinCache(); }
 
-  std::shared_ptr<Context> context_{nullptr};
+  Status Init(TestableAttentionLayerForCache& layer, void* cache, const CacheInitOptions& options = {}) {
+    return layer.Init(BuildCacheInitParams(options, cache), runtime_, context_, 0);
+  }
+
+  Tensor MakeCache(DataType dtype, std::vector<size_t> shape) {
+    Tensor cache(LOCATION_DEVICE, dtype, shape);
+    const std::vector<uint8_t> sentinel(cache.GetTotalBytes(), 0xA5);
+    Memcpy(cache.GetPtr<void>(), sentinel.data(), cache.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    return cache;
+  }
+
+  template <typename T>
+  std::vector<T> ReadCache(const Tensor& cache) {
+    std::vector<T> host(cache.GetTotalBytes() / sizeof(T));
+    Memcpy(host.data(), cache.GetPtr<void>(), cache.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    return host;
+  }
+
+  template <typename T>
+  void ExpectCache(const Tensor& cache, const CacheInitOptions& c,
+                   kunlun::CosSinCacheLayout layout = kunlun::CosSinCacheLayout::kCosSin, float tolerance = 0.02f) {
+    using HostType = std::conditional_t<std::is_same_v<T, float>, float, uint16_t>;
+    const auto host = ReadCache<HostType>(cache);
+    auto decode = [](HostType value) {
+      if constexpr (std::is_same_v<T, float>) {
+        return value;
+      } else {
+        return HalfToFp32<T>(value);
+      }
+    };
+    std::vector<float> cos, sin;
+    ComputeRefCosSin(c.max_pos, c.rotary_dim, c.theta, cos, sin, c.rope);
+    const int half = c.rotary_dim / 2;
+    const size_t plane = c.max_pos * c.rotary_dim;
+    for (int pos = 0; pos < c.max_pos; ++pos) {
+      for (int i = 0; i < half; ++i) {
+        SCOPED_TRACE(testing::Message() << "pos=" << pos << " frequency=" << i);
+        const size_t row = pos * c.rotary_dim;
+        const float expected_cos = cos[pos * half + i], expected_sin = sin[pos * half + i];
+        if (layout == kunlun::CosSinCacheLayout::kNeox) {
+          for (int offset : {i, half + i}) {
+            EXPECT_NEAR(decode(host[row + offset]), expected_cos, tolerance);
+            EXPECT_NEAR(decode(host[plane + row + offset]), expected_sin, tolerance);
+          }
+        } else {
+          EXPECT_NEAR(decode(host[row + i]), expected_cos, tolerance);
+          EXPECT_NEAR(decode(host[row + half + i]), expected_sin, tolerance);
+        }
+      }
+    }
+  }
+
+  std::shared_ptr<Context> context_;
+  RuntimeConfig runtime_;
 };
 
-// ── Test: default RoPE fills standalone cos_sin_cache (FP16) ─────────────────
-TEST_F(KunlunCosSinCacheTest, DefaultRopeFillsStandaloneCacheFp16) {
-  constexpr int kMaxPos = 64;
-  constexpr int kRotaryDim = 128;
-  constexpr float kTheta = 10000.0f;
-
-  // Allocate device buffer for cos_sin_cache: [max_pos, rotary_dim] * fp16
-  size_t cache_bytes = static_cast<size_t>(kMaxPos) * kRotaryDim * sizeof(uint16_t);
-  void* cos_sin_cache_dev = nullptr;
-  ASSERT_EQ(xpu_malloc(&cos_sin_cache_dev, cache_bytes), 0) << "Failed to allocate cos_sin_cache device buffer";
-  // Zero-fill to detect unfilled entries
-  std::vector<uint16_t> zeros(kMaxPos * kRotaryDim, 0);
-  MemcpyAsync(cos_sin_cache_dev, zeros.data(), cache_bytes, MEMCPY_HOST_TO_DEVICE,
-              context_->device->GetMemoryManageStream());
-  StreamSynchronize(context_->device->GetMemoryManageStream());
-
-  RoPEScalingFactor rope_scaling;  // default type
-  auto params = BuildCacheInitParams(kMaxPos, kRotaryDim, kTheta, /*use_qk_norm=*/false, /*is_neox=*/true,
-                                     PositionEncoding::ROPE, cos_sin_cache_dev, rope_scaling);
-
-  RuntimeConfig runtime_config;
-  runtime_config.attn_backend_config.block_size = kBlockTokenNum * kNumKvHeads * kHeadDim * sizeof(uint16_t);
-  runtime_config.attn_backend_config.block_token_num = kBlockTokenNum;
-  runtime_config.inter_data_type = DataType::TYPE_FP16;
-
-  TestableAttentionLayerForCache layer;
-  Status status = layer.Init(params, runtime_config, context_, /*rank=*/0);
-  ASSERT_TRUE(status.OK()) << "Init failed: " << status.ToString();
-
-  // cos_sin_cache_ptr_ should be set (not fused path)
-  EXPECT_EQ(layer.GetCosSinCachePtr(), cos_sin_cache_dev);
-  // neox cache should NOT be built (no qk_norm)
-  EXPECT_EQ(layer.GetCosSinCacheNeoxPtr(), nullptr);
-
-  // Read back and verify values
-  std::vector<uint16_t> cache_host(kMaxPos * kRotaryDim);
-  MemcpyAsync(cache_host.data(), cos_sin_cache_dev, cache_bytes, MEMCPY_DEVICE_TO_HOST,
-              context_->device->GetMemoryManageStream());
-  StreamSynchronize(context_->device->GetMemoryManageStream());
-
-  // Reference
-  std::vector<float> ref_cos, ref_sin;
-  ComputeRefCosSin(kMaxPos, kRotaryDim, kTheta, ref_cos, ref_sin);
-
-  int half_dim = kRotaryDim / 2;
-  for (int pos = 0; pos < kMaxPos; ++pos) {
-    for (int i = 0; i < half_dim; ++i) {
-      float expected_cos = ref_cos[pos * half_dim + i];
-      float expected_sin = ref_sin[pos * half_dim + i];
-      float actual_cos = HalfToFp32<float16>(cache_host[pos * kRotaryDim + i]);
-      float actual_sin = HalfToFp32<float16>(cache_host[pos * kRotaryDim + half_dim + i]);
-      EXPECT_NEAR(actual_cos, expected_cos, 0.02f) << "cos mismatch at pos=" << pos << " i=" << i;
-      EXPECT_NEAR(actual_sin, expected_sin, 0.02f) << "sin mismatch at pos=" << pos << " i=" << i;
-    }
+TEST_F(KunlunCosSinCacheTest, StandaloneCachesMatchReference) {
+  for (bool yarn : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "yarn=" << yarn);
+    CacheInitOptions c;
+    if (yarn) c.rope = YarnConfig(4.0f);
+    auto cache = MakeCache(TYPE_FP16, {size_t(c.max_pos), size_t(c.rotary_dim)});
+    TestableAttentionLayerForCache layer;
+    ASSERT_TRUE(Init(layer, cache.GetPtr<void>(), c).OK());
+    ASSERT_TRUE(layer.Rotary().has_value());
+    EXPECT_EQ(layer.Rotary()->GetCosSinCache(), cache.GetPtr<void>());
+    EXPECT_EQ(layer.Rotary()->GetCosSinCacheLayout(), kunlun::CosSinCacheLayout::kCosSin);
+    ExpectCache<float16>(cache, c);
   }
-
-  xpu_free(cos_sin_cache_dev);
 }
 
-// ── Test: YARN scaling fills cos_sin_cache with interpolated frequencies ─────
-TEST_F(KunlunCosSinCacheTest, YarnScalingFillsStandaloneCache) {
-  constexpr int kMaxPos = 64;
-  constexpr int kRotaryDim = 128;
-  constexpr float kTheta = 10000.0f;
-
-  size_t cache_bytes = static_cast<size_t>(kMaxPos) * kRotaryDim * sizeof(uint16_t);
-  void* cos_sin_cache_dev = nullptr;
-  ASSERT_EQ(xpu_malloc(&cos_sin_cache_dev, cache_bytes), 0);
-  std::vector<uint16_t> zeros(kMaxPos * kRotaryDim, 0);
-  MemcpyAsync(cos_sin_cache_dev, zeros.data(), cache_bytes, MEMCPY_HOST_TO_DEVICE,
-              context_->device->GetMemoryManageStream());
-  StreamSynchronize(context_->device->GetMemoryManageStream());
-
-  RoPEScalingFactor rope_scaling;
-  rope_scaling.type = "yarn";
-  rope_scaling.factor = 4.0f;
-  rope_scaling.beta_fast = 32.0f;
-  rope_scaling.beta_slow = 1.0f;
-  rope_scaling.original_max_position_embeddings = 4096;
-  rope_scaling.use_deepseek_rope = false;
-
-  auto params = BuildCacheInitParams(kMaxPos, kRotaryDim, kTheta, /*use_qk_norm=*/false, /*is_neox=*/true,
-                                     PositionEncoding::ROPE, cos_sin_cache_dev, rope_scaling);
-
-  RuntimeConfig runtime_config;
-  runtime_config.attn_backend_config.block_size = kBlockTokenNum * kNumKvHeads * kHeadDim * sizeof(uint16_t);
-  runtime_config.attn_backend_config.block_token_num = kBlockTokenNum;
-  runtime_config.inter_data_type = DataType::TYPE_FP16;
-
-  TestableAttentionLayerForCache layer;
-  Status status = layer.Init(params, runtime_config, context_, 0);
-  ASSERT_TRUE(status.OK()) << "Init failed: " << status.ToString();
-
-  EXPECT_EQ(layer.GetCosSinCachePtr(), cos_sin_cache_dev);
-  EXPECT_EQ(layer.GetCosSinCacheNeoxPtr(), nullptr);
-
-  // Read back
-  std::vector<uint16_t> cache_host(kMaxPos * kRotaryDim);
-  MemcpyAsync(cache_host.data(), cos_sin_cache_dev, cache_bytes, MEMCPY_DEVICE_TO_HOST,
-              context_->device->GetMemoryManageStream());
-  StreamSynchronize(context_->device->GetMemoryManageStream());
-
-  // Reference with YARN
-  std::vector<float> ref_cos, ref_sin;
-  ComputeRefCosSin(kMaxPos, kRotaryDim, kTheta, ref_cos, ref_sin, rope_scaling);
-
-  int half_dim = kRotaryDim / 2;
-  // With YARN factor=4, the mscale should be > 1
-  float expected_mscale = 0.1f * std::log(rope_scaling.factor) + 1.0f;
-  EXPECT_GT(expected_mscale, 1.0f);
-
-  for (int pos = 0; pos < kMaxPos; ++pos) {
-    for (int i = 0; i < half_dim; ++i) {
-      float expected_cos = ref_cos[pos * half_dim + i];
-      float expected_sin = ref_sin[pos * half_dim + i];
-      float actual_cos = HalfToFp32<float16>(cache_host[pos * kRotaryDim + i]);
-      float actual_sin = HalfToFp32<float16>(cache_host[pos * kRotaryDim + half_dim + i]);
-      EXPECT_NEAR(actual_cos, expected_cos, 0.02f) << "YARN cos mismatch at pos=" << pos << " i=" << i;
-      EXPECT_NEAR(actual_sin, expected_sin, 0.02f) << "YARN sin mismatch at pos=" << pos << " i=" << i;
-    }
-  }
-
-  xpu_free(cos_sin_cache_dev);
-}
-
-// ── Test: QK-norm builds neox-format cos_sin_cache with duplicated freqs ─────
 TEST_F(KunlunCosSinCacheTest, QkNormBuildsNeoxCache) {
-  constexpr int kMaxPos = 64;
-  constexpr int kRotaryDim = 128;
-  constexpr float kTheta = 1000000.0f;
-
-  // standalone cache buffer (will be nulled by Init since fused path is active)
-  size_t standalone_bytes = static_cast<size_t>(kMaxPos) * kRotaryDim * sizeof(uint16_t);
-  void* cos_sin_cache_dev = nullptr;
-  ASSERT_EQ(xpu_malloc(&cos_sin_cache_dev, standalone_bytes), 0);
-  std::vector<uint16_t> zeros(kMaxPos * kRotaryDim, 0);
-  MemcpyAsync(cos_sin_cache_dev, zeros.data(), standalone_bytes, MEMCPY_HOST_TO_DEVICE,
-              context_->device->GetMemoryManageStream());
-  StreamSynchronize(context_->device->GetMemoryManageStream());
-
-  RoPEScalingFactor rope_scaling;  // default
-  auto params = BuildCacheInitParams(kMaxPos, kRotaryDim, kTheta, /*use_qk_norm=*/true, /*is_neox=*/true,
-                                     PositionEncoding::ROPE, cos_sin_cache_dev, rope_scaling);
-
-  RuntimeConfig runtime_config;
-  runtime_config.attn_backend_config.block_size = kBlockTokenNum * kNumKvHeads * kHeadDim * sizeof(uint16_t);
-  runtime_config.attn_backend_config.block_token_num = kBlockTokenNum;
-  runtime_config.inter_data_type = DataType::TYPE_FP16;
-
-  TestableAttentionLayerForCache layer;
-  Status status = layer.Init(params, runtime_config, context_, 0);
-  ASSERT_TRUE(status.OK()) << "Init failed: " << status.ToString();
-
-  // With QK-norm + default rope, fused path is active:
-  //   cos_sin_cache_ptr_ should be nullptr (standalone not used)
-  //   cos_sin_cache_neox_ptr_ should be allocated
-  EXPECT_EQ(layer.GetCosSinCachePtr(), nullptr);
-  void* neox_ptr = layer.GetCosSinCacheNeoxPtr();
-  ASSERT_NE(neox_ptr, nullptr) << "neox cache should be allocated when use_qk_norm=true";
-
-  // Read back neox cache: layout [2, max_pos, rotary_dim] = [cos_plane | sin_plane]
-  size_t neox_bytes = static_cast<size_t>(2) * kMaxPos * kRotaryDim * sizeof(uint16_t);
-  std::vector<uint16_t> neox_host(2 * kMaxPos * kRotaryDim);
-  MemcpyAsync(neox_host.data(), neox_ptr, neox_bytes, MEMCPY_DEVICE_TO_HOST, context_->device->GetMemoryManageStream());
-  StreamSynchronize(context_->device->GetMemoryManageStream());
-
-  // Reference
-  std::vector<float> ref_cos, ref_sin;
-  ComputeRefCosSin(kMaxPos, kRotaryDim, kTheta, ref_cos, ref_sin);
-
-  int half_dim = kRotaryDim / 2;
-  uint16_t* cos_plane = neox_host.data();
-  uint16_t* sin_plane = neox_host.data() + kMaxPos * kRotaryDim;
-
-  for (int pos = 0; pos < kMaxPos; ++pos) {
-    for (int i = 0; i < half_dim; ++i) {
-      float expected_cos = ref_cos[pos * half_dim + i];
-      float expected_sin = ref_sin[pos * half_dim + i];
-
-      // cos_plane: freq i duplicated to both [i] and [half_dim + i]
-      float cos_first = HalfToFp32<float16>(cos_plane[pos * kRotaryDim + i]);
-      float cos_second = HalfToFp32<float16>(cos_plane[pos * kRotaryDim + half_dim + i]);
-      EXPECT_NEAR(cos_first, expected_cos, 0.02f) << "neox cos[i] mismatch at pos=" << pos << " i=" << i;
-      EXPECT_NEAR(cos_second, expected_cos, 0.02f) << "neox cos[half+i] mismatch at pos=" << pos << " i=" << i;
-
-      // sin_plane: freq i duplicated to both [i] and [half_dim + i]
-      float sin_first = HalfToFp32<float16>(sin_plane[pos * kRotaryDim + i]);
-      float sin_second = HalfToFp32<float16>(sin_plane[pos * kRotaryDim + half_dim + i]);
-      EXPECT_NEAR(sin_first, expected_sin, 0.02f) << "neox sin[i] mismatch at pos=" << pos << " i=" << i;
-      EXPECT_NEAR(sin_second, expected_sin, 0.02f) << "neox sin[half+i] mismatch at pos=" << pos << " i=" << i;
-    }
+  for (bool pre_norm : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "pre_norm=" << pre_norm);
+    CacheInitOptions c;
+    c.theta = 1000000.0f;
+    c.use_qk_norm = !pre_norm;
+    c.enable_qk_pre_norm = pre_norm;
+    auto cache = MakeCache(TYPE_FP16, {2, size_t(c.max_pos), size_t(c.rotary_dim)});
+    TestableAttentionLayerForCache layer;
+    ASSERT_TRUE(Init(layer, cache.GetPtr<void>(), c).OK());
+    ASSERT_TRUE(layer.Rotary().has_value());
+    EXPECT_EQ(layer.Rotary()->GetCosSinCache(), cache.GetPtr<void>());
+    EXPECT_EQ(layer.Rotary()->GetCosSinCacheLayout(), kunlun::CosSinCacheLayout::kNeox);
+    ExpectCache<float16>(cache, c, kunlun::CosSinCacheLayout::kNeox);
   }
-
-  xpu_free(cos_sin_cache_dev);
 }
 
-// ── Test: DeepSeek YARN uses FP32 cache and skips neox cache ─────────────────
-TEST_F(KunlunCosSinCacheTest, DeepSeekYarnUsesFp32AndSkipsNeox) {
-  constexpr int kMaxPos = 64;
-  constexpr int kRotaryDim = 64;  // deepseek uses qk_rope_head_dim as rotary_dim
-  constexpr float kTheta = 10000.0f;
-
-  // FP32 cache buffer
-  size_t cache_bytes = static_cast<size_t>(kMaxPos) * kRotaryDim * sizeof(float);
-  void* cos_sin_cache_dev = nullptr;
-  ASSERT_EQ(xpu_malloc(&cos_sin_cache_dev, cache_bytes), 0);
-  std::vector<float> zeros(kMaxPos * kRotaryDim, 0.0f);
-  MemcpyAsync(cos_sin_cache_dev, zeros.data(), cache_bytes, MEMCPY_HOST_TO_DEVICE,
-              context_->device->GetMemoryManageStream());
-  StreamSynchronize(context_->device->GetMemoryManageStream());
-
-  RoPEScalingFactor rope_scaling;
-  rope_scaling.type = "yarn";
-  rope_scaling.factor = 40.0f;
-  rope_scaling.beta_fast = 32.0f;
-  rope_scaling.beta_slow = 1.0f;
-  rope_scaling.original_max_position_embeddings = 4096;
-  rope_scaling.use_deepseek_rope = true;
-  rope_scaling.mscale = 0.707f;
-  rope_scaling.mscale_all_dim = 0.707f;
-
-  // DeepSeek YARN overrides rotary_dim to qk_rope_head_dim_.
-  // We need qk_rope_head_dim_ == kRotaryDim and qk_nope_head_dim_ > 0 for attn_scale.
-  auto params = BuildCacheInitParams(kMaxPos, kRotaryDim, kTheta, /*use_qk_norm=*/false, /*is_neox=*/true,
-                                     PositionEncoding::ROPE, cos_sin_cache_dev, rope_scaling);
-  // Override qk_rope_head_dim_ and qk_nope_head_dim_ for DeepSeek
-  params[16] = std::any(static_cast<uint32_t>(kRotaryDim));  // qk_rope_head_dim_
-  params[17] = std::any(static_cast<uint32_t>(128));         // qk_nope_head_dim_
-
-  RuntimeConfig runtime_config;
-  runtime_config.attn_backend_config.block_size = kBlockTokenNum * kNumKvHeads * kHeadDim * sizeof(uint16_t);
-  runtime_config.attn_backend_config.block_token_num = kBlockTokenNum;
-  runtime_config.inter_data_type = DataType::TYPE_FP16;
-
-  TestableAttentionLayerForCache layer;
-  Status status = layer.Init(params, runtime_config, context_, 0);
-  ASSERT_TRUE(status.OK()) << "Init failed: " << status.ToString();
-
-  // DeepSeek YARN: standalone cache IS used (not fused), neox cache is SKIPPED
-  EXPECT_EQ(layer.GetCosSinCachePtr(), cos_sin_cache_dev);
-  EXPECT_EQ(layer.GetCosSinCacheNeoxPtr(), nullptr)
-      << "neox cache should be skipped for DeepSeek YARN (fp32 incompatible with fp16/bf16 kernel)";
-
-  // Read back FP32 cache
-  std::vector<float> cache_host(kMaxPos * kRotaryDim);
-  MemcpyAsync(cache_host.data(), cos_sin_cache_dev, cache_bytes, MEMCPY_DEVICE_TO_HOST,
-              context_->device->GetMemoryManageStream());
-  StreamSynchronize(context_->device->GetMemoryManageStream());
-
-  // Reference with DeepSeek YARN
-  std::vector<float> ref_cos, ref_sin;
-  ComputeRefCosSin(kMaxPos, kRotaryDim, kTheta, ref_cos, ref_sin, rope_scaling);
-
-  int half_dim = kRotaryDim / 2;
-  for (int pos = 0; pos < kMaxPos; ++pos) {
-    for (int i = 0; i < half_dim; ++i) {
-      float expected_cos = ref_cos[pos * half_dim + i];
-      float expected_sin = ref_sin[pos * half_dim + i];
-      float actual_cos = cache_host[pos * kRotaryDim + i];
-      float actual_sin = cache_host[pos * kRotaryDim + half_dim + i];
-      // FP32 should be very precise
-      EXPECT_NEAR(actual_cos, expected_cos, 1e-4f) << "DeepSeek YARN FP32 cos mismatch at pos=" << pos << " i=" << i;
-      EXPECT_NEAR(actual_sin, expected_sin, 1e-4f) << "DeepSeek YARN FP32 sin mismatch at pos=" << pos << " i=" << i;
-    }
+TEST_F(KunlunCosSinCacheTest, DeepSeekCachesUseDedicatedHeadDimension) {
+  for (bool yarn : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "yarn=" << yarn);
+    CacheInitOptions c;
+    c.max_pos = yarn ? 64 : 16;
+    // The default V4.1 path supplies only the dedicated RoPE dimension.
+    c.rotary_dim = yarn ? 64 : 0;
+    c.head_dim = yarn ? 192 : 512;
+    c.rope_head_dim = 64;
+    c.nope_head_dim = c.head_dim - c.rope_head_dim;
+    c.is_neox = yarn;
+    if (yarn) c.rope = YarnConfig(40.0f);
+    c.rope.use_deepseek_rope = true;
+    c.rope.mscale = c.rope.mscale_all_dim = 0.707f;
+    runtime_.inter_data_type = yarn ? TYPE_FP16 : TYPE_FP32;
+    auto cache = MakeCache(TYPE_FP32, {size_t(c.max_pos), c.rope_head_dim});
+    TestableAttentionLayerForCache layer;
+    ASSERT_TRUE(Init(layer, cache.GetPtr<void>(), c).OK());
+    ASSERT_TRUE(layer.Rotary().has_value());
+    EXPECT_EQ(layer.Rotary()->GetCosSinCache(), cache.GetPtr<void>());
+    EXPECT_EQ(layer.Rotary()->GetCosSinCacheLayout(), kunlun::CosSinCacheLayout::kCosSin);
+    EXPECT_EQ(layer.Rotary()->GetRotaryDim(), c.rope_head_dim);
+    c.rotary_dim = c.rope_head_dim;
+    ExpectCache<float>(cache, c, kunlun::CosSinCacheLayout::kCosSin, yarn ? 1e-4f : 1e-5f);
   }
-
-  xpu_free(cos_sin_cache_dev);
 }
 
-// ── Test: NO_ROPE skips cache construction ───────────────────────────────────
-TEST_F(KunlunCosSinCacheTest, NoRopeSkipsCacheConstruction) {
-  constexpr int kMaxPos = 32;
-  constexpr int kRotaryDim = 128;
-  constexpr float kTheta = 10000.0f;
-
-  // Allocate a dummy buffer — it should remain untouched
-  size_t cache_bytes = static_cast<size_t>(kMaxPos) * kRotaryDim * sizeof(uint16_t);
-  void* cos_sin_cache_dev = nullptr;
-  ASSERT_EQ(xpu_malloc(&cos_sin_cache_dev, cache_bytes), 0);
-  // Fill with a sentinel pattern
-  std::vector<uint16_t> sentinel(kMaxPos * kRotaryDim, 0xABCD);
-  MemcpyAsync(cos_sin_cache_dev, sentinel.data(), cache_bytes, MEMCPY_HOST_TO_DEVICE,
-              context_->device->GetMemoryManageStream());
-  StreamSynchronize(context_->device->GetMemoryManageStream());
-
-  RoPEScalingFactor rope_scaling;
-  auto params = BuildCacheInitParams(kMaxPos, kRotaryDim, kTheta, /*use_qk_norm=*/false, /*is_neox=*/true,
-                                     PositionEncoding::NO_ROPE, cos_sin_cache_dev, rope_scaling);
-
-  RuntimeConfig runtime_config;
-  runtime_config.attn_backend_config.block_size = kBlockTokenNum * kNumKvHeads * kHeadDim * sizeof(uint16_t);
-  runtime_config.attn_backend_config.block_token_num = kBlockTokenNum;
-  runtime_config.inter_data_type = DataType::TYPE_FP16;
-
-  TestableAttentionLayerForCache layer;
-  Status status = layer.Init(params, runtime_config, context_, 0);
-  ASSERT_TRUE(status.OK()) << "Init failed: " << status.ToString();
-
-  EXPECT_TRUE(layer.GetNoRope());
-  // cos_sin_cache_ptr_ should still be set (not fused path), but cache content should NOT be overwritten
-  EXPECT_EQ(layer.GetCosSinCachePtr(), cos_sin_cache_dev);
-  EXPECT_EQ(layer.GetCosSinCacheNeoxPtr(), nullptr);
-
-  // Read back and verify sentinel is intact (cache was NOT filled)
-  std::vector<uint16_t> cache_host(kMaxPos * kRotaryDim);
-  MemcpyAsync(cache_host.data(), cos_sin_cache_dev, cache_bytes, MEMCPY_DEVICE_TO_HOST,
-              context_->device->GetMemoryManageStream());
-  StreamSynchronize(context_->device->GetMemoryManageStream());
-
-  for (size_t i = 0; i < cache_host.size(); ++i) {
-    EXPECT_EQ(cache_host[i], 0xABCD) << "cache was overwritten at index " << i << " despite NO_ROPE";
+TEST_F(KunlunCosSinCacheTest, SkippedRopeLeavesCallerBufferUntouched) {
+  for (auto encoding : {PositionEncoding::NO_ROPE, PositionEncoding::LEARNED_ABSOLUTE, PositionEncoding::ROPE}) {
+    SCOPED_TRACE(testing::Message() << "position_encoding=" << static_cast<int>(encoding));
+    CacheInitOptions c;
+    c.max_pos = 32;
+    c.position_encoding = encoding;
+    Tensor cache(LOCATION_DEVICE, TYPE_FP16, {size_t(c.max_pos), size_t(c.rotary_dim)});
+    const std::vector<uint16_t> sentinel(cache.GetElementNumber(), 0xABCD);
+    Memcpy(cache.GetPtr<void>(), sentinel.data(), cache.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    TestableAttentionLayerForCache layer;
+    ASSERT_TRUE(Init(layer, encoding == PositionEncoding::ROPE ? nullptr : cache.GetPtr<void>(), c).OK());
+    EXPECT_EQ(layer.NoRope(), encoding != PositionEncoding::ROPE);
+    EXPECT_FALSE(layer.Rotary().has_value());
+    EXPECT_EQ(ReadCache<uint16_t>(cache), sentinel);
   }
-
-  xpu_free(cos_sin_cache_dev);
 }
 
-// ── Test: nullptr cos_sin_cache_ptr skips all cache construction ─────────────
-TEST_F(KunlunCosSinCacheTest, NullptrCosSinCachePtrSkipsConstruction) {
-  constexpr int kMaxPos = 32;
-  constexpr int kRotaryDim = 128;
-  constexpr float kTheta = 10000.0f;
-
-  RoPEScalingFactor rope_scaling;
-  auto params = BuildCacheInitParams(kMaxPos, kRotaryDim, kTheta, /*use_qk_norm=*/false, /*is_neox=*/true,
-                                     PositionEncoding::ROPE, /*cos_sin_cache_ptr=*/nullptr, rope_scaling);
-
-  RuntimeConfig runtime_config;
-  runtime_config.attn_backend_config.block_size = kBlockTokenNum * kNumKvHeads * kHeadDim * sizeof(uint16_t);
-  runtime_config.attn_backend_config.block_token_num = kBlockTokenNum;
-  runtime_config.inter_data_type = DataType::TYPE_FP16;
-
-  TestableAttentionLayerForCache layer;
-  Status status = layer.Init(params, runtime_config, context_, 0);
-  ASSERT_TRUE(status.OK()) << "Init failed: " << status.ToString();
-
-  EXPECT_EQ(layer.GetCosSinCachePtr(), nullptr);
-  EXPECT_EQ(layer.GetCosSinCacheNeoxPtr(), nullptr);
-}
-
-// ── Test: neox cache is shared across layers (g_neox_cache_map dedup) ───────
 TEST_F(KunlunCosSinCacheTest, NeoxCacheSharedAcrossLayers) {
-  constexpr int kMaxPos = 32;
-  constexpr int kRotaryDim = 128;
-  constexpr float kTheta = 1000000.0f;
+  CacheInitOptions c;
+  c.max_pos = 32;
+  c.theta = 1000000.0f;
+  c.use_qk_norm = true;
+  auto cache = MakeCache(TYPE_FP16, {2, size_t(c.max_pos), size_t(c.rotary_dim)});
+  TestableAttentionLayerForCache first, second;
+  ASSERT_TRUE(Init(first, cache.GetPtr<void>(), c).OK());
+  const auto before = ReadCache<uint16_t>(cache);
+  ASSERT_TRUE(Init(second, cache.GetPtr<void>(), c).OK());
+  for (const auto* layer : {&first, &second}) {
+    ASSERT_TRUE(layer->Rotary().has_value());
+    EXPECT_EQ(layer->Rotary()->GetCosSinCache(), cache.GetPtr<void>());
+    EXPECT_EQ(layer->Rotary()->GetCosSinCacheLayout(), kunlun::CosSinCacheLayout::kNeox);
+  }
+  EXPECT_EQ(ReadCache<uint16_t>(cache), before);
+}
 
-  size_t standalone_bytes = static_cast<size_t>(kMaxPos) * kRotaryDim * sizeof(uint16_t);
-  void* cos_sin_cache_dev = nullptr;
-  ASSERT_EQ(xpu_malloc(&cos_sin_cache_dev, standalone_bytes), 0);
+TEST_F(KunlunCosSinCacheTest, Bf16YarnLayoutsAgreeAndStayWithinAllocation) {
+  constexpr int kMaxPos = 17, kRotaryDim = 64;
+  constexpr size_t kGuardElements = 16;
+  constexpr uint16_t kSentinel = 0x4321;
+  kunlun::RotaryEmbeddingParam params;
+  params.rotary_dim = kRotaryDim;
+  params.max_position_embeddings = kMaxPos;
+  params.rotary_embedding_type = kunlun::RotaryEmbeddingType::kYarnScaling;
+  params.scaling_factor = 4.0f;
+  params.original_max_position_embeddings = 4096;
+  params.mscale = 1.25f;
+  params.is_neox = false;
+  const size_t plane_elements = kMaxPos * kRotaryDim;
+  std::vector<std::vector<uint16_t>> caches;
+  for (auto layout : {kunlun::CosSinCacheLayout::kCosSin, kunlun::CosSinCacheLayout::kNeox}) {
+    SCOPED_TRACE(testing::Message() << "layout=" << static_cast<int>(layout));
+    const size_t elements = plane_elements * (layout == kunlun::CosSinCacheLayout::kNeox ? 2 : 1);
+    Tensor cache(LOCATION_DEVICE, TYPE_BF16, {elements + kGuardElements});
+    const std::vector<uint16_t> sentinel(elements + kGuardElements, kSentinel);
+    Memcpy(cache.GetPtr<void>(), sentinel.data(), cache.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    params.cache_layout = layout;
+    kunlun::RotaryEmbedding rotary;
+    rotary.SetConfig(cache.GetPtr<void>(), params);
+    EXPECT_FALSE(rotary.GetIsNeox());
+    EXPECT_EQ(rotary.GetCacheSize(TYPE_BF16), elements * sizeof(uint16_t));
+    ASSERT_TRUE(rotary.InitCosSinCache(TYPE_BF16, context_->device->GetMemoryManageStream()).OK());
+    auto host = ReadCache<uint16_t>(cache);
+    EXPECT_TRUE(std::all_of(host.begin() + elements, host.end(), [](uint16_t value) { return value == kSentinel; }));
+    caches.push_back(std::move(host));
+  }
+  for (int pos = 0; pos < kMaxPos; ++pos) {
+    for (int i = 0; i < kRotaryDim / 2; ++i) {
+      SCOPED_TRACE(testing::Message() << "pos=" << pos << " frequency=" << i);
+      const size_t index = pos * kRotaryDim + i;
+      EXPECT_EQ(caches[0][index], caches[1][index]);
+      EXPECT_EQ(caches[0][index], caches[1][index + kRotaryDim / 2]);
+      EXPECT_EQ(caches[0][index + kRotaryDim / 2], caches[1][plane_elements + index]);
+      EXPECT_EQ(caches[0][index + kRotaryDim / 2], caches[1][plane_elements + index + kRotaryDim / 2]);
+      const float cos = HalfToFp32<bfloat16>(caches[0][index]);
+      const float sin = HalfToFp32<bfloat16>(caches[0][index + kRotaryDim / 2]);
+      EXPECT_NEAR(cos * cos + sin * sin, params.mscale * params.mscale, 0.03f);
+    }
+  }
+}
 
-  RoPEScalingFactor rope_scaling;
-  auto params1 = BuildCacheInitParams(kMaxPos, kRotaryDim, kTheta, /*use_qk_norm=*/true, /*is_neox=*/true,
-                                      PositionEncoding::ROPE, cos_sin_cache_dev, rope_scaling);
-
-  RuntimeConfig runtime_config;
-  runtime_config.attn_backend_config.block_size = kBlockTokenNum * kNumKvHeads * kHeadDim * sizeof(uint16_t);
-  runtime_config.attn_backend_config.block_token_num = kBlockTokenNum;
-  runtime_config.inter_data_type = DataType::TYPE_FP16;
-
-  // First layer: should allocate neox cache
-  TestableAttentionLayerForCache layer1;
-  Status s1 = layer1.Init(params1, runtime_config, context_, 0);
-  ASSERT_TRUE(s1.OK()) << "layer1 Init failed: " << s1.ToString();
-  void* neox_ptr1 = layer1.GetCosSinCacheNeoxPtr();
-  ASSERT_NE(neox_ptr1, nullptr);
-
-  // Second layer with same cos_sin_cache_ptr: should reuse the same neox cache
-  auto params2 = BuildCacheInitParams(kMaxPos, kRotaryDim, kTheta, /*use_qk_norm=*/true, /*is_neox=*/true,
-                                      PositionEncoding::ROPE, cos_sin_cache_dev, rope_scaling);
-  TestableAttentionLayerForCache layer2;
-  Status s2 = layer2.Init(params2, runtime_config, context_, 0);
-  ASSERT_TRUE(s2.OK()) << "layer2 Init failed: " << s2.ToString();
-  void* neox_ptr2 = layer2.GetCosSinCacheNeoxPtr();
-
-  EXPECT_EQ(neox_ptr1, neox_ptr2)
-      << "neox cache should be shared (deduplicated) across layers with same cos_sin_cache_ptr";
-
-  xpu_free(cos_sin_cache_dev);
+TEST_F(KunlunCosSinCacheTest, YarnHelperInitializesCallerOwnedFp32WithNvidiaScaling) {
+  CacheInitOptions c;
+  c.max_pos = 128;
+  c.rotary_dim = 64;
+  c.rope = YarnConfig(8.0f);
+  c.rope.beta_fast = 16.0f;
+  c.rope.beta_slow = 2.0f;
+  c.rope.mscale = 1.3f;
+  c.rope.mscale_all_dim = 0.7f;
+  auto cache = MakeCache(TYPE_FP32, {size_t(c.max_pos), size_t(c.rotary_dim)});
+  const struct {
+    const char* name;
+    bool deepseek;
+    bool v4;
+  } cases[] = {{"plain", false, false}, {"deepseek", true, false}, {"deepseek_v4", true, true}};
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.name);
+    c.rope.use_deepseek_rope = test.deepseek;
+    c.rope.use_deepseek_v4_rope = test.v4;
+    std::optional<kunlun::RotaryEmbedding> rotary;
+    ASSERT_TRUE(InitYarnRotaryEmbedding(rotary, c.rope, cache.GetPtr<void>(), c.theta, c.rotary_dim, c.max_pos, 512, 1,
+                                        false, context_->device->GetPrimaryComputeStream())
+                    .OK());
+    ASSERT_TRUE(rotary.has_value());
+    EXPECT_EQ(rotary->GetCosSinCache(), cache.GetPtr<void>());
+    EXPECT_EQ(rotary->GetCosSinCacheLayout(), kunlun::CosSinCacheLayout::kCosSin);
+    EXPECT_FALSE(rotary->GetIsNeox());
+    // NVIDIA uses default betas for plain YaRN and unit amplitude for non-V4 DeepSeek.
+    auto reference = c;
+    if (!test.deepseek) {
+      reference.rope.beta_fast = 32.0f;
+      reference.rope.beta_slow = 1.0f;
+    } else if (!test.v4) {
+      reference.rope.mscale = reference.rope.mscale_all_dim;
+    }
+    ExpectCache<float>(cache, reference, kunlun::CosSinCacheLayout::kCosSin, 1e-4f);
+  }
 }
 
 }  // namespace ksana_llm

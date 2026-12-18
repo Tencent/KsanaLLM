@@ -4,6 +4,8 @@
 
 #include "models/mixtral/mixtral_model.h"
 
+#include "modules/basic/layernorm.h"
+
 namespace ksana_llm {
 
 MixtralDecoderLayer::MixtralDecoderLayer(int layer_idx, LayerCreationContext& creation_context,
@@ -29,7 +31,7 @@ MixtralDecoderLayer::MixtralDecoderLayer(int layer_idx, LayerCreationContext& cr
 
   // MoE related blocks
   expert_gates_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
-                                           model_creation_config.attn_config.model_config.quant_config.backend);
+                                           model_creation_config.attn_config.layer_info.quant_backend);
   moes_ = std::make_shared<MoE>(layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight",
                                 layer_prefix + ".mlp.experts.down_proj.weight", creation_context,
                                 MoeScaleNormMode::RE_NORM);
@@ -74,7 +76,7 @@ Status MixtralDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const 
   return Status();
 }
 
-Status Mixtral::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) {
+Status Mixtral::GetModelRunConfig(ModelRunConfig& model_run_config) {
   model_run_config.position_encoding = PositionEncoding::ROPE;
   model_run_config.layernorm_position = LayerNormPosition::PRE_NORM;
   return Status();
@@ -102,12 +104,12 @@ Status Mixtral::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext&
 /* **************************************
  * MixtralModel
  */
-MixtralModel::MixtralModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                           std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+MixtralModel::MixtralModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                           std::shared_ptr<BaseWeight> base_weight,
                            std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context) {
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
-  mixtral_.GetModelRunConfig(model_run_config, model_config);
+  mixtral_.GetModelRunConfig(model_run_config);
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
 

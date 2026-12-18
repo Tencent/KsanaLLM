@@ -9,28 +9,39 @@
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
-#include "configure/model_config.h"
+#include "configure/environment.h"
 #include "configure/schedule_config_parser.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
 
-// Compute the uncompressed indexer key/value block sizes for a single layer.
-// Caller guards compress_ratio == 4 before invoking this function.
-// Indexer layout per token:
+// Compute the indexer key/value sizes for a single layer block.
+// The caller passes the token count after compression.
+// Default indexer layout per token:
 //   key:   index_head_dim bytes  (fp8_e4m3 quant)
 //   value: index_head_dim / 128 * sizeof(fp32)  (fp32 scale)
-// Output parameters (without compress_ratio applied):
+// Output parameters:
 //   key_bytes   = key_head_bytes * block_token_num
 //   value_bytes = value_head_bytes * block_token_num
-inline void ComputeIndexerCacheSize(const ModelConfig& model_config, size_t block_token_num, size_t& key_bytes,
-                                    size_t& value_bytes) {
+inline void ComputeIndexerCacheSize(const BaseModelConfig& model_config, size_t block_token_num, size_t& key_bytes,
+                                   size_t& value_bytes) {
+#ifdef ENABLE_KUNLUN
+  // Kunlun stores BF16 indexer keys without quantization scales.
+  key_bytes = block_token_num * model_config.dsa->index_head_dim * GetTypeSize(TYPE_BF16);
+  value_bytes = 0;
+  // The following attention region must start on a 512-element BF16 row boundary.
+  KLLM_CHECK_WITH_INFO(key_bytes % 1024 == 0,
+                       "Kunlun indexer cache size must be a multiple of 1024 bytes");
+#else
   const DataType indexer_kv_cache_dtype = TYPE_FP8_E4M3;
   constexpr size_t QUANT_BLOCK_SIZE = 128;
-  const size_t key_head_bytes = model_config.dsa_config.index_head_dim * GetTypeSize(indexer_kv_cache_dtype);
-  const size_t value_head_bytes = model_config.dsa_config.index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32);
+  const size_t key_head_bytes = model_config.dsa->index_head_dim *
+                                GetTypeSize(indexer_kv_cache_dtype);
+  const size_t value_head_bytes = model_config.dsa->index_head_dim /
+                                  QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32);
   key_bytes = key_head_bytes * block_token_num;
   value_bytes = value_head_bytes * block_token_num;
+#endif
 }
 
 // Compute the total MLA attention cache size (in bytes) for a single layer token block.
@@ -41,17 +52,28 @@ inline void ComputeIndexerCacheSize(const ModelConfig& model_config, size_t bloc
 // Default path:
 //   block_token_num x size_per_head x sizeof(kv_cache_dtype)
 // The caller is responsible for dividing by compress_ratio to obtain the compressed size.
-inline size_t ComputeKeyValueHeadBytes(const ModelConfig& model_config, const DataType& mla_kv_cache_dtype,
+inline size_t ComputeKeyValueHeadBytes(const BaseModelConfig& model_config, const DataType& mla_kv_cache_dtype,
                                        size_t block_token_num) {
+  if (mla_kv_cache_dtype == TYPE_NVFP4_DS_MLA) {
+    KLLM_CHECK_WITH_INFO(model_config.dsv4_attn && model_config.size_per_head == 512 &&
+                             model_config.dsv4_attn->qk_rope_head_dim == 64,
+                         "NVFP4 DS MLA requires 448+64 geometry");
+    // The footer is per PAGE, not interleaved per token: [B*352][B*32].
+    return block_token_num * size_t{384};
+  }
   if (mla_kv_cache_dtype == TYPE_FP8_DS_MLA) {
     constexpr size_t QUANT_BLOCK_SIZE = 64;
-    const uint32_t qk_nope_head_dim = model_config.size_per_head - model_config.dsv4_attn_config.qk_rope_head_dim;
+    const uint32_t qk_nope_head_dim =
+        model_config.size_per_head -
+        model_config.dsv4_attn->qk_rope_head_dim;
     return (qk_nope_head_dim * GetTypeSize(TYPE_FP8_E4M3) +
             (qk_nope_head_dim / QUANT_BLOCK_SIZE + 1 /*for padding*/) * GetTypeSize(TYPE_UINT8) /*ue8m0*/
-            + model_config.dsv4_attn_config.qk_rope_head_dim * GetTypeSize(model_config.weight_data_type)) *
+            + model_config.dsv4_attn->qk_rope_head_dim *
+                  GetTypeSize(model_config.weight_data_type)) *
            block_token_num;
   }
-  return model_config.size_per_head * GetTypeSize(mla_kv_cache_dtype) * block_token_num;
+  return model_config.size_per_head * GetTypeSize(mla_kv_cache_dtype) *
+         block_token_num;
 }
 
 // The per-layer cache layout of a DeepSeek-V4 layer.
@@ -97,17 +119,19 @@ class DeepSeekV4SwaLayerCacheLayout : public BaseLayerCacheLayout {
 
 // The block-level cache layout for DeepSeek-V4 series (v4-Flash and v4-Pro).
 // Replaces the previous hard-coded placeholder with a per-layer calculation
-// driven by model_config.dsv4_attn_config.compress_ratios[layer_idx].
+// driven by model_config.dsv4_attn->compress_ratios[layer_idx].
 class DeepSeekV4CacheLayout : public BaseBlockCacheLayout {
  public:
   DeepSeekV4CacheLayout() {}
-  DeepSeekV4CacheLayout(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  DeepSeekV4CacheLayout(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                         const RuntimeConfig& runtime_config) {
     Initialize(model_config, pipeline_config, runtime_config);
   }
   virtual ~DeepSeekV4CacheLayout() {}
 
   virtual size_t GetBlockCacheSize() override { return block_cache_size_; }
+
+  virtual size_t GetLayerNumPerBlock() override { return layer_cache_layouts_.size(); }
 
   virtual KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) override {
     if (layer_index < 0 || layer_index >= static_cast<int>(layer_cache_layouts_.size())) {
@@ -134,18 +158,28 @@ class DeepSeekV4CacheLayout : public BaseBlockCacheLayout {
   // matching the layout creation order in InitializeKVCacheConfigs.
   virtual std::vector<std::string> GetActiveKvCacheTypes() override { return {"indexer", "attention"}; }
 
-  // Calculate the block cache layout; invoked only once.
-  void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
-                  const RuntimeConfig& runtime_config) override {
-    // MTP part.
-    const bool predict_nextn =
-        static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
-    const size_t node_nextn_layer_num =
-        predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
+  // Per-layer prefix sum over this node's local layers; back() == block_cache_size_.
+  // Initialize() lays the layers out contiguously (layer_base_offset += cache_size),
+  // so entry i is exactly local layer i's base offset and the deltas are its sizes.
+  //
+  // pd_v2 needs this because a DSv4 block has NO uniform per-layer stride: cache_size
+  // follows compress_ratios[global_layer] and takes three distinct values (ratio 4 with
+  // indexer, ratio 128 without, and 0 for a layer that caches nothing).
+  virtual std::vector<uint64_t> GetLayerBaseOffsets() override {
+    std::vector<uint64_t> offsets;
+    offsets.reserve(layer_cache_layouts_.size() + 1);
+    for (const auto& layer : layer_cache_layouts_) {
+      offsets.push_back(static_cast<uint64_t>(layer->base_offset));
+    }
+    offsets.push_back(static_cast<uint64_t>(block_cache_size_));
+    return offsets;
+  }
 
+  // Calculate the block cache layout; invoked only once.
+  void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
+                  const RuntimeConfig& runtime_config) override {
     // All layers including MTP.
-    const size_t node_layer_num =
-        pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
+    const size_t node_layer_num = ComputeNodeLayerNum(model_config, pipeline_config);
 
     size_t layer_base_offset = 0;
     for (size_t layer_index = pipeline_config.lower_layer_idx;
@@ -168,10 +202,11 @@ class DeepSeekV4CacheLayout : public BaseBlockCacheLayout {
   //   0   -> both indexer and attention cache sizes are 0
   //   4   -> indexer cache present; attention cache size divided by compress_ratio
   //   128 -> indexer cache size is 0; attention cache size divided by compress_ratio
-  void InitLayerCacheLayout(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
+  void InitLayerCacheLayout(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
                             std::shared_ptr<DeepSeekV4LayerCacheLayout> layer_cache_layout) {
     const size_t layer_index = static_cast<size_t>(layer_cache_layout->layer_index);
-    const auto& compress_ratios = model_config.dsv4_attn_config.compress_ratios;
+    const auto& compress_ratios =
+        model_config.dsv4_attn->compress_ratios;
 
     const uint32_t compress_ratio = compress_ratios[layer_index];
 
@@ -189,7 +224,7 @@ class DeepSeekV4CacheLayout : public BaseBlockCacheLayout {
       ComputeIndexerCacheSize(model_config, compressed_block_token_num, indexer_key_bytes, indexer_value_bytes);
       layer_cache_layout->indexer_k_offset = layer_cache_layout->base_offset;
       layer_cache_layout->indexer_v_offset = layer_cache_layout->indexer_k_offset + indexer_key_bytes;
-      indexer_cache_size = (indexer_key_bytes + indexer_value_bytes);
+      indexer_cache_size = indexer_key_bytes + indexer_value_bytes;
     } else {
       // compress_ratio == 128: no indexer cache; offsets point to base.
       layer_cache_layout->indexer_k_offset = layer_cache_layout->base_offset;
@@ -240,13 +275,15 @@ class DeepSeekV4CacheLayout : public BaseBlockCacheLayout {
 class DeepSeekV4SwaWithTailCacheLayout : public BaseBlockCacheLayout {
  public:
   DeepSeekV4SwaWithTailCacheLayout() {}
-  DeepSeekV4SwaWithTailCacheLayout(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  DeepSeekV4SwaWithTailCacheLayout(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                                    const RuntimeConfig& runtime_config) {
     Initialize(model_config, pipeline_config, runtime_config);
   }
   virtual ~DeepSeekV4SwaWithTailCacheLayout() {}
 
   virtual size_t GetBlockCacheSize() override { return block_cache_size_; }
+
+  virtual size_t GetLayerNumPerBlock() override { return layer_cache_layouts_.size(); }
 
   virtual KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) override {
     if (layer_index < 0 || layer_index >= static_cast<int>(layer_cache_layouts_.size())) {
@@ -274,14 +311,9 @@ class DeepSeekV4SwaWithTailCacheLayout : public BaseBlockCacheLayout {
   // 所以 GetActiveKvCacheTypes 返回空表，避免 model_input 把 swa/tail 当成主 KV 插入 kv_list。
   virtual std::vector<std::string> GetActiveKvCacheTypes() override { return {}; }
 
-  void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
-    const bool predict_nextn =
-        static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
-    const size_t node_nextn_layer_num =
-        predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
-    const size_t node_layer_num =
-        pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
+    const size_t node_layer_num = ComputeNodeLayerNum(model_config, pipeline_config);
 
     const size_t block_token_num = runtime_config.attn_backend_config.block_token_num;
     const DataType& mla_kv_cache_dtype = runtime_config.attn_backend_config.kv_cache_dtype;
@@ -293,9 +325,12 @@ class DeepSeekV4SwaWithTailCacheLayout : public BaseBlockCacheLayout {
     constexpr size_t kCoffMax = 2;                                              // c4 overlap window
     constexpr size_t kKvScorePair = 2;                                          // kv + score
     const DataType state_dtype = runtime_config.compressor_config.state_dtype;  // compressor state dtype
-    const size_t per_token_attn_bytes = kKvScorePair * kCoffMax * model_config.size_per_head * GetTypeSize(state_dtype);
+    const size_t per_token_attn_bytes = kKvScorePair * kCoffMax *
+                                        model_config.size_per_head *
+                                        GetTypeSize(state_dtype);
     const size_t per_token_indexer_bytes =
-        kKvScorePair * kCoffMax * model_config.dsa_config.index_head_dim * GetTypeSize(state_dtype);
+        kKvScorePair * kCoffMax * model_config.dsa->index_head_dim *
+        GetTypeSize(state_dtype);
     const size_t tail_attn_size = kTailTokens * per_token_attn_bytes;
     const size_t tail_indexer_size = kTailTokens * per_token_indexer_bytes;
 
@@ -331,6 +366,21 @@ class DeepSeekV4SwaWithTailCacheLayout : public BaseBlockCacheLayout {
   std::vector<std::shared_ptr<DeepSeekV4SwaLayerCacheLayout>> layer_cache_layouts_;
 };
 
+// Sub-slot count of the C4 compressor state pool per request slot.
+inline uint32_t ComputeC4SlotNum() {
+  const size_t threshold = GetDecodeTokenNumThreshold();
+  uint32_t slot_num = 2u;
+  if (threshold > 2u) {
+    slot_num += static_cast<uint32_t>((threshold + 1) / 4u);
+  }
+  return slot_num;
+}
+
+// Sub-slot count of the C128 compressor state pool per request slot.
+inline uint32_t ComputeC128SlotNum() {
+  return GetDecodeTokenNumThreshold() > 2u ? 2u : 1u;
+}
+
 // The block-level cache layout for a single compressor state in DeepSeek-V4.
 // Each layer's cache size is determined by ComputeKeyValueHeadBytes, filtered by block_compress_ratio:
 //   block_compress_ratio == 0 : every layer is allocated ComputeKeyValueHeadBytes bytes (no filtering)
@@ -339,7 +389,7 @@ class DeepSeekV4SwaWithTailCacheLayout : public BaseBlockCacheLayout {
 class DeepSeekV4CompressorStateLayout : public BaseBlockCacheLayout {
  public:
   DeepSeekV4CompressorStateLayout() {}
-  DeepSeekV4CompressorStateLayout(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  DeepSeekV4CompressorStateLayout(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                                   const RuntimeConfig& runtime_config, uint32_t block_compress_ratio,
                                   bool is_in_indexer) {
     Initialize(model_config, pipeline_config, runtime_config, block_compress_ratio, is_in_indexer);
@@ -347,6 +397,8 @@ class DeepSeekV4CompressorStateLayout : public BaseBlockCacheLayout {
   virtual ~DeepSeekV4CompressorStateLayout() {}
 
   virtual size_t GetBlockCacheSize() override { return block_cache_size_; }
+
+  virtual size_t GetLayerNumPerBlock() override { return layer_offsets_.size(); }
 
   virtual KvCacheLayerOffsets GetKvCacheLayerOffsets(int32_t layer_index, const std::string& kv_cache_type) override {
     if (layer_index < 0 || layer_index >= static_cast<int>(layer_offsets_.size())) {
@@ -361,22 +413,18 @@ class DeepSeekV4CompressorStateLayout : public BaseBlockCacheLayout {
   virtual std::vector<std::string> GetActiveKvCacheTypes() override { return {"attention"}; }
 
   // Calculate the block cache layout for the given block_compress_ratio; invoked only once.
-  void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config, uint32_t block_compress_ratio, bool is_in_indexer) {
-    // MTP part.
-    const bool predict_nextn =
-        static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
-    const size_t node_nextn_layer_num =
-        predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
-
     // All layers including MTP.
-    const size_t node_layer_num =
-        pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
+    const size_t node_layer_num = ComputeNodeLayerNum(model_config, pipeline_config);
 
     const int coff = 1 + (block_compress_ratio == 4u);
-    const uint32_t head_dim = (is_in_indexer ? model_config.dsa_config.index_head_dim : model_config.size_per_head);
+    const uint32_t head_dim =
+        (is_in_indexer ? model_config.dsa->index_head_dim
+                       : model_config.size_per_head);
 
-    const auto& compress_ratios = model_config.dsv4_attn_config.compress_ratios;
+    const auto& compress_ratios =
+        model_config.dsv4_attn->compress_ratios;
 
     // Use compressor internal dtype for state element size (FP32 or BF16).
     const DataType state_dtype = runtime_config.compressor_config.state_dtype;
@@ -406,7 +454,7 @@ class DeepSeekV4CompressorStateLayout : public BaseBlockCacheLayout {
   }
 
   // Overload required by BaseBlockCacheLayout; delegates to the extended signature.
-  void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
     Initialize(model_config, pipeline_config, runtime_config, /*block_compress_ratio=*/0, /*is_in_indexer*/ false);
   }
@@ -426,19 +474,19 @@ class DeepSeekV4CompressorStateLayout : public BaseBlockCacheLayout {
 class DeepSeekV4ModelCacheLayout : public BaseModelCacheLayout {
  public:
   DeepSeekV4ModelCacheLayout() {}
-  DeepSeekV4ModelCacheLayout(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  DeepSeekV4ModelCacheLayout(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                              const RuntimeConfig& runtime_config) {
     RegisterLayouts(model_config, pipeline_config, runtime_config);
   }
   virtual ~DeepSeekV4ModelCacheLayout() {}
 
-  void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
     RegisterLayouts(model_config, pipeline_config, runtime_config);
   }
 
  private:
-  void RegisterLayouts(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  void RegisterLayouts(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                        const RuntimeConfig& runtime_config) {
     RegisterBlockCacheLayout("kv-cache",
                              std::make_shared<DeepSeekV4CacheLayout>(model_config, pipeline_config, runtime_config));

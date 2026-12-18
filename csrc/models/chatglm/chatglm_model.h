@@ -10,9 +10,8 @@
 namespace ksana_llm {
 class ChatglmModel : public CommonModel {
  public:
-  ChatglmModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-               std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
-               std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+  ChatglmModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+               std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
   ~ChatglmModel() {}
 
  private:

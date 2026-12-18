@@ -21,7 +21,7 @@ namespace mooncake_backend {
 // Executor-side wrapper around mooncake::TransferEngine. Used by
 // MooncakeExecutorConnector for two things:
 //   1. Boot-time: registerLocalMemory(KV pool) so peer Prefill can
-//      RDMA-WRITE into it (mooncake handles the network protocol).
+//      write into it through the configured Mooncake transport.
 //   2. Per-request (Prefill side, future): submitTransfer to push KV
 //      bytes to remote Decode KV pool. Decode side never calls
 //      submitTransfer — it's a passive receive endpoint.
@@ -52,30 +52,20 @@ class ExecutorTentWrapper {
   //                       not pick a default — passing 0 lets Mooncake
   //                       use its built-in default which collides
   //                       across multi-rank processes.
-  Status Initialize(const std::string& metadata_addr, const std::string& local_server_name, uint64_t rpc_port);
+  //   executor_rank     - on Kunlun, the logical XPU ID used by the
+  //                       executor's SetDevice call. Written to
+  //                       MC_TENT_CONF.kunlun_device before TENT init.
+  //                       -1 skips that override for tests; CUDA
+  //                       ignores this argument.
+  Status Initialize(const std::string& metadata_addr, const std::string& local_server_name, uint64_t rpc_port,
+                    int executor_rank = -1);
 
   Status Shutdown();
 
-  // Boot-time: register KV pool with mooncake so it's RDMA-accessible
-  // by peer engines. `location` is the mooncake memory-class hint
-  // ("cuda:0" / "cpu:0"); we'll usually pass "cuda:0" since KV pool
-  // lives in device memory.
+  // Boot-time: register the KV pool with Mooncake for peer writes.
+  // `location` identifies the memory class and device, e.g. "cuda:0",
+  // "kunlun:0", or "cpu:0".
   Status RegisterKvPool(void* base, size_t total_bytes, const std::string& location);
-
-  // Submit an RDMA WRITE batch to a remote KV pool buffer. Called from
-  // PrefillIntakeWrapper / Prefill executor on this connector.
-  // `target_server_name` resolves via openSegment internally;
-  // `target_va` is the absolute remote VA (= remote_kv_pool_base_va +
-  // block_id * block_size + chunk_layer_offset).
-  Status SubmitWrite(const std::string& target_server_name, uint64_t target_va, void* source, size_t length);
-
-  // Async variant: submit one-Request batch and return the BatchID
-  // immediately without polling. Caller (PdV2KvDispatcher) tracks the
-  // BatchID via MooncakeExecutorConnector::TrackInflightBatch and a
-  // background barrier thread polls GetBatchStatus until COMPLETED.
-  // 0 returned in *out_batch_id on failure with non-OK status.
-  Status SubmitWriteAsync(const std::string& target_server_name, uint64_t target_va, void* source, size_t length,
-                          uint64_t* out_batch_id);
 
   // One entry in a coalesced WRITE batch (see SubmitWriteBatchAsync).
   // All entries of a batch share the same target_server_name; only the
@@ -86,17 +76,14 @@ class ExecutorTentWrapper {
     size_t length = 0;
   };
 
-  // Batched async variant of SubmitWriteAsync: resolve the segment ONCE,
-  // allocate a single BatchID sized to entries.size(), and submit all
-  // TransferRequests in one submitTransfer. Replaces N per-block
-  // (openSegment + allocateBatchID + submitTransfer) sequences with a
-  // single set of calls. Returns the BatchID immediately (no poll); the
-  // batch reaches COMPLETED only when every request in it completes.
-  // 0 in *out_batch_id on failure or empty input.
+  // Submit all `entries` (same peer `target_server_name`) as ONE Mooncake
+  // batch: a single openSegment + allocateBatchID + submitTransfer.
+  // Returns the BatchID immediately (no poll); COMPLETED only when every
+  // request in the batch completes. 0 in *out_batch_id on failure or empty.
   Status SubmitWriteBatchAsync(const std::string& target_server_name, const std::vector<BatchWriteEntry>& entries,
                                uint64_t* out_batch_id);
 
-  // Non-blocking status query for a batch returned from SubmitWriteAsync.
+  // Non-blocking status query for a batch returned from SubmitWriteBatchAsync.
   // *out_completed is true when the batch reached COMPLETED;
   // *out_failed is true on FAILED / TIMEOUT / CANCELED / INVALID. Both
   // can be false simultaneously (still in flight).

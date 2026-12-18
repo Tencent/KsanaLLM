@@ -33,11 +33,22 @@ template <typename T>
 void InvokeDSparkMarkovEmbedLookup(void* output, const uint32_t* token_ids, const void* emb_table, int batch_size,
                                    int hidden_dim, cudaStream_t stream);
 
-// DSpark logits += bias with mixed precision.
+// DSpark logits bias-add with mixed precision.
 //
-// logits (fp32, [B, V]) is updated in place:  logits[b, v] += static_cast<float>(bias[b, v]).
+//   out[b, v] = static_cast<float>(logits[b, v]) + static_cast<float>(bias[b, v]);
+// logits is bf16 [B, V] (must not alias out), bias is bf16/fp16 [B, V], out is fp32 [B, V].
 template <typename BiasT>
-void InvokeDSparkLogitsAdd(float* logits, const void* bias, int batch_size, int vocab_size, cudaStream_t stream);
+void InvokeDSparkLogitsAdd(const void* logits, const void* bias, float* out, int batch_size, int vocab_size,
+                           cudaStream_t stream);
+
+// BF16 lookup + confidence in one launch. Publishes the unmodified [B, R]
+// embedding for the subsequent Markov GEMM and computes
+// sigmoid(dot(head_hidden[b], weight[:H]) + dot(emb_table[token_ids[b]], weight[H:])).
+// Hidden rows are head_hidden_stride * hidden_dim elements apart; output rows
+// are out_stride elements apart. An empty batch does not access pointers.
+void InvokeDSparkMarkovEmbedConfidence(void* embed_out, float* out, const uint32_t* token_ids, const void* head_hidden,
+                                       const void* emb_table, const void* proj_weight, int batch_size, int hidden_dim,
+                                       int markov_rank, int head_hidden_stride, int out_stride, cudaStream_t stream);
 
 }  // namespace nvidia
 }  // namespace llm_kernels

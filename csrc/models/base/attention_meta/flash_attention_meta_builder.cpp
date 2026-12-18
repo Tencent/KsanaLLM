@@ -20,7 +20,11 @@ void StandardFlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAt
     auto& standard_shared = *shared_meta.GetStandard();
     auto& standard_meta = static_cast<StandardAttentionMeta&>(meta);
     PrepareFlexibleCache(meta, shared_meta);
+#ifdef ENABLE_KUNLUN
+    // Same as paged path: Kunlun flash-attn does not consume kv_list / kv_cache_offset.
+#else
     PrepareKVCacheBlocks(standard_meta, standard_shared, config_);
+#endif
     OnPrepareKVCacheBlockTable(standard_meta, standard_shared);
   }
 
@@ -29,7 +33,9 @@ void StandardFlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAt
 
 void StandardFlashAttentionMetaBuilder::OnPrepareKVCacheBlockTable(StandardAttentionMeta& meta,
                                                                    StandardSharedAttentionMeta& shared_meta) {
-  PrepareKVCacheBlockTable(meta, shared_meta, config_, config_.layer_num_on_node, 2);
+  const auto occupied_layers = config_.runtime_config.attn_backend_config.full_attention_layer_num;
+  PrepareKVCacheBlockTable(meta, shared_meta, config_,
+                           occupied_layers > 0 ? occupied_layers : config_.layer_num_on_node, 2);
 }
 
 void StandardFlashAttentionMetaBuilder::PrepareFlexibleCache(FlashAttentionMeta& meta,
@@ -75,8 +81,8 @@ void StandardFlashAttentionMetaBuilder::PrepareFlexibleCache(FlashAttentionMeta&
   std::vector<void*> dst_flexible_kv_cache_cpu(dst_flexible_kv_cache_id_cpu.size());
   std::vector<void*> src_flexible_kv_cache_cpu(src_flexible_kv_cache_id_cpu.size());
   const auto block_allocator_manager = meta.dp_reqs.front()->block_allocator_manager;
-  auto device_allocator = block_allocator_manager->GetBlockAllocatorGroup(config_.attn_dp_group_id)
-                              ->GetDeviceBlockAllocator(config_.attn_dp_rank_id);
+  auto device_allocator = block_allocator_manager->GetBlockAllocatorGroup(config_.kv_block_group_id)
+                              ->GetDeviceBlockAllocator(config_.kv_block_rank_id);
   device_allocator->GetBlockPtrs(dst_flexible_kv_cache_id_cpu, dst_flexible_kv_cache_cpu);
   device_allocator->GetBlockPtrs(src_flexible_kv_cache_id_cpu, src_flexible_kv_cache_cpu);
 
@@ -103,18 +109,48 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
     total_input_len += req->forwarding_tokens->size();
   }
 
-  const size_t rotary_host_size =
-      config_.enable_blocked_multi_token_forwarding_kv ? meta.total_dp_input_ids_len : total_input_len;
+#ifdef ENABLE_KUNLUN
+  constexpr bool compact_cached_prefix = true;
+#else
+  const bool compact_cached_prefix = config_.enable_blocked_multi_token_forwarding_kv;
+#endif
+  const size_t rotary_host_size = compact_cached_prefix ? meta.total_dp_input_ids_len : total_input_len;
   std::vector<int64_t> rotary_mask_host(rotary_host_size, 1);
   std::vector<int64_t> rotary_pos_host(rotary_host_size);
 
   size_t rotary_host_idx = 0;
+  size_t cp_req_idx = 0;
+  size_t req_idx = 0;
+  // CP: PrepareCpLocalPositions numbers local_abs_positions as NEW-token offsets into the all-gathered
+  // batch (its ScatterToLocal row indices), starting at this request's own base. Rotary positions
+  // need each token's TRUE absolute position in the sequence, so the cached-prefix length has to be
+  // added back on top of the within-request offset.
+  size_t cp_running_base = 0;
   for (const auto& req : meta.dp_reqs) {
-    if (config_.enable_blocked_multi_token_forwarding_kv) {
-      std::iota(rotary_pos_host.begin() + rotary_host_idx,
-                rotary_pos_host.begin() + rotary_host_idx + req->forwarding_tokens->size() - req->prefix_cache_len,
-                req->prefix_cache_len);
-      rotary_host_idx += req->forwarding_tokens->size() - req->prefix_cache_len;
+    if (config_.cp_size > 1) {
+      // PCP: this rank owns a non-contiguous zigzag chunk pair, not a [prefix_cache_len, len) range, so
+      // rotary positions must come from the absolute positions PrepareCpLocalPositions recorded
+      // rather than from iota.
+      const auto& offsets = meta.local_abs_position_offsets;
+      const int begin = offsets[cp_req_idx];
+      const int end = offsets[cp_req_idx + 1];
+      const size_t req_rows = static_cast<size_t>(end - begin);
+      const int64_t skip_len = static_cast<int64_t>(req->GetSkipTokenNum());
+      for (size_t i = 0; i < req_rows; ++i) {
+        const size_t gathered_pos = static_cast<size_t>(meta.local_abs_positions_host.GetPtr<const int>()[begin + i]);
+        rotary_pos_host[rotary_host_idx + i] = skip_len + static_cast<int64_t>(gathered_pos - cp_running_base);
+      }
+      rotary_host_idx += req_rows;
+      // Per-request base of the NEW-token numbering inside local_abs_positions. It advances by the
+      // request's full new-token count (all ranks), matching PrepareCpLocalPositions' running_kv_offset.
+      cp_running_base += req->GetInputIdsLength();
+      ++cp_req_idx;
+    } else if (compact_cached_prefix) {
+      const size_t extend_len = req->GetInputIdsLength();
+      KLLM_CHECK_WITH_INFO(rotary_host_idx + extend_len <= rotary_pos_host.size(), "Flash rotary row count overflow");
+      std::iota(rotary_pos_host.begin() + rotary_host_idx, rotary_pos_host.begin() + rotary_host_idx + extend_len,
+                req->GetSkipTokenNum());
+      rotary_host_idx += extend_len;
     } else {
       // mask real prefix(exclude flexible cache), now equals kv_cached_token_num
       std::fill_n(rotary_mask_host.begin() + rotary_host_idx, req->kv_cached_token_num, 0);
@@ -123,6 +159,7 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
                 rotary_pos_host.begin() + rotary_host_idx + req->forwarding_tokens->size(), 0);
       rotary_host_idx += req->forwarding_tokens->size();
     }
+    ++req_idx;
   }
 
   meta.rotary_embedding_pos = standard_shared.rotary_embedding_pos.GetView(
@@ -158,7 +195,7 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
           // Reverse rope information stores src_token_idx_ to clear existing rope information
           rotary_pos_host[flexible_rotary_idx + task.dst_token_idx_] = task.src_token_idx_;
           // For DeepSeek model, prepare correct rope information of flexible part
-          if (config_.model_config.use_mla) {
+          if (config_.model_config.mla != nullptr) {
             // Correct rope information stores dst_token_idx_ to embed correct rope information
             mla_dst_flexible_rotary_pos_host[flexible_rotary_idx + task.dst_token_idx_] = task.dst_token_idx_;
           }
@@ -172,11 +209,33 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
     MemcpyAsync(standard_shared.dp_src_flexible_rotary_embedding_pos.GetPtr<void>(), rotary_pos_host.data(),
                 sizeof(decltype(rotary_pos_host)::value_type) * flexible_rotary_idx, MEMCPY_HOST_TO_DEVICE,
                 config_.context->device->GetH2DStream());
-    if (config_.model_config.use_mla) {
+    if (config_.model_config.mla != nullptr) {
       MemcpyAsync(standard_shared.dp_dst_flexible_rotary_embedding_pos.GetPtr<void>(),
                   mla_dst_flexible_rotary_pos_host.data(),
                   sizeof(decltype(mla_dst_flexible_rotary_pos_host)::value_type) * flexible_rotary_idx,
                   MEMCPY_HOST_TO_DEVICE, config_.context->device->GetH2DStream());
+    }
+  }
+  if (config_.cp_size > 1 && standard_shared.cp_full_rotary_embedding_pos.GetPtr<void>(false) != nullptr) {
+    size_t full_total_tokens = 0;
+    for (const auto& req : meta.dp_reqs) {
+      full_total_tokens += req->GetInputIdsLength();
+    }
+    standard_shared.cp_full_rotary_pos_host.resize(full_total_tokens);
+    size_t full_idx = 0;
+    for (const auto& req : meta.dp_reqs) {
+      const size_t extend_len = req->GetInputIdsLength();
+      std::iota(standard_shared.cp_full_rotary_pos_host.begin() + full_idx,
+                standard_shared.cp_full_rotary_pos_host.begin() + full_idx + extend_len,
+                static_cast<int64_t>(req->GetSkipTokenNum()));
+      full_idx += extend_len;
+    }
+    Tensor cp_full_view = standard_shared.cp_full_rotary_embedding_pos.GetView(
+        {full_total_tokens}, standard_shared.cp_full_rotary_embedding_pos.shape[0]);
+    standard_shared.cp_full_rotary_embedding_pos.shape[0] += full_total_tokens;
+    if (full_total_tokens > 0) {
+      MemcpyAsync(cp_full_view.GetPtr<void>(), standard_shared.cp_full_rotary_pos_host.data(),
+                  sizeof(int64_t) * full_total_tokens, MEMCPY_HOST_TO_DEVICE, config_.context->device->GetH2DStream());
     }
   }
   EventRecord(config_.rotary_embedding_event, config_.context->device->GetH2DStream());

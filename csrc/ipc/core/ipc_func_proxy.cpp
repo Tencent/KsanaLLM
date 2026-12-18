@@ -4,26 +4,60 @@
 
 #include "ipc/core/ipc_func_proxy.h"
 
-#include <cstdlib>
+#include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <sstream>
 
 #include "device/device_utils.h"
 #include "distributed/packet_type.h"
 #include "ipc/core/ipc_func_types.h"
+#include "ipc/core/ipc_process_watchdog.h"
 #include "profiler/profile_event.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
 
+// 收包线程等待 func 注册完成的上限，超时才判定 func id 真的不存在。
+constexpr int64_t kFuncInfoWaitMs = 10000;
+
+// Engine 侧写通道超时后，只有确认"目标 worker 进程真的失联"才退出服务。
+// 仅凭"写超时 + 监控开启"就退出会把"worker 健康但单次处理超过超时阈值"误杀，因此这里要求：
+// 1) 失败原因必须是真超时（EINVAL 等编程错误不退出）；
+// 2) 目标 rank 的受控子进程确实已死/僵尸/消失（广播时任一受控 worker 失联）。
+static void ExitIfEngineWorkerUnreachable(const std::shared_ptr<IpcProcessChannel>& ipc_channel,
+                                          const std::atomic<bool>& stopped, IpcRole ipc_role,
+                                          const IpcContext* context) {
+  if (stopped.load() || ipc_channel->IsStopped() || ipc_role != IpcRole::IPC_ROLE_ENGINE ||
+      !IsChildrenMonitoringActive() || !ipc_channel->LastWriteFailureIsTimeout()) {
+    return;
+  }
+
+  char state = '?';
+  if (!IsMonitoredWorkerLost(context->to_rank, &state)) {
+    KLLM_LOG_ERROR << "ipc write timed out but target worker is still alive, keep serving. to_rank="
+                   << context->to_rank << ", from_rank=" << context->from_rank
+                   << ", func_id=" << context->func_id;
+    return;
+  }
+
+  KLLM_LOG_ERROR << "worker unreachable (state=" << state << "), to_rank=" << context->to_rank
+                 << ", from_rank=" << context->from_rank << ", func_id=" << context->func_id
+                 << ", exiting service." << std::endl;
+  _exit(EXIT_FAILURE);
+}
+
 IpcFuncProxy::IpcFuncProxy(size_t executor_num, bool is_engine, int executor_id, bool initialize_device,
-                           size_t long_task_thread_num) {
+                           size_t long_task_thread_num, bool initialize_ipc, int64_t ipc_write_timeout_ms) {
   executor_num_ = executor_num;
   initialize_device_ = initialize_device;
   long_task_thread_num_ = std::max<size_t>(1, long_task_thread_num);
-  ipc_channel_manager_ = std::make_shared<IpcProcessChannelManager>(executor_num_, executor_id, is_engine);
+  ipc_channel_manager_ =
+      std::make_shared<IpcProcessChannelManager>(executor_num_, executor_id, is_engine, ipc_write_timeout_ms);
 
   if (is_engine) {
     SetProcessRole(IpcRole::IPC_ROLE_ENGINE, executor_num_, executor_id);
@@ -31,7 +65,9 @@ IpcFuncProxy::IpcFuncProxy(size_t executor_num, bool is_engine, int executor_id,
     SetProcessRole(IpcRole::IPC_ROLE_EXECUTOR, executor_num_, executor_id);
   }
 
-  Initialize();
+  if (initialize_ipc) {
+    Initialize();
+  }
 }
 
 IpcFuncProxy::~IpcFuncProxy() { Destroy(); }
@@ -47,7 +83,11 @@ void IpcFuncProxy::SetProcessRole(IpcRole ipc_role, size_t executor_num, int exe
 }
 
 void IpcFuncProxy::Initialize() {
+  if (initialized_) {
+    return;
+  }
   ipc_channel_manager_->Initialize();
+  initialized_ = true;
 
   ipc_exec_threads_.resize(ipc_executor_num_);
   if (ipc_role_ == IpcRole::IPC_ROLE_ENGINE) {
@@ -75,11 +115,21 @@ void IpcFuncProxy::Initialize() {
 }
 
 void IpcFuncProxy::Destroy() {
+  std::lock_guard<std::mutex> destroy_lock(destroy_mutex_);
   if (destroyed_) {
     return;
   }
   destroyed_ = true;
   stopped_ = true;
+  FailPendingInvocations();
+  func_infos_cv_.notify_all();
+  ipc_long_task_queue_.Stop();
+  if (!initialized_) {
+    for (auto task = ipc_long_task_queue_.PopFront(); task.packet; task = ipc_long_task_queue_.PopFront()) {
+      free(task.packet);
+    }
+    return;
+  }
 
   // broadcast.
   ipc_channel_manager_->GetBroadcastChannel()->Stop();
@@ -107,15 +157,18 @@ void IpcFuncProxy::Destroy() {
     }
   }
 
-  ipc_long_task_queue_.Stop();
   for (size_t i = 0; i < long_task_thread_num_; ++i) {
     if (ipc_long_task_exec_threads_[i] && ipc_long_task_exec_threads_[i]->joinable()) {
       ipc_long_task_exec_threads_[i]->join();
     }
   }
+  for (auto task = ipc_long_task_queue_.PopFront(); task.packet; task = ipc_long_task_queue_.PopFront()) {
+    free(task.packet);
+  }
 }
 
 Status IpcFuncProxy::Invoke(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
+  if (stopped_) return Status(RET_REQUEST_TERMINATED, "IPC proxy is stopped.");
   context->exec_seq = id_generator_.Gen();
   if (context->from_rank >= ipc_executor_num_ || context->to_rank >= ipc_executor_num_) {
     return Status(RET_INVALID_ARGUMENT,
@@ -137,6 +190,7 @@ Status IpcFuncProxy::Invoke(const IpcRequest* request, IpcResponse* response, Ip
     ipc_notifier = std::make_shared<IpcNotifier>(response);
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (stopped_) return Status(RET_REQUEST_TERMINATED, "IPC proxy is stopped.");
       ipc_notifiers_[context->exec_seq] = ipc_notifier;
     }
   }
@@ -165,12 +219,31 @@ Status IpcFuncProxy::Invoke(const IpcRequest* request, IpcResponse* response, Ip
   return Status();
 }
 
+void IpcFuncProxy::FailPendingInvocations() {
+  std::vector<std::shared_ptr<IpcNotifier>> notifiers;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [seq, notifier] : ipc_notifiers_) notifiers.push_back(notifier);
+  }
+  for (const auto& notifier : notifiers) {
+    std::lock_guard<std::mutex> lock(notifier->mutex);
+    if (!notifier->finished) {
+      notifier->failed = true;
+      notifier->finished = true;
+      notifier->cv.notify_all();
+    }
+  }
+}
+
 Status IpcFuncProxy::WaitingUntilIpcFuncFinished(std::shared_ptr<IpcNotifier>& ipc_notifier) {
   PROFILE_EVENT_SCOPE(ipc_sync_wait, "Ipc.WaitingUntilIpcFuncFinished");
   std::unique_lock<std::mutex> lock(ipc_notifier->mutex);
   // 仅等 finished；发送失败须 NotifyWaitingIpcFunc，对端不得在回包前 Destroy。
   ipc_notifier->cv.wait(lock, [&ipc_notifier] { return ipc_notifier->finished; });
 
+  if (ipc_notifier->failed) {
+    return Status(RET_RUNTIME_FAILED, "IpcFuncProxy error, the callee failed to execute the function.");
+  }
   return Status();
 }
 
@@ -198,7 +271,10 @@ bool IpcFuncProxy::SendIpcRequest(const IpcRequest* request, IpcContext* context
   {
     PROFILE_EVENT_SCOPE(ipc_send_request_wait, "Ipc.SendIpcRequest.WaitWritable");
     if (!ipc_channel->WaitWritableAndLock()) {
-      KLLM_LOG_WARNING << "SendIpcRequest error, channel stopped, break..";
+      ExitIfEngineWorkerUnreachable(ipc_channel, stopped_, ipc_role_, context);
+      KLLM_LOG_WARNING << "SendIpcRequest error, writable wait failed (timeout="
+                       << ipc_channel->LastWriteFailureIsTimeout() << "), to_rank=" << context->to_rank
+                       << ", func_id=" << context->func_id << ", break..";
       return false;
     }
   }
@@ -214,6 +290,7 @@ bool IpcFuncProxy::SendIpcRequest(const IpcRequest* request, IpcContext* context
   }
   *size_ptr += sizeof(IpcContext);
   context_ptr->is_response = false;
+  context_ptr->is_error = false;
 
   {
     PROFILE_EVENT_SCOPE(ipc_send_request_notify, "Ipc.SendIpcRequest.WriteAndUnlock");
@@ -239,7 +316,18 @@ void IpcFuncProxy::SendIpcResponse(const IpcResponse* response, IpcContext* cont
   {
     PROFILE_EVENT_SCOPE(ipc_send_response_wait, "Ipc.SendIpcResponse.WaitWritable");
     if (!ipc_channel->WaitWritableAndLock()) {
-      KLLM_LOG_WARNING << "SendIpcResponse error, channel stopped, break..";
+      ExitIfEngineWorkerUnreachable(ipc_channel, stopped_, ipc_role_, context);
+      if (ipc_role_ == IpcRole::IPC_ROLE_EXECUTOR && !stopped_ && !ipc_channel->IsStopped() &&
+          ipc_channel->LastWriteFailureIsTimeout()) {
+        // 响应发不出去（engine 侧长时间不消费），engine 的 sync Invoke 会永久挂起；
+        // 这里直接退出，由 engine 的 SIGCHLD 路径统一收敛为服务退出，避免静默丢弃响应。
+        KLLM_LOG_ERROR << "failed to deliver ipc response after timeout, exec_seq=" << context->exec_seq
+                       << ", func_id=" << context->func_id << ", to_rank=" << to_rank << ", exiting." << std::endl;
+        _exit(EXIT_FAILURE);
+      }
+      KLLM_LOG_WARNING << "SendIpcResponse error, writable wait failed (timeout="
+                       << ipc_channel->LastWriteFailureIsTimeout() << "), exec_seq=" << context->exec_seq
+                       << ", func_id=" << context->func_id << ", break..";
       return;
     }
   }
@@ -249,12 +337,15 @@ void IpcFuncProxy::SendIpcResponse(const IpcResponse* response, IpcContext* cont
   void* data_ptr = reinterpret_cast<void*>(context_ptr + 1);
 
   memcpy(context_ptr, context, sizeof(IpcContext));
-  {
+  if (response != nullptr) {
     PROFILE_EVENT_SCOPE(ipc_send_response_serialize, "Ipc.SendIpcResponse.Serialize");
     response->Serialize(data_ptr, size_ptr);
+  } else {
+    *size_ptr = 0;
   }
   *size_ptr += sizeof(IpcContext);
   context_ptr->is_response = true;
+  context_ptr->is_error = (response == nullptr);
 
   // Reset to_rank to real, so the broadcast caller knows who reply it.
   context_ptr->to_rank = to_rank;
@@ -287,8 +378,10 @@ void IpcFuncProxy::ExecuteIpcPacketsImpl(int executor_id, int current_rank, IpcC
     IpcRequest* request_ptr = ipc_func_info.request.get();
     IpcResponse* response_ptr = ipc_func_info.response.get();
 
+    // 用 unique_lock 而非手工 lock/unlock：Call 抛异常时也能释放，否则该 func 永久锁死。
+    std::unique_lock<std::mutex> func_lock(*ipc_func_info.mutex, std::defer_lock);
     if (need_lock) {
-      ipc_func_info.mutex->lock();
+      func_lock.lock();
     } else if (use_private_packet) {
       private_request = ipc_func_info.create_request();
       private_response = ipc_func_info.create_response();
@@ -311,9 +404,18 @@ void IpcFuncProxy::ExecuteIpcPacketsImpl(int executor_id, int current_rank, IpcC
     if (!context_ptr->is_oneway) {
       SendIpcResponse(response_ptr, context_ptr);
     }
-
-    if (need_lock) {
-      ipc_func_info.mutex->unlock();
+  } else if (context_ptr->is_error) {
+    // No response body; the callee already logged the exception.
+    if (context_ptr->is_async) {
+      KLLM_LOG_ERROR << "IPC callee failed for async func_id " << context_ptr->func_id << ", exec_seq "
+                     << context_ptr->exec_seq << ", callee rank " << context_ptr->to_rank << "; callback skipped.";
+    } else {
+      std::shared_ptr<IpcNotifier> ipc_notifier = GetIpcNotifier(context_ptr->exec_seq);
+      {
+        std::lock_guard<std::mutex> lock(ipc_notifier->mutex);
+        ipc_notifier->failed = true;
+      }
+      NotifyWaitingIpcFunc(ipc_notifier);
     }
   } else {
     int func_info_id = context_ptr->share_callback ? -1 : executor_id;
@@ -322,8 +424,9 @@ void IpcFuncProxy::ExecuteIpcPacketsImpl(int executor_id, int current_rank, IpcC
     if (context_ptr->is_async) {
       bool need_lock = context_ptr->share_callback || context_ptr->is_heavy;
 
+      std::unique_lock<std::mutex> func_lock(*ipc_func_info.mutex, std::defer_lock);
       if (need_lock) {
-        ipc_func_info.mutex->lock();
+        func_lock.lock();
       }
 
       {
@@ -337,19 +440,24 @@ void IpcFuncProxy::ExecuteIpcPacketsImpl(int executor_id, int current_rank, IpcC
         ipc_func_info.callback->Call(ipc_func_info.response.get(), context_ptr);
       }
 
-      if (need_lock) {
-        ipc_func_info.mutex->unlock();
-      }
-
     } else {
       std::shared_ptr<IpcNotifier> ipc_notifier = GetIpcNotifier(context_ptr->exec_seq);
-      {
+      std::unique_lock<std::mutex> notifier_lock(ipc_notifier->mutex);
+      if (ipc_notifier->finished) return;
+      try {
         PROFILE_EVENT_SCOPE(ipc_response_deserialize_sync, "Ipc.ExecuteIpcPackets.ResponseDeserializeSync");
         ipc_notifier->response->Deserialize(data_ptr);
+      } catch (...) {
+        // The waiter is already registered: wake it with a failure before propagating.
+        ipc_notifier->failed = true;
+        ipc_notifier->finished = true;
+        ipc_notifier->cv.notify_all();
+        throw;
       }
       ipc_notifier->response->role = ipc_role_;
       ipc_notifier->response->rank = current_rank;
-      NotifyWaitingIpcFunc(ipc_notifier);
+      ipc_notifier->finished = true;
+      ipc_notifier->cv.notify_all();
     }
   }
 }
@@ -363,7 +471,7 @@ void IpcFuncProxy::AppendLongTaskQueue(int executor_id, void* serialized_packet,
   }
 
   memcpy(ipc_task.packet, serialized_packet, bytes);
-  ipc_long_task_queue_.Put(ipc_task);
+  if (!ipc_long_task_queue_.Put(ipc_task)) free(ipc_task.packet);
 }
 
 Status IpcFuncProxy::ExecuteIpcLongTasks() {
@@ -392,7 +500,15 @@ Status IpcFuncProxy::ExecuteIpcLongTasks() {
     void* data_ptr = reinterpret_cast<void*>(context_ptr + 1);
 
     int executor_id = ipc_task.executor_id;
-    ExecuteIpcPacketsImpl(executor_id, current_rank, context_ptr, data_ptr);
+    // 收包线程里抛异常无人捕获会 terminate 整个进程；这里降级为记录错误、给对端回错误包
+    // （否则对端 sync Invoke 永久挂起），并继续处理后续包。
+    try {
+      ExecuteIpcPacketsImpl(executor_id, current_rank, context_ptr, data_ptr);
+    } catch (const std::exception& e) {
+      KLLM_LOG_ERROR << "ExecuteIpcLongTasks error, func_id " << context_ptr->func_id << ", exec_seq "
+                     << context_ptr->exec_seq << ", exception: " << e.what();
+      ReplyErrorResponse(context_ptr);
+    }
     free(packet);
   }
   return Status();
@@ -422,11 +538,18 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
     IpcContext* context_ptr = reinterpret_cast<IpcContext*>(size_ptr + 1);
     void* data_ptr = reinterpret_cast<void*>(context_ptr + 1);
 
-    if (!context_ptr->is_heavy) {
-      ExecuteIpcPacketsImpl(executor_id, current_rank, context_ptr, data_ptr);
-    } else {
-      // The value of size_ptr is not including the sizeof(size_t) bytes itself.
-      AppendLongTaskQueue(executor_id, context_ptr, *size_ptr);
+    // 同 ExecuteIpcLongTasks：异常不得逃出收包线程，否则 terminate 进程。
+    try {
+      if (!context_ptr->is_heavy) {
+        ExecuteIpcPacketsImpl(executor_id, current_rank, context_ptr, data_ptr);
+      } else {
+        // The value of size_ptr is not including the sizeof(size_t) bytes itself.
+        AppendLongTaskQueue(executor_id, context_ptr, *size_ptr);
+      }
+    } catch (const std::exception& e) {
+      KLLM_LOG_ERROR << "ExecuteIpcPackets error, executor " << executor_id << ", func_id " << context_ptr->func_id
+                     << ", exec_seq " << context_ptr->exec_seq << ", exception: " << e.what();
+      ReplyErrorResponse(context_ptr);
     }
 
     if (!ipc_channel->ReadAndUnlock()) {
@@ -434,12 +557,31 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
       break;
     }
   }
+  FailPendingInvocations();
   return Status();
 }
 
+void IpcFuncProxy::ReplyErrorResponse(IpcContext* context_ptr) {
+  if (context_ptr->is_response || context_ptr->is_oneway) {
+    return;
+  }
+  SendIpcResponse(nullptr, context_ptr);
+}
+
 IpcFuncInfo& IpcFuncProxy::GetIpcFuncInfo(int func_id, int executor_id) {
+  std::unique_lock<std::mutex> lock(func_infos_mutex_);
   if (ipc_func_infos_.find(func_id) == ipc_func_infos_.end()) {
-    KLLM_THROW(fmt::format("GetIpcFuncInfo error, the func id {} is not existed.", func_id));
+    // Initialize() 已启动收包线程，注册（SetFuncInfo）可能还没跑完：executor 比 engine 晚
+    // attach 共享内存时，环里已有 engine 发的包，收包线程会先于注册取到它。这里等注册完成，
+    // 直接抛异常会终止收包线程（未捕获 -> terminate），对端 sync Invoke 将永久挂住。
+    KLLM_LOG_WARNING << "GetIpcFuncInfo, the func id " << func_id << " is not registered yet, waiting "
+                     << kFuncInfoWaitMs << "ms.";
+    const bool registered = func_infos_cv_.wait_for(lock, std::chrono::milliseconds(kFuncInfoWaitMs), [this, func_id] {
+      return stopped_ || ipc_func_infos_.find(func_id) != ipc_func_infos_.end();
+    });
+    if (!registered || stopped_) {
+      KLLM_THROW(fmt::format("GetIpcFuncInfo error, the func id {} is not existed.", func_id));
+    }
   }
 
   if (executor_id < 0) {

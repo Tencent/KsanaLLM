@@ -47,9 +47,7 @@ python KsanaLLM/tools/nvtx_analyzer.py \
   --aggregate \   
   --kernels \ 
   --csv perf.csv
-
 ```
-
 
 ### 定位目标事件发生的时间，去掉--aggregate,会列出每个父事件发生的时间，用于排查细节或者结果正确性
 
@@ -78,14 +76,14 @@ python nvtx_analyzer.py report.sqlite --parent "DS_LayerForward" --list-children
 
 ### 分析 decode 阶段各组件 GPU 时间（聚合）
 
-python nvtx_analyzer.py report.sqlite 
+python nvtx_analyzer.py report.sqlite
     --parent "DS_LayerForward" --min-dur 20 --max-dur 25
     --children "MOE,CommonShareMlp,expert_gate,TpCommunicator_AllReduce,dsv4_mqa_layer"
     --aggregate --limit 10
 
 ### 指定 TID，查看单个事件详情 + kernel 明细
 
-python nvtx_analyzer.py report.sqlite 
+python nvtx_analyzer.py report.sqlite
     --parent "DS_LayerForward" --tid 2389941 --min-dur 20 --max-dur 22
     --children "MOE,CommonShareMlp,expert_gate"
     --kernels --limit 1

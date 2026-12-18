@@ -44,10 +44,17 @@ T* UploadVector(const std::vector<T>& host) {
 
 class BatchMemoryD2DTest : public testing::Test {
  protected:
-  void SetUp() override { ASSERT_EQ(cudaStreamCreate(&stream_), cudaSuccess); }
-  void TearDown() override { ASSERT_EQ(cudaStreamDestroy(stream_), cudaSuccess); }
+  void SetUp() override {
+    int device_count = 0;
+    ASSERT_EQ(cudaStreamCreate(&stream_), cudaSuccess);
+  }
+  void TearDown() override {
+    if (stream_ != nullptr) {
+      ASSERT_EQ(cudaStreamDestroy(stream_), cudaSuccess);
+    }
+  }
 
-  cudaStream_t stream_;
+  cudaStream_t stream_ = nullptr;
 };
 
 // ---- 1. 多 block 顺序拷贝正确性 --------------------------------------------
@@ -84,6 +91,7 @@ TEST_F(BatchMemoryD2DTest, MultiBlockContiguous) {
 
   LaunchBatchMemoryD2DKernel(dev_src_list, dev_dst_list, reinterpret_cast<size_t>(dev_src),
                              reinterpret_cast<size_t>(dev_dst), kBlockSize, N, stream_);
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
 
   std::vector<uint8_t> host_dst(total_bytes, 0);
   ASSERT_EQ(cudaMemcpyAsync(host_dst.data(), dev_dst, total_bytes, cudaMemcpyDeviceToHost, stream_), cudaSuccess);
@@ -131,6 +139,7 @@ TEST_F(BatchMemoryD2DTest, MultiBlockShuffled) {
 
   LaunchBatchMemoryD2DKernel(dev_src_list, dev_dst_list, reinterpret_cast<size_t>(dev_src),
                              reinterpret_cast<size_t>(dev_dst), kBlockSize, N, stream_);
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
 
   std::vector<uint8_t> host_dst(total_bytes, 0);
   ASSERT_EQ(cudaMemcpyAsync(host_dst.data(), dev_dst, total_bytes, cudaMemcpyDeviceToHost, stream_), cudaSuccess);
@@ -178,6 +187,7 @@ TEST_F(BatchMemoryD2DTest, LargeBlockSize) {
 
   LaunchBatchMemoryD2DKernel(dev_src_list, dev_dst_list, reinterpret_cast<size_t>(dev_src),
                              reinterpret_cast<size_t>(dev_dst), kBlockSize, N, stream_);
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
 
   std::vector<uint8_t> host_dst(total_bytes, 0);
   ASSERT_EQ(cudaMemcpyAsync(host_dst.data(), dev_dst, total_bytes, cudaMemcpyDeviceToHost, stream_), cudaSuccess);
@@ -232,6 +242,7 @@ TEST_F(BatchMemoryD2DTest, FourByteAlignedPath) {
   uint64_t* dev_dst_list = UploadVector(host_dst_list);
 
   LaunchBatchMemoryD2DKernel(dev_src_list, dev_dst_list, src_offset, dst_offset, kBlockSize, N, stream_);
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
 
   std::vector<uint8_t> host_dst_raw(alloc_bytes, 0);
   ASSERT_EQ(cudaMemcpyAsync(host_dst_raw.data(), dev_dst_raw, alloc_bytes, cudaMemcpyDeviceToHost, stream_),
@@ -261,9 +272,11 @@ TEST_F(BatchMemoryD2DTest, EmptyInputNoOp) {
 
   // N == 0
   LaunchBatchMemoryD2DKernel(nullptr, nullptr, 0, reinterpret_cast<size_t>(dev_dst), kBlockSize, 0, stream_);
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
 
   // block_size == 0
   LaunchBatchMemoryD2DKernel(nullptr, nullptr, 0, reinterpret_cast<size_t>(dev_dst), 0, 4, stream_);
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
 
   std::vector<uint8_t> host_dst(kBlockSize);
   ASSERT_EQ(cudaMemcpyAsync(host_dst.data(), dev_dst, kBlockSize, cudaMemcpyDeviceToHost, stream_), cudaSuccess);
@@ -309,6 +322,7 @@ TEST_F(BatchMemoryD2DTest, NonTargetBlocksUntouched) {
 
   LaunchBatchMemoryD2DKernel(dev_src_list, dev_dst_list, reinterpret_cast<size_t>(dev_src),
                              reinterpret_cast<size_t>(dev_dst), kBlockSize, N, stream_);
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
 
   std::vector<uint8_t> host_dst(total_bytes, 0);
   ASSERT_EQ(cudaMemcpyAsync(host_dst.data(), dev_dst, total_bytes, cudaMemcpyDeviceToHost, stream_), cudaSuccess);

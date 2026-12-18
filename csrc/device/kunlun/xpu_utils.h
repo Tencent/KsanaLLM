@@ -30,7 +30,9 @@ inline void CheckXpuError(int result, const char* call, const char* file, const 
 }
 
 // 用法：XPU_CHECK(xpu_stream_create(&s));
-#define XPU_CHECK(val) ::ksana_llm::CheckXpuError((val), #val, __FILE__, __LINE__)
+// 使用 ##__VA_ARGS__ 捕获含逗号的多行表达式（如多参数模板函数调用），使预处理器不把逗号
+// 当作宏参数分隔符。例如 XPU_CHECK(XpuFoo<T1, T2>(a, b)) 会被正确传递为单个表达式。
+#define XPU_CHECK(...) ::ksana_llm::CheckXpuError((__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__)
 
 // 解析"当前逻辑设备"对应的 xpuml 句柄。
 //

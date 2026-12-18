@@ -7,6 +7,10 @@
 #  include "device/nvidia/nvidia_device.h"
 #endif
 
+#ifdef ENABLE_DCU
+#  include "device/hygon/hygon_device.h"
+#endif
+
 #ifdef ENABLE_ACL
 #  include "device/ascend/ascend_device.h"
 #endif

@@ -20,6 +20,7 @@ Status Glm4MoeConfigParser::ParseModelConfig(const nlohmann::json &config_json,
 
   glm4_moe_config->model_dir = model_dir;
   glm4_moe_config->weight_data_type = GetModelDataType(config_json);
+  glm4_moe_config->type = config_json.value("model_type", "glm4_moe");
 
   // Reference: GLM4-MoE config.json
   glm4_moe_config->head_num = config_json.value("num_attention_heads", 96);
@@ -75,7 +76,8 @@ Status Glm4MoeConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   ParseMoeConfig(config_json, glm4_moe_config);
 
   // GLM4-MoE specific features
-  glm4_moe_config->use_qk_norm = config_json.value("use_qk_norm", true);
+  glm4_moe_config->use_qk_norm = false;                          // GLM4-MoE does not need post-RoPE QK Norm
+  glm4_moe_config->enable_qk_pre_norm_before_rotary_pos = true;  // Use pre-RoPE QK Norm
   glm4_moe_config->enable_add_qkv_bias = config_json.value("attention_bias", true);
   glm4_moe_config->load_bias = true;  // GLM4-MoE has bias on QKV projections
 
@@ -88,7 +90,7 @@ Status Glm4MoeConfigParser::ParseModelConfig(const nlohmann::json &config_json,
 
 Status Glm4MoeConfigParser::ParseMoeConfig(const nlohmann::json &config_json,
                                            std::shared_ptr<Glm4MoeConfig> glm4_moe_config) {
-  glm4_moe_config->is_moe = true;
+  glm4_moe_config->moe = &glm4_moe_config->moe_config;
 
   // Reference: GLM4-MoE config.json
   glm4_moe_config->moe_config.num_experts = config_json.value("n_routed_experts", 160);
@@ -139,42 +141,42 @@ Status Glm4MoeConfigParser::ParseQuantConfig(const nlohmann::json &config_json,
   nlohmann::json quantization_config;
   if (config_json.contains("quantization_config")) {
     // config.json has quantization_config field (default case)
-    glm4_moe_config->is_quant = true;
+    glm4_moe_config->quant = &glm4_moe_config->quant_config;
     quantization_config = config_json["quantization_config"];
   } else if (!quantize_config.empty()) {
     // config.json doesn't have quantization_config, but quantize_config.json exists
-    glm4_moe_config->is_quant = true;
+    glm4_moe_config->quant = &glm4_moe_config->quant_config;
     quantization_config = quantize_config;
   } else if (!hf_quant_config.empty()) {
     // config.json doesn't have quantization_config, no quantize_config.json, but hf_quant_config.json exists
-    glm4_moe_config->is_quant = true;
+    glm4_moe_config->quant = &glm4_moe_config->quant_config;
     quantization_config = ParseAndConvertQuantConfig(hf_quant_config);
   }
 
-  if (glm4_moe_config->is_quant) {
+  if (glm4_moe_config->quant != nullptr) {
     std::string quant_method = quantization_config.at("quant_method");
 
     if (quant_method == "gptq" || quant_method == "rtn") {
-      ParseGPTQQuantConfig(quantization_config, glm4_moe_config->is_moe, glm4_moe_config->quant_config);
+      ParseGPTQQuantConfig(quantization_config, glm4_moe_config->moe != nullptr, glm4_moe_config->quant_config);
       // For W4A8 quantization (RTN with input_scale=true), use QUANT_W4A8_AWQ instead of QUANT_GPTQ
       if (glm4_moe_config->quant_config.input_scale) {
         glm4_moe_config->quant_config.method = QUANT_W4A8_AWQ;
       }
     } else if (quant_method == "fp8") {
-      ParseFP8QuantConfig(quantization_config, glm4_moe_config->is_moe, glm4_moe_config->quant_config);
+      ParseFP8QuantConfig(quantization_config, glm4_moe_config->moe != nullptr, glm4_moe_config->quant_config);
     } else if (quant_method == "mixed") {
       auto configs = quantization_config["configs"];
       for (auto it = configs.begin(); it != configs.end(); ++it) {
         QuantConfig quant_config;
         quant_method = quantization_config["configs"][it.key()]["method"];
         if (quant_method == "gptq" || quant_method == "rtn") {
-          ParseGPTQQuantConfig(quantization_config["configs"][it.key()], glm4_moe_config->is_moe, quant_config);
+          ParseGPTQQuantConfig(quantization_config["configs"][it.key()], glm4_moe_config->moe != nullptr, quant_config);
           // For W4A8 quantization (RTN with input_scale=true), use QUANT_W4A8_AWQ instead of QUANT_GPTQ
           if (quant_config.input_scale) {
             quant_config.method = QUANT_W4A8_AWQ;
           }
         } else if (quant_method == "fp8") {
-          ParseFP8QuantConfig(quantization_config["configs"][it.key()], glm4_moe_config->is_moe, quant_config);
+          ParseFP8QuantConfig(quantization_config["configs"][it.key()], glm4_moe_config->moe != nullptr, quant_config);
         } else {
           KLLM_THROW(fmt::format("Not support quant_method {}.", quant_method));
         }
@@ -209,11 +211,11 @@ Status Glm4MoeConfigParser::ParseQuantConfig(const nlohmann::json &config_json,
       KLLM_THROW(fmt::format("Not support quant method: {}", quant_method));
     }
   } else if (yaml_weight_quant_method != "auto" && !yaml_gptq_backend.empty()) {
-    if (glm4_moe_config->is_moe) {
+    if (glm4_moe_config->moe != nullptr) {
       KLLM_THROW(fmt::format("Not support quant_method {} for moe model.", yaml_weight_quant_method));
     }
     if (yaml_weight_quant_method == "fp8_e4m3") {
-      glm4_moe_config->is_quant = true;
+      glm4_moe_config->quant = &glm4_moe_config->quant_config;
       glm4_moe_config->quant_config.method = QUANT_FP8_E4M3;
       glm4_moe_config->quant_config.is_checkpoint_fp8_serialized = false;
       glm4_moe_config->quant_config.is_activation_scheme_static = false;
@@ -223,7 +225,7 @@ Status Glm4MoeConfigParser::ParseQuantConfig(const nlohmann::json &config_json,
   }
 
   // GLM4-MoE supports multiple backends for W4A8/GPTQ quantization
-  if (glm4_moe_config->is_quant && glm4_moe_config->ContainW4A8Weights()) {
+  if (glm4_moe_config->quant != nullptr && glm4_moe_config->ContainW4A8Weights()) {
     if (yaml_gptq_backend == "cutlass") {
       glm4_moe_config->quant_config.backend = CUTLASS_LINEAR_BACKEND;
     } else if (yaml_gptq_backend == "marlin") {

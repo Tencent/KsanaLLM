@@ -12,16 +12,14 @@
 namespace ksana_llm {
 
 inline std::shared_ptr<BaseModelCacheLayout> GetTestModelCacheLayout(std::shared_ptr<Environment> env) {
-  ModelConfig model_config;
-  env->GetModelConfig(model_config);
-
+  auto base_cfg = env->GetBaseModelConfig();
   PipelineConfig pipeline_config;
   env->GetPipelineConfig(pipeline_config);
-
   RuntimeConfig runtime_config;
   env->GetRuntimeConfig(runtime_config);
-
-  return CacheLayoutFactory::CreateModelCacheLayout(model_config, pipeline_config, runtime_config);
+  auto layout = CacheLayoutFactory::CreateModelCacheLayout(*base_cfg, runtime_config);
+  layout->Initialize(*base_cfg, pipeline_config, runtime_config);
+  return layout;
 }
 
 }  // namespace ksana_llm

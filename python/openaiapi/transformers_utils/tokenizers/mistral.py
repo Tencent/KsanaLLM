@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from mistral_common.tokens.tokenizers.mistral import (
         MistralTokenizer as PublicMistralTokenizer)
 
-    from openaiapi.transformers_utils.chat_utils import ChatCompletionMessageParam
 
 from utilize.logger import get_logger
 
@@ -34,71 +33,45 @@ class Encoding:
     input_ids: Union[list[int], list[list[int]]]
 
 
-def maybe_serialize_tool_calls(request: "ChatCompletionRequest"):
-    # SEE: https://github.com/vllm-project/vllm/pull/9951
-    # Credits go to: @gcalmettes
-    # NOTE: There is currently a bug in pydantic where attributes
-    # declared as iterables are replaced in in the instances by
-    # pydantic-core ValidatorIterator instance. In particular, this
-    # affects tool_calls defined in ChatCompletionAssistantMessageParam
-    # model:
-    # see:
-    #   - https://github.com/pydantic/pydantic/issues/9467
-    # As a result, tool_calls from assistant messages are never
-    # deserialized in the request object if the tool_calls iterator is
-    # not consumed. This affect messages passed to the MistralTokenizer
-    # since no chat template is applied and therefore the tools_calls
-    # iterator is not directly consumed.
-    # Issue is tracked on Pydantic side, with resolution planned for
-    # v2.11 release. In the meantime, the official workaround is to
-    # consume the iterator so the tool_calls are correctly deserialized
-    # in the OpenAI ChatCompletionAssistantMessageParam object
-    # https://github.com/pydantic/pydantic/issues/9467#issuecomment-2442097291 # noqa: E501
-    # Official Pydantic Issues:
-    #   - https://github.com/pydantic/pydantic/issues/9541
-    # TODO: remove when pydantic v2.11 is released
-    for i, message in enumerate(request.messages):
-        if message.get("role") == 'assistant':
-            tool_calls_validator = message.get("tool_calls", ().__iter__())
-            validated_tool_calls = []
-            while True:
-                try:
-                    tool_call = next(tool_calls_validator)  # type: ignore
-                    validated_tool_calls.append(tool_call)
-                except StopIteration:
-                    break
-
-            request.messages[i]["tool_calls"] = validated_tool_calls
-
-
 def truncate_tool_call_ids(request: "ChatCompletionRequest"):
     """Truncates tool call IDs for Mistral's ID requirements."""
-    for i, message in enumerate(request.messages):
-        if message.get("role") == 'assistant':
-            tool_calls = message.get("tool_calls", [])
+    for message in request.messages:
+        role = message.get("role") if isinstance(message, dict) else getattr(message, "role", None)
+        if role == 'assistant':
+            tool_calls = (
+                message.get("tool_calls", [])
+                if isinstance(message, dict)
+                else (getattr(message, "tool_calls", None) or [])
+            )
             for tool_call in tool_calls:
-                if len(tool_call["id"]) > 9:
+                tc_id = tool_call["id"] if isinstance(tool_call, dict) else getattr(tool_call, "id", None)
+                if isinstance(tc_id, str) and len(tc_id) > 9:
                     logger.warning(
                         "Truncating tool call ID: %s to %s",
-                        tool_call["id"],
-                        tool_call["id"][-9:],
+                        tc_id,
+                        tc_id[-9:],
                     )
-                    tool_call["id"] = tool_call["id"][-9:]
+                    if isinstance(tool_call, dict):
+                        tool_call["id"] = tc_id[-9:]
+                    else:
+                        tool_call.id = tc_id[-9:]
 
-            request.messages[i]["tool_calls"] = tool_calls
-
-        elif message.get("role") in {"tool_results", "tool"}:
-            if "tool_call_id" in message:
-                tool_call_id = message["tool_call_id"]
-
-                if len(tool_call_id) > 9:
-                    logger.warning(
-                        "Truncating tool_call_id: %s to %s",
-                        tool_call_id,
-                        tool_call_id[-9:],
-                    )
-                    tool_call_id = tool_call_id[-9:]
-                request.messages[i]["tool_call_id"] = tool_call_id
+        elif role in {"tool_results", "tool"}:
+            tool_call_id = (
+                message.get("tool_call_id")
+                if isinstance(message, dict)
+                else getattr(message, "tool_call_id", None)
+            )
+            if isinstance(tool_call_id, str) and len(tool_call_id) > 9:
+                logger.warning(
+                    "Truncating tool_call_id: %s to %s",
+                    tool_call_id,
+                    tool_call_id[-9:],
+                )
+                if isinstance(message, dict):
+                    message["tool_call_id"] = tool_call_id[-9:]
+                else:
+                    message.tool_call_id = tool_call_id[-9:]
 
 
 def validate_request_params(request: "ChatCompletionRequest"):
@@ -148,9 +121,10 @@ def find_tokenizer_file(files: list[str]):
 
 
 def make_mistral_chat_completion_request(
-        messages: list["ChatCompletionMessageParam"],
+        messages: list[Any],
         tools: Optional[list[dict[str,
                                   Any]]] = None) -> "ChatCompletionRequest":
+    messages = [dict(m) for m in messages]
     last_message = cast(dict[str, Any], messages[-1])
     if last_message["role"] == "assistant":
         last_message["prefix"] = True
@@ -382,7 +356,7 @@ class MistralTokenizer(TokenizerBase):
             return self.tokenizer.encode(text, bos=True, eos=False)
 
     def apply_chat_template(self,
-                            messages: list["ChatCompletionMessageParam"],
+                            messages: list[dict[str, Any]],
                             tools: Optional[list[dict[str, Any]]] = None,
                             **kwargs) -> list[int]:
 

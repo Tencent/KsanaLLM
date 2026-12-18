@@ -2,8 +2,7 @@
  * Copyright 2026 Tencent Inc.  All rights reserved.
  */
 
-// Templated, host-only C++ wrapper around the CUDA kernels defined in
-// topk.cuh / topk_1024.cuh / topk_v2.cuh.
+// Templated, host-only C++ wrapper around the CUDA kernels defined in topk_v2.cuh.
 //
 // This header can be included from both .cu and .cpp translation units.
 // The kernel template definitions live in topk_wrapper.cu, and only
@@ -26,6 +25,9 @@ namespace llm_kernels {
 namespace nvidia {
 namespace topk {
 
+// Maximum supported top-K value.
+inline constexpr uint32_t kMaxTopK = 2048;
+
 // -----------------------------------------------------------------------------
 // TopKWrapper<InT, OutT>
 //
@@ -45,19 +47,20 @@ class TopKWrapper {
   //   scores             [batch_size * score_stride]    InT (float)
   //   page_table         [batch_size * page_table_stride] int32_t
   //   page_indices_out   [batch_size * K]               OutT (int32_t)
-  //   workspace          scratch; >= (batch_size * workspace_stride_bytes)
-  //   metadata           scratch; >= ((batch_size+1) * 4 * sizeof(int32_t))
-  //   workspace_stride_bytes  bytes per batch row in workspace
+  //   raw_indices_out    [batch_size * K]               OutT (int32_t), optional (nullptr to skip).
+  //                      Pre-page-table logical positions for the same top-K selection as
+  //                      page_indices_out, dispatches the underlying kernel to TopKMode::DUAL_OUTPUT.
+  //   metadata           scratch; >= ((batch_size+1) * 2 * sizeof(int32_t))
   //   batch_size         number of sequences
   //   page_bits          log2(page_size)
   //   max_seq_len        maximum sequence length across the batch
-  //   static_cluster_threshold  0 = auto-select
+  //   static_cluster_threshold  -1 = auto-select
   //   stream             CUDA stream
   // ---------------------------------------------------------------------------
   static void TransformV2(const void* seq_lens, const void* scores, const void* page_table, void* page_indices_out,
-                          void* workspace, void* metadata, int64_t score_stride, int64_t page_table_stride,
-                          int64_t workspace_stride_bytes, uint32_t batch_size, uint32_t page_bits, uint32_t max_seq_len,
-                          uint32_t static_cluster_threshold, const void* batch_indices, uint32_t extend_len,
+                          void* raw_indices_out, void* metadata, int64_t score_stride, int64_t page_table_stride,
+                          uint32_t batch_size, uint32_t page_bits, uint32_t max_seq_len,
+                          int32_t static_cluster_threshold, const void* batch_indices, uint32_t extend_len,
                           uint32_t k, cudaStream_t stream);
 };
 

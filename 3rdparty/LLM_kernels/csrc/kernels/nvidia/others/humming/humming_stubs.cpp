@@ -38,7 +38,7 @@ HummingJitCompiler::~HummingJitCompiler() {}
 void HummingJitCompiler::CompileKernels(int64_t, int64_t, int64_t, ComputeDtype, GemmType, bool) {}
 void HummingJitCompiler::CompileKernels(const std::vector<HummingJitCompiler::KernelConfig>&, bool) {}
 
-const KernelMeta* HummingJitCompiler::SelectKernel(int64_t, int64_t, int64_t, GemmType, ComputeDtype) const {
+const KernelMeta* HummingJitCompiler::SelectKernel(int64_t, int64_t, int64_t, GemmType, ComputeDtype, int64_t) const {
   return nullptr;
 }
 
@@ -56,7 +56,7 @@ static HummingJitCompiler* g_jit_compiler = nullptr;
 void SetJitCompiler(HummingJitCompiler* compiler) { g_jit_compiler = compiler; }
 HummingJitCompiler* GetJitCompiler() { return g_jit_compiler; }
 
-int32_t get_kernel_block_m(int64_t, int64_t, int64_t, GemmType, ComputeDtype, const KernelMeta**) { return 8; }
+int32_t get_kernel_block_m(int64_t, int64_t, int64_t, GemmType, ComputeDtype, const KernelMeta**, int64_t) { return 8; }
 
 void humming_moe_gemm(const void*, const void*, void*, const void*, const void*, const void*, const void*, const void*,
                       const int32_t*, const int32_t*, const int32_t*, const int32_t*, const float*, int32_t*, void*,

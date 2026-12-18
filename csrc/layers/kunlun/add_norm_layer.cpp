@@ -14,7 +14,11 @@ Status AddNormLayer::Init(const std::vector<std::any>& parameters, const Runtime
   BaseLayer::Init(parameters, runtime_config, context, rank);
   int parameter_index = 0;
   rms_norm_eps_ = std::any_cast<const float>(parameters[parameter_index++]);
-  KLLM_LOG_DEBUG << fmt::format("rms_norm_eps {}", rms_norm_eps_);
+  if (parameter_index < parameters.size()) {
+    // Optional: norm_type. Default RMSNORM keeps the legacy add+rmsnorm behavior.
+    norm_type_ = std::any_cast<const NormType>(parameters[parameter_index++]);
+  }
+  KLLM_LOG_DEBUG << fmt::format("rms_norm_eps {} norm_type {}", rms_norm_eps_, static_cast<int>(norm_type_));
   return Status();
 }
 
@@ -27,8 +31,6 @@ Status AddNormLayer::ForwardT(const Tensor* input, const Tensor* residual, const
   //   input [token_num, hidden_size] modified in-place (= output)
   //   residual [token_num, hidden_size] modified in-place
   //   weight [hidden_size]
-  // Step 1: residual[i] += input[i]
-  // Step 2: input[i] = rmsnorm(residual[i]) * weight[i]
   xdnn::Context* xctx = static_cast<xdnn::Context*>(
       context_->device->ext->GetXdnnContext(context_->device->GetPrimaryComputeStream().Get()));
 
@@ -40,9 +42,23 @@ Status AddNormLayer::ForwardT(const Tensor* input, const Tensor* residual, const
   int64_t m = static_cast<int64_t>(input->shape[0]);
   int64_t n = static_cast<int64_t>(input->shape[1]);
 
-  int ret = XpuFusedAddRmsNorm<T, T>(xctx, input_ptr, residual_ptr, weight_ptr, m, n, rms_norm_eps_);
-  if (ret != 0) {
-    return Status(RET_RUNTIME_FAILED, "XpuFusedAddRmsNorm failed in AddNormLayer.");
+  if (norm_type_ == NormType::LAYERNORM) {
+    // Step 1: residual[i] += input[i]
+    // Step 2: input[i] = layer_norm(residual[i], weight)  (mean-subtracting)
+    // bias is nullptr: GPT-style LayerNorm has weight but no per-channel beta,
+    // matching the legacy gpt_moe-branch fused kernel (IS_BETA disabled).
+    int ret =
+        XpuFusedAddLayerNorm<T, T>(xctx, input_ptr, residual_ptr, weight_ptr, /*bias=*/nullptr, m, n, rms_norm_eps_);
+    if (ret != 0) {
+      return Status(RET_RUNTIME_FAILED, "XpuFusedAddLayerNorm failed in AddNormLayer.");
+    }
+  } else {
+    // Step 1: residual[i] += input[i]
+    // Step 2: input[i] = rmsnorm(residual[i]) * weight[i]
+    int ret = XpuFusedAddRmsNorm<T, T>(xctx, input_ptr, residual_ptr, weight_ptr, m, n, rms_norm_eps_);
+    if (ret != 0) {
+      return Status(RET_RUNTIME_FAILED, "XpuFusedAddRmsNorm failed in AddNormLayer.");
+    }
   }
 
   output->shape = input->shape;

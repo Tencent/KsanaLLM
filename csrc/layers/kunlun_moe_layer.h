@@ -3,8 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include "layers/activation_layer.h"
 #include "layers/base_moe_layer.h"
-#include "models/common_moe/moe_config.h"
 
 namespace ksana_llm {
 
@@ -30,9 +30,18 @@ class KunlunMoeLayer : public BaseMoeLayer {
                  const Tensor* eplb_map, Tensor* output, Tensor* workspace, const Tensor* e_score_bias = nullptr,
                  const Tensor* input_ids = nullptr, const LayerExecContext& exec_ctx = {}) override;
 
+  // VL routing (image-span tokens select experts with vl_correction_bias) is implemented for the
+  // sqrtsoftplus gate via XpuMoeTopkSoftplusSqrt's bias_vl / image_mask arguments.
+  bool SupportsVlRouting() const override { return true; }
+
+  bool SupportsSharedOutputFusion() const override {
+    return inter_data_type_ == TYPE_FP16 || inter_data_type_ == TYPE_BF16;
+  }
+
  private:
   template <typename T>
-  Status ForwardT(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);
+  Status ForwardT(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
+                  const Tensor* input_ids, const LayerExecContext& exec_ctx);
 
  protected:
   // MoE configuration
@@ -48,9 +57,20 @@ class KunlunMoeLayer : public BaseMoeLayer {
   uint32_t num_expert_group_ = 1;
   uint32_t topk_group_ = 1;
 
+  // Expert activation type and gated-ness, validated once in Init (params_ never changes after Init).
+  ActivationType act_type_ = ActivationType::Swiglu;
+  bool is_gated_ = true;  // true if act_type_ == Swiglu (fused gate|up FC1, dim 2*I; GELU is non-gated, dim I)
+
   // Quantization control
   bool use_e_score_correction_bias_ = false;
   bool is_w4a8_quantized_ = false;  // Expert weights are INT4x2 (int4 packed in pairs)
+  // w8a8_int8 experts (hy_v3): plain INT8 weights plus per-channel FP32 max-abs scales. Detected
+  // from MoeLayerParameters::int_weight_dtype, which the factory sets for QUANT_W8A8_KLX.
+  bool is_w8a8_quantized_ = false;
+  // INT8 (W8A8) experts, cached from RuntimeConfig::enable_moe_int8 at Init (yaml
+  // setting.global.enable_moe_int8). Read by GetWorkspaceSize and ForwardT; the actual int8 weights
+  // are produced by GptMoeWeightLoader under the same switch.
+  bool enable_moe_int8_ = false;
 
   // Expert parallelism
   size_t ep_size_ = 1;

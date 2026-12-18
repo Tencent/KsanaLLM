@@ -2,8 +2,12 @@
 
    BKCL communication layer correctness test (standalone, no gtest dependency).
 
-   Multi-threaded test that verifies BkclAllGatherLayer and BkclAllReduceSumLayer
-   using std::thread + BKCL collective communication (requires >= 2 XPU cards).
+   Multi-threaded test that verifies BkclAllGatherLayer, BkclAllReduceSumLayer, and
+   BkclReduceScatterLayer using std::thread + BKCL collective communication (requires >= 2 XPU cards).
+   Also exercises KunlunDeviceContextExtension::InitBkclParam's CP/ATTN_TP sub-communicator
+   derivation when >= 4 (even) ranks are available -- see TestCpSubCommTopology, and each layer's
+   own sub_comm parameter via TestReduceScatterSumSubComm / TestAllReduceSumSubComm /
+   TestAllGatherDim0SubComm / TestAllGatherDim1SubComm.
 
    Build:
      cd /zhongzhicao_ws/KsanaLLM/build_tests
@@ -16,7 +20,7 @@
      - Uses std::thread (one per rank) within a single process
      - Each rank sets its own XPU device + initializes BKCL comm
      - Heap-allocated SharedRegion for passing BKCLUniqueId between ranks
-     - Validates all_gather (dim 0 + dim 1) and all_reduce (SUM)
+     - Validates all_gather (dim 0 + dim 1), all_reduce (SUM), and reduce_scatter (SUM)
 
    NOTE: BKCL's P2P initialization uses System V shared memory and cross-device
    xpu_memcpy, which requires all ranks to share the same address space (single
@@ -54,8 +58,10 @@
 #include "device/device_utils.h"
 #include "device/kunlun/bkcl_utils.h"
 #include "device/kunlun/kunlun_device_context_impl.h"
+#include "kernels/kunlun/rotary_embedding/host_fp_helpers.h"
 #include "layers/bkcl_all_gather_layer.h"
 #include "layers/bkcl_all_reduce_sum_layer.h"
+#include "layers/bkcl_reduce_scatter_layer.h"
 
 namespace ksana_llm {
 
@@ -89,12 +95,36 @@ class TestableBkclAllReduceSumLayer : public BkclAllReduceSumLayer {
   }
 };
 
+class TestableBkclReduceScatterLayer : public BkclReduceScatterLayer {
+ public:
+  void SetupForTest(std::shared_ptr<Context> ctx, DataType dtype) {
+    context_ = ctx;
+    rank_ = 0;
+    inter_data_type_ = dtype;
+    tp_size_ = ctx->global->GetTensorParallelSize();
+    dp_size_ = 1;
+    attn_dp_atp_size_ = 1;
+    attn_dp_group_id_ = 0;
+    attn_dp_rank_id_ = 0;
+  }
+};
+
 // ─── Shared memory region for BKCL unique ID exchange ───
 
 struct SharedRegion {
-  BKCLUniqueId uid;
-  volatile int uid_ready;               // 0 = not ready, 1 = ready
+  BKCLUniqueId uid{};
+  volatile int uid_ready = 0;           // 0 = not ready, 1 = ready
   std::atomic<int> init_done_count{0};  // count of ranks that finished device init
+
+  // CP sub-communicator topology test (see TestCpSubCommTopology): rank 0 generates one uid per
+  // distinct color group -- attn_tp_size cp_uids, cp_size attn_tp_uids -- mirroring what
+  // IpcFuncWrapper::InitDeviceCommunication does on the master side in production. Empty/unused
+  // (world_size < 4 or odd) when the sub-comm test is skipped.
+  int attn_tp_size = 1;
+  int cp_size = 1;
+  std::vector<BKCLUniqueId> cp_uids;
+  std::vector<BKCLUniqueId> attn_tp_uids;
+  volatile int sub_uids_ready = 0;
 };
 
 // ─── fp16 / bf16 host <-> float conversion helpers ───
@@ -228,8 +258,11 @@ static bool InitTestEnvironment(int rank, int world_size, SharedRegion* shared, 
 
   SetDevice(rank);
 
-  // Create DeviceContext
-  auto device_ctx = std::make_shared<DeviceContext>(1);
+  // Create DeviceContext. node_device_num must be the real world_size (not a literal 1) so that
+  // InitBkclParam -- which reads rank/world_size from DeviceContextT, mirroring
+  // NvidiaDeviceContextExtension::InitNcclParam -- sees the correct topology; device_id_ is picked up
+  // from the SetDevice(rank) call above via DeviceContextT's own GetDevice().
+  auto device_ctx = std::make_shared<DeviceContext>(world_size);
 
   // Signal that this rank's device init is done
   shared->init_done_count.fetch_add(1, std::memory_order_release);
@@ -239,27 +272,35 @@ static bool InitTestEnvironment(int rank, int world_size, SharedRegion* shared, 
     usleep(100);
   }
 
-  // BKCL initialization: rank 0 generates UID, others wait
+  // BKCL initialization: rank 0 generates the global uid, and -- when the CP sub-comm topology test
+  // is enabled for this world_size -- one uid per distinct cp_color/cp_key group too (this mirrors
+  // what IpcFuncWrapper::InitDeviceCommunication generates on the master side in production; here
+  // rank 0 plays that role via the shared struct instead of an IPC broadcast). Other ranks wait.
   if (rank == 0) {
-    BKCLUniqueId uid = GenerateBKCLUniqueID();
-    shared->uid = uid;
+    shared->uid = GenerateBKCLUniqueID();
+    if (shared->cp_size > 1) {
+      shared->cp_uids.resize(shared->attn_tp_size);
+      for (auto& uid : shared->cp_uids) uid = GenerateBKCLUniqueID();
+      shared->attn_tp_uids.resize(shared->cp_size);
+      for (auto& uid : shared->attn_tp_uids) uid = GenerateBKCLUniqueID();
+    }
     __sync_synchronize();
     shared->uid_ready = 1;
+    shared->sub_uids_ready = 1;
   } else {
-    while (!shared->uid_ready) {
+    while (!shared->uid_ready || !shared->sub_uids_ready) {
       usleep(1000);
     }
     __sync_synchronize();
   }
 
-  // Initialize BKCL communicator
-  device_ctx->ext->SetBKCLUniqueId(shared->uid);
-  device_ctx->ext->InitBkcl(rank, world_size);
+  // Initialize BKCL communicator (global comm + CP/ATTN_TP sub-comms when shared->cp_size > 1) through
+  // the same unified entry point production code uses.
+  device_ctx->ext->InitBkclParam(shared->uid, shared->cp_uids, shared->attn_tp_uids, shared->attn_tp_size,
+                                 shared->cp_size);
   printf("[Rank %d] BKCL initialized\n", rank);
 
-  // Create GlobalContext with env=nullptr (safe for Get*() methods we use:
-  //   GetTensorParallelSize() returns tensor_parallel_size_ from ctor,
-  //   IsRunContextDecodeAndDecodeSerially() returns default true)
+  // Create GlobalContext with env=nullptr: GetTensorParallelSize() only uses the constructor value.
   auto global_ctx = std::make_shared<GlobalContext>(static_cast<size_t>(world_size),  // tensor_parallel_size
                                                     1,                                // attn_data_parallel_size
                                                     1,                                // max_multi_batch_size
@@ -842,7 +883,435 @@ static int TestAllGatherDim1EdgeCaseLowPrec(const TestContext& ctx, LowPrecDtype
   return 0;
 }
 
+// ─── ReduceScatter test (fp32, uniform data, global comm) ───
+// Covers BkclReduceScatterLayer end-to-end: shape bookkeeping (output pre-sized to the per-rank
+// chunk, reasserted after the call -- see BkclReduceScatterLayer::Forward), dtype dispatch, and the
+// actual bkcl_reduce_scatter semantics (recvcnt is the OUTPUT-side per-rank count, unlike
+// bkcl_all_gather's sendcnt). Every rank contributes the SAME uniform [world_size*chunk_rows, W]
+// buffer filled with (rank+1), so after reduce (sum across ranks) + scatter (split by row), every
+// rank's chunk must equal the same constant sum(1..world_size) -- any rank seeing a different value,
+// or a hang/shape mismatch, means the layer mis-wired recvcnt or the comm/group_size selection.
+static int TestReduceScatterSumFp32(const TestContext& ctx) {
+  printf("[Rank %d] Test: ReduceScatter SUM (global comm)\n", ctx.rank);
+  constexpr size_t kW = 256;
+  constexpr size_t kChunkRows = 4;
+  const size_t total_rows = kChunkRows * static_cast<size_t>(ctx.world_size);
+  const size_t total_elems = total_rows * kW;
+  const size_t chunk_elems = kChunkRows * kW;
+
+  Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {total_rows, kW});
+  Tensor output(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kChunkRows, kW});
+
+  std::vector<float> h_input(total_elems, static_cast<float>(ctx.rank + 1));
+  MemcpyAsync(input.GetPtr<void>(), h_input.data(), total_elems * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              ctx.compute_stream);
+  StreamSynchronize(ctx.compute_stream);
+
+  TestableBkclReduceScatterLayer layer;
+  layer.SetupForTest(ctx.context, TYPE_FP32);
+
+  Status status = layer.Forward(&input, &output);
+  StreamSynchronize(ctx.compute_stream);
+
+  if (!status.OK()) {
+    printf("[Rank %d] FAIL ReduceScatter: status=%s\n", ctx.rank, status.ToString().c_str());
+    return 1;
+  }
+
+  if (output.shape[0] != kChunkRows || output.shape[1] != kW) {
+    printf("[Rank %d] FAIL ReduceScatter: unexpected shape [%zu, %zu]\n", ctx.rank, output.shape[0], output.shape[1]);
+    return 1;
+  }
+
+  float expected_val = static_cast<float>(ctx.world_size * (ctx.world_size + 1)) / 2.0f;
+  std::vector<float> h_output(chunk_elems);
+  Memcpy(h_output.data(), output.GetPtr<void>(), chunk_elems * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+
+  float max_diff = 0.0f;
+  for (size_t i = 0; i < chunk_elems; ++i) {
+    max_diff = std::max(max_diff, std::fabs(h_output[i] - expected_val));
+  }
+  if (max_diff > 1e-3f) {
+    printf("[Rank %d] FAIL ReduceScatter: max_diff=%e, expected=%f, got[0]=%f\n", ctx.rank, max_diff, expected_val,
+           h_output[0]);
+    return 1;
+  }
+  printf("[Rank %d] PASS ReduceScatter (max_diff=%e)\n", ctx.rank, max_diff);
+  return 0;
+}
+
+// ─── ReduceScatter test (fp32, cp_comm sub-group) ───
+// The part TestReduceScatterSumFp32 above can't cover: BkclReduceScatterLayer::Forward must honour
+// `sub_comm` and route to THAT communicator/world_size, not silently fall back to the global one.
+// Reuses the cp_comm topology TestCpSubCommTopology already set up (same skip condition) and the same
+// local-rank-as-input-value trick, so the expected sum is uniform regardless of which physical ranks
+// compose the group; if Forward ignored sub_comm, group_size would be wrong (global tp_size instead
+// of cp_comm's), so either the shapes used here wouldn't match what the collective actually produces,
+// or the result would silently mix the other color group in.
+static int TestReduceScatterSumSubComm(const TestContext& ctx) {
+  const BKCLParam& bkcl_param = ctx.context->device->ext->GetBKCLParam();
+  if (bkcl_param.cp_comm.comm == nullptr) {
+    printf("[Rank %d] SKIP ReduceScatter sub_comm (cp_comm not configured)\n", ctx.rank);
+    return 0;
+  }
+  printf("[Rank %d] Test: ReduceScatter SUM (cp_comm sub-group)\n", ctx.rank);
+  const int sub_world_size = bkcl_param.cp_comm.world_size;
+  const int local_rank = bkcl_param.cp_comm.rank;
+  constexpr size_t kW = 128;
+  constexpr size_t kChunkRows = 4;
+  const size_t total_rows = kChunkRows * static_cast<size_t>(sub_world_size);
+  const size_t total_elems = total_rows * kW;
+  const size_t chunk_elems = kChunkRows * kW;
+
+  Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {total_rows, kW});
+  Tensor output(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kChunkRows, kW});
+
+  std::vector<float> h_input(total_elems, static_cast<float>(local_rank + 1));
+  MemcpyAsync(input.GetPtr<void>(), h_input.data(), total_elems * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              ctx.compute_stream);
+  StreamSynchronize(ctx.compute_stream);
+
+  TestableBkclReduceScatterLayer layer;
+  layer.SetupForTest(ctx.context, TYPE_FP32);
+
+  Status status = layer.Forward(&input, &output, {}, &bkcl_param.cp_comm);
+  StreamSynchronize(ctx.compute_stream);
+
+  if (!status.OK()) {
+    printf("[Rank %d] FAIL ReduceScatter sub_comm: status=%s\n", ctx.rank, status.ToString().c_str());
+    return 1;
+  }
+
+  if (output.shape[0] != kChunkRows || output.shape[1] != kW) {
+    printf("[Rank %d] FAIL ReduceScatter sub_comm: unexpected shape [%zu, %zu]\n", ctx.rank, output.shape[0],
+           output.shape[1]);
+    return 1;
+  }
+
+  float expected_val = static_cast<float>(sub_world_size * (sub_world_size + 1)) / 2.0f;
+  std::vector<float> h_output(chunk_elems);
+  Memcpy(h_output.data(), output.GetPtr<void>(), chunk_elems * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+
+  float max_diff = 0.0f;
+  for (size_t i = 0; i < chunk_elems; ++i) {
+    max_diff = std::max(max_diff, std::fabs(h_output[i] - expected_val));
+  }
+  if (max_diff > 1e-3f) {
+    printf("[Rank %d] FAIL ReduceScatter sub_comm: max_diff=%e, expected=%f (sub_world_size=%d), got[0]=%f\n", ctx.rank,
+           max_diff, expected_val, sub_world_size, h_output[0]);
+    return 1;
+  }
+  printf("[Rank %d] PASS ReduceScatter sub_comm (max_diff=%e)\n", ctx.rank, max_diff);
+  return 0;
+}
+
+// ─── AllReduce/AllGather sub_comm tests (cp_comm sub-group) ───
+// Covers the sub_comm parameter just added to BkclAllReduceSumLayer/BkclAllGatherLayer (mirroring
+// NcclAllReduceSumLayer/NcclAllGatherLayer): Forward must route to sub_comm's communicator and
+// world_size, not silently fall back to the global TP ones. Reuses the cp_comm topology set up for
+// TestCpSubCommTopology/TestReduceScatterSumSubComm (same skip condition) and the same
+// local-rank-as-input-value trick so expected values are uniform regardless of which physical ranks
+// compose the group.
+
+static int TestAllReduceSumSubComm(const TestContext& ctx) {
+  const BKCLParam& bkcl_param = ctx.context->device->ext->GetBKCLParam();
+  if (bkcl_param.cp_comm.comm == nullptr) {
+    printf("[Rank %d] SKIP AllReduce sub_comm (cp_comm not configured)\n", ctx.rank);
+    return 0;
+  }
+  printf("[Rank %d] Test: AllReduce SUM (cp_comm sub-group)\n", ctx.rank);
+  const int sub_world_size = bkcl_param.cp_comm.world_size;
+  const int local_rank = bkcl_param.cp_comm.rank;
+  constexpr size_t kH = 4, kW = 256;
+  constexpr size_t kElems = kH * kW;
+
+  Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kH, kW});
+  Tensor output(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kH, kW});
+
+  std::vector<float> h_input(kElems, static_cast<float>(local_rank + 1));
+  MemcpyAsync(input.GetPtr<void>(), h_input.data(), kElems * sizeof(float), MEMCPY_HOST_TO_DEVICE, ctx.compute_stream);
+  StreamSynchronize(ctx.compute_stream);
+
+  TestableBkclAllReduceSumLayer layer;
+  layer.SetupForTest(ctx.context, TYPE_FP32);
+
+  std::vector<Tensor> inputs = {input};
+  std::vector<Tensor> outputs = {output};
+  Status status = layer.Forward(inputs, outputs, {}, &bkcl_param.cp_comm);
+  StreamSynchronize(ctx.compute_stream);
+
+  if (!status.OK()) {
+    printf("[Rank %d] FAIL AllReduce sub_comm: status=%s\n", ctx.rank, status.ToString().c_str());
+    return 1;
+  }
+
+  float expected_val = static_cast<float>(sub_world_size * (sub_world_size + 1)) / 2.0f;
+  std::vector<float> h_output(kElems);
+  Memcpy(h_output.data(), outputs[0].GetPtr<void>(), kElems * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+
+  float max_diff = 0.0f;
+  for (size_t i = 0; i < kElems; ++i) {
+    max_diff = std::max(max_diff, std::fabs(h_output[i] - expected_val));
+  }
+  if (max_diff > 1e-3f) {
+    printf("[Rank %d] FAIL AllReduce sub_comm: max_diff=%e, expected=%f (sub_world_size=%d), got[0]=%f\n", ctx.rank,
+           max_diff, expected_val, sub_world_size, h_output[0]);
+    return 1;
+  }
+  printf("[Rank %d] PASS AllReduce sub_comm (max_diff=%e)\n", ctx.rank, max_diff);
+  return 0;
+}
+
+static int TestAllGatherDim0SubComm(const TestContext& ctx) {
+  const BKCLParam& bkcl_param = ctx.context->device->ext->GetBKCLParam();
+  if (bkcl_param.cp_comm.comm == nullptr) {
+    printf("[Rank %d] SKIP AllGather dim0 sub_comm (cp_comm not configured)\n", ctx.rank);
+    return 0;
+  }
+  printf("[Rank %d] Test: AllGather dim 0 (cp_comm sub-group)\n", ctx.rank);
+  const int sub_world_size = bkcl_param.cp_comm.world_size;
+  const int local_rank = bkcl_param.cp_comm.rank;
+  constexpr size_t kH = 4, kW = 128;
+  constexpr size_t kElems = kH * kW;
+
+  Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kH, kW});
+  Tensor output(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kH * static_cast<size_t>(sub_world_size), kW});
+
+  std::vector<float> h_input(kElems);
+  for (size_t i = 0; i < kElems; ++i) {
+    h_input[i] = static_cast<float>(local_rank) * 100.0f + static_cast<float>(i) * 0.1f;
+  }
+  MemcpyAsync(input.GetPtr<void>(), h_input.data(), kElems * sizeof(float), MEMCPY_HOST_TO_DEVICE, ctx.compute_stream);
+  StreamSynchronize(ctx.compute_stream);
+
+  TestableBkclAllGatherLayer layer;
+  layer.SetupForTest(ctx.context, TYPE_FP32);
+
+  std::vector<Tensor> inputs = {input};
+  std::vector<Tensor> outputs = {output};
+  Status status = layer.Forward(inputs, outputs, {}, &bkcl_param.cp_comm);
+  StreamSynchronize(ctx.compute_stream);
+
+  if (!status.OK()) {
+    printf("[Rank %d] FAIL AllGather dim0 sub_comm: status=%s\n", ctx.rank, status.ToString().c_str());
+    return 1;
+  }
+
+  if (outputs[0].shape[0] != kH * static_cast<size_t>(sub_world_size) || outputs[0].shape[1] != kW) {
+    printf("[Rank %d] FAIL AllGather dim0 sub_comm: unexpected shape [%zu, %zu]\n", ctx.rank, outputs[0].shape[0],
+           outputs[0].shape[1]);
+    return 1;
+  }
+
+  std::vector<float> h_output(kH * static_cast<size_t>(sub_world_size) * kW);
+  Memcpy(h_output.data(), outputs[0].GetPtr<void>(), h_output.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+
+  float max_diff = 0.0f;
+  for (int r = 0; r < sub_world_size; ++r) {
+    for (size_t i = 0; i < kElems; ++i) {
+      float expected = static_cast<float>(r) * 100.0f + static_cast<float>(i) * 0.1f;
+      float actual = h_output[static_cast<size_t>(r) * kElems + i];
+      max_diff = std::max(max_diff, std::fabs(actual - expected));
+    }
+  }
+  if (max_diff > 1e-3f) {
+    printf("[Rank %d] FAIL AllGather dim0 sub_comm: max_diff=%e\n", ctx.rank, max_diff);
+    return 1;
+  }
+  printf("[Rank %d] PASS AllGather dim0 sub_comm (max_diff=%e)\n", ctx.rank, max_diff);
+  return 0;
+}
+
+// Dim-1 (hidden-dim) gather exercises the temp-buffer + permute branch specifically -- the more
+// complex of BkclAllGatherLayer's two code paths -- with a non-default group_size.
+static int TestAllGatherDim1SubComm(const TestContext& ctx) {
+  const BKCLParam& bkcl_param = ctx.context->device->ext->GetBKCLParam();
+  if (bkcl_param.cp_comm.comm == nullptr) {
+    printf("[Rank %d] SKIP AllGather dim1 sub_comm (cp_comm not configured)\n", ctx.rank);
+    return 0;
+  }
+  printf("[Rank %d] Test: AllGather dim 1 (rearrange, cp_comm sub-group)\n", ctx.rank);
+  const int sub_world_size = bkcl_param.cp_comm.world_size;
+  const int local_rank = bkcl_param.cp_comm.rank;
+  constexpr size_t kH = 8, kWPer = 64;
+  constexpr size_t kElems = kH * kWPer;
+
+  Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kH, kWPer});
+  Tensor temp(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kH * static_cast<size_t>(sub_world_size), kWPer});
+  Tensor output(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kH, kWPer * static_cast<size_t>(sub_world_size)});
+
+  std::vector<float> h_input(kElems);
+  for (size_t row = 0; row < kH; ++row) {
+    for (size_t col = 0; col < kWPer; ++col) {
+      h_input[row * kWPer + col] =
+          static_cast<float>(local_rank) * 1000.0f + static_cast<float>(row) * 10.0f + static_cast<float>(col) * 0.01f;
+    }
+  }
+  MemcpyAsync(input.GetPtr<void>(), h_input.data(), kElems * sizeof(float), MEMCPY_HOST_TO_DEVICE, ctx.compute_stream);
+  StreamSynchronize(ctx.compute_stream);
+
+  TestableBkclAllGatherLayer layer;
+  layer.SetupForTest(ctx.context, TYPE_FP32);
+
+  std::vector<Tensor> inputs;
+  inputs.push_back(input);
+  inputs.push_back(temp);
+  std::vector<Tensor> outputs;
+  outputs.push_back(output);
+  Status status = layer.Forward(inputs, outputs, {}, &bkcl_param.cp_comm);
+  StreamSynchronize(ctx.compute_stream);
+
+  if (!status.OK()) {
+    printf("[Rank %d] FAIL AllGather dim1 sub_comm: status=%s\n", ctx.rank, status.ToString().c_str());
+    return 1;
+  }
+
+  size_t expected_w = kWPer * static_cast<size_t>(sub_world_size);
+  if (outputs[0].shape[0] != kH || outputs[0].shape[1] != expected_w) {
+    printf("[Rank %d] FAIL AllGather dim1 sub_comm: unexpected shape [%zu, %zu], expected [%zu, %zu]\n", ctx.rank,
+           outputs[0].shape[0], outputs[0].shape[1], kH, expected_w);
+    return 1;
+  }
+
+  std::vector<float> h_output(kH * expected_w);
+  Memcpy(h_output.data(), outputs[0].GetPtr<void>(), h_output.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+
+  float max_diff = 0.0f;
+  for (int r = 0; r < sub_world_size; ++r) {
+    for (size_t row = 0; row < kH; ++row) {
+      for (size_t col = 0; col < kWPer; ++col) {
+        float expected =
+            static_cast<float>(r) * 1000.0f + static_cast<float>(row) * 10.0f + static_cast<float>(col) * 0.01f;
+        float actual = h_output[row * expected_w + static_cast<size_t>(r) * kWPer + col];
+        max_diff = std::max(max_diff, std::fabs(actual - expected));
+      }
+    }
+  }
+  if (max_diff > 1e-2f) {
+    printf("[Rank %d] FAIL AllGather dim1 sub_comm: max_diff=%e\n", ctx.rank, max_diff);
+    return 1;
+  }
+  printf("[Rank %d] PASS AllGather dim1 sub_comm (max_diff=%e)\n", ctx.rank, max_diff);
+  return 0;
+}
+
+// ─── CP sub-communicator topology test ───
+// Validates KunlunDeviceContextExtension::InitBkclParam's core correctness property: each disjoint
+// color group must land in its own independent BKCLContext_t, not get conflated with another group
+// of the same role via a reused uid. Config: attn_tp_size=2, cp_size=world_size/2 (requires
+// world_size>=4, even), which (per ComputeCpGroupTopology) splits ranks into:
+//   - cp_comm: color = rank%2        -> {0,2,4,...} and {1,3,5,...}, 2 disjoint groups
+//   - attn_tp_comm: color = rank/2   -> {0,1},{2,3},{4,5},...        -> world_size/2 disjoint groups
+// A reduce on cp_comm with per-rank value (rank+1) must sum only within one color; mixing the two
+// colors together (the bug this guards against) would change the result.
+static int TestCpSubCommTopology(const TestContext& ctx) {
+  const BKCLParam& bkcl_param = ctx.context->device->ext->GetBKCLParam();
+  if (bkcl_param.cp_comm.comm == nullptr || bkcl_param.attn_tp_comm.comm == nullptr) {
+    printf("[Rank %d] SKIP CP sub-comm topology (not configured for world_size=%d)\n", ctx.rank, ctx.world_size);
+    return 0;
+  }
+  printf("[Rank %d] Test: CP sub-comm topology (cp_rank=%d/%d, attn_tp_rank=%d/%d)\n", ctx.rank,
+         bkcl_param.cp_comm.rank, bkcl_param.cp_comm.world_size, bkcl_param.attn_tp_comm.rank,
+         bkcl_param.attn_tp_comm.world_size);
+
+  constexpr size_t kElems = 16;
+  int fail_count = 0;
+
+  auto run_all_reduce_and_check = [&](BKCLContext_t comm, int local_rank, int comm_world_size, const char* name) {
+    Tensor input(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kElems});
+    Tensor output(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {kElems});
+    // Use the LOCAL rank within this sub-comm (not the global rank) as the input value: every
+    // physical group's local ranks run 0..comm_world_size-1, so a correctly-isolated group always
+    // reduces to the same sum regardless of which global ranks it's made of. Feeding the global rank
+    // instead would make "expected" depend on group membership (e.g. the even-rank cp_comm group
+    // would sum to a different value than the odd-rank one), which is unrelated noise for this test.
+    std::vector<float> h_input(kElems, static_cast<float>(local_rank + 1));
+    MemcpyAsync(input.GetPtr<void>(), h_input.data(), kElems * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+                ctx.compute_stream);
+    StreamSynchronize(ctx.compute_stream);
+
+    // Stream::Get() is non-const; ctx is `const TestContext&` here, so a local by-value copy is
+    // needed before taking the raw XPUStream handle (MemcpyAsync/StreamSynchronize above don't hit
+    // this because they take Stream by value themselves).
+    Stream stream = ctx.compute_stream;
+    BKCLResult_t ret =
+        bkcl_all_reduce(comm, input.GetPtr<void>(), output.GetPtr<void>(), kElems, BKCL_FLOAT, BKCL_ADD, stream.Get());
+    StreamSynchronize(ctx.compute_stream);
+    if (ret != BKCL_SUCCESS) {
+      printf("[Rank %d] FAIL %s all_reduce: %s\n", ctx.rank, name, GetBKCLErrorString(ret));
+      return 1;
+    }
+
+    std::vector<float> h_output(kElems);
+    Memcpy(h_output.data(), output.GetPtr<void>(), kElems * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+
+    // If two disjoint physical groups were wrongly merged by a reused uid (the bug this test guards
+    // against), BKCL would see duplicate local-rank registrations (both groups count their own
+    // members 0..comm_world_size-1) under the same uid -- expect that to surface as a BKCL error above
+    // or a mismatched/garbage sum here, not a clean match to this formula.
+    float expected = static_cast<float>(comm_world_size * (comm_world_size + 1)) / 2.0f;
+    float max_diff = 0.0f;
+    for (float v : h_output) max_diff = std::max(max_diff, std::fabs(v - expected));
+    if (max_diff > 1e-2f) {
+      printf("[Rank %d] FAIL %s all_reduce: expected=%f (world_size=%d), got[0]=%f, max_diff=%e\n", ctx.rank, name,
+             expected, comm_world_size, h_output[0], max_diff);
+      return 1;
+    }
+    printf("[Rank %d] PASS %s all_reduce (max_diff=%e)\n", ctx.rank, name, max_diff);
+    return 0;
+  };
+
+  fail_count += run_all_reduce_and_check(bkcl_param.cp_comm.comm, bkcl_param.cp_comm.rank,
+                                         bkcl_param.cp_comm.world_size, "cp_comm");
+  fail_count += run_all_reduce_and_check(bkcl_param.attn_tp_comm.comm, bkcl_param.attn_tp_comm.rank,
+                                         bkcl_param.attn_tp_comm.world_size, "attn_tp_comm");
+  return fail_count;
+}
+
 // ─── Single-rank test orchestrator ───
+
+static int TestAllReduceUsesTensorDtype(const TestContext& ctx) {
+  constexpr size_t kElements = 4096;
+  int failures = 0;
+  for (LowPrecDtype dt : {LowPrecDtype::kFp16, LowPrecDtype::kBf16}) {
+    const DataType dtype = LowPrecToDataType(dt);
+    const auto encode = [dt](float value) {
+      return dt == LowPrecDtype::kFp16 ? kunlun_host::Fp32ToHalf<float16>(value)
+                                       : kunlun_host::Fp32ToBf16Rounded(value);
+    };
+    Tensor tensor(MemoryLocation::LOCATION_DEVICE, dtype, {kElements});
+    std::vector<uint16_t> values(kElements), actual(kElements);
+    for (size_t i = 0; i < kElements; ++i) {
+      values[i] = encode(static_cast<float>(ctx.rank + 1) + static_cast<float>(i % 7) / 8.0f);
+    }
+    Memcpy(tensor.GetPtr<void>(), values.data(), tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+    TestableBkclAllReduceSumLayer layer;
+    // Deliberately disagree with the model dtype. Overlapping nonzero inputs ensure an incorrect
+    // communication dtype changes the arithmetic (one owning rank + zero ranks could hide the bug).
+    layer.SetupForTest(ctx.context, dtype == TYPE_FP16 ? TYPE_BF16 : TYPE_FP16);
+    std::vector<Tensor> inputs = {tensor}, outputs = {tensor};
+    const Status status = layer.Forward(inputs, outputs);
+    StreamSynchronize(ctx.compute_stream);
+    if (!status.OK() || outputs[0].dtype != dtype) {
+      printf("[Rank %d] FAIL tensor-dtype allreduce: %s\n", ctx.rank, status.ToString().c_str());
+      ++failures;
+      continue;
+    }
+    Memcpy(actual.data(), outputs[0].GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+    for (size_t i = 0; i < kElements; ++i) {
+      const float sum = static_cast<float>(ctx.world_size * (ctx.world_size + 1)) / 2.0f +
+                        static_cast<float>(ctx.world_size * (i % 7)) / 8.0f;
+      if (actual[i] != encode(sum)) {
+        printf("[Rank %d] FAIL tensor-dtype allreduce at %zu: got=%f expected=%f\n", ctx.rank, i,
+               LowPrecToF32(actual[i], dt), sum);
+        ++failures;
+        break;
+      }
+    }
+  }
+  printf("[Rank %d] %s tensor-dtype allreduce (FP16/BF16, in-place)\n", ctx.rank, failures == 0 ? "PASS" : "FAIL");
+  return failures;
+}
 
 static int RunRank(int rank, int world_size, SharedRegion* shared) {
   TestContext ctx;
@@ -856,6 +1325,15 @@ static int RunRank(int rank, int world_size, SharedRegion* shared) {
   fail_count += TestAllReduceSumFp32(ctx);
   fail_count += TestAllGatherDim0Fp32(ctx);
   fail_count += TestAllGatherDim1RearrangeFp32(ctx);
+  fail_count += TestReduceScatterSumFp32(ctx);
+  fail_count += TestAllReduceUsesTensorDtype(ctx);
+
+  // CP/ATTN_TP sub-communicator topology (only configured when shared->cp_size > 1, see main())
+  fail_count += TestCpSubCommTopology(ctx);
+  fail_count += TestReduceScatterSumSubComm(ctx);
+  fail_count += TestAllReduceSumSubComm(ctx);
+  fail_count += TestAllGatherDim0SubComm(ctx);
+  fail_count += TestAllGatherDim1SubComm(ctx);
 
   // 8-rank stress tests
   if (world_size >= 8) {
@@ -941,9 +1419,18 @@ int main(int argc, char** argv) {
   }
   printf("\n");
 
-  // Shared region for BKCL UID exchange (heap-allocated, shared by all threads)
+  // Shared region for BKCL UID exchange (heap-allocated, shared by all threads).
+  // NOTE: no memset-zero here -- SharedRegion now owns std::vector members (cp_uids/attn_tp_uids), so
+  // it must be left to its own constructor/default member initializers instead of being reduced to a
+  // POD byte blob.
   ksana_llm::SharedRegion shared;
-  memset(&shared, 0, sizeof(shared));
+  // Enable the CP sub-comm topology test (TestCpSubCommTopology) whenever there are enough ranks to
+  // form at least 2 disjoint cp_comm groups: attn_tp_size=2 fixed, cp_size=world_size/2.
+  if (world_size >= 4 && world_size % 2 == 0) {
+    shared.attn_tp_size = 2;
+    shared.cp_size = world_size / 2;
+    printf("CP sub-comm topology test enabled: attn_tp_size=%d, cp_size=%d\n", shared.attn_tp_size, shared.cp_size);
+  }
 
   // Launch one thread per rank
   std::vector<std::thread> threads;

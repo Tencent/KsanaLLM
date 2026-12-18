@@ -36,6 +36,12 @@ class MultiHeadAttention {
   bool add_qkv_bias_;
   Tensor qkv_bais_;
   std::shared_ptr<Linear> attn_qkv_projs_;
+
+  // attn_output_gate（config: use_linear_attn && attn_output_gate）：
+  // out = o_proj(attn_out * sigmoid(gate_proj(x)))。Ref: HF Qwen3NextAttention。
+  // buffer 存原始 g_proj 输出，sigmoid+mul 由 CommonAttention 内的 MlaOutputGateLayer 融合完成。
+  // buffer 本身跨层共享，见 ForwardingBuffers::attn_gate_buffer。
+  std::shared_ptr<Linear> attn_gate_proj_;
 };
 
 }  // namespace ksana_llm

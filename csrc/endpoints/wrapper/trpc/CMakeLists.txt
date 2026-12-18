@@ -27,4 +27,4 @@ file(GLOB_RECURSE trpc_endpoint_test_SRCS
 message(STATUS "trpc_endpoint_test_SRCS: ${trpc_endpoint_test_SRCS}")
 cpp_test(trpc_endpoint_test
   SRCS ${trpc_endpoint_test_SRCS}
-  DEPS trpc_endpoint)
+  LIBS trpc_endpoint)

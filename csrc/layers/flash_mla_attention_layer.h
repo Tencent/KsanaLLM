@@ -3,9 +3,15 @@
 ==============================================================================*/
 #pragma once
 
+#include <memory>
+
 #include "layers/attention_layer.h"
+#include "layers/gather_first_dim_layer.h"
+#include "models/base/attention_meta/attention_meta.h"
 
 namespace ksana_llm {
+
+class CpCommunicator;
 
 struct FlashMlaAttentionInputs {
   const Tensor* dp_input_offset;
@@ -36,6 +42,32 @@ struct FlashMlaAttentionInputs {
   const Tensor* v_head_proj_weight;
   const Tensor* k_buffer;
   const Tensor* v_buffer;
+
+  // Context parallelism: non-null only when cp_size > 1. cp_communicator/token_reverse_index drive
+  // CpCommunicator::AllGatherKv, reconstructing the full-sequence compressed KV latent (kv_buffer)
+  // and RoPE'd k_pe (k_rope_buffer) from every CP rank's local zigzag shard; cp_full_kv_buffer /
+  // cp_full_k_rope_buffer are the pre-allocated (MlaBuffers-owned) destinations for that gather.
+  // cp_full_k_nope_buffer / cp_full_v_buffer hold the kv_b_nope_proj_ / v_head_proj_ absorb outputs
+  // already computed (by FlashMlaAttention::Forward) on the full gathered latent.
+  CpCommunicator* cp_communicator = nullptr;
+  const Tensor* token_reverse_index = nullptr;
+  Tensor* cp_full_kv_buffer = nullptr;
+  Tensor* cp_full_k_rope_buffer = nullptr;
+  Tensor* cp_full_k_nope_buffer = nullptr;
+  Tensor* cp_full_v_buffer = nullptr;
+  // FlashAttentionMeta::cp_max_rank_tokens for this step: the batch-wide, padded-to-largest per-rank
+  // row count CpCommunicator::AllGatherKv needs to pad k_rope_buffer's local gather to (see its
+  // comment) -- a batch mixing requests of different lengths makes each rank's raw local row count
+  // diverge, but the all-gather requires every rank to contribute the same element count.
+  size_t cp_max_rank_tokens = 0;
+  // Host-side per-slot lookups (see FlashAttentionMeta comments): needed because PrepareChunkKV
+  // forces one slot per chunk under CP, so the chunk loop reads a slot's own local_tokens/causal_len
+  // and CP-local/gathered offsets directly instead of differencing the request-granular
+  // dp_prefill_q_offset/dp_input_offset arrays the non-CP path uses.
+  const std::vector<FlashAttentionMeta::FlashSlot>* cp_slots = nullptr;
+  const std::vector<size_t>* cp_slot_q_offsets = nullptr;
+  const std::vector<size_t>* cp_slot_kv_offsets = nullptr;
+
 #ifdef ENABLE_KUNLUN
   // Kunlun-specific fields (not used by CUDA/Ascend)
   const Tensor* dp_input_offset_int32;       // device int32 offsets (for xfa VectorParam ATTN_LVSL)
@@ -50,6 +82,12 @@ struct FlashMlaAttentionInputs {
   const Tensor* prefix_kvlod_host_tensor;     // HOST int32 prefix cumulative lengths [batch_size+1]
   const Tensor* prefix_kvlod_dev_tensor;     // DEVICE int32 prefix cumulative lengths [batch_size+1]
   const Tensor* kv_b_proj_combined_weight;   // weight for prefix kv_b_proj
+  // Per-chunk cross-attention max_seq hints, precomputed in PrepareChunkKV (HOST, [num_chunks]).
+  // chunk q side = max q_len (new tokens) in the chunk; chunk kv side = max PREFIX length in the chunk
+  // (Kunlun cross-attn reads prefix-only KV, unlike NVIDIA's total-kv absorb). Nullptr → the layer
+  // falls back to a 逐差分 max over the chunk-local lods (defensive single-chunk path).
+  const Tensor* chunk_kv_max_q_host = nullptr;
+  const Tensor* chunk_kv_max_prefix_host = nullptr;
 #endif
 };
 

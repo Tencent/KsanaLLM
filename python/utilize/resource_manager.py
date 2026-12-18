@@ -22,6 +22,8 @@ import urllib.request
 from typing import Dict, List
 from urllib.parse import urlparse
 
+from .image_proxy import build_ssl_context, image_proxy_urlopen
+
 
 __all__ = ["ResourceManager"]
 
@@ -143,6 +145,17 @@ class ResourceManager:
 
     # -- public API --------------------------------------------------------
 
+    def resolve_images(self, images: List[Dict]) -> List[Dict]:
+        """Resolve normalized ``{"type": "image", "url": ...}`` records."""
+        resolved = []
+        for image in images:
+            image = dict(image)
+            url = image.get("url")
+            if isinstance(url, str) and url:
+                image["url"] = self._resolve_url(url, is_image=True)
+            resolved.append(image)
+        return resolved
+
     def resolve(self, messages: List[Dict]) -> List[Dict]:
         """Return a **shallow copy** of *messages* with remote URLs / base64
         data URIs replaced by local temporary file paths.
@@ -172,7 +185,7 @@ class ResourceManager:
                 url_value = url_obj.get("url") if isinstance(url_obj, dict) else None
                 if not url_value:
                     continue
-                local_path = self._resolve_url(url_value)
+                local_path = self._resolve_url(url_value, is_image=item_type == "image_url")
                 if local_path != url_value:
                     # shallow copy the item & nested dict
                     item = dict(item)
@@ -195,17 +208,17 @@ class ResourceManager:
 
     # -- internal helpers --------------------------------------------------
 
-    def _resolve_url(self, url: str) -> str:
+    def _resolve_url(self, url: str, *, is_image: bool = False) -> str:
         """Dispatch to the appropriate resolver based on URL scheme."""
         if _DATA_URI_RE.match(url):
             return self._resolve_base64(url)
         parsed = urlparse(url)
         if parsed.scheme in ("http", "https"):
-            return self._resolve_http(url)
+            return self._resolve_http(url, is_image=is_image)
         # Treat everything else (no scheme, file://, /) as a local path.
         return url
 
-    def _resolve_http(self, url: str) -> str:
+    def _resolve_http(self, url: str, *, is_image: bool = False) -> str:
         """Download *url* to a temp file and return its path."""
         ext = _ext_from_url(url)
         fd, path = tempfile.mkstemp(suffix=ext, prefix="ksana_res_")
@@ -218,10 +231,15 @@ class ResourceManager:
             # Build a proxy-aware opener: honour the system no_proxy list but
             # also always bypass the proxy for loopback addresses, which are
             # commonly used for internal encoder / file servers.
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler(_build_proxy_dict_bypassing_loopback())
-            )
-            with opener.open(req, timeout=self._timeout) as resp:
+            if is_image and os.environ.get("KSANA_IMAGE_PROXY", "").strip():
+                response = image_proxy_urlopen(req, timeout=self._timeout)
+            else:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler(_build_proxy_dict_bypassing_loopback()),
+                    urllib.request.HTTPSHandler(context=build_ssl_context()),
+                )
+                response = opener.open(req, timeout=self._timeout)
+            with response as resp:
                 # Try to refine extension from Content-Type if we had none.
                 if not ext:
                     ct = resp.headers.get("Content-Type", "")

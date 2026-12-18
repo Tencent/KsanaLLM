@@ -62,6 +62,33 @@ struct BatchState {
     step_sched_finish = false;
   }
 
+  // Append every request id this batch state may still hold an executor resource for.
+  // Ids may repeat; the consumer de-duplicates. Caller must hold queue_mutex.
+  void CollectLiveReqIdsUnderLock(std::vector<int64_t>& live_req_ids) const {
+    for (const std::shared_ptr<InferRequest>& req : schedule_output->running_reqs) {
+      if (req != nullptr) {
+        live_req_ids.push_back(req->req_id);
+      }
+    }
+    for (const std::vector<std::shared_ptr<InferRequest>>* queue :
+         {&waiting_queue, &mock_queue, &transfer_queue, &decoding_queue}) {
+      for (const std::shared_ptr<InferRequest>& req : *queue) {
+        if (req != nullptr) {
+          live_req_ids.push_back(req->req_id);
+        }
+      }
+    }
+    for (const auto& entry : async_stoped_reqs) {
+      live_req_ids.push_back(entry.first);
+    }
+    for (const auto& entry : async_recomputed_reqs) {
+      live_req_ids.push_back(entry.first);
+    }
+    for (const auto& entry : pending_recompute_after_put) {
+      live_req_ids.push_back(entry.first);
+    }
+  }
+
   std::string ToString(bool include_details = false) const {
     std::ostringstream oss;
     oss << " BatchState(multi_batch_id:" << multi_batch_id_ << ", waiting_queue_size:" << waiting_queue.size()
@@ -134,6 +161,16 @@ struct BatchState {
   };
   std::unordered_map<int64_t, StoppedReqInfo> async_stoped_reqs;
   std::unordered_map<int64_t, std::shared_ptr<InferRequest>> async_recomputed_reqs;
+
+  // Requests whose RecomputeRequest re-admission into waiting_queue was parked because
+  // their prefix-cache cached_request destruction was itself deferred (pending an
+  // in-flight async global-cache put) -- see ContinuousBatchingStrategy::SyncRecomputeRequest
+  // and the pending_recompute_after_put drain in ContinuousBatchingStrategy::Schedule.
+  // Re-admitting immediately would let ProcessWaitingQueue's first-prefill-step
+  // GetRequestPrefixBlockNumber call find the still-kRunning stale cached_request and trip
+  // its state guard. Moved into waiting_queue once GlobalCachePutTracker::IsDeferred(req_id)
+  // reports the real destroy has run.
+  std::unordered_map<int64_t, std::shared_ptr<InferRequest>> pending_recompute_after_put;
 
   // To guard queue.
   std::mutex queue_mutex;

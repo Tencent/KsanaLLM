@@ -4,6 +4,7 @@
 #pragma once
 
 #include <xpu/kernel/cluster3_type.h>
+#include <xpu/refactor/util/xtdk_xbf16.h>  // ::xbfloat16 (Kunlun "fast bf16" / InITTE 2-byte type)
 #include <xpu/runtime.h>
 #include <xpu/xdnn.h>
 
@@ -19,6 +20,18 @@
 // Both are 2 bytes with identical memory layout → reinterpret_cast is safe.
 using xdnn_fp16 = ::float16;
 using xdnn_bf16 = ::bfloat16;
+
+// xbfloat16 ("fast bf16" / InITTE): a Kunlun 2-byte type that shares bf16's
+// storage size but uses a different value encoding and compute path.
+// Unlike float16/bfloat16 — whose KsanaLLM storage types (int16_t / uint16_t)
+// differ from the xdnn structs and therefore need an XdnnType mapping — we use
+// the SDK struct ::xbfloat16 itself as the template selector. It is a DISTINCT
+// C++ type from ksana_llm::bfloat16 (which is uint16_t), so explicit template
+// instantiations keyed on it do not collide, and XdnnType's primary template
+// already maps it to itself (xdnn_t<xbfloat16_t> == ::xbfloat16) — no
+// specialization needed. Wrappers only pass pointers via reinterpret_cast, so
+// the struct's host float ctor / operator float() is never invoked on device.
+using xbfloat16_t = ::xbfloat16;
 
 template <typename T>
 struct XdnnType {
@@ -101,6 +114,12 @@ int XpuAdd(xpytorch::xpu::api::Context* ctx, const T* x, const T* y, T* z, int64
 template <typename TX, typename TY>
 int XpuCast(xpytorch::xpu::api::Context* ctx, const TX* x, TY* y, int64_t len);
 
+// Weight-load-time dtype cast (FP32/FP16/BF16 互转). Dispatches the runtime (src_dtype, dst_dtype) pair to
+// the matching XpuCast<TX,TY>. Covers the same 6 directions. Equal-width 2-byte directions (fp16<->bf16)
+// support in-place (src == dst); fp32-related directions change element width and must NOT alias.
+int XpuCastDeviceTensor(xpytorch::xpu::api::Context* ctx, const void* src, DataType src_dtype, void* dst,
+                        DataType dst_dtype, int64_t len);
+
 // silu: y[i] = x[i] * sigmoid(x[i])
 template <typename T>
 int XpuSilu(xpytorch::xpu::api::Context* ctx, const T* x, T* y, int64_t len);
@@ -108,6 +127,13 @@ int XpuSilu(xpytorch::xpu::api::Context* ctx, const T* x, T* y, int64_t len);
 // gated_silu: output = silu(input) * gate; input [m,n], gate [m,n], output [m,n]
 template <typename T>
 int XpuSiluMul(xpytorch::xpu::api::Context* ctx, const T* input, const T* gate, T* output, int64_t m, int64_t n);
+
+// gated sigmoid: y[i] = x[i] * sigmoid(gate[i])（elementwise，x/gate/y 同长）。
+// y 可与 x 同址 —— infer_ops::sigmoid_gate 的文档明确支持 in-place（y == x1），
+// attn_output_gate 的调用点正是这个形态。gate 只读，不会被改写。
+// 注：该算子在 x1_len != x2_len 时是 headwise 广播模式，本封装只暴露 elementwise。
+template <typename T>
+int XpuSigmoidGate(xdnn::Context* ctx, const T* x, const T* gate, T* y, int64_t len);
 
 // row_based gated_silu: input [m, 2n] → output [m, n]; output = silu(left_half) * right_half
 template <typename T>
@@ -119,13 +145,18 @@ int XpuGatedGelu(xpytorch::xpu::api::Context* ctx, const T* input, const T* gate
                  int64_t n);
 
 // embedding lookup: output[i] = weight[input_ids[i], :]
-template <typename T>
-int XpuEmbeddingLookup(xpytorch::xpu::api::Context* ctx, const int64_t* input_ids, const T* weight, T* output,
+template <typename T, typename TID = int32_t>
+int XpuEmbeddingLookup(xpytorch::xpu::api::Context* ctx, const TID* input_ids, const T* weight, T* output,
                        int64_t token_num, int64_t hidden_units, int64_t vocab_size);
 
 // 2D strided copy: m rows of n elements; src row stride ldx, dst row stride ldy
 template <typename T>
 int XpuCopy2d(xpytorch::xpu::api::Context* ctx, const T* src, T* dst, int64_t m, int64_t ldx, int64_t ldy, int64_t n);
+
+// Materialize a broadcast from xshape to yshape into caller-provided storage.
+template <typename T>
+int XpuBroadcast(xpytorch::xpu::api::Context* ctx, const T* src, T* dst, const std::vector<int64_t>& xshape,
+                 const std::vector<int64_t>& yshape);
 
 // ── Linear ops ────────────────────────────────────────────────────────────────
 
@@ -142,6 +173,28 @@ int XpuFc(xpytorch::xpu::api::Context* ctx, const TX* x, const TW* w, TY* y, int
 template <typename TX, typename TW, typename TY>
 int XpuFcFusion(xdnn::Context* ctx, const TX* x, const TW* w, TY* y, int64_t m, int64_t n, int64_t k, bool x_trans,
                 bool w_trans, const float* x_maxptr, const float* w_maxptr, float* y_maxptr);
+
+// xsglang USE_FAST_BFP16_FC: IEEE bf16 weight -> xbfloat16 + per-tensor scale (once).
+// abs_max_ws must hold at least ctx->ncluster() floats on device. y_xbf16 may alias x.
+int XpuInitTeWeight(xdnn::Context* ctx, const ksana_llm::bfloat16* x, void* y_xbf16, float* scale, float* abs_max_ws,
+                    int64_t abs_max_len, int64_t len);
+
+// Per-token activation cast: IEEE bf16 [m,k] -> xbfloat16 [m,k] + scale [m].
+int XpuInitTePerToken(xdnn::Context* ctx, const ksana_llm::bfloat16* x, void* y_xbf16, float* scale, int64_t m,
+                      int64_t k);
+
+// xblas::fc_fusion on NdScaleTensor<xbfloat16> (xsglang klx_initte_per_token_gemm_kernel).
+// a is [m,k] xbf16, b is [n,k] xbf16, y is IEEE bf16 [m,n].
+// a_scale（来自 XpuInitTePerToken）/ b_scale（来自 XpuInitTeWeight）**都是必填**，
+// 传 nullptr 直接返回 -1，不会落到 kernel。
+int XpuFcFusionXbf16(xdnn::Context* ctx, const void* a_xbf16, const float* a_scale, const void* b_xbf16,
+                     const float* b_scale, ksana_llm::bfloat16* y, int64_t m, int64_t n, int64_t k);
+
+// XpuFcFusionXbf16 的 SwiGLU 融合版本：同一路径，epilogue 换成 SWISH_GLU、输出 [m, n/2]。
+// 半区约定：gate 在前（与 fast_swiglu(turn=true) 一致，已设备验证）。n 必须是偶数。
+// a_scale / b_scale 同样都是必填。
+int XpuFcFusionXbf16Swiglu(xdnn::Context* ctx, const void* a_xbf16, const float* a_scale, const void* b_xbf16,
+                           const float* b_scale, ksana_llm::bfloat16* y, int64_t m, int64_t n, int64_t k);
 
 // ── Utility ops (XSGLANG-aligned) ─────────────────────────────────────────────
 
@@ -234,10 +287,11 @@ int XpuLtScalar(xpytorch::xpu::api::Context* ctx, const T* x, bool* y, T other, 
 template <typename T>
 int XpuLeScalar(xpytorch::xpu::api::Context* ctx, const T* x, bool* y, T other, int64_t len);
 
-// stable_sort: stable sort each row of x[m,n]; y = sorted values, index = sorted indices
+// stable_sort: stable sort each row of x[m,n]; y = sorted values, index = sorted indices.
+// XHPC in the torch 2.9 xmlir dropped this from xpytorch::xpu::api; the same
+// signature now lives on xdnn (baidu::xpu::api).
 template <typename T, typename TID = int64_t>
-int XpuStableSort(xpytorch::xpu::api::Context* ctx, const T* x, T* y, TID* index, int64_t m, int64_t n,
-                  bool compare = false);
+int XpuStableSort(xdnn::Context* ctx, const T* x, T* y, TID* index, int64_t m, int64_t n, bool compare = false);
 
 // unique_count: count unique elements in array
 template <typename T, typename TID = int64_t>
@@ -254,6 +308,11 @@ template <typename T>
 int XpuMulTensor(xpytorch::xpu::api::Context* ctx, const T* x, const T* y, T* z, const std::vector<int64_t>& xshape,
                  bool accumulate = false);
 
+// In-place repetition penalty: negative logits multiply, non-negative logits divide.
+// workspace and negative_mask are preallocated device arrays of length vocab_size.
+int XpuApplyRepetitionPenalty(xpytorch::xpu::api::Context* ctx, float* logits, const float* penalties, float* workspace,
+                              bool* negative_mask, int64_t vocab_size);
+
 // mul_scalar: y[i] = x[i] * other
 template <typename T>
 int XpuMulScalar(xpytorch::xpu::api::Context* ctx, const T* x, T* y, float other, int64_t len);
@@ -261,6 +320,17 @@ int XpuMulScalar(xpytorch::xpu::api::Context* ctx, const T* x, T* y, float other
 // softmax: y = softmax(x) along axis
 template <typename T>
 int XpuSoftmax(xpytorch::xpu::api::Context* ctx, const T* x, T* y, const std::vector<int64_t>& xshape, int64_t axis);
+
+// Apply top-k first, then sample top-p from the renormalized probabilities.
+// workspace holds bs * vocab_size floats; valid holds bs device booleans.
+int XpuBatchTopkSampling(xdnn::Context* ctx, const float* probs, float* workspace, uint32_t* output, bool* valid,
+                         int64_t bs, int64_t vocab_size, int max_top_k, const int* top_ks, const float* top_ps,
+                         uint64_t seed, uint64_t offset);
+
+// Top-k log_softmax of logits[bs, vocab]. Does not write logits. Temperature <= 0
+// leaves the row unscaled (greedy). logprobs/token_ids are host buffers of length bs * k.
+int XpuCalcLogprobs(xpytorch::xpu::api::Context* ctx, const float* logits, const float* temperatures, int vocab_size,
+                    int bs, int logprobs_num, float* logprobs, int64_t* token_ids);
 
 // scatter: scatter updates into y along axis by 1D index
 template <typename T, typename TID>
@@ -273,7 +343,7 @@ int XpuScatter(xpytorch::xpu::api::Context* ctx, const T* x, const T* updates, T
 // scan with early-exit, for which there's no xdnn primitive, and going back to
 // the host to do the scan would defeat the point of a device-resident token
 // relay. Handwritten XPU kernels instead (custom_kernels.xpu +
-// custom_kernels_launcher.cpp, mirroring vector_add_kernel's launch idiom).
+// custom_kernels_launcher.cpp).
 // See build_ahead_kunlun_phase1_design.md §3 for the full protocol.
 //
 //   cur_pairs [2*batch_size] int64, interleaved (req_id, last_token_offset) per
@@ -316,9 +386,29 @@ int XpuWriteRing(xpytorch::xpu::api::Context* ctx, int64_t* ring, const int64_t*
                  const uint32_t* sampled_tokens, const int64_t* evict_ids, int64_t evict_count, int64_t batch_size,
                  int64_t ring_capacity);
 
+// In-place x[i] += 1. seq_len/slot: PrepareATBKVCache (not in graph). rotary: H2D before launch.
+int XpuAddOneI32(void* stream, int32_t* x, int64_t n);
+int XpuAddOneI64(void* stream, int64_t* x, int64_t n);
+
 // masked_fill: y[i] = (mask[i] != 0) ? value : x[i]
 template <typename T>
 int XpuMaskedFill(xpytorch::xpu::api::Context* ctx, const T* x, const bool* mask, T* y, float value, int64_t len);
+
+// where: out = cond ? self : other (torch.where). cond_shape must match self_shape in rank; size-1 dims of cond
+// broadcast, e.g. cond [T,1,1] selecting whole [hc,D] rows of self/other. Runs on the stream bound to ctx.
+// Returns 0 on success, -1 on a rank mismatch.
+template <typename T>
+int XpuWhereSelf(xpytorch::xpu::api::Context* ctx, const bool* cond, const std::vector<int64_t>& cond_shape,
+                 const T* self, const T* other, T* out, const std::vector<int64_t>& self_shape);
+
+// Apply packed int32 token masks in place: zero bits set logits to -infinity.
+// Logits rows are contiguous [vocab_size]; mask rows have bitmask_stride words.
+// Optional unique device indices select logits rows only; mask row i always
+// corresponds to selected request i (the infer_ops contract).
+// Returns -1 for invalid arguments; zero rows or vocabulary is a no-op.
+template <typename T>
+int XpuApplyTokenBitmaskInplace(xdnn::Context* ctx, T* logits, const int32_t* bitmask, int64_t num_rows,
+                                int64_t vocab_size, int64_t bitmask_stride, const int32_t* logits_indices = nullptr);
 
 // multinomial: sample num_samples token indices from probability distribution
 template <typename T>
@@ -337,18 +427,41 @@ template <typename T, typename TW = float, typename TY = T>
 int XpuRmsLayerNorm(xdnn::Context* ctx, const T* x, TY* y, int64_t m, int64_t n, float eps, const TW* scale,
                     const TW* bias, float* var);
 
+// y = rms(x) * weight * sigmoid(gate). TW is the weight dtype (float or
+// bfloat16), same template shape as XpuRmsLayerNorm above. Matches xsglang
+// FusedRMSNormGated(activation="sigmoid"): norm before the gate.
+template <typename TW>
+int XpuRmsNormGatedSigmoid(xdnn::Context* ctx, const bfloat16* x, bfloat16* y, const bfloat16* gate, int64_t m,
+                           int64_t n, float eps, const TW* weight);
+
+// Two independent RMSNorms with separate row strides and widths. Uses the fused SDK
+// operator for supported widths, otherwise falls back to two strided RMSNorms.
+template <typename T, typename TW = T>
+int XpuFusedQKvRmsNorm(xdnn::Context* ctx, const T* input_q, int64_t input_stride_q, T* output_q,
+                       int64_t output_stride_q, const T* input_kv, int64_t input_stride_kv, T* output_kv,
+                       int64_t output_stride_kv, int64_t m, int64_t n_q, int64_t n_kv, float eps, const TW* weight_q,
+                       const TW* weight_kv);
+
 // fused_add_rmsnorm (in-place):
 //   residual += input; input = rmsnorm(residual, weight)
 template <typename T, typename TW = float>
 int XpuFusedAddRmsNorm(xdnn::Context* ctx, T* input, T* residual, const TW* weight, int64_t m, int64_t n, float eps);
 
+// fused_add_layer_norm (in-place):
+//   residual += input; input = layer_norm(residual, weight, bias)
+// LayerNorm counterpart of XpuFusedAddRmsNorm (mean-subtracting), bias optional.
+template <typename T, typename TW = float>
+int XpuFusedAddLayerNorm(xdnn::Context* ctx, T* input, T* residual, const TW* weight, const TW* bias, int64_t m,
+                         int64_t n, float eps);
+
 }  // namespace ksana_llm
 
 // Custom XPU kernel launchers (defined in custom_kernels_launcher.cpp, compiled with xpu-clang).
 // Declared with extern "C" linkage (no name mangling).
-extern "C" int launch_vector_add_kernel(const float* a, const float* b, float* c, int n, void* stream);
 extern "C" int launch_replace_last_token_kernel(int32_t* input_ids, const int64_t* cur_pairs, const int64_t* prev_ring,
                                                 int64_t batch_size, int64_t input_ids_len, void* stream);
 extern "C" int launch_write_ring_kernel(int64_t* ring, const int64_t* prev_ring, const int64_t* cur_pairs,
                                         const uint32_t* sampled_tokens, const int64_t* evict_ids, int64_t evict_count,
                                         int64_t batch_size, int64_t ring_capacity, void* stream);
+extern "C" int launch_add_one_i32_kernel(int32_t* x, int n, void* stream);
+extern "C" int launch_add_one_i64_kernel(int64_t* x, int n, void* stream);

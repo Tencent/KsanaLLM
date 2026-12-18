@@ -48,7 +48,8 @@ static torch::Tensor TransToTorchTensor(const Tensor& tensor) {
 DeepEPWrapper::DeepEPWrapper(int rank, int num_ranks, int world_size, int node_rank, int hidden_size, int num_experts,
                              bool low_latency_mode, int max_token_num) {
 #ifdef KSANA_WITH_DEEPEP
-  local_rank_ = rank;
+  // The EP rank can differ from the local CUDA device when experts use TP.
+  CUDA_CHECK(cudaGetDevice(&local_rank_));
   rank_ = rank + node_rank * num_ranks / world_size;
   num_ranks_ = num_ranks;
   world_size_ = world_size;
@@ -428,6 +429,21 @@ void DeepEPWrapper::Dispatch(const std::vector<Tensor>& input_tensors, std::vect
                       hidden_states_scales_.value().numel() * hidden_states_scales_.value().element_size(),
                       cudaMemcpyDeviceToDevice, cuda_stream);
     }
+
+    // DeepEP wrote BFloat16 into output_tensors[1]; convert back to FP16 for downstream expert compute.
+    if (input_tensors[0].dtype == TYPE_FP16) {
+      const size_t num_elements = static_cast<size_t>(output_tensors[1].shape[0]) *
+                                  static_cast<size_t>(output_tensors[1].shape[1]) *
+                                  static_cast<size_t>(output_tensors[1].shape[2]);
+      auto ws_bf16 = torch::from_blob(output_tensors[1].GetPtr<void>(), {static_cast<int64_t>(num_elements)},
+                                      torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA));
+      auto ws_fp16 = ws_bf16.to(torch::kFloat16);
+      cudaMemcpyAsync(output_tensors[1].GetPtr<void>(), ws_fp16.data_ptr(), num_elements * sizeof(uint16_t),
+                      cudaMemcpyDeviceToDevice, cuda_stream);
+      // The temp tensor must outlive the async memcpy (other ranks may reuse it otherwise), hence the sync.
+      // TODO(zezhao): Replace with an in-place FP16->BF16 kernel to drop the temp tensor and the sync.
+      cudaStreamSynchronize(cuda_stream);
+    }
   } else {
     // Standard mode dispatch
     // Step 1: Execute dispatch_layout
@@ -454,6 +470,16 @@ void DeepEPWrapper::Dispatch(const std::vector<Tensor>& input_tensors, std::vect
                       topk_ids_int32.numel() * topk_ids_int32.element_size(), cudaMemcpyDeviceToDevice, cuda_stream);
       cudaMemcpyAsync(input_tensors[2].GetPtr<float>(), topk_weights_.data_ptr(),
                       topk_weights_.numel() * topk_weights_.element_size(), cudaMemcpyDeviceToDevice, cuda_stream);
+      // DeepEP wrote BFloat16; convert back to FP16 for downstream expert compute.
+      if (input_tensors[0].dtype == TYPE_FP16) {
+        const size_t num_elements = static_cast<size_t>(recv_num_tokens_) * hidden_size;
+        auto recv_bf16 = torch::from_blob(output_tensors[1].GetPtr<void>(), {static_cast<int64_t>(num_elements)},
+                                          torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA));
+        auto recv_fp16 = recv_bf16.to(torch::kFloat16);
+        cudaMemcpyAsync(output_tensors[1].GetPtr<void>(), recv_fp16.data_ptr(), num_elements * sizeof(uint16_t),
+                        cudaMemcpyDeviceToDevice, cuda_stream);
+        cudaStreamSynchronize(cuda_stream);
+      }
     }
 
     // Step 4: change output_tensors shape
@@ -532,9 +558,19 @@ void DeepEPWrapper::Combine(const std::vector<Tensor>& input_tensors, std::vecto
     LowLatencyCombine(hidden_states_, topk_ids_, topk_weights_);
 
     // Convert back to original dtype if it was FP16
-    // If original was BFP16, no conversion needed (hidden_states_ is already BFP16 from LowLatencyCombine)
+    // If original was BFP16, no conversion needed (output_ already holds BFloat16 from LowLatencyCombine)
     if (original_is_fp16) {
-      hidden_states_ = hidden_states_.to(torch::kFloat16);
+      // LowLatencyCombine wrote BFloat16 into output_; convert back to FP16 for downstream.
+      // recv_num_tokens_ is the combined output row count set by LowLatencyCombine.
+      const size_t hidden_size = static_cast<size_t>(input_tensors[0].shape[2]);
+      const size_t num_elements = static_cast<size_t>(recv_num_tokens_) * hidden_size;
+      auto out_bf16 = torch::from_blob(output_, {static_cast<int64_t>(num_elements)},
+                                       torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA));
+      auto out_fp16 = out_bf16.to(torch::kFloat16);
+      cudaMemcpyAsync(output_, out_fp16.data_ptr(), num_elements * sizeof(uint16_t), cudaMemcpyDeviceToDevice,
+                      cuda_stream);
+      // The temp tensor must outlive the async memcpy (other ranks may reuse it otherwise), hence the sync.
+      cudaStreamSynchronize(cuda_stream);
     }
 
     KLLM_LOG_DEBUG << fmt::format("Combine: hidden_states_ shape=[{}, {}], numel={}, element_size={}, data_ptr={:p}",
@@ -548,6 +584,19 @@ void DeepEPWrapper::Combine(const std::vector<Tensor>& input_tensors, std::vecto
       InterNodeCombine();
     } else {
       IntraNodeCombine();
+    }
+
+    // DeepEP wrote BFloat16; convert back to FP16 if the model dtype is FP16.
+    if (original_is_fp16) {
+      // recv_num_tokens_ is the output row count; don't use shape_vec (recv rows) here.
+      const size_t hidden_size = static_cast<size_t>(shape_vec[1]);
+      const size_t num_elements = static_cast<size_t>(recv_num_tokens_) * hidden_size;
+      auto out_bf16 = torch::from_blob(output_tensors[0].GetPtr<void>(), {static_cast<int64_t>(num_elements)},
+                                       torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA));
+      auto out_fp16 = out_bf16.to(torch::kFloat16);
+      cudaMemcpyAsync(output_tensors[0].GetPtr<void>(), out_fp16.data_ptr(), num_elements * sizeof(uint16_t),
+                      cudaMemcpyDeviceToDevice, cuda_stream);
+      cudaStreamSynchronize(cuda_stream);
     }
   }
 

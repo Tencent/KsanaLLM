@@ -3,11 +3,11 @@
 ==============================================================================*/
 #include "layers/dspark_layer.h"
 
-#include <cuda_fp16.h>
 #include <fmt/core.h>
 
 #include "3rdparty/LLM_kernels/csrc/kernels/nvidia/dspark/dspark.h"
 #include "csrc/utils/quant_type.h"
+#include "device/nvidia/cuda_utils.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -15,74 +15,67 @@ namespace ksana_llm {
 // =============================================================================
 // CaptureMeanReduce
 // =============================================================================
-template <typename T>
-Status DSparkLayer::ForwardCaptureMeanReduceT(void* dst, const void* src, int num_tokens, int hc_mult, int hidden_dim,
-                                              int64_t dst_pitch_bytes) {
-  llm_kernels::nvidia::InvokeDSparkCaptureMeanReduce<T>(dst, src, num_tokens, hc_mult, hidden_dim, dst_pitch_bytes,
-                                                        context_->device->GetPrimaryComputeStream().Get());
-  return Status();
-}
-
 Status DSparkLayer::ForwardCaptureMeanReduce(void* dst, const void* src, int num_tokens, int hc_mult, int hidden_dim,
-                                             int64_t dst_pitch_bytes, DataType dtype) {
-  DISPATCH_BY_2_DTYPE(dtype, ForwardCaptureMeanReduceT, dst, src, num_tokens, hc_mult, hidden_dim, dst_pitch_bytes);
+                                             int64_t dst_pitch_bytes) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkCaptureMeanReduce<bfloat16>(
+      dst, src, num_tokens, hc_mult, hidden_dim, dst_pitch_bytes, context_->device->GetPrimaryComputeStream().Get()));
+  return Status();
 }
 
 // =============================================================================
 // InjectKV (bf16 input, KV cache dtype dispatched)
 // =============================================================================
-Status DSparkLayer::ForwardInjectKV(const void* kv_in, const void* kv_norm_weight, void* swa_kv_cache,
+Status DSparkLayer::ForwardInjectKV(void* kv_in, const void* kv_norm_weight, void* swa_kv_cache,
                                     const int64_t* positions, const void* cos_sin_cache, const int32_t* raw_out_loc,
                                     float norm_eps, int num_tokens, int64_t page_stride, int page_bits,
-                                    DataType kv_cache_dtype) {
-#define DISPATCH_INJECT_KV_BY_KVTYPE(kv_cache_dtype, ...)                                                   \
-  switch (kv_cache_dtype) {                                                                                 \
-    case TYPE_FP8_DS_MLA:                                                                                   \
-      llm_kernels::nvidia::InvokeDSparkInjectKV<llm_kernels::utils::KVCacheType::kFp8DsMla>(__VA_ARGS__);   \
-      break;                                                                                                \
-    case TYPE_FP8_E4M3:                                                                                     \
-      llm_kernels::nvidia::InvokeDSparkInjectKV<llm_kernels::utils::KVCacheType::kFp8E4M3>(__VA_ARGS__);    \
-      break;                                                                                                \
-    default:                                                                                                \
-      KLLM_THROW(fmt::format("DSparkLayer: unsupported kv_cache_dtype {}", GetTypeString(kv_cache_dtype))); \
+                                    DataType kv_cache_dtype, int64_t /*num_blocks*/) {
+#define INJECT_KV(kv_type)                                                                                   \
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkInjectKV<llm_kernels::utils::KVCacheType::kv_type>( \
+      reinterpret_cast<const __nv_bfloat16*>(kv_in), reinterpret_cast<const __nv_bfloat16*>(kv_norm_weight), \
+      swa_kv_cache, positions, reinterpret_cast<const __nv_bfloat16*>(cos_sin_cache), raw_out_loc, norm_eps, \
+      num_tokens, page_stride, page_bits, context_->device->GetPrimaryComputeStream().Get()))
+  switch (kv_cache_dtype) {
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+    case TYPE_NVFP4_DS_MLA:
+      INJECT_KV(kNvfp4DsMla);
+      break;
+#endif
+    case TYPE_FP8_DS_MLA:
+      INJECT_KV(kFp8DsMla);
+      break;
+    case TYPE_FP8_E4M3:
+      INJECT_KV(kFp8E4M3);
+      break;
+    default:
+      KLLM_THROW(fmt::format("DSparkLayer: unsupported kv_cache_dtype {}", GetTypeString(kv_cache_dtype)));
   }
-  DISPATCH_INJECT_KV_BY_KVTYPE(kv_cache_dtype, reinterpret_cast<const __nv_bfloat16*>(kv_in),
-                               reinterpret_cast<const __nv_bfloat16*>(kv_norm_weight), swa_kv_cache, positions,
-                               reinterpret_cast<const __nv_bfloat16*>(cos_sin_cache), raw_out_loc, norm_eps, num_tokens,
-                               page_stride, page_bits, context_->device->GetPrimaryComputeStream().Get());
-#undef DISPATCH_INJECT_KV_BY_KVTYPE
+#undef INJECT_KV
   return Status();
 }
 
 // =============================================================================
-// MarkovEmbedLookup
+// LogitsAdd (cast<float>(BF16 logits) + cast<float>(BF16 bias) -> fp32 out)
 // =============================================================================
-template <typename T>
-Status DSparkLayer::ForwardMarkovEmbedLookupT(void* output, const uint32_t* token_ids, const void* emb_table,
-                                              int batch_size, int hidden_dim) {
-  llm_kernels::nvidia::InvokeDSparkMarkovEmbedLookup<T>(output, token_ids, emb_table, batch_size, hidden_dim,
-                                                        context_->device->GetPrimaryComputeStream().Get());
+Status DSparkLayer::ForwardLogitsAdd(const void* logits, const void* bias, float* out, int batch_size, int vocab_size) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkLogitsAdd<bfloat16>(
+      logits, bias, out, batch_size, vocab_size, context_->device->GetPrimaryComputeStream().Get()));
   return Status();
 }
 
-Status DSparkLayer::ForwardMarkovEmbedLookup(void* output, const uint32_t* token_ids, const void* emb_table,
-                                             int batch_size, int hidden_dim, DataType dtype) {
-  DISPATCH_BY_2_DTYPE(dtype, ForwardMarkovEmbedLookupT, output, token_ids, emb_table, batch_size, hidden_dim);
-}
-
-// =============================================================================
-// LogitsAdd (float logits += cast<float>(bias<BiasT>))
-// =============================================================================
-template <typename BiasT>
-Status DSparkLayer::ForwardLogitsAddT(float* logits, const void* bias, int batch_size, int vocab_size) {
-  llm_kernels::nvidia::InvokeDSparkLogitsAdd<BiasT>(logits, bias, batch_size, vocab_size,
-                                                    context_->device->GetPrimaryComputeStream().Get());
+Status DSparkLayer::ForwardMarkovEmbedConfidence(void* embed_out, float* out, const uint32_t* token_ids,
+                                                 const void* hidden, const void* emb_table, const void* weight,
+                                                 int batch_size, int hidden_dim, int markov_rank, int vocab_size,
+                                                 int out_stride) {
+  auto stream = context_->device->GetPrimaryComputeStream().Get();
+  if (out != nullptr) {
+    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkMarkovEmbedConfidence(
+        embed_out, out, token_ids, hidden, emb_table, weight, batch_size, hidden_dim, markov_rank, 1, out_stride,
+        stream));
+  } else {
+    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeDSparkMarkovEmbedLookup<bfloat16>(
+        embed_out, token_ids, emb_table, batch_size, markov_rank, stream));
+  }
   return Status();
-}
-
-Status DSparkLayer::ForwardLogitsAdd(float* logits, const void* bias, int batch_size, int vocab_size,
-                                     DataType bias_dtype) {
-  DISPATCH_BY_2_DTYPE(bias_dtype, ForwardLogitsAddT, logits, bias, batch_size, vocab_size);
 }
 
 }  // namespace ksana_llm

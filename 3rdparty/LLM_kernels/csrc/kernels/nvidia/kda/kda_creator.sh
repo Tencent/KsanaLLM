@@ -20,10 +20,12 @@ SSM_DTYPE=${KLLM_KDA_SSM_DTYPE:-"float32 bfloat16"}
 # Support TP8.
 # Kimi-Linear: global num_heads=32, head_dim=128 (32/16/8/4).
 # Support TP1 and TP2.
-# Keep both model families in one artifact set so runtime dispatch is explicit
+# GLM-5.3-Flash: global num_heads=64, head_dim=128 (64/32/16/8).
+# Support TP1, TP2, TP4 and TP8.
+# Keep all model families in one artifact set so runtime dispatch is explicit
 # and no model can silently fall back to an incompatible local-head kernel.
 python "${DIR}/generate_kda.py" \
-    --num-heads 12 16 32  \
+    --num-heads 8 12 16 32 64 \
     --max-verify-tokens 128 \
     --ssm-dtype ${SSM_DTYPE} \
     --output_dir "${OUTPUT_DIR}"

@@ -25,6 +25,8 @@ class ScheduleOutput;
 struct SpecContext {
   // Common fields — used by ALL decoders.
   std::vector<std::shared_ptr<ExecutorInferRequest>>* reqs = nullptr;
+  // PreMainForward may be cancelled while waiting during shutdown.
+  Status execution_status;
 
   // --- Factory methods ---
 
@@ -129,6 +131,13 @@ class SpeculativeDecoderInterface {
   // - MtpDecoderAdapter: serialization Wait->Reset, lazy creation, hidden buffer injection.
   // - All other adapters: no-op.
   virtual void PreMainForward(SpecContext& ctx) {}
+
+  // Write NextN cache for split-fuse middle chunks. Does not sample or publish drafts.
+  virtual Status FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& /*reqs*/,
+                                  HiddenUnitDeviceBuffer* /*hidden_unit*/,
+                                  std::shared_ptr<ScheduleOutput> /*schedule_output*/) {
+    return Status();
+  }
 
   // --- Shutdown hooks (default empty bodies for backward compatibility) ---
 

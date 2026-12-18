@@ -4,6 +4,9 @@
 
 #include "models/internlmxcomposer2/internlmxcomposer2_model.h"
 
+#include "modules/basic/layernorm.h"
+#include "modules/basic/linear.h"
+
 namespace ksana_llm {
 
 InternlmxComposer2DecoderLayer::InternlmxComposer2DecoderLayer(int layer_idx, LayerCreationContext& creation_context,
@@ -22,43 +25,43 @@ InternlmxComposer2DecoderLayer::InternlmxComposer2DecoderLayer(int layer_idx, La
   // GEMM related
   adds_ = std::make_shared<Add>(creation_context);
   gate_proj_plora_a_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate_proj.Plora_A.weight", creation_context,
-                                                model_creation_config.attn_config.model_config.quant_config.backend);
+                                                model_creation_config.attn_config.layer_info.quant_backend);
   gate_proj_plora_b_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate_proj.Plora_B.weight", creation_context,
-                                                model_creation_config.attn_config.model_config.quant_config.backend);
+                                                model_creation_config.attn_config.layer_info.quant_backend);
   up_proj_plora_a_ = std::make_shared<Linear>(layer_prefix + ".mlp.up_proj.Plora_A.weight", creation_context,
-                                              model_creation_config.attn_config.model_config.quant_config.backend);
+                                              model_creation_config.attn_config.layer_info.quant_backend);
   up_proj_plora_b_ = std::make_shared<Linear>(layer_prefix + ".mlp.up_proj.Plora_B.weight", creation_context,
-                                              model_creation_config.attn_config.model_config.quant_config.backend);
+                                              model_creation_config.attn_config.layer_info.quant_backend);
   down_proj_plora_a_ = std::make_shared<Linear>(layer_prefix + ".mlp.down_proj.Plora_A.weight", creation_context,
-                                                model_creation_config.attn_config.model_config.quant_config.backend);
+                                                model_creation_config.attn_config.layer_info.quant_backend);
   down_proj_plora_b_ = std::make_shared<Linear>(layer_prefix + ".mlp.down_proj.Plora_B.weight", creation_context,
-                                                model_creation_config.attn_config.model_config.quant_config.backend);
+                                                model_creation_config.attn_config.layer_info.quant_backend);
   qkv_lora_a_proj_ = std::make_shared<Linear>(layer_prefix + ".self_attn.qkv_proj.Plora_A.weight", creation_context,
-                                              model_creation_config.attn_config.model_config.quant_config.backend);
+                                              model_creation_config.attn_config.layer_info.quant_backend);
   qkv_lora_b_proj_ = std::make_shared<Linear>(layer_prefix + ".self_attn.qkv_rproj.Plora_B.weight", creation_context,
-                                              model_creation_config.attn_config.model_config.quant_config.backend);
+                                              model_creation_config.attn_config.layer_info.quant_backend);
   o_lora_a_proj_ = std::make_shared<Linear>(layer_prefix + ".self_attn.o_proj.Plora_A.weight", creation_context,
-                                            model_creation_config.attn_config.model_config.quant_config.backend);
+                                            model_creation_config.attn_config.layer_info.quant_backend);
   o_lora_b_proj_ = std::make_shared<Linear>(layer_prefix + ".self_attn.o_proj.Plora_B.weight", creation_context,
-                                            model_creation_config.attn_config.model_config.quant_config.backend);
+                                            model_creation_config.attn_config.layer_info.quant_backend);
 
   // attention related
   bool is_neox = true;
   attn_qkv_projs_ = std::make_shared<Linear>(layer_prefix + ".self_attn.query_key_value.weight", creation_context,
-                                             model_creation_config.attn_config.model_config.quant_config.backend);
+                                             model_creation_config.attn_config.layer_info.quant_backend);
   attn_o_projs_ = std::make_shared<Linear>(layer_prefix + ".self_attn.o_proj.weight", creation_context,
-                                           model_creation_config.attn_config.model_config.quant_config.backend);
+                                           model_creation_config.attn_config.layer_info.quant_backend);
   model_creation_config.attn_config.idx = layer_idx - creation_context.pipeline_config.lower_layer_idx;
   flash_attentions_ = std::make_shared<FlashAttention>(is_neox, creation_context, model_creation_config.attn_config);
   paged_attentions_ = std::make_shared<PagedAttention>(is_neox, creation_context, model_creation_config.attn_config);
 
   // ffn related
   mlp_gate_projs_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate_proj.weight", creation_context,
-                                             model_creation_config.attn_config.model_config.quant_config.backend);
+                                             model_creation_config.attn_config.layer_info.quant_backend);
   mlp_up_projs_ = std::make_shared<Linear>(layer_prefix + ".mlp.up_proj.weight", creation_context,
-                                           model_creation_config.attn_config.model_config.quant_config.backend);
+                                           model_creation_config.attn_config.layer_info.quant_backend);
   mlp_down_projs_ = std::make_shared<Linear>(layer_prefix + ".mlp.down_proj.weight", creation_context,
-                                             model_creation_config.attn_config.model_config.quant_config.backend);
+                                             model_creation_config.attn_config.layer_info.quant_backend);
   tp_comm_ = std::make_shared<TpCommunicator>();
   silu_muls_ = std::make_shared<SiluMul>(creation_context);
 
@@ -227,7 +230,7 @@ Status InternlmxComposer2DecoderLayer::Forward(std::vector<Tensor>& residual_buf
   return Status();
 }
 
-Status InternlmxComposer2::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) {
+Status InternlmxComposer2::GetModelRunConfig(ModelRunConfig& model_run_config) {
   model_run_config.position_encoding = PositionEncoding::ROPE;
   model_run_config.layernorm_position = LayerNormPosition::PRE_NORM;
   return Status();
@@ -235,18 +238,18 @@ Status InternlmxComposer2::GetModelRunConfig(ModelRunConfig& model_run_config, c
 
 Status InternlmxComposer2::CreateLayers(LayerCreationContext& creation_context,
                                         ModelCreationConfig& model_creation_config) {
-  auto& model_config = model_creation_config.attn_config.model_config;
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
   size_t tensor_para_size = creation_context.runtime_config.parallel_basic_config.tensor_parallel_size;
-  DataType weight_type = model_config.weight_data_type;
-  size_t vocab_size_pad = DivRoundUp(model_config.vocab_size, tensor_para_size) * tensor_para_size;
-  int head_num = model_config.head_num;
-  int size_per_head = model_config.size_per_head;
+  DataType weight_type = base_cfg->weight_data_type;
+  size_t vocab_size_pad = DivRoundUp(base_cfg->vocab_size, tensor_para_size) * tensor_para_size;
+  int head_num = base_cfg->head_num;
+  int size_per_head = base_cfg->size_per_head;
   int hidden_units = size_per_head * head_num;
   int head_num_per_tp = head_num / tensor_para_size;
-  int num_kv_heads_per_tp = model_config.num_key_value_heads / tensor_para_size;
+  int num_kv_heads_per_tp = base_cfg->num_key_value_heads / tensor_para_size;
   size_t max_token_num = creation_context.runtime_config.max_step_token_num;
   size_t max_batch_size = creation_context.runtime_config.max_batch_size;
-  int inter_size_per_tp = model_config.inter_size / tensor_para_size;
+  int inter_size_per_tp = base_cfg->inter_size / tensor_para_size;
   int max_dim =
       std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units), inter_size_per_tp);
   size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad, max_token_num * max_dim);
@@ -272,13 +275,13 @@ Status InternlmxComposer2::Forward(std::vector<Tensor>& residual_buffer, Forward
   return Status();
 }
 
-InternlmxComposer2Model::InternlmxComposer2Model(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                                 const int rank, std::shared_ptr<Context> context,
+InternlmxComposer2Model::InternlmxComposer2Model(const RuntimeConfig& runtime_config, const int rank,
+                                                 std::shared_ptr<Context> context,
                                                  std::shared_ptr<BaseWeight> base_weight,
                                                  std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context) {
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
-  internlmx_composer2_.GetModelRunConfig(model_run_config, model_config);
+  internlmx_composer2_.GetModelRunConfig(model_run_config);
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
 

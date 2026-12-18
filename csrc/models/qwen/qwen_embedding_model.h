@@ -12,13 +12,12 @@ namespace ksana_llm {
 // Embedding model built on top of Qwen/Qwen3 decoder layers.
 // Overrides LmHead() to perform:
 // FinalNorm → Pooling (LAST/CLS/MEAN) → optional L2Normalize → write embedding to PythonTensor response.
-// Pooling type and normalize behavior are controlled by ModelConfig::pooling_type and
-// ModelConfig::normalize_embedding, parsed from 1_Pooling/config.json or YAML config.
+// Pooling type and normalize behavior are controlled by BaseModelConfig::pooling_type and
+// BaseModelConfig::normalize_embedding, parsed from 1_Pooling/config.json or YAML config.
 class QwenEmbeddingModel : public CommonModel {
  public:
-  QwenEmbeddingModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                     std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
-                     std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+  QwenEmbeddingModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                     std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
   ~QwenEmbeddingModel();
 
   // Non-copyable, non-movable (pinned_host_buffer_ is a raw CUDA allocation).
@@ -28,7 +27,6 @@ class QwenEmbeddingModel : public CommonModel {
  protected:
   using CommonModel::context_;
   using CommonModel::GetHiddenUnitBufferTensors;
-  using CommonModel::model_config_;
   using CommonModel::rank_;
 
  private:

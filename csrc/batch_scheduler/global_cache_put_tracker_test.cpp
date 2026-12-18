@@ -5,6 +5,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -12,6 +13,7 @@
 
 #include "batch_scheduler/global_cache_put_tracker.h"
 #include "cache_manager/cache_manager_interface.h"
+#include "ipc/functions/global_cache_put_done.h"
 #include "loguru.hpp"
 #include "runtime/infer_request.h"
 #include "utils/request.h"
@@ -50,13 +52,16 @@ class MockCacheManager : public CacheManagerInterface {
               (int64_t, const std::vector<int>&, int, std::vector<FlexibleCachedCopyTask>&, size_t&), (override));
   MOCK_METHOD(Status, UpdateRequestTokens,
               (int64_t, const std::vector<int>&, size_t, std::vector<int>&, bool&, std::vector<int>&,
-               std::vector<size_t>&),
+               std::vector<size_t>&, bool),
               (override));
   MOCK_METHOD(Status, DropUnbackedSwaBlocks, (int64_t, size_t, std::vector<int>&, std::vector<size_t>&), (override));
   MOCK_METHOD(void, BeginSwaPutHold, (int64_t), (override));
   MOCK_METHOD(void, EndSwaPutHold, (int64_t), (override));
   MOCK_METHOD(void, DestroyFinishedRequest, (int64_t), (override));
   MOCK_METHOD(bool, IsPrefixCachingEnabled, (), (override));
+  MOCK_METHOD(void, AddBatchShared, (int64_t, const std::vector<int>&, size_t, size_t, size_t, std::vector<int64_t>&),
+              (override));
+  MOCK_METHOD(void, ClearBatchShared, (), (override));
 };
 
 std::shared_ptr<InferRequest> MakeInferRequest(int64_t req_id, InferStage stage) {
@@ -282,6 +287,114 @@ TEST_F(PutTrackerTest, FaAndSwaPutBlocksSumAcrossDevices) {
 
   EXPECT_EQ(req->global_cache_put_fa_blocks.load(std::memory_order_relaxed), 7);
   EXPECT_EQ(req->global_cache_put_swa_blocks.load(std::memory_order_relaxed), 3);
+}
+
+TEST(PutTrackerPpExpandTest, FourDevicesRequiredBeforeEndSwaPutHold) {
+  auto mock_cm = std::make_shared<testing::NiceMock<MockCacheManager>>();
+  GlobalCachePutTracker tracker(/*device_count=*/4, mock_cm);
+  auto req = MakeInferRequest(1300, InferStage::kContext);
+  req->cache_manager = mock_cm;
+  req->swa_kv_cache_blocks = {1, 2};
+  EXPECT_CALL(*mock_cm, EndSwaPutHold(1300)).Times(1);
+  tracker.OnBatchDispatched({req});
+
+  tracker.OnDevicePutDone(0, 1300);
+  tracker.OnDevicePutDone(1, 1300);
+  tracker.OnDevicePutDone(2, 1300);
+  EXPECT_EQ(tracker.DrainPutCompletions(), 0u);
+  tracker.OnDevicePutDone(3, 1300);
+  EXPECT_EQ(tracker.DrainPutCompletions(), 1u);
+}
+
+TEST(PutTrackerPpExpandTest, RemappedWorkerDeviceIdsCountTowardFour) {
+  auto mock_cm = std::make_shared<testing::NiceMock<MockCacheManager>>();
+  GlobalCachePutTracker tracker(/*device_count=*/4, mock_cm);
+  auto req = MakeInferRequest(1600, InferStage::kContext);
+  req->cache_manager = mock_cm;
+  req->swa_kv_cache_blocks = {1, 2};
+  EXPECT_CALL(*mock_cm, EndSwaPutHold(1600)).Times(1);
+  tracker.OnBatchDispatched({req});
+
+  tracker.OnDevicePutDone(/*device_id=*/0, 1600);
+  tracker.OnDevicePutDone(/*device_id=*/1, 1600);
+  constexpr int kPpRank = 1;
+  constexpr int kTpSize = 2;
+  tracker.OnDevicePutDone(kPpRank * kTpSize + 0, 1600);
+  EXPECT_EQ(tracker.DrainPutCompletions(), 0u);
+  tracker.OnDevicePutDone(kPpRank * kTpSize + 1, 1600);
+  EXPECT_EQ(tracker.DrainPutCompletions(), 1u);
+}
+
+TEST(PutDoneRequestSerializeTest, RoundTrip) {
+  GlobalCachePutDoneRequest req;
+  req.device_id = 3;
+  req.req_id = 99;
+  req.fa_put_blocks = 5;
+  req.swa_put_blocks = 2;
+  std::vector<uint8_t> buf(256);
+  size_t bytes = 0;
+  ASSERT_TRUE(req.Serialize(buf.data(), &bytes).OK());
+  EXPECT_GT(bytes, 0u);
+  GlobalCachePutDoneRequest out;
+  ASSERT_TRUE(out.Deserialize(buf.data()).OK());
+  EXPECT_EQ(out.device_id, 3);
+  EXPECT_EQ(out.req_id, 99);
+  EXPECT_EQ(out.fa_put_blocks, 5);
+  EXPECT_EQ(out.swa_put_blocks, 2);
+}
+
+TEST(PutDoneCallableForwarderTest, ForwardsWhenTrackerMissing) {
+  int seen_device = -1;
+  int64_t seen_req = -1;
+  int seen_fa = -1;
+  int seen_swa = -1;
+  GlobalCachePutDoneCallable callable;
+  callable.SetPutDoneForwarder([&](int device_id, int64_t req_id, int fa_put_blocks, int swa_put_blocks) {
+    seen_device = device_id;
+    seen_req = req_id;
+    seen_fa = fa_put_blocks;
+    seen_swa = swa_put_blocks;
+  });
+
+  GlobalCachePutDoneRequest req;
+  req.device_id = 1;
+  req.req_id = 1400;
+  req.fa_put_blocks = 4;
+  req.swa_put_blocks = 2;
+  ASSERT_TRUE(callable.Call(&req, nullptr, nullptr).OK());
+  EXPECT_EQ(seen_device, 1);
+  EXPECT_EQ(seen_req, 1400);
+  EXPECT_EQ(seen_fa, 4);
+  EXPECT_EQ(seen_swa, 2);
+}
+
+TEST(PutDoneCallableForwarderTest, TrackerWinsOverForwarder) {
+  auto mock_cm = std::make_shared<testing::NiceMock<MockCacheManager>>();
+  auto tracker = std::make_shared<GlobalCachePutTracker>(/*device_count=*/1, mock_cm);
+  auto req = MakeInferRequest(1500, InferStage::kContext);
+  req->cache_manager = mock_cm;
+  EXPECT_CALL(*mock_cm, EndSwaPutHold(1500)).Times(1);
+  tracker->OnBatchDispatched({req});
+
+  bool forwarded = false;
+  GlobalCachePutDoneCallable callable;
+  callable.SetGlobalCachePutTracker(tracker);
+  callable.SetPutDoneForwarder([&](int, int64_t, int, int) { forwarded = true; });
+
+  GlobalCachePutDoneRequest done;
+  done.device_id = 0;
+  done.req_id = 1500;
+  ASSERT_TRUE(callable.Call(&done, nullptr, nullptr).OK());
+  EXPECT_FALSE(forwarded);
+  EXPECT_EQ(tracker->DrainPutCompletions(), 1u);
+}
+
+TEST(PutDoneCallableForwarderTest, NeitherTrackerNorForwarderStillOk) {
+  GlobalCachePutDoneCallable callable;
+  GlobalCachePutDoneRequest req;
+  req.device_id = 0;
+  req.req_id = 1700;
+  EXPECT_TRUE(callable.Call(&req, nullptr, nullptr).OK());
 }
 
 }  // namespace

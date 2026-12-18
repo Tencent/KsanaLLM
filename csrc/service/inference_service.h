@@ -3,6 +3,9 @@
 ==============================================================================*/
 #pragma once
 
+#include <memory>
+#include <string>
+
 #include "configure/context.h"
 #include "configure/environment.h"
 #include "endpoints/local/local_endpoint.h"
@@ -15,13 +18,15 @@ namespace ksana_llm {
 class InferenceService {
  public:
   InferenceService(const EndpointConfig &endpoint_config, std::shared_ptr<Environment> env,
-                   std::shared_ptr<Context> context);
+                   std::shared_ptr<Context> context, const std::string &model_perf_config = "",
+                   const std::string &model_perf_output_dir = "");
   ~InferenceService();
 
   void SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper);
 
   // Initialize inference service.
-  Status Initialize();
+  Status Initialize(bool initialize_embedding_store = false, bool unlink_embedding_store = true);
+  void SetEmbeddingStore(std::shared_ptr<EmbeddingStore> value) { embedding_store_ = std::move(value); }
 
   // Start the inference service.
   Status Start();
@@ -49,6 +54,8 @@ class InferenceService {
   bool HasHealthyPrefillPeer() const;
 
  private:
+  std::shared_ptr<EmbeddingStore> embedding_store_;
+
   // The inference engine.
   std::shared_ptr<InferenceEngine> inference_engine_;
 
@@ -57,6 +64,10 @@ class InferenceService {
 
   // The optional rpc endpoint of this service.
   std::shared_ptr<RpcEndpoint> rpc_endpoint_;
+
+  // The optional gRPC endpoint (setting.grpc_endpoint.enable), served next to
+  // the Python HTTP service or rpc_endpoint_ (endpoint_type is not affected).
+  std::shared_ptr<RpcEndpoint> grpc_endpoint_;
 
   // The channel between endpoint and inference engine.
   Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue_;

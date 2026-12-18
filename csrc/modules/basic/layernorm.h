@@ -28,6 +28,11 @@ class Layernorm {
   // Parallelly computes norm on two inputs with different dims
   Status ForwardParallel(const Tensor& in1, const Tensor& in2, Tensor& out1, Tensor& out2);
 
+#ifdef ENABLE_KUNLUN
+  Status ForwardQuantized(const Tensor& input, Tensor& quantized, Tensor& scales,
+                          const LayerExecContext& exec_ctx = {});
+#endif
+
  protected:
   std::shared_ptr<BaseLayer> layernorm_layer_;
   Tensor weight_;

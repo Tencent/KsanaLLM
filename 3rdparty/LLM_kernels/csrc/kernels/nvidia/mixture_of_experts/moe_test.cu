@@ -1380,26 +1380,24 @@ TYPED_TEST(MixtureOfExpertsTest, ConfigSweep) {
                                 llm_kernels::nvidia::ActivationType::Geglu};
   auto configs = this->mMoERunner.getFilteredTactics(GetSMVersion(), this->FP8);
   EXPECT_FALSE(configs.empty());
+  // Both GEMM positions take the same tactic, as selectTacticsForArch() does, so sweep tactics once, not N^2 pairs.
   for (auto const activation_type : actiavtion_pool) {
-    for (auto conf1 : configs) {
-      for (auto conf2 : configs) {
-        auto name1 = genConfigName(conf1);
-        auto name2 = genConfigName(conf2);
-        if (name1.empty() || name2.empty()) {
-          FAIL() << "Uninitialised tactic encountered";
-        }
-        ASSERT_NO_THROW({
-          this->mActType = activation_type;
-          for (int k = 1; k <= 3; k++) {
-            this->mOverrideSelectedConfig1 = conf1;
-            this->mOverrideSelectedConfig2 = conf2;
-            this->BasicPermuteTest(k);
-          }
-          if (::testing::Test::HasFailure())  // Throw on test failure so we get the print message
-            throw std::runtime_error("Test Failed");
-        }) << "Failed\nTactic 1: "
-           << name1 << "\nTactic 2: " << name2 << " and activation type: " << static_cast<int>(activation_type);
+    for (auto const& conf : configs) {
+      auto name = genConfigName(conf);
+      if (name.empty()) {
+        FAIL() << "Uninitialised tactic encountered";
       }
+      ASSERT_NO_THROW({
+        this->mActType = activation_type;
+        for (int k = 1; k <= 3; k++) {
+          this->mOverrideSelectedConfig1 = conf;
+          this->mOverrideSelectedConfig2 = conf;
+          this->BasicPermuteTest(k);
+        }
+        if (::testing::Test::HasFailure())  // Throw on test failure so we get the print message
+          throw std::runtime_error("Test Failed");
+      }) << "Failed\nTactic: "
+         << name << " and activation type: " << static_cast<int>(activation_type);
     }
   }
 }

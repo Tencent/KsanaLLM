@@ -44,6 +44,16 @@ import time
 import traceback
 from pathlib import Path
 
+# The cache is an optimization: a missing or broken module must not stop the
+# kernel generation, so the import is guarded and get_cache() degrades to None.
+try:
+    import triton_gen_cache
+except Exception as _cache_import_error:  # noqa: BLE001
+    triton_gen_cache = None  # type: ignore[assignment]
+    _CACHE_IMPORT_ERROR = f"{type(_cache_import_error).__name__}: {_cache_import_error}"
+else:
+    _CACHE_IMPORT_ERROR = ""
+
 HEARTBEAT_ENV = "KSANA_TRITON_GEN_HEARTBEAT_SEC"
 DEFAULT_HEARTBEAT_SEC = 60.0
 
@@ -56,6 +66,44 @@ ARTIFACT_SKIP_SUFFIXES = frozenset({".log", ".tmp"})
 # Creators that write their own per-task logs put them here instead of in the
 # kernel output dir.
 LOG_DIR_ENV = "KSANA_TRITON_GEN_LOG_DIR"
+
+# Shared artifact cache. Populated lazily so a misconfigured backend logs one
+# line and the build still runs.
+_cache = None
+_cache_loaded = False
+_cache_stats = {"hit": 0, "miss": 0, "error": 0, "stored": 0, "skipped": 0}
+_cache_lock = threading.Lock()
+
+
+def get_cache():
+    global _cache, _cache_loaded
+    if _cache_loaded:
+        return _cache
+    if triton_gen_cache is None:
+        emit(f"[triton-gen] artifact cache disabled: module unavailable ({_CACHE_IMPORT_ERROR})")
+        _cache_loaded = True
+        return None
+    try:
+        _cache = triton_gen_cache.cache_from_env()
+    except Exception as exc:  # noqa: BLE001 - never fail a build over the cache
+        emit(f"[triton-gen] artifact cache disabled: {type(exc).__name__}: {exc}")
+        _cache = None
+    _cache_loaded = True
+    return _cache
+
+
+def bump(key: str) -> None:
+    with _cache_lock:
+        _cache_stats[key] = _cache_stats.get(key, 0) + 1
+
+
+def manifest_path(job: dict, tree: str) -> Path:
+    """Manifest location for the job tree that currently holds the artifacts.
+
+    commit_success writes it under artifact_dir, then promote_staging moves the
+    whole tree to live_dir, so callers must pass whichever one is current.
+    """
+    return Path(tree) / "md5_sum" / (Path(job["md5_file"]).name + ".files")
 
 _print_lock = threading.Lock()
 
@@ -293,6 +341,52 @@ def run_job(
     env["CUDA_VISIBLE_DEVICES"] = gpu_spec
     cmd = job["cmd"]
     cwd = job["cwd"]
+
+    # ---- shared artifact cache ------------------------------------------
+    # The generator compiles for the card it runs on, so the architecture is
+    # part of the key: two architectures never collide in the store even when
+    # they share one KSANA_TRITON_KERNEL_PATH prefix. When the architecture
+    # cannot be determined the cache is skipped for this job rather than keyed
+    # on a placeholder — one shared "unknown" bucket would hand one
+    # architecture another one's cubins.
+    cache = get_cache()
+    key = None
+    arch = ""
+    if cache is not None:
+        try:
+            arch = triton_gen_cache.gpu_arch(gpu_spec)
+            if arch:
+                key = cache.key_for(job, arch)
+            else:
+                emit(
+                    f"[triton-gen] [{clock()}] cache off for {name}: cannot determine "
+                    f"GPU architecture (set {triton_gen_cache.ARCH_ENV})"
+                )
+        except Exception as exc:  # noqa: BLE001
+            emit(f"[triton-gen] [{clock()}] cache-key error {name}: {type(exc).__name__}: {exc}")
+
+    if cache is not None and key and cache.download:
+        try:
+            restore_t0 = time.time()
+            if cache.fetch(key, job.get("artifact_dir") or ""):
+                n_restored = commit_success(job, restore_t0)
+                bump("hit")
+                with log_path.open("w", encoding="utf-8", errors="replace") as log:
+                    log.write(
+                        f"cache hit {key}\nrestored {n_restored} artifact(s) into "
+                        f"{job.get('artifact_dir')}\n"
+                    )
+                elapsed = time.time() - t0
+                emit(
+                    f"[triton-gen] [{clock()}] CACHE {name} GPU={gpu_spec} {fmt_dur(elapsed)} "
+                    f"artifacts={n_restored} (generator skipped)"
+                )
+                return name, 0, elapsed, str(log_path), gpu_spec
+            bump("miss")
+        except Exception as exc:  # noqa: BLE001
+            bump("error")
+            emit(f"[triton-gen] [{clock()}] cache-read error {name}: {type(exc).__name__}: {exc}")
+
     with log_path.open("w", encoding="utf-8", errors="replace") as log:
         log.write(f"CUDA_VISIBLE_DEVICES={gpu_spec}\ncwd={cwd}\ncmd={cmd}\n\n")
         log.flush()
@@ -321,6 +415,22 @@ def run_job(
             f"[triton-gen] [{clock()}] OK    {name} GPU={gpu_spec} {fmt_dur(elapsed)} "
             f"artifacts={n_artifacts}"
         )
+        if cache is not None and key and cache.upload:
+            # Archive exactly what the manifest recorded, from the promoted
+            # live tree, so a future restore satisfies the skip stamp.
+            try:
+                src = job.get("live_dir") or job.get("artifact_dir") or ""
+                relatives = triton_gen_cache.parse_manifest(manifest_path(job, src))
+                if cache.store(key, src, relatives):
+                    bump("stored")
+                else:
+                    bump("skipped")
+            except Exception as exc:  # noqa: BLE001
+                bump("error")
+                emit(
+                    f"[triton-gen] [{clock()}] cache-write error {name}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
     else:
         emit(
             f"[triton-gen] [{clock()}] FAIL  {name} GPU={gpu_spec} {fmt_dur(elapsed)} rc={rc} "
@@ -552,6 +662,11 @@ def main() -> int:
     interval = heartbeat_interval()
 
     emit(f"[triton-gen] [{clock()}] {len(jobs)} job(s), GPU pool={len(gpus)}: {','.join(gpus)}")
+    cache = get_cache()
+    if cache is None:
+        emit("[triton-gen] artifact cache: off (set KSANA_TRITON_CACHE_ENDPOINT or SCCACHE_REDIS_ENDPOINT)")
+    else:
+        emit(f"[triton-gen] artifact cache: {cache.describe()}")
     emit(
         "[triton-gen] schedule=exclusive "
         "(MULTI_GPU jobs take the whole pool; single-GPU jobs pack on free cards)"
@@ -597,6 +712,13 @@ def main() -> int:
             f"{name:<32} log={log_path}"
         )
     emit("[triton-gen] ---- end summary ----")
+    if cache is not None:
+        emit(
+            "[triton-gen] artifact cache: "
+            f"hit={_cache_stats['hit']} miss={_cache_stats['miss']} "
+            f"stored={_cache_stats['stored']} skipped={_cache_stats['skipped']} "
+            f"error={_cache_stats['error']}"
+        )
 
     failures = []
     for name, rc, elapsed, log_path, gpu, *rest in results:

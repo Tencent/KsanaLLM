@@ -15,14 +15,15 @@ using namespace ksana_llm;
 class LayernormTest : public testing::Test {
  protected:
   void SetUp() override {
-    model_config.hidden_units = 256;
-    model_config.layernorm_eps = 1e-6;
-    model_config.head_num = 8;
+    model_config->hidden_units = 256;
+    model_config->layernorm_eps = 1e-6;
+    model_config->head_num = 8;
     runtime_config.max_step_token_num = 10;
 
     context = std::make_shared<Context>();
     context->global.reset(new GlobalContext(1, 1, 1, Singleton<Environment>::GetInstance()));
     context->global->InitDistributedConfig();
+    Singleton<Environment>::GetInstance()->SetBaseModelConfig(model_config);
 
     ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
     context->device = std::make_shared<DeviceContext>(1);
@@ -32,14 +33,14 @@ class LayernormTest : public testing::Test {
   void TearDown() override {}
 
   LayerCreationContext CreateCtx(std::shared_ptr<FakeWeight> fake_weight, DataType dtype) {
-    model_config.weight_data_type = dtype;
+    model_config->weight_data_type = dtype;
     runtime_config.inter_data_type = dtype;
     Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_ = runtime_config;
     SetDevice(0);
     buffer_mgr.SetRank(0);
 
     LayerCreationContext ctx;
-    ctx.Init(fake_weight, context, 0, pipeline_config, model_config, runtime_config, &buffer_mgr);
+    ctx.Init(fake_weight, context, 0, pipeline_config, runtime_config, &buffer_mgr);
     return ctx;
   }
 
@@ -86,7 +87,7 @@ class LayernormTest : public testing::Test {
   }
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config = std::make_shared<BaseModelConfig>();
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   BufferManager buffer_mgr;
@@ -109,7 +110,7 @@ TEST_F(LayernormTest, ForwardRMSNorm) {
     fake_weight->CreateWeight(weight_name, {cfg.hidden_size}, cfg.dtype, MemoryLocation::LOCATION_DEVICE);
 
     auto ctx = CreateCtx(fake_weight, cfg.dtype);
-    Layernorm layernorm(weight_name, model_config.layernorm_eps, ctx);
+    Layernorm layernorm(weight_name, model_config->layernorm_eps, ctx);
 
     Tensor input(MemoryLocation::LOCATION_DEVICE, cfg.dtype, {cfg.token_num, cfg.hidden_size});
     FillInputData(input);
@@ -137,7 +138,7 @@ TEST_F(LayernormTest, ForwardWithBias) {
     fake_weight->CreateWeight(bias_name, {cfg.hidden_size}, cfg.dtype, MemoryLocation::LOCATION_DEVICE);
 
     auto ctx = CreateCtx(fake_weight, cfg.dtype);
-    Layernorm layernorm(weight_name, model_config.layernorm_eps, ctx, "layernorm", bias_name);
+    Layernorm layernorm(weight_name, model_config->layernorm_eps, ctx, "layernorm", bias_name);
 
     Tensor input(MemoryLocation::LOCATION_DEVICE, cfg.dtype, {cfg.token_num, cfg.hidden_size});
     FillInputData(input);
@@ -161,7 +162,7 @@ TEST_F(LayernormTest, ForwardPerHeadRMSNorm) {
   for (auto& cfg : configs) {
     auto fake_weight = std::make_shared<FakeWeight>(0);
     auto ctx = CreateCtx(fake_weight, cfg.dtype);
-    Layernorm layernorm(model_config.layernorm_eps, cfg.num_heads, head_dim, ctx);
+    Layernorm layernorm(model_config->layernorm_eps, cfg.num_heads, head_dim, ctx);
 
     size_t hidden_size = cfg.num_heads * head_dim;
     Tensor input(MemoryLocation::LOCATION_DEVICE, cfg.dtype, {cfg.token_num, hidden_size});
@@ -196,7 +197,7 @@ TEST_F(LayernormTest, ForwardParallel) {
     fake_weight->CreateWeight(weight2_name, {cfg.hidden_size}, cfg.dtype, MemoryLocation::LOCATION_DEVICE);
 
     auto ctx = CreateCtx(fake_weight, cfg.dtype);
-    Layernorm layernorm(weight_name, weight2_name, model_config.layernorm_eps, ctx, cfg.stride);
+    Layernorm layernorm(weight_name, weight2_name, model_config->layernorm_eps, ctx, cfg.stride);
 
     // Allocate with stride-sized rows when stride > 0.
     size_t alloc_cols = (cfg.stride > 0) ? static_cast<size_t>(cfg.stride) : cfg.hidden_size;

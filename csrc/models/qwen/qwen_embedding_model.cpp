@@ -10,6 +10,8 @@
 
 #include "device/device_types.h"
 #include "device/device_utils.h"
+#include "layers/assemble_tokens_hidden_layer.h"
+#include "layers/input_refit_layer.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/request.h"
@@ -21,20 +23,19 @@
 
 namespace ksana_llm {
 
-QwenEmbeddingModel::QwenEmbeddingModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                       const int rank, std::shared_ptr<Context> context,
-                                       std::shared_ptr<BaseWeight> base_weight,
+QwenEmbeddingModel::QwenEmbeddingModel(const RuntimeConfig& runtime_config, const int rank,
+                                       std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
                                        std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context) {
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
-  qwen_.GetModelRunConfig(model_run_config, model_config);
+  qwen_.GetModelRunConfig(model_run_config);
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 
   // Pre-allocate a pinned host memory buffer for async D2H copy of embedding results.
   // Size = max_batch_size * hidden_size * sizeof(bf16/fp16) (2 bytes per element).
   // This avoids the latency penalty of cudaMemcpyAsync to non-pinned (pageable) memory.
   const size_t max_batch = runtime_config.max_batch_size;
-  const size_t hidden_size = model_config.hidden_units;
+  const size_t hidden_size = base_model_config_->hidden_units;
   const size_t elem_size = 2;  // bf16 or fp16 = 2 bytes
   pinned_host_buffer_size_ = max_batch * hidden_size * elem_size;
 #ifdef ENABLE_CUDA
@@ -42,9 +43,10 @@ QwenEmbeddingModel::QwenEmbeddingModel(const ModelConfig& model_config, const Ru
   KLLM_LOG_INFO << "QwenEmbeddingModel allocated pinned host buffer: " << pinned_host_buffer_size_ << " bytes";
 #endif
 
-  KLLM_LOG_INFO << "QwenEmbeddingModel initialized, hidden_units=" << model_config_.hidden_units
-                << ", pooling_type=" << GetPoolingTypeString(model_config_.pooling_type)
-                << ", normalize_embedding=" << (model_config_.normalize_embedding ? "true" : "false");
+  KLLM_LOG_INFO << "QwenEmbeddingModel initialized, hidden_units="
+                << Singleton<Environment>::GetInstance()->GetBaseModelConfig()->hidden_units
+                << ", pooling_type=" << GetPoolingTypeString(base_model_config_->pooling_type)
+                << ", normalize_embedding=" << (base_model_config_->normalize_embedding ? "true" : "false");
 }
 
 QwenEmbeddingModel::~QwenEmbeddingModel() {
@@ -145,8 +147,8 @@ void QwenEmbeddingModel::UpdateEmbeddingResponse(std::vector<ForwardRequest>& fo
       ret_tensor.dtype = GetTypeString(output.dtype);
       ret_tensor.data.resize(chunk_size);
 
-      MemcpyAsync(ret_tensor.data.data(), output.GetPtr<void>() + req_offset * chunk_size, chunk_size,
-                  MEMCPY_DEVICE_TO_HOST, context_->device->GetPrimaryComputeStream());
+      MemcpyAsync(ret_tensor.data.data(), static_cast<char*>(output.GetPtr<void>()) + req_offset * chunk_size,
+                  chunk_size, MEMCPY_DEVICE_TO_HOST, context_->device->GetPrimaryComputeStream());
       req_offset += 1;
     }
 #ifdef ENABLE_CUDA
@@ -160,7 +162,7 @@ Status QwenEmbeddingModel::LmHead(ForwardingContext& forwarding_context,
   // For embedding models, LmHead performs:
   //   1. Final RMSNorm
   //   2. Pooling (LAST/CLS via AssembleTokensHidden, or MEAN via MeanPooling kernel)
-  //   3. Optional L2 normalize (controlled by model_config_.normalize_embedding)
+  //   3. Optional L2 normalize (controlled by base_model_config_->normalize_embedding)
   //   4. Copy result to PythonTensor response
 
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
@@ -182,7 +184,7 @@ Status QwenEmbeddingModel::LmHead(ForwardingContext& forwarding_context,
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
 
 #ifdef ENABLE_CUDA
-  const PoolingType pooling_type = model_config_.pooling_type;
+  const PoolingType pooling_type = base_model_config_->pooling_type;
 
   if (pooling_type == PoolingType::MEAN) {
     // MEAN pooling: average all token hidden states for each sequence.
@@ -192,7 +194,8 @@ Status QwenEmbeddingModel::LmHead(ForwardingContext& forwarding_context,
     Tensor& output_tensor = hidden_buffer_tensors_0[0];
 
     const int32_t batch_size = static_cast<int32_t>(offset_tensor.shape[0]) - 1;
-    const int32_t hidden_size = static_cast<int32_t>(model_config_.hidden_units);
+    const int32_t hidden_size =
+        static_cast<int32_t>(Singleton<Environment>::GetInstance()->GetBaseModelConfig()->hidden_units);
     cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
 
     // Ensure output tensor shape is correct: [batch_size, hidden_size]
@@ -230,7 +233,7 @@ Status QwenEmbeddingModel::LmHead(ForwardingContext& forwarding_context,
 
   // 3. Optional L2 normalize in-place
 #ifdef ENABLE_CUDA
-  if (model_config_.normalize_embedding) {
+  if (base_model_config_->normalize_embedding) {
     Tensor& pooled = hidden_buffer_tensors_0[0];
     const int32_t batch_size = static_cast<int32_t>(pooled.shape[0]);
     const int32_t hidden_size = static_cast<int32_t>(pooled.shape[1]);

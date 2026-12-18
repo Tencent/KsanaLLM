@@ -18,10 +18,9 @@ add_subdirectory(decode)
 add_subdirectory(prefill)
 # mooncake/ produces libpd_v2_connector_mooncake.so (the real Mooncake tent
 # backend). It is the ONLY pd_v2 piece that depends on Mooncake/rdma-core, and
-# it is consumed purely via dlopen of its C ABI — no target links it. So it is
-# gated on ENABLE_PD_V2_MOONCAKE: on hosts without it (e.g. glibc < 2.35, see
-# csrc/CMakeLists.txt) the connector is skipped while the transport-agnostic
-# pd_v2 libraries below still build and link normally.
+# it is consumed purely via dlopen of its C ABI — no target links it. Gated on
+# ENABLE_PD_V2_MOONCAKE is validated in csrc/CMakeLists.txt.
+# 运输无关的 pd_v2 库仍照常编链。
 if(ENABLE_PD_V2_MOONCAKE)
   add_subdirectory(mooncake)
 endif()

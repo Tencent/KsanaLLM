@@ -7,14 +7,18 @@
 #include <torch/torch.h>
 
 #include <unistd.h>  // getpid
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #  include "device/nvidia/nccl_utils.h"
+#  include "models/deepseek_v4/deepseek_v4_model.h"
+#  include "models/deepseek_v41/deepseek_v41_model.h"
 #endif
 #include "configure/global_context.h"
 #include "helpers/block_cache_layout_helper.h"
@@ -22,10 +26,13 @@
 #include "models/base/attention_meta/flash_attention_meta_builder.h"
 #include "models/base/attention_meta/mla_attention_meta_builder.h"
 #include "models/base/attention_meta/paged_attention_meta_builder.h"
+#include "models/base/forwarding_context.h"
 #include "models/base/model_input.h"
-#include "runtime/speculative/mtp/mtp_gather_index_builder.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta_creator.h"
+#include "models/deepseek_v3/deepseek_v3_config.h"
+#include "runtime/speculative/mtp/mtp_gather_index_builder.h"
+#include "tests/batch_meta_test_helper.h"
 #include "tests/test.h"
 #include "utils/singleton.h"
 
@@ -33,18 +40,103 @@ namespace py = pybind11;
 
 namespace ksana_llm {
 
+namespace {
+
+// Copy the shared (non-sub-config-pointer) base fields from src to dst. Used to
+// build a DeepSeekV3Config from a parsed config without copying the raw
+// sub-config pointers, which must be rebound to dst's own value members.
+void CopyBaseModelConfigFields(BaseModelConfig& dst, const BaseModelConfig& src) {
+  dst.model_arch = src.model_arch;
+  dst.model_dir = src.model_dir;
+  dst.model_format = src.model_format;
+  dst.is_embedding_model = src.is_embedding_model;
+  dst.type = src.type;
+  dst.path = src.path;
+  dst.tokenizer_path = src.tokenizer_path;
+  dst.model_file_format = src.model_file_format;
+  dst.weight_data_type = src.weight_data_type;
+  dst.head_num = src.head_num;
+  dst.num_key_value_heads = src.num_key_value_heads;
+  dst.size_per_head = src.size_per_head;
+  dst.inter_size = src.inter_size;
+  dst.hidden_units = src.hidden_units;
+  dst.num_layer = src.num_layer;
+  dst.num_nextn_predict_layers = src.num_nextn_predict_layers;
+  dst.use_linear_attn = src.use_linear_attn;
+  dst.enable_add_qkv_bias = src.enable_add_qkv_bias;
+  dst.enable_qk_pre_norm_before_rotary_pos = src.enable_qk_pre_norm_before_rotary_pos;
+  dst.use_qk_norm = src.use_qk_norm;
+  dst.cla_share_factor = src.cla_share_factor;
+  dst.num_deepstack_layers = src.num_deepstack_layers;
+  dst.pooling_type = src.pooling_type;
+  dst.normalize_embedding = src.normalize_embedding;
+  dst.vocab_size = src.vocab_size;
+  dst.start_id = src.start_id;
+  dst.end_ids = src.end_ids;
+  dst.pad_id = src.pad_id;
+  dst.max_position_embeddings = src.max_position_embeddings;
+  dst.max_training_seq_len = src.max_training_seq_len;
+  dst.ptp_step_num = src.ptp_step_num;
+  dst.ptp_token_id = src.ptp_token_id;
+  dst.rotary_embedding = src.rotary_embedding;
+  dst.rope_theta = src.rope_theta;
+  dst.rope_scaling_factor_config = src.rope_scaling_factor_config;
+  dst.layernorm_eps = src.layernorm_eps;
+  dst.activation_function = src.activation_function;
+  dst.tie_word_embeddings = src.tie_word_embeddings;
+  dst.exist_tie_embeddings_param = src.exist_tie_embeddings_param;
+  dst.k_scales = src.k_scales;
+  dst.v_scales = src.v_scales;
+  dst.sub_quant_configs = src.sub_quant_configs;
+  dst.swiglu_limit = src.swiglu_limit;
+  dst.num_hash_layers = src.num_hash_layers;
+  dst.is_visual = src.is_visual;
+}
+
+}  // namespace
+
 class ModelInputTest : public testing::Test {
  protected:
   void SetUp() override {
     int rank = 0;
 
-    // Parse the yaml config file.
+    // ModelInput only needs model metadata. Keep the Llama7B dimensions without
+    // requiring an external checkpoint at the example YAML's absolute path.
+    std::string temp_pattern = (std::filesystem::temp_directory_path() / "ksana_model_input_XXXXXX").string();
+    std::vector<char> temp_path(temp_pattern.begin(), temp_pattern.end());
+    temp_path.push_back('\0');
+    char* created_path = ::mkdtemp(temp_path.data());
+    ASSERT_NE(created_path, nullptr);
+    temp_model_dir_ = created_path;
+    {
+      std::ofstream config_json(temp_model_dir_ / "config.json");
+      ASSERT_TRUE(config_json.is_open());
+      config_json << R"({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "torch_dtype": "float16",
+        "vocab_size": 32000,
+        "hidden_size": 4096,
+        "intermediate_size": 11008,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 32,
+        "num_hidden_layers": 32,
+        "max_position_embeddings": 4096,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "pad_token_id": 0,
+        "rms_norm_eps": 1e-6
+      })";
+      ASSERT_TRUE(config_json.good());
+    }
+
+    // Parse the example scheduler config with the isolated metadata directory.
     const auto& env = Singleton<Environment>::GetInstance();
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../examples/llama7b/ksana_llm.yaml";
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
-    env->ParseConfig(config_path);
+    ASSERT_TRUE(env->ParseConfig(config_path, temp_model_dir_.string()).OK());
 
     // Initialize the context with global and device contexts
     context_ = std::make_shared<Context>();
@@ -59,17 +151,19 @@ class ModelInputTest : public testing::Test {
     context_->device = std::make_shared<DeviceContext>(1);
 #endif
 
-    // Initialize the model config
-    ModelConfig model_config;
-    env->GetModelConfig(model_config);
+    // Initialize the model config and force MLA by injecting a DeepSeekV3Config
+    // (which binds the mla pointer). The yaml's default model has no MLA.
+    auto parsed_config = env->GetBaseModelConfig();
+    auto mla_config = std::make_shared<DeepSeekV3Config>();
+    CopyBaseModelConfigFields(*mla_config, *parsed_config);
+    mla_config->moe = &mla_config->moe_config;
+    mla_config->mla = &mla_config->mla_config;
+    mla_config->model_arch = ModelArchitecture::ARCH_DEEPSEEK;
+    mla_config->mla_config.kv_lora_rank = 512;
+    env->SetBaseModelConfig(mla_config);
+    model_config_ = env->GetBaseModelConfig();
 
-    // 修改kv_lora_rank为512
-    model_config.mla_config.kv_lora_rank = 512;
-    // Force mla
-    model_config.use_mla = true;
-    env->SetModelConfig(model_config);
-
-    InitPipelineConfigForTest(env, model_config);
+    InitPipelineConfigForTest(env, *model_config_);
 
     // Initialize the block manager.
     auto block_cache_layout = GetTestModelCacheLayout(env);
@@ -89,18 +183,21 @@ class ModelInputTest : public testing::Test {
       runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
       runtime_config.enable_flexible_caching = true;
     } else if (test_name.find("PrepareInputLengthTest") != std::string::npos) {
-      model_config.use_dsa = true;
+      mla_config->dsa = &mla_config->dsa_config;
       runtime_config.attn_backend_config.kv_cache_dtype = TYPE_FP8_DS_MLA;
+    }
+    if (test_name.find("PrepareBatchSharedTest") != std::string::npos) {
+      runtime_config.enable_batch_shared = true;
     }
     env->schedule_config_parser_.runtime_config_ = runtime_config;
 
     // Initialize the model input object.
-    model_input = std::make_unique<ModelInput>(model_config, runtime_config, rank, context_, block_cache_layout);
+    model_input = std::make_unique<ModelInput>(runtime_config, rank, context_, block_cache_layout);
 
     // When the model uses MLA / DSA, inject the DeepSeekV3-specific creator so that the
     // corresponding shared attention tensors (tile_scheduler_metadatas, num_splits, etc.)
     // are properly allocated for the tests.
-    if (model_config.use_mla || model_config.use_dsa) {
+    if (model_config_->mla != nullptr || model_config_->dsa != nullptr) {
       model_input->ReplaceAttentionMetaCreator(
           std::make_unique<DeepSeekV3AttentionMetaCreator>(model_input->GetCreatorConfig()));
     }
@@ -109,10 +206,16 @@ class ModelInputTest : public testing::Test {
     std::srand(0);
   }
 
-  void TearDown() override {}
+  void TearDown() override {
+    model_input.reset();
+    context_.reset();
+    if (!temp_model_dir_.empty()) {
+      std::filesystem::remove_all(temp_model_dir_);
+    }
+  }
 
   AttentionBuilderConfig MakeAttentionBuilderConfig() {
-    return {model_input->model_config_,
+    return {*model_config_,
             model_input->runtime_config_,
             model_input->enable_blocked_multi_token_forwarding_kv_,
             model_input->use_flashinfer_for_decode_,
@@ -129,9 +232,209 @@ class ModelInputTest : public testing::Test {
   }
 
  protected:
+  std::filesystem::path temp_model_dir_;
   std::shared_ptr<Context> context_;
+  std::shared_ptr<BaseModelConfig> model_config_;
   std::unique_ptr<ModelInput> model_input;
+#ifdef ENABLE_CUDA
+  void CheckRotaryEventOrdersMetadataUpload(BaseModelConfig& config,
+                                            const std::function<void(Stream&, ForwardingContext&)>& wait_for_metadata);
+#endif
 };
+
+#ifdef ENABLE_CUDA
+namespace {
+
+class TailUploadMetaCreator final : public AttentionMetaCreator {
+ public:
+  TailUploadMetaCreator(const Config& config, std::function<void()> upload)
+      : AttentionMetaCreator(config), upload_(std::move(upload)) {}
+
+  void PrepareLateLayerTailMetadata(const FlashAttentionMeta&, SharedAttentionMeta&, const AttentionBuilderConfig&,
+                                    const std::vector<std::unique_ptr<PagedAttentionMeta>>&,
+                                    const std::vector<ForwardRequest>&) override {
+    upload_();
+  }
+
+ protected:
+  bool ShouldFlashUseCache(const FlashAttentionMeta&) const override { return false; }
+
+ private:
+  std::function<void()> upload_;
+};
+
+}  // namespace
+
+TEST_F(ModelInputTest, DeepSeekV41RotaryEventOrdersLateMetadataUpload) {
+  DeepSeekV41Config config;
+  CopyBaseModelConfigFields(config, *model_config_);
+  config.dsv4_attn = &config.dsv4_attn_config;
+  config.dsv41_attn = &config.dsv41_attn_config;
+  CheckRotaryEventOrdersMetadataUpload(config, DeepSeekV41Model::WaitForAttentionMetadata);
+}
+
+TEST_F(ModelInputTest, DeepSeekV4RotaryEventOrdersMetadataUpload) {
+  DeepSeekV4Config config;
+  CopyBaseModelConfigFields(config, *model_config_);
+  config.dsv4_attn = &config.dsv4_attn_config;
+  CheckRotaryEventOrdersMetadataUpload(config, DeepSeekV4Model::WaitForAttentionMetadata);
+}
+
+void ModelInputTest::CheckRotaryEventOrdersMetadataUpload(
+    BaseModelConfig& config, const std::function<void(Stream&, ForwardingContext&)>& wait_for_metadata) {
+  auto runtime = model_input->runtime_config_;
+  runtime.enable_decoder_swa_bounded_replay = true;
+  PipelineConfig pipeline;
+  ASSERT_TRUE(Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline).OK());
+  auto input = std::make_shared<ModelInput>(runtime, 0, context_, model_input->block_cache_layout_, config, pipeline);
+  ForwardingContext forwarding_context;
+  forwarding_context.GetModelInput(ForwardingContext::kMainModelInputSlot) = input;
+  forwarding_context.SetActiveModelInputSlot(ForwardingContext::kMainModelInputSlot);
+
+  auto& h2d_stream = context_->device->GetH2DStream();
+  auto& compute_stream = context_->device->GetPrimaryComputeStream();
+  ASSERT_NE(h2d_stream.Get(), compute_stream.Get());
+  Tensor host_position(LOCATION_HOST, TYPE_INT64, {1});
+  *host_position.GetPtr<int64_t>() = 17;
+  Tensor device_position(LOCATION_DEVICE, TYPE_INT64, {1});
+  Tensor readback_position(LOCATION_HOST, TYPE_INT64, {1});
+  *readback_position.GetPtr<int64_t>() = 0;
+  bool uploaded = false;
+
+  input->ReplaceAttentionMetaCreator(std::make_unique<TailUploadMetaCreator>(input->GetCreatorConfig(), [&] {
+    MemcpyAsync(device_position.GetPtr<void>(), host_position.GetPtr<void>(), sizeof(int64_t), MEMCPY_HOST_TO_DEVICE,
+                h2d_stream);
+    uploaded = true;
+  }));
+
+  EmbeddingSlice embedding_slice;
+  ForwardRequest request{};
+  request.forwarding_tokens = std::make_shared<std::vector<int>>(3, 1);
+  request.input_refit_embedding = &embedding_slice;
+  request.force_flash_attention = true;
+  const std::vector<ForwardRequest> requests{request};
+  ASSERT_NO_THROW(input->ParseFromRequests(requests, RunMode::kMain));
+  ASSERT_TRUE(uploaded);
+  ASSERT_FALSE(HasFatalFailure());
+
+  // Read back on the consumer stream after its metadata wait, without synchronizing the upload stream.
+  wait_for_metadata(compute_stream, forwarding_context);
+  MemcpyAsync(readback_position.GetPtr<void>(), device_position.GetPtr<void>(), sizeof(int64_t), MEMCPY_DEVICE_TO_HOST,
+              compute_stream);
+  StreamSynchronize(compute_stream);
+  EXPECT_EQ(*readback_position.GetPtr<int64_t>(), 17);
+}
+#endif
+
+#ifdef ENABLE_KUNLUN
+TEST_F(ModelInputTest, PcpV41MultiRowLogitsPreserveGlobalAndDsparkOrder) {
+  // Logits registration consumes the replicated trunk, not the CP-local rows.
+  // Exercise all logical ranks without creating a multi-device communicator.
+  model_config_->model_arch = ModelArchitecture::ARCH_DEEPSEEK_V41;
+  for (size_t cp_size : {1u, 4u}) {
+    model_input->cp_size_ = cp_size;
+    for (size_t cp_rank = 0; cp_rank < cp_size; ++cp_rank) {
+      model_input->cp_rank_ = cp_rank;
+      for (size_t cached : {0u, 9u}) {
+        for (size_t rows : {1u, 2u, 5u, 6u}) {
+          std::vector<ForwardRequest> reqs(2);
+          for (size_t i = 0; i < reqs.size(); ++i) {
+            auto& req = reqs[i];
+            req.req_id = i + 1;
+            req.attn_dp_group_id = model_input->attn_dp_group_id_;
+            req.forwarding_tokens = std::make_shared<std::vector<int>>(cached + 8, i + 1);
+            req.kv_cached_token_num = req.prefix_cache_len = cached;
+            req.sampling_token_num = req.own_logits_row_num = rows;
+            ASSERT_EQ(req.GetType(), ForwardRequestType::kFlash);
+          }
+          model_input->batch_size = reqs.size();
+          model_input->multi_token_request_num = reqs.size();
+          model_input->single_token_request_num = 0;
+          model_input->total_sampling_token_num_ = rows * reqs.size();
+          for (auto mode : {RunMode::kMain, RunMode::kDSpark}) {
+            SCOPED_TRACE(testing::Message()
+                         << "cp=" << cp_size << " rank=" << cp_rank << " cached=" << cached << " rows=" << rows);
+            ASSERT_NO_THROW(model_input->PrepareInputIds(reqs, mode));
+            StreamSynchronize(context_->device->GetH2DStream());
+            EXPECT_EQ(model_input->input_ids_cpu.size(), 16u);
+            std::vector<size_t> actual(rows * reqs.size());
+            MemcpyAsync(actual.data(), model_input->logits_idx_uint64_tensor.GetPtr<void>(),
+                        actual.size() * sizeof(size_t), MEMCPY_DEVICE_TO_HOST, context_->device->GetD2HStream());
+            StreamSynchronize(context_->device->GetD2HStream());
+            std::vector<size_t> expected;
+            if (mode == RunMode::kDSpark && rows > 1) {
+              for (size_t row = 0; row < rows; ++row) {
+                expected.push_back(8 - rows + row);
+                expected.push_back(16 - rows + row);
+              }
+            } else {
+              for (size_t i = 0; i < reqs.size(); ++i) {
+                for (size_t row = 0; row < rows; ++row) expected.push_back(8 * (i + 1) - rows + row);
+              }
+            }
+            EXPECT_EQ(actual, expected);
+          }
+        }
+      }
+    }
+  }
+}
+#endif
+
+TEST_F(ModelInputTest, CreatesCustomAttentionMetadataDuringConstruction) {
+  size_t factory_calls = 0;
+  std::vector<std::unique_ptr<ModelInput>> inputs;
+  for (bool is_draft : {false, true}) {
+    ModelInput::AttentionMetaCreatorFactory factory = [&](const AttentionMetaCreator::Config& config) {
+      ++factory_calls;
+      EXPECT_EQ(config.is_speculative_draft, is_draft);
+      return std::make_unique<DeepSeekV3AttentionMetaCreator>(config);
+    };
+    inputs.push_back(std::make_unique<ModelInput>(model_input->runtime_config_, 0, context_,
+                                                  model_input->block_cache_layout_, factory, is_draft));
+    const auto& input = inputs.back();
+    EXPECT_EQ(input->GetCreatorConfig().is_speculative_draft, is_draft);
+    EXPECT_NE(dynamic_cast<DeepSeekV3SharedAttentionMeta*>(&input->GetSharedAttentionMeta()), nullptr);
+    EXPECT_NE(dynamic_cast<DeepSeekV3FlashAttentionMeta*>(&input->GetFlashMeta()), nullptr);
+  }
+  EXPECT_EQ(factory_calls, inputs.size());
+  EXPECT_NE(&inputs[0]->GetSharedAttentionMeta(), &inputs[1]->GetSharedAttentionMeta());
+  EXPECT_NE(inputs[0]->GetSharedAttentionMeta().GetStandard()->rotary_embedding_pos.GetPtr<void>(false),
+            inputs[1]->GetSharedAttentionMeta().GetStandard()->rotary_embedding_pos.GetPtr<void>(false));
+}
+
+TEST_F(ModelInputTest, PassesCreatorFactoryToMainAndDraftSlots) {
+  RuntimeConfig runtime = model_input->runtime_config_;
+  runtime.max_batch_size = 2;
+  runtime.max_step_token_num = 16;
+  runtime.max_seq_len = 32;
+  std::vector<bool> draft_flags;
+  ModelInput::AttentionMetaCreatorFactory factory = [&](const AttentionMetaCreator::Config& config) {
+    draft_flags.push_back(config.is_speculative_draft);
+    return std::make_unique<DeepSeekV3AttentionMetaCreator>(config);
+  };
+  PipelineConfig pipeline;
+  ASSERT_TRUE(Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline).OK());
+  ForwardingBuffers buffers;
+  BufferManager buffer_manager;
+  ForwardingContext forwarding;
+  const auto& env = Singleton<Environment>::GetInstance();
+  BatchSchedulerConfig original_config;
+  ASSERT_TRUE(env->GetBatchSchedulerConfig(original_config).OK());
+  auto draft_config = original_config;
+  draft_config.mtp_step_num = 1;
+  env->SetBatchSchedulerConfig(draft_config);
+  forwarding.Init(context_, 0, runtime, pipeline, &buffers, &buffer_manager, model_input->block_cache_layout_, factory);
+  env->SetBatchSchedulerConfig(original_config);
+  ASSERT_EQ(draft_flags, (std::vector<bool>{false, true}));
+  const auto& main = forwarding.GetModelInput(ForwardingContext::kMainModelInputSlot);
+  const auto& draft = forwarding.GetModelInput(ForwardingContext::kDraftModelInputSlot);
+  ASSERT_NE(main, nullptr);
+  ASSERT_NE(draft, nullptr);
+  EXPECT_FALSE(main->GetCreatorConfig().is_speculative_draft);
+  EXPECT_TRUE(draft->GetCreatorConfig().is_speculative_draft);
+  EXPECT_NE(&main->GetSharedAttentionMeta(), &draft->GetSharedAttentionMeta());
+}
 
 TEST_F(ModelInputTest, PrepareInputRefitTest) {
   std::vector<float*> input_refit_emb_ptr;
@@ -216,7 +519,7 @@ TEST_F(ModelInputTest, PrepareInputRefitTest) {
 }
 
 TEST_F(ModelInputTest, PrepareCutoffLayerTest) {
-  model_input->model_config_.type = "minicpm";
+  model_config_->type = "minicpm";
 
   // Test case 1: When all request_target are nullptr, cutoff_layer should remain unchanged
   int original_cutoff_layer = model_input->cutoff_layer;
@@ -234,7 +537,7 @@ TEST_F(ModelInputTest, PrepareCutoffLayerTest) {
   ForwardRequest req_empty;
   req_empty.request_target = std::make_shared<const decltype(targets_empty)>(*req_targets_empty.get());
   std::vector<ForwardRequest> forward_reqs_empty = {req_empty};
-  model_input->model_config_.num_layer = 42;
+  model_config_->num_layer = 42;
   model_input->PrepareCutoffLayer(forward_reqs_empty);
   EXPECT_EQ(model_input->cutoff_layer, 42);
 
@@ -298,7 +601,7 @@ TEST_F(ModelInputTest, PrepareFlashRotaryMlaFlexibleCacheTest) {
   EXPECT_TRUE(runtime_config.enable_prefix_caching);
   EXPECT_TRUE(runtime_config.enable_flexible_caching);
 
-  EXPECT_TRUE(model_input->model_config_.use_mla);
+  EXPECT_TRUE(model_config_->mla != nullptr);
   EXPECT_TRUE(model_input->enable_blocked_multi_token_forwarding_kv_);
   model_input->dp_total_prefix_len = total_prefix_len;
 
@@ -326,7 +629,7 @@ TEST_F(ModelInputTest, PrepareFlashRotaryMlaFlexibleCacheTest) {
   }
 
   // 确保 dp_dst_flexible_rotary_embedding_pos 有正确分配的内存 (仅当 use_mla 为 true 时需要)
-  if (model_input->model_config_.use_mla &&
+  if (model_config_->mla != nullptr &&
       test_shared.dp_dst_flexible_rotary_embedding_pos.GetPtr<void>(false) == nullptr && total_tokens > 0) {
     test_shared.dp_dst_flexible_rotary_embedding_pos.ReallocateMemory(MemoryLocation::LOCATION_DEVICE, TYPE_INT64,
                                                                       {total_tokens});
@@ -402,7 +705,6 @@ TEST_F(ModelInputTest, PrepareFlashMlaTest) {
   page_meta.input_length = standard_shared.input_length;
   mla_shared.num_splits.shape = {0};
 
-  model_input->model_config_.use_mla = true;
   auto builder_config = MakeAttentionBuilderConfig();
 
   // 测试用例1: 当 dp_reqs 为空时，PrepareFlashMla 应该直接返回（空指针保护）
@@ -413,7 +715,7 @@ TEST_F(ModelInputTest, PrepareFlashMlaTest) {
   EXPECT_EQ(mla_shared.num_splits.shape[0], 0u);
 
   // 测试用例2: 当所有条件满足时，PrepareFlashMla 应该填充 mla_meta
-  model_input->model_config_.head_num = 16;
+  model_config_->head_num = 16;
   model_input->runtime_config_.parallel_basic_config.tensor_parallel_size = 1;
   page_meta.dp_reqs.resize(4);
 
@@ -456,7 +758,6 @@ TEST_F(ModelInputTest, PrepareNextNGatherIdxTest) {
   }
 
   model_input->runtime_config_.mtp_step_num = 1;
-  model_input->model_config_.dspark_config.dspark_block_size = 0;
 
   // Use MtpGatherIndexBuilder to exercise the current gather index pipeline.
   // The builder is the replacement for the old PrepareNextNGatherIdx logic:
@@ -498,8 +799,8 @@ TEST_F(ModelInputTest, PrepareNextNGatherIdxTest) {
 
 TEST_F(ModelInputTest, PrepareMRopePosTest) {
   // Set the model type to qwen2_vl to enable MRoPE tensor creation
-  model_input->model_config_.type = "qwen2_vl";
-  model_input->model_config_.rope_scaling_factor_config.mrope_section = std::vector<int>{16, 24, 24};
+  model_config_->type = "qwen2_vl";
+  model_config_->rope_scaling_factor_config.mrope_section = std::vector<int>{16, 24, 24};
   model_input->CreateVLTensors();
 
   auto VerifyPrepareMRopePos = [&](const std::vector<ForwardRequest>& forward_reqs,
@@ -601,6 +902,30 @@ TEST_F(ModelInputTest, PrepareMRopePosTest) {
     VerifyPrepareMRopePos(forward_reqs, expected_mrotary_embedding_pos, expected_offsets);
   }
 
+  // 续传场景（kv_cached > 0）：非 blocked 补 0 占位行，blocked 只生成有效行。
+  {
+    ForwardRequest forward_req;
+    forward_req.forwarding_tokens = std::make_shared<std::vector<int>>(5);
+    forward_req.kv_cached_token_num = 3;
+    forward_req.prefix_cache_len = 3;
+    EmbeddingSlice embedding_slice;
+    forward_req.input_refit_embedding = &embedding_slice;
+    int64_t mrotary_offset = 0;
+    forward_req.mrotary_embedding_pos_offset = &mrotary_offset;
+    ASSERT_EQ(forward_req.GetType(), ForwardRequestType::kFlash);
+    std::vector<ForwardRequest> forward_reqs{forward_req};
+
+    // 非 blocked：3 行零占位，然后位置 3、4。
+    model_input->PrepareMRopePos(forward_reqs);
+    VerifyPrepareMRopePos(forward_reqs, {0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 4, 4, 4}, {0});
+
+    // blocked：不补 0 行，只有位置 3、4。
+    model_input->enable_blocked_multi_token_forwarding_kv_ = true;
+    model_input->PrepareMRopePos(forward_reqs);
+    VerifyPrepareMRopePos(forward_reqs, {3, 3, 3, 4, 4, 4}, {0});
+    model_input->enable_blocked_multi_token_forwarding_kv_ = false;
+  }
+
   // Construct bad input.
   {
     std::vector<ForwardRequest> forward_reqs(1);
@@ -632,7 +957,7 @@ TEST_F(ModelInputTest, PrepareMRopePosTest) {
 
 TEST_F(ModelInputTest, PrepareXDRopePosTest) {
   // Set the model type to arc_hunyuan_video to enable XDRoPE tensor creation
-  model_input->model_config_.type = "arc_hunyuan_video";
+  model_config_->type = "arc_hunyuan_video";
   model_input->CreateVLTensors();
 
   auto VerifyPrepareXDRopePos = [&](const std::vector<ForwardRequest>& forward_reqs,
@@ -771,11 +1096,11 @@ TEST_F(ModelInputTest, PrepareDeepstackTest) {
   // Configure model as qwen3_vl with DeepStack.
   constexpr int kNumDeepstackLayers = 2;
   constexpr int kHiddenSize = 16;
-  model_input->model_config_.type = "qwen3_vl";
-  model_input->model_config_.is_visual = true;
-  model_input->model_config_.num_deepstack_layers = kNumDeepstackLayers;
-  model_input->model_config_.hidden_units = kHiddenSize;
-  model_input->model_config_.weight_data_type = TYPE_FP32;
+  model_config_->type = "qwen3_vl";
+  model_config_->is_visual = true;
+  model_config_->num_deepstack_layers = kNumDeepstackLayers;
+  model_config_->hidden_units = kHiddenSize;
+  model_config_->weight_data_type = TYPE_FP32;
   model_input->CreateVLTensors();
 
   // Verify pre-allocation in CreateVLTensors.
@@ -1007,6 +1332,7 @@ class MockBlockAllocatorForATB : public BlockAllocatorInterface {
   Status AllocateBlocks(size_t block_num, std::vector<int>& blocks) override { return Status(); }
   Status FreeBlocks(const std::vector<int>& blocks) override { return Status(); }
   Status GetBlockPtrs(const std::vector<int>& blocks, std::vector<void*>& addrs) override { return Status(); }
+  Status AppendBlockPtrs(const std::vector<int>& blocks, std::vector<void*>& addrs) override { return Status(); }
   void* GetBlocksBasePtr() override { return base_ptr_; }
   int GetBlocksBaseId() override { return 0; }
   size_t GetFreeBlockNumber() override { return 0; }
@@ -1052,7 +1378,7 @@ class MockBlockAllocatorManagerForATB : public BlockAllocatorManagerInterface {
 // num_attention_heads, kv_lora_rank, ...) visible in the test itself instead of depending on a real
 // absolute model dir (e.g. /data1/klx/Kimi-K2.6-klx-w4a8-gptq) or an 8-device environment.
 // See environment_test.cpp's ConnectorConfigInitialization for the same temp-yaml pattern.
-class ATBKVCacheTest : public testing::Test {
+class ATBKVCacheTestBase : public testing::Test {
  protected:
   void SetUp() override {
     int rank = 0;
@@ -1075,14 +1401,29 @@ class ATBKVCacheTest : public testing::Test {
     {
       std::ofstream config_json(std::filesystem::path(temp_model_dir_) / "config.json");
       config_json << "{\n";
-      config_json << "  \"architectures\": [\"DeepseekV3ForCausalLM\"],\n";
-      config_json << "  \"model_type\": \"deepseek_v3\",\n";
-      config_json << "  \"torch_dtype\": \"bfloat16\",\n";
-      config_json << "  \"hidden_size\": 7168,\n";
-      config_json << "  \"num_attention_heads\": 64,\n";  // -> model_config.head_num == 64
-      config_json << "  \"num_hidden_layers\": 4,\n";     // 少量层即可，单测按 layer_num_on_node_ 动态取值
-      config_json << "  \"kv_lora_rank\": 512,\n";        // -> mla_config.kv_lora_rank == 512
-      config_json << "  \"max_position_embeddings\": 4096\n";
+      if (use_qwen_mha_config_) {
+        config_json << "  \"architectures\": [\"Qwen3ForCausalLM\"],\n";
+        config_json << "  \"model_type\": \"qwen3\",\n";
+        config_json << "  \"torch_dtype\": \"bfloat16\",\n";
+        config_json << "  \"hidden_size\": 512,\n";
+        config_json << "  \"intermediate_size\": 1024,\n";
+        config_json << "  \"num_attention_heads\": 4,\n";
+        config_json << "  \"num_key_value_heads\": 2,\n";
+        config_json << "  \"head_dim\": 128,\n";
+        config_json << "  \"vocab_size\": 1024,\n";
+        config_json << "  \"rms_norm_eps\": 0.000001,\n";
+        config_json << "  \"num_hidden_layers\": 4,\n";
+        config_json << "  \"max_position_embeddings\": 4096\n";
+      } else {
+        config_json << "  \"architectures\": [\"DeepseekV3ForCausalLM\"],\n";
+        config_json << "  \"model_type\": \"deepseek_v3\",\n";
+        config_json << "  \"torch_dtype\": \"bfloat16\",\n";
+        config_json << "  \"hidden_size\": 7168,\n";
+        config_json << "  \"num_attention_heads\": 64,\n";  // -> model_config.head_num == 64
+        config_json << "  \"num_hidden_layers\": 4,\n";     // 少量层即可，单测按 layer_num_on_node_ 动态取值
+        config_json << "  \"kv_lora_rank\": 512,\n";        // -> mla_config.kv_lora_rank == 512
+        config_json << "  \"max_position_embeddings\": 4096\n";
+      }
       config_json << "}\n";
     }
 
@@ -1095,8 +1436,19 @@ class ATBKVCacheTest : public testing::Test {
       yaml << "    pipeline_para_size: 1\n";
       yaml << "    attn_data_para_size: 1\n";
       yaml << "    expert_para_size: 1\n";
-      yaml << "    enable_cuda_graph: true\n";
+      if (enable_graph_mode_) {
+        // graph 相关用例：保持 XPU graph 开启。enable_cuda_graph 与 enable_kunlun_mixed_forward
+        // 在 ParseRuntimeConfig 中互斥（KLLM_CHECK_WITH_INFO fail-fast），须显式关闭后者。
+        yaml << "    enable_cuda_graph: true\n";
+        yaml << "    enable_kunlun_mixed_forward: false\n";
+      } else {
+        // 其它用例：关闭 XPU graph，走常规路径（断言均为模式无关或已覆盖非 graph 分支）。
+        yaml << "    enable_cuda_graph: false\n";
+      }
       yaml << "  batch_scheduler:\n";
+      if (use_qwen_mha_config_) {
+        yaml << "    enable_auto_prefix_cache: true\n";
+      }
       yaml << "    max_step_tokens: 4096\n";
       yaml << "    max_batch_size: 32\n";
       yaml << "    max_token_len: 4096\n";
@@ -1120,10 +1472,9 @@ class ATBKVCacheTest : public testing::Test {
     context->global->InitDistributedConfig();
     context->device = std::make_shared<DeviceContext>(1);
 
-    ModelConfig model_config;
-    env->GetModelConfig(model_config);
+    auto model_config = env->GetBaseModelConfig();
 
-    InitPipelineConfigForTest(env, model_config);
+    InitPipelineConfigForTest(env, *model_config);
     auto block_cache_layout = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout);
     BlockManagerConfig block_manager_config;
@@ -1141,7 +1492,7 @@ class ATBKVCacheTest : public testing::Test {
     runtime_config.parallel_basic_config.tensor_parallel_size = 1;
     env->schedule_config_parser_.runtime_config_ = runtime_config;
 
-    model_input = std::make_unique<ModelInput>(model_config, runtime_config, rank, context, block_cache_layout);
+    model_input = std::make_unique<ModelInput>(runtime_config, rank, context, block_cache_layout);
   }
 
   void TearDown() override {
@@ -1157,16 +1508,53 @@ class ATBKVCacheTest : public testing::Test {
     }
   }
 
+  // Kimi-K2.6 config is parsed as DeepSeekV3Config; ModelInput reads the mla pointer from the
+  // Environment-held BaseModelConfig, so tests switch MHA/MLA by mutating that pointer in place.
+  std::shared_ptr<DeepSeekV3Config> GetKimiConfig() {
+    return std::static_pointer_cast<DeepSeekV3Config>(Singleton<Environment>::GetInstance()->GetBaseModelConfig());
+  }
+
+  // Wire up the EAGLE3 draft-pool geometry + ATB tensors that the ModelInput ctor only allocates when a
+  // "draft-kv-cache" block layout exists. The test's minimal DeepSeek-V3 layout has none, so we set the
+  // private draft fields directly (-fno-access-control makes this legal in the test TU) to exercise
+  // PrepareATBDraftKVCache in isolation. Placeholder k/v base shape[0]=1 forces the first-call rebuild.
+  void SetupDraftPool(size_t kv_head_num, size_t size_per_head, size_t draft_block_size) {
+    const size_t block_token_num =
+        static_cast<size_t>(model_input->runtime_config_.attn_backend_config.block_token_num);
+    model_input->draft_kv_head_num_ = kv_head_num;
+    model_input->draft_size_per_head_ = size_per_head;
+    model_input->draft_block_size_ = draft_block_size;
+    constexpr size_t kDraftCap = 4096;
+    model_input->draft_layers_slot_mapping = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {kDraftCap});
+    model_input->draft_layers_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {kDraftCap});
+    model_input->draft_k_cache_blocks_base =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {1, block_token_num, kv_head_num, size_per_head});
+    model_input->draft_v_cache_blocks_base =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {1, block_token_num, kv_head_num, size_per_head});
+  }
+
  protected:
+  // graph 相关用例在派生类构造函数中置 true（先于 SetUp 执行），SetUp 生成 yaml 时据此开启 XPU graph。
+  bool enable_graph_mode_ = false;
+  bool use_qwen_mha_config_ = false;
   std::unique_ptr<ModelInput> model_input;
   std::string temp_yaml_path_;
   std::string temp_model_dir_;
 };
 
+// 非 graph 路径用例：enable_cuda_graph=false（基类默认）。
+class ATBKVCacheTest : public ATBKVCacheTestBase {};
+
+// graph 相关用例：XPU graph 开启，同时显式关闭 enable_kunlun_mixed_forward 以通过互斥校验。
+class ATBKVCacheGraphTest : public ATBKVCacheTestBase {
+ public:
+  ATBKVCacheGraphTest() { enable_graph_mode_ = true; }
+};
+
 // Test PrepareATBKVCache for MHA model (use_mla = false) in single-token (decode) mode
 // Uses Kimi-K2.6 config but overrides use_mla to false to simulate MHA
 TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHADecodeTest) {
-  model_input->model_config_.use_mla = false;
+  GetKimiConfig()->mla = nullptr;
 
   const int layer_num = model_input->layer_num_on_node_;
   const int block_token_num = model_input->runtime_config_.attn_backend_config.block_token_num;
@@ -1197,15 +1585,15 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHADecodeTest) {
     forward_reqs[i].block_allocator_manager =
         std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
             mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-    forward_reqs[i].atb_kv_cache_base_blk_ids = {block_ids[i]};
+    forward_reqs[i].atb_kv_cache_base_blk_ids = block_ids[i];
     forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
   }
 
   model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
 
-  // Verify seq_len_host
+  // Verify context_len_host
   for (int i = 0; i < batch_size; ++i) {
-    EXPECT_EQ(model_input->seq_len_host.GetPtr<int32_t>()[i], seq_lens[i]);
+    EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[i], seq_lens[i]);
   }
 
   // Verify atb_attention_attr
@@ -1243,11 +1631,11 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHADecodeTest) {
         EXPECT_EQ(model_input->layers_block_table_host[idx], expected)
             << "Mismatch at layer=" << layer_idx << " req=" << req_idx << " blk=" << blk_idx;
       }
-      // Padding blocks should be -1
+      // 空列 pad 跟 block_table_unused_id_（昇腾 -1，昆仑 0）。
       for (size_t blk_idx = block_ids[req_idx].size(); blk_idx < max_num_blocks_per_query; ++blk_idx) {
         size_t idx = layer_idx * batch_size * max_num_blocks_per_query + req_idx * max_num_blocks_per_query + blk_idx;
-        EXPECT_EQ(model_input->layers_block_table_host[idx], -1)
-            << "Padding not -1 at layer=" << layer_idx << " req=" << req_idx << " blk=" << blk_idx;
+        EXPECT_EQ(model_input->layers_block_table_host[idx], model_input->block_table_unused_id_)
+            << "Padding mismatch at layer=" << layer_idx << " req=" << req_idx << " blk=" << blk_idx;
       }
     }
   }
@@ -1256,9 +1644,9 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHADecodeTest) {
 // Test PrepareATBKVCache for MLA model (use_mla = true, native Kimi-K2.6 config) in single-token (decode) mode
 TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLADecodeTest) {
   // Kimi-K2.6 is DeepSeek-V3 architecture with MLA, verify config loaded correctly
-  ASSERT_TRUE(model_input->model_config_.use_mla);
-  EXPECT_EQ(model_input->model_config_.head_num, 64);  // num_attention_heads from config.json
-  EXPECT_EQ(model_input->model_config_.mla_config.kv_lora_rank, 512);
+  ASSERT_NE(GetKimiConfig()->mla, nullptr);
+  EXPECT_EQ(GetKimiConfig()->head_num, 64);  // num_attention_heads from config.json
+  EXPECT_EQ(GetKimiConfig()->mla_config.kv_lora_rank, 512);
 
   const int layer_num = model_input->layer_num_on_node_;
   const int block_token_num = model_input->runtime_config_.attn_backend_config.block_token_num;
@@ -1288,7 +1676,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLADecodeTest) {
     forward_reqs[i].block_allocator_manager =
         std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
             mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-    forward_reqs[i].atb_kv_cache_base_blk_ids = {block_ids[i]};
+    forward_reqs[i].atb_kv_cache_base_blk_ids = block_ids[i];
     forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
   }
 
@@ -1329,13 +1717,18 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLADecodeTest) {
         EXPECT_EQ(model_input->layers_block_table_host[idx], expected)
             << "Mismatch at layer=" << layer_idx << " req=" << req_idx << " blk=" << blk_idx;
       }
+      for (size_t blk_idx = block_ids[req_idx].size(); blk_idx < max_num_blocks_per_query; ++blk_idx) {
+        size_t idx = layer_idx * batch_size * max_num_blocks_per_query + req_idx * max_num_blocks_per_query + blk_idx;
+        EXPECT_EQ(model_input->layers_block_table_host[idx], model_input->block_table_unused_id_)
+            << "MLA dummy pad mismatch at layer=" << layer_idx << " req=" << req_idx << " blk=" << blk_idx;
+      }
     }
   }
 }
 
 // Test PrepareATBKVCache for MHA model in multi-token (prefill) mode
 TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHAPrefillTest) {
-  model_input->model_config_.use_mla = false;
+  GetKimiConfig()->mla = nullptr;
 
   const int layer_num = model_input->layer_num_on_node_;
   const int block_token_num = model_input->runtime_config_.attn_backend_config.block_token_num;
@@ -1368,7 +1761,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHAPrefillTest) {
     forward_reqs[i].block_allocator_manager =
         std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
             mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-    forward_reqs[i].atb_kv_cache_base_blk_ids = {block_ids[i]};
+    forward_reqs[i].atb_kv_cache_base_blk_ids = block_ids[i];
     forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
   }
 
@@ -1404,11 +1797,15 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHAPrefillTest) {
 
   // Verify layers_block_table_host is empty for multi-token mode
   EXPECT_TRUE(model_input->layers_block_table_host.empty());
+#  ifdef ENABLE_KUNLUN
+  EXPECT_TRUE(model_input->h2d_atb_wait_h2d_stream_)
+      << "prefill pack is on the H2D stream; attention must wait that event";
+#  endif
 }
 
 // Test PrepareATBKVCache for MLA model (native Kimi-K2.6) in multi-token (prefill) mode
 TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLAPrefillTest) {
-  ASSERT_TRUE(model_input->model_config_.use_mla);
+  ASSERT_NE(GetKimiConfig()->mla, nullptr);
 
   const int layer_num = model_input->layer_num_on_node_;
   const int block_token_num = model_input->runtime_config_.attn_backend_config.block_token_num;
@@ -1441,7 +1838,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLAPrefillTest) {
     forward_reqs[i].block_allocator_manager =
         std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
             mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-    forward_reqs[i].atb_kv_cache_base_blk_ids = {block_ids[i]};
+    forward_reqs[i].atb_kv_cache_base_blk_ids = block_ids[i];
     forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
   }
 
@@ -1475,6 +1872,25 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLAPrefillTest) {
   }
 }
 
+// Write path puts layer in slot_mapping; read path puts it on kv_cache_layer_ptr.
+// Same element when t == inner. See flash_mla_attention_layer.cpp.
+TEST(MlaCacheLayoutTest, WriteSlotAndReadPtrLandOnSameElement) {
+  constexpr int layer_num = 4;
+  constexpr int block_token_num = 64;
+  constexpr int kv_cache_dim = 576;
+  for (int orig_blk : {0, 1, 3}) {
+    for (int layer_idx = 0; layer_idx < layer_num; ++layer_idx) {
+      for (int inner : {0, 1, block_token_num - 1}) {
+        const int64_t adjusted_blk = static_cast<int64_t>(orig_blk) * layer_num;
+        const int64_t write_elem = ((adjusted_blk + layer_idx) * block_token_num + inner) * kv_cache_dim;
+        const int64_t layer_ptr_elem = static_cast<int64_t>(layer_idx) * block_token_num * kv_cache_dim;
+        const int64_t read_elem = layer_ptr_elem + (adjusted_blk * block_token_num + inner) * kv_cache_dim;
+        EXPECT_EQ(write_elem, read_elem) << "orig_blk=" << orig_blk << " layer=" << layer_idx << " inner=" << inner;
+      }
+    }
+  }
+}
+
 // Test PrepareATBKVCache k_cache_blocks_base shape update for both MHA and MLA
 TEST_F(ATBKVCacheTest, PrepareATBKVCacheBlocksBaseShapeTest) {
   const int layer_num = model_input->layer_num_on_node_;
@@ -1495,25 +1911,27 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheBlocksBaseShapeTest) {
   forward_req.block_allocator_manager =
       std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
           mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-  forward_req.atb_kv_cache_base_blk_ids = {blk_ids};
+  forward_req.atb_kv_cache_base_blk_ids = blk_ids;
   forward_req.kv_cache_ptrs.resize(1, nullptr);
 
   std::vector<ForwardRequest> forward_reqs = {forward_req};
 
+  auto config = GetKimiConfig();
+
   // Test MHA: kv_multiplier = 2
-  model_input->model_config_.use_mla = false;
+  config->mla = nullptr;
   model_input->k_cache_blocks_base.shape[0] = 0;  // force re-computation
   model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
 
   size_t expected_total_blocks_mha = device_block_num * 2 * layer_num;
   EXPECT_EQ(model_input->k_cache_blocks_base.shape[0], expected_total_blocks_mha);
   EXPECT_EQ(model_input->k_cache_blocks_base.shape[1], static_cast<size_t>(block_token_num));
-  EXPECT_EQ(model_input->k_cache_blocks_base.shape[2], static_cast<size_t>(model_input->model_config_.head_num));
-  EXPECT_EQ(model_input->k_cache_blocks_base.shape[3], static_cast<size_t>(model_input->model_config_.size_per_head));
+  EXPECT_EQ(model_input->k_cache_blocks_base.shape[2], static_cast<size_t>(config->head_num));
+  EXPECT_EQ(model_input->k_cache_blocks_base.shape[3], static_cast<size_t>(config->size_per_head));
   EXPECT_EQ(model_input->v_cache_blocks_base.shape[0], expected_total_blocks_mha);
 
   // Test MLA: kv_multiplier = 1
-  model_input->model_config_.use_mla = true;
+  config->mla = &config->mla_config;
   model_input->k_cache_blocks_base.shape[0] = 0;  // force re-computation
   model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
 
@@ -1522,6 +1940,1113 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheBlocksBaseShapeTest) {
   EXPECT_EQ(model_input->v_cache_blocks_base.shape[0], expected_total_blocks_mla);
 }
 
+// Graph capture/replay holds device pointers, not table contents. Unchanged blk_ids
+// must skip rebuilding layers_block_table_host even when xpu_graph_mode_ is on.
+TEST_F(ATBKVCacheGraphTest, PrepareATBKVCacheGraphSkipUnchangedBlockTable) {
+  ASSERT_TRUE(model_input->xpu_graph_mode_);
+
+  const int layer_num = model_input->layer_num_on_node_;
+  const size_t device_block_num = 10;
+  char fake_base[1024];
+  void* base_ptr = static_cast<void*>(fake_base);
+  auto mock_manager = std::make_shared<MockBlockAllocatorManagerForATB>(device_block_num, base_ptr);
+
+  const int batch_size = 2;
+  std::vector<ForwardRequest> forward_reqs(batch_size);
+  std::vector<std::shared_ptr<std::vector<int>>> tokens_storage(batch_size);
+  std::vector<int> seq_lens = {5, 10};
+  std::vector<std::vector<int32_t>> block_ids = {
+      {0, static_cast<int32_t>(layer_num * 2)},
+      {0, static_cast<int32_t>(layer_num * 2), static_cast<int32_t>(layer_num * 2 * 2)}};
+
+  for (int i = 0; i < batch_size; ++i) {
+    tokens_storage[i] = std::make_shared<std::vector<int>>(seq_lens[i], 0);
+    forward_reqs[i].forwarding_tokens = tokens_storage[i];
+    forward_reqs[i].kv_cached_token_num = seq_lens[i] - 1;
+    forward_reqs[i].prefix_cache_len = 0;
+    forward_reqs[i].attn_dp_group_id = 0;
+    forward_reqs[i].block_allocator_manager =
+        std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
+            mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
+    forward_reqs[i].atb_kv_cache_base_blk_ids = block_ids[i];
+    forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
+  }
+
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  ASSERT_FALSE(model_input->layers_block_table_host.empty());
+  ASSERT_FALSE(model_input->block_table_cache_sig_.empty());
+  const std::vector<int32_t> first_table = model_input->layers_block_table_host;
+
+  // Same blk_ids, seq_len grows inside the current page: skip host rebuild.
+  tokens_storage[0]->push_back(0);
+  model_input->layers_block_table_host.assign(model_input->layers_block_table_host.size(), 0x7fffffff);
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  EXPECT_EQ(model_input->layers_block_table_host, std::vector<int32_t>(first_table.size(), 0x7fffffff))
+      << "unchanged blk_ids under xpu graph must skip rebuilding layers_block_table_host";
+
+  // New page / extra block id: signature changes, table is rebuilt.
+  forward_reqs[0].atb_kv_cache_base_blk_ids.push_back(static_cast<int32_t>(layer_num * 2 * 3));
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  EXPECT_EQ(model_input->layers_block_table_host.size(), first_table.size());
+  EXPECT_NE(model_input->layers_block_table_host[0], 0x7fffffff);
+}
+
+TEST_F(ATBKVCacheGraphTest, PrepareATBKVCacheInPageSlotDeviceIncSkipsHostRebuild) {
+  ASSERT_TRUE(model_input->xpu_graph_mode_);
+
+  const int layer_num = model_input->layer_num_on_node_;
+  const size_t device_block_num = 10;
+  char fake_base[1024];
+  void* base_ptr = static_cast<void*>(fake_base);
+  auto mock_manager = std::make_shared<MockBlockAllocatorManagerForATB>(device_block_num, base_ptr);
+
+  const int batch_size = 2;
+  std::vector<ForwardRequest> forward_reqs(batch_size);
+  std::vector<std::shared_ptr<std::vector<int>>> tokens_storage(batch_size);
+  std::vector<int> seq_lens = {5, 10};
+  std::vector<std::vector<int32_t>> block_ids = {
+      {0, static_cast<int32_t>(layer_num * 2)},
+      {0, static_cast<int32_t>(layer_num * 2), static_cast<int32_t>(layer_num * 2 * 2)}};
+
+  for (int i = 0; i < batch_size; ++i) {
+    tokens_storage[i] = std::make_shared<std::vector<int>>(seq_lens[i], 0);
+    forward_reqs[i].forwarding_tokens = tokens_storage[i];
+    forward_reqs[i].kv_cached_token_num = seq_lens[i] - 1;
+    forward_reqs[i].prefix_cache_len = 0;
+    forward_reqs[i].attn_dp_group_id = 0;
+    forward_reqs[i].block_allocator_manager =
+        std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
+            mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
+    forward_reqs[i].atb_kv_cache_base_blk_ids = block_ids[i];
+    forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
+  }
+
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  ASSERT_FALSE(model_input->layers_slot_mapping_host.empty());
+#  ifdef ENABLE_KUNLUN
+  EXPECT_TRUE(model_input->h2d_atb_wait_h2d_stream_) << "first decode copies block_table on the H2D stream";
+#  endif
+  const auto first_slots = model_input->layers_slot_mapping_host;
+
+  tokens_storage[0]->push_back(0);
+  tokens_storage[1]->push_back(0);
+  // A real decode step advances forwarding_tokens AND kv_cached_token_num together, keeping
+  // GetInputIdsLength()==1 (single new token). Bumping only forwarding_tokens would make the request
+  // look like a 2-new-token verify batch (GetInputIdsLength()==2), which forces the per-token slot
+  // rebuild and defeats the in-page device-+1 fast path this test exercises.
+  forward_reqs[0].kv_cached_token_num += 1;
+  forward_reqs[1].kv_cached_token_num += 1;
+  using SlotT = ModelInput::AtbSlotId;
+  const SlotT poison = static_cast<SlotT>(0x7fffffff);
+  model_input->layers_slot_mapping_host.assign(model_input->layers_slot_mapping_host.size(), poison);
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[0], 6);
+  EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[1], 11);
+  EXPECT_EQ(model_input->layers_slot_mapping_host, std::vector<SlotT>(first_slots.size(), poison))
+      << "in-page seq_len+1 must skip rebuilding layers_slot_mapping_host";
+#  ifdef ENABLE_KUNLUN
+  EXPECT_TRUE(model_input->h2d_atb_wait_h2d_stream_) << "in-page AddOne still waits for valid_batch on H2D";
+#  endif
+
+#  ifdef ENABLE_KUNLUN
+  StreamSynchronize(model_input->context_->device->GetPrimaryComputeStream());
+  std::vector<int32_t> dev_seq(batch_size);
+  Memcpy(dev_seq.data(), model_input->context_len_device.GetPtr<void>(), batch_size * sizeof(int32_t),
+         MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(dev_seq[0], 6);
+  EXPECT_EQ(dev_seq[1], 11);
+  std::vector<SlotT> expected_slots(first_slots.begin(), first_slots.end());
+  for (auto& s : expected_slots) {
+    s += 1;
+  }
+  std::vector<SlotT> dev_slots(first_slots.size());
+  Memcpy(dev_slots.data(), model_input->layers_slot_mapping.GetPtr<void>(), first_slots.size() * sizeof(SlotT),
+         MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(dev_slots, expected_slots);
+#  endif
+}
+
+TEST_F(ATBKVCacheGraphTest, PrepareATBKVCachePageBoundaryRebuildsSlots) {
+  ASSERT_TRUE(model_input->xpu_graph_mode_);
+  const int layer_num = model_input->layer_num_on_node_;
+  const int block_token_num = model_input->runtime_config_.attn_backend_config.block_token_num;
+  ASSERT_GT(block_token_num, 1);
+  const size_t device_block_num = 10;
+  char fake_base[1024];
+  void* base_ptr = static_cast<void*>(fake_base);
+  auto mock_manager = std::make_shared<MockBlockAllocatorManagerForATB>(device_block_num, base_ptr);
+
+  std::vector<ForwardRequest> forward_reqs(1);
+  auto tokens = std::make_shared<std::vector<int>>(block_token_num, 0);
+  forward_reqs[0].forwarding_tokens = tokens;
+  forward_reqs[0].kv_cached_token_num = block_token_num - 1;
+  forward_reqs[0].prefix_cache_len = 0;
+  forward_reqs[0].attn_dp_group_id = 0;
+  forward_reqs[0].block_allocator_manager =
+      std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
+          mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
+  forward_reqs[0].atb_kv_cache_base_blk_ids = {0, static_cast<int32_t>(layer_num * 2)};
+  forward_reqs[0].kv_cache_ptrs.resize(2, nullptr);
+
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  ASSERT_FALSE(model_input->layers_slot_mapping_host.empty());
+  using SlotT = ModelInput::AtbSlotId;
+  const SlotT poison = static_cast<SlotT>(0x7fffffff);
+  const auto first_slots = model_input->layers_slot_mapping_host;
+
+  // Crossing a page: seq_len page_size -> page_size+1. Must rebuild slots, not device +1.
+  tokens->push_back(0);
+  model_input->layers_slot_mapping_host.assign(model_input->layers_slot_mapping_host.size(), poison);
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[0], block_token_num + 1);
+  EXPECT_NE(model_input->layers_slot_mapping_host, std::vector<SlotT>(first_slots.size(), poison))
+      << "page-boundary decode must rebuild layers_slot_mapping_host instead of in-place +1";
+}
+
+// ── PrepareATBDraftKVCache (EAGLE3 draft MHA pool) ────────────────────────────
+// The draft path is deliberately simpler than PrepareATBKVCache: one-layer pool,
+// slot = page * block_token_num + inner (page taken straight from
+// eagle3_draft_kv_page_ids, no layer offset), block table is a straight copy of
+// the page ids. These tests wire the draft geometry via SetupDraftPool since the
+// minimal test layout carries no "draft-kv-cache" block type.
+
+// Decode (single-token): each request contributes exactly one slot for its last token.
+TEST_F(ATBKVCacheTest, PrepareATBDraftKVCacheDecodeTest) {
+  const size_t kv_head_num = 2;
+  const size_t size_per_head = 8;
+  const size_t draft_block_size = 4096;
+  SetupDraftPool(kv_head_num, size_per_head, draft_block_size);
+
+  const size_t block_token_num = static_cast<size_t>(model_input->runtime_config_.attn_backend_config.block_token_num);
+  ASSERT_EQ(block_token_num, 64u);
+
+  // Fake device base for the draft pool; PrepareATBDraftKVCache only wraps the pointer in a Tensor
+  // (v base at +draft_block_size/2) and never dereferences it.
+  char fake_base[8192];
+  void* base_ptr = static_cast<void*>(fake_base);
+  const int64_t draft_pool_block_num = 4;  // -> draft_total_block_num = 8
+
+  const int batch_size = 2;
+  std::vector<ForwardRequest> forward_reqs(batch_size);
+  std::vector<std::shared_ptr<std::vector<int>>> tokens_storage(batch_size);
+  const std::vector<int> seq_lens = {5, 70};
+  const std::vector<std::vector<int32_t>> page_ids = {{0, 2}, {4, 6, 8}};
+
+  for (int i = 0; i < batch_size; ++i) {
+    tokens_storage[i] = std::make_shared<std::vector<int>>(seq_lens[i], 0);
+    forward_reqs[i].forwarding_tokens = tokens_storage[i];
+    forward_reqs[i].kv_cached_token_num = seq_lens[i] - 1;
+    forward_reqs[i].prefix_cache_len = 0;
+    forward_reqs[i].attn_dp_group_id = 0;
+    forward_reqs[i].draft_block_base_addr = base_ptr;
+    forward_reqs[i].draft_pool_block_num = draft_pool_block_num;
+    forward_reqs[i].eagle3_draft_kv_page_ids = page_ids[i];
+  }
+
+  model_input->PrepareATBDraftKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+
+  // k/v base rebuilt from placeholder shape[0]=1 to draft_total_block_num = draft_pool_block_num * 2.
+  const size_t draft_total_block_num = static_cast<size_t>(draft_pool_block_num) * 2;
+  ASSERT_EQ(model_input->draft_k_cache_blocks_base.shape.size(), 4u);
+  EXPECT_EQ(model_input->draft_k_cache_blocks_base.shape[0], draft_total_block_num);
+  EXPECT_EQ(model_input->draft_k_cache_blocks_base.shape[1], block_token_num);
+  EXPECT_EQ(model_input->draft_k_cache_blocks_base.shape[2], kv_head_num);
+  EXPECT_EQ(model_input->draft_k_cache_blocks_base.shape[3], size_per_head);
+  EXPECT_EQ(model_input->draft_v_cache_blocks_base.shape[0], draft_total_block_num);
+  // v base is offset from the pool base by draft_block_size/2.
+  EXPECT_EQ(model_input->draft_v_cache_blocks_base.GetPtr<void>(),
+            static_cast<void*>(fake_base + draft_block_size / 2));
+
+  // context_len_host mirrors the token counts.
+  for (int i = 0; i < batch_size; ++i) {
+    EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[i], seq_lens[i]);
+  }
+
+  // atb_attention_attr: [0] = slot_mapping_dim_1 (= batch_size in decode), [1] = max_num_blocks_per_query.
+  const size_t slot_mapping_dim_1 = model_input->atb_attention_attr.GetPtr<uint64_t>()[0];
+  const size_t max_num_blocks_per_query = model_input->atb_attention_attr.GetPtr<uint64_t>()[1];
+  EXPECT_EQ(slot_mapping_dim_1, static_cast<size_t>(batch_size));
+  EXPECT_EQ(max_num_blocks_per_query, 3u);  // max page_ids size across the batch
+
+  // Slot mapping (decode): slot = page[(seq_len-1)/block_token_num] * block_token_num + (seq_len-1)%block_token_num.
+  ASSERT_EQ(model_input->draft_layers_slot_mapping_host.size(), slot_mapping_dim_1);
+  std::vector<int32_t> expected_slots(batch_size);
+  for (int i = 0; i < batch_size; ++i) {
+    const int seq_len = seq_lens[i];
+    const int32_t page = page_ids[i][(seq_len - 1) / static_cast<int>(block_token_num)];
+    expected_slots[i] =
+        page * static_cast<int32_t>(block_token_num) + ((seq_len - 1) % static_cast<int>(block_token_num));
+    EXPECT_EQ(model_input->draft_layers_slot_mapping_host[i], expected_slots[i]) << "slot mismatch req=" << i;
+  }
+
+  // Block table: batch_size * max_num_blocks_per_query, padded with block_table_unused_id_, page ids copied per req.
+  ASSERT_EQ(model_input->draft_layers_block_table_host.size(), batch_size * max_num_blocks_per_query);
+  for (int i = 0; i < batch_size; ++i) {
+    for (size_t c = 0; c < max_num_blocks_per_query; ++c) {
+      const size_t idx = i * max_num_blocks_per_query + c;
+      const int32_t expected = c < page_ids[i].size() ? page_ids[i][c] : model_input->block_table_unused_id_;
+      EXPECT_EQ(model_input->draft_layers_block_table_host[idx], expected)
+          << "block table mismatch req=" << i << " col=" << c;
+    }
+  }
+
+  // seq_len broadcast tensor resized to the batch.
+  ASSERT_EQ(model_input->context_len_device.shape.size(), 1u);
+  EXPECT_EQ(model_input->context_len_device.shape[0], static_cast<size_t>(batch_size));
+
+  // Device mirrors match the host staging (validates the H2D copies).
+  std::vector<int32_t> dev_slots(slot_mapping_dim_1);
+  Memcpy(dev_slots.data(), model_input->draft_layers_slot_mapping.GetPtr<void>(), dev_slots.size() * sizeof(int32_t),
+         MEMCPY_DEVICE_TO_HOST);
+  for (int i = 0; i < batch_size; ++i) EXPECT_EQ(dev_slots[i], expected_slots[i]);
+
+  std::vector<int32_t> dev_seq(batch_size);
+  Memcpy(dev_seq.data(), model_input->context_len_device.GetPtr<void>(), dev_seq.size() * sizeof(int32_t),
+         MEMCPY_DEVICE_TO_HOST);
+  for (int i = 0; i < batch_size; ++i) EXPECT_EQ(dev_seq[i], seq_lens[i]);
+}
+
+// Multi-token (prefill): slot mapping covers every new token (skipping cached/prefix tokens),
+// with page selected per intra-request page index (token_idx / block_token_num).
+TEST_F(ATBKVCacheTest, PrepareATBDraftKVCachePrefillTest) {
+  const size_t kv_head_num = 2;
+  const size_t size_per_head = 8;
+  SetupDraftPool(kv_head_num, size_per_head, /*draft_block_size=*/4096);
+
+  const int block_token_num = static_cast<int>(model_input->runtime_config_.attn_backend_config.block_token_num);
+  ASSERT_EQ(block_token_num, 64);
+
+  char fake_base[8192];
+  void* base_ptr = static_cast<void*>(fake_base);
+  const int64_t draft_pool_block_num = 4;
+
+  const int batch_size = 2;
+  std::vector<ForwardRequest> forward_reqs(batch_size);
+  std::vector<std::shared_ptr<std::vector<int>>> tokens_storage(batch_size);
+  // req0 spans two pages (70 tokens) to exercise the token_idx / block_token_num page indexing.
+  const std::vector<int> seq_lens = {70, 3};
+  const std::vector<std::vector<int32_t>> page_ids = {{0, 2}, {5}};
+
+  for (int i = 0; i < batch_size; ++i) {
+    tokens_storage[i] = std::make_shared<std::vector<int>>(seq_lens[i], 0);
+    forward_reqs[i].forwarding_tokens = tokens_storage[i];
+    forward_reqs[i].kv_cached_token_num = 0;  // fresh prefill: skip = 0, cover all tokens
+    forward_reqs[i].prefix_cache_len = 0;
+    forward_reqs[i].attn_dp_group_id = 0;
+    forward_reqs[i].draft_block_base_addr = base_ptr;
+    forward_reqs[i].draft_pool_block_num = draft_pool_block_num;
+    forward_reqs[i].eagle3_draft_kv_page_ids = page_ids[i];
+  }
+
+  model_input->PrepareATBDraftKVCache(forward_reqs, /*is_multi_token_forward=*/true);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+
+  // slot_mapping_dim_1 = sum of new tokens across the batch.
+  const size_t expected_dim_1 = seq_lens[0] + seq_lens[1];
+  const size_t slot_mapping_dim_1 = model_input->atb_attention_attr.GetPtr<uint64_t>()[0];
+  const size_t max_num_blocks_per_query = model_input->atb_attention_attr.GetPtr<uint64_t>()[1];
+  EXPECT_EQ(slot_mapping_dim_1, expected_dim_1);
+  EXPECT_EQ(max_num_blocks_per_query, 2u);  // max page_ids size = req0's {0,2}
+
+  // Compute the expected packed slot mapping.
+  ASSERT_EQ(model_input->draft_layers_slot_mapping_host.size(), expected_dim_1);
+  std::vector<int32_t> expected_slots;
+  expected_slots.reserve(expected_dim_1);
+  for (int i = 0; i < batch_size; ++i) {
+    for (int t = 0; t < seq_lens[i]; ++t) {
+      const int32_t page = page_ids[i][t / block_token_num];
+      expected_slots.push_back(page * block_token_num + (t % block_token_num));
+    }
+  }
+  for (size_t k = 0; k < expected_dim_1; ++k) {
+    EXPECT_EQ(model_input->draft_layers_slot_mapping_host[k], expected_slots[k]) << "slot mismatch at " << k;
+  }
+
+  // Block table straight-copies page ids per request, padded to max_num_blocks_per_query.
+  ASSERT_EQ(model_input->draft_layers_block_table_host.size(), batch_size * max_num_blocks_per_query);
+  for (int i = 0; i < batch_size; ++i) {
+    for (size_t c = 0; c < max_num_blocks_per_query; ++c) {
+      const size_t idx = i * max_num_blocks_per_query + c;
+      const int32_t expected = c < page_ids[i].size() ? page_ids[i][c] : model_input->block_table_unused_id_;
+      EXPECT_EQ(model_input->draft_layers_block_table_host[idx], expected)
+          << "block table mismatch req=" << i << " col=" << c;
+    }
+  }
+
+  // Device slot mapping mirror matches host staging.
+  std::vector<int32_t> dev_slots(expected_dim_1);
+  Memcpy(dev_slots.data(), model_input->draft_layers_slot_mapping.GetPtr<void>(), dev_slots.size() * sizeof(int32_t),
+         MEMCPY_DEVICE_TO_HOST);
+  for (size_t k = 0; k < expected_dim_1; ++k) EXPECT_EQ(dev_slots[k], expected_slots[k]);
+}
+
+// A null draft_block_base_addr (draft pool inactive) must early-return without touching any state.
+TEST_F(ATBKVCacheTest, PrepareATBDraftKVCacheNullBaseAddrEarlyReturn) {
+  SetupDraftPool(/*kv_head_num=*/2, /*size_per_head=*/8, /*draft_block_size=*/4096);
+
+  // Poison the outputs so we can detect any write.
+  model_input->atb_attention_attr.GetPtr<uint64_t>()[0] = 0xdead;
+  model_input->atb_attention_attr.GetPtr<uint64_t>()[1] = 0xbeef;
+  model_input->draft_layers_slot_mapping_host.clear();
+  model_input->draft_layers_block_table_host.clear();
+  const auto k_shape_before = model_input->draft_k_cache_blocks_base.shape;
+
+  const int batch_size = 2;
+  std::vector<ForwardRequest> forward_reqs(batch_size);
+  std::vector<std::shared_ptr<std::vector<int>>> tokens_storage(batch_size);
+  for (int i = 0; i < batch_size; ++i) {
+    tokens_storage[i] = std::make_shared<std::vector<int>>(5, 0);
+    forward_reqs[i].forwarding_tokens = tokens_storage[i];
+    forward_reqs[i].attn_dp_group_id = 0;
+    forward_reqs[i].draft_block_base_addr = nullptr;  // inactive draft pool
+    forward_reqs[i].draft_pool_block_num = 0;
+  }
+
+  model_input->PrepareATBDraftKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+
+  // Nothing should have changed.
+  EXPECT_EQ(model_input->atb_attention_attr.GetPtr<uint64_t>()[0], 0xdeadu);
+  EXPECT_EQ(model_input->atb_attention_attr.GetPtr<uint64_t>()[1], 0xbeefu);
+  EXPECT_TRUE(model_input->draft_layers_slot_mapping_host.empty());
+  EXPECT_TRUE(model_input->draft_layers_block_table_host.empty());
+  EXPECT_EQ(model_input->draft_k_cache_blocks_base.shape, k_shape_before);
+}
+
 #endif  // defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
+
+TEST_F(ModelInputTest, PrepareBatchSharedTest) {
+  auto PrepareBasicForwardRequests = [](size_t req_count, const std::vector<std::vector<int>>& token_lists,
+                                        const std::vector<std::vector<int64_t>>& shared_req_ids_lists = {}) {
+    static std::vector<ForwardRequest> forward_reqs_storage;
+    forward_reqs_storage.clear();
+    forward_reqs_storage.reserve(req_count);
+
+    static std::vector<std::vector<int64_t>> shared_req_ids_lists_storage;
+    shared_req_ids_lists_storage = shared_req_ids_lists;
+
+    for (size_t i = 0; i < req_count; ++i) {
+      auto& req = forward_reqs_storage.emplace_back();
+      req.forwarding_tokens = std::make_shared<std::vector<int>>(token_lists[i]);
+      req.req_id = i;
+      req.prefix_cache_len = 0;
+
+      if (i < shared_req_ids_lists.size()) {
+        req.shared_req_ids = &shared_req_ids_lists_storage[i];
+      }
+    }
+    return forward_reqs_storage;
+  };
+
+  auto SetupModelInputState = [&](size_t multi_token_num, size_t single_token_num,
+                                  const std::vector<size_t>& offset_list, const std::vector<size_t>& prefix_list,
+                                  const std::vector<ForwardRequest>& forward_reqs) {
+    model_input->multi_token_request_num = multi_token_num;
+    model_input->single_token_request_num = single_token_num;
+    model_input->input_offset_list_uint64 = offset_list;
+    model_input->input_prefix_list_uint64 = prefix_list;
+    std::vector<int> input_ids_cpu;
+    for (const auto& req : forward_reqs) {
+      input_ids_cpu.insert(input_ids_cpu.end(), req.forwarding_tokens->begin(), req.forwarding_tokens->end());
+    }
+    model_input->input_ids_cpu = std::move(input_ids_cpu);
+  };
+
+  auto ResetModelInputState = [&]() {
+    model_input->cpu_input_refit_tensor.emb_tensors.clear();
+    model_input->runtime_config_.enable_flexible_caching = false;
+  };
+
+  // 当cpu_input_refit_tensor.emb_tensors非空时，方法应该提前返回
+  {
+    model_input->cpu_input_refit_tensor.emb_tensors.resize(1);
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10}, {20}});
+    model_input->shared_idx_from_full = {1, 2};
+    model_input->full_idx_from_shared = {3};
+
+    model_input->PrepareBatchShared(forward_reqs);
+
+    EXPECT_TRUE(model_input->shared_idx_from_full.empty());
+    EXPECT_TRUE(model_input->full_idx_from_shared.empty());
+
+    ResetModelInputState();
+  }
+
+  // 当开启flexible caching时，方法应该提前返回
+  {
+    model_input->cpu_input_refit_tensor.emb_tensors.clear();
+    model_input->runtime_config_.enable_flexible_caching = true;
+
+    auto forward_reqs = PrepareBasicForwardRequests(1, {{10, 20, 30}});
+    model_input->shared_idx_from_full = {1, 2};
+    model_input->full_idx_from_shared = {3};
+
+    model_input->PrepareBatchShared(forward_reqs);
+
+    EXPECT_TRUE(model_input->shared_idx_from_full.empty());
+    EXPECT_TRUE(model_input->full_idx_from_shared.empty());
+
+    ResetModelInputState();
+  }
+
+  // 当有shared_req_ids时，正常处理batch shared逻辑
+  {
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30}, {10, 20, 30}}, {{}, {0, 0}});
+    SetupModelInputState(2, 0, {0, 3, 6}, {0, 0, 0}, forward_reqs);
+
+    model_input->PrepareBatchShared(forward_reqs);
+
+    EXPECT_EQ(model_input->shared_idx_from_full.size(), 4);
+    EXPECT_EQ(model_input->shared_idx_from_full[0], 0);
+    EXPECT_EQ(model_input->shared_idx_from_full[1], 1);
+    EXPECT_EQ(model_input->shared_idx_from_full[2], 2);
+    EXPECT_EQ(model_input->shared_idx_from_full[3], 5);
+    EXPECT_EQ(model_input->full_idx_from_shared.size(), 6);
+    EXPECT_EQ(model_input->full_idx_from_shared[0], 0);
+    EXPECT_EQ(model_input->full_idx_from_shared[1], 1);
+    EXPECT_EQ(model_input->full_idx_from_shared[2], 2);
+    EXPECT_EQ(model_input->full_idx_from_shared[3], 0);
+    EXPECT_EQ(model_input->full_idx_from_shared[4], 1);
+    EXPECT_EQ(model_input->full_idx_from_shared[5], 3);
+    EXPECT_EQ(model_input->shared_idx_from_full_tensor.shape[0], model_input->shared_idx_from_full.size());
+    EXPECT_EQ(model_input->full_idx_from_shared_tensor.shape[0], model_input->full_idx_from_shared.size());
+
+    ResetModelInputState();
+  }
+
+  // 当有shared_req_ids，但乱序时，仍正常处理batch shared逻辑
+  {
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30}, {10, 20, 30}}, {{1, 1}, {}});
+    SetupModelInputState(2, 0, {0, 3, 6}, {0, 0, 0}, forward_reqs);
+
+    model_input->PrepareBatchShared(forward_reqs);
+
+    EXPECT_EQ(model_input->shared_idx_from_full.size(), 4);
+    EXPECT_EQ(model_input->shared_idx_from_full[0], 2);
+    EXPECT_EQ(model_input->shared_idx_from_full[1], 3);
+    EXPECT_EQ(model_input->shared_idx_from_full[2], 4);
+    EXPECT_EQ(model_input->shared_idx_from_full[3], 5);
+    EXPECT_EQ(model_input->full_idx_from_shared.size(), 6);
+    EXPECT_EQ(model_input->full_idx_from_shared[0], 1);
+    EXPECT_EQ(model_input->full_idx_from_shared[1], 2);
+    EXPECT_EQ(model_input->full_idx_from_shared[2], 0);
+    EXPECT_EQ(model_input->full_idx_from_shared[3], 1);
+    EXPECT_EQ(model_input->full_idx_from_shared[4], 2);
+    EXPECT_EQ(model_input->full_idx_from_shared[5], 3);
+    EXPECT_EQ(model_input->shared_idx_from_full_tensor.shape[0], model_input->shared_idx_from_full.size());
+    EXPECT_EQ(model_input->full_idx_from_shared_tensor.shape[0], model_input->full_idx_from_shared.size());
+
+    ResetModelInputState();
+  }
+
+  // consumer_gathers 路径：消费端 logits_custom_length>0 + request_target 含 logits slice，
+  // 源请求有从 0 起的连续 slice → 校验通过，正常构建映射。
+  {
+    // req0: source，slice [0,2]，4 token，无共享前缀
+    // req1: consumer，slice [0,3]，5 token，前 3 个共享自 req0
+    static std::vector<std::vector<int64_t>> shared_storage = {{}, {0, 0, 0}};
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30, 40}, {10, 20, 30, 40, 50}}, shared_storage);
+
+    // 设置 source 的 request_target（从 0 起的连续 slice）
+    auto src_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe src_desc;
+    src_desc.slice_pos = {{0, 2}};
+    src_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*src_target)["logits"] = src_desc;
+    forward_reqs[0].request_target = src_target;
+    forward_reqs[0].logits_custom_length = 3;
+
+    // 设置 consumer 的 request_target
+    auto con_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe con_desc;
+    con_desc.slice_pos = {{0, 3}};
+    con_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*con_target)["logits"] = con_desc;
+    forward_reqs[1].request_target = con_target;
+    forward_reqs[1].logits_custom_length = 4;
+
+    SetupModelInputState(2, 0, {0, 4, 9}, {0, 0, 0}, forward_reqs);
+
+    model_input->PrepareBatchShared(forward_reqs);
+
+    // req0: 4 tokens 全为 own → shared_idx_from_full 应包含 4 个索引
+    // req1: 3 shared + 2 own → shared_idx_from_full 应再包含 2 个索引
+    // 合计 shared_idx_from_full.size() == 6, full_idx_from_shared.size() == 9
+    EXPECT_EQ(model_input->shared_idx_from_full.size(), 6u);
+    EXPECT_EQ(model_input->full_idx_from_shared.size(), 9u);
+    EXPECT_TRUE(model_input->IsBatchSharedActive());
+
+    ResetModelInputState();
+  }
+
+  // consumer_gathers 路径：源请求 slice 不从 0 开始 → 校验失败抛出异常
+  {
+    static std::vector<std::vector<int64_t>> shared_storage = {{}, {0, 0}};
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30}, {10, 20, 30, 40}}, shared_storage);
+
+    // source 的 slice 从 1 开始（不合法：不是从 0 起的连续区间）
+    auto src_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe src_desc;
+    src_desc.slice_pos = {{1, 2}};
+    src_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*src_target)["logits"] = src_desc;
+    forward_reqs[0].request_target = src_target;
+    forward_reqs[0].logits_custom_length = 2;
+
+    // consumer 有 custom logits + slice → consumer_gathers 为 true，触发 is_valid_source 校验
+    auto con_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe con_desc;
+    con_desc.slice_pos = {{0, 2}};
+    con_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*con_target)["logits"] = con_desc;
+    forward_reqs[1].request_target = con_target;
+    forward_reqs[1].logits_custom_length = 3;
+
+    SetupModelInputState(2, 0, {0, 3, 7}, {0, 0, 0}, forward_reqs);
+
+    EXPECT_THROW(model_input->PrepareBatchShared(forward_reqs), std::runtime_error);
+
+    ResetModelInputState();
+  }
+
+  // consumer 无 logits_custom_length（普通生成请求）即使带 shared_req_ids 也不触发源校验
+  {
+    static std::vector<std::vector<int64_t>> shared_storage = {{}, {0, 0}};
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30}, {10, 20, 30}}, shared_storage);
+
+    // source 无 request_target（普通生成），consumer 也无 custom logits
+    // consumer_gathers 为 false → 不检查 is_valid_source
+    forward_reqs[1].logits_custom_length = 0;
+
+    SetupModelInputState(2, 0, {0, 3, 6}, {0, 0, 0}, forward_reqs);
+
+    // 不应抛异常
+    EXPECT_NO_THROW(model_input->PrepareBatchShared(forward_reqs));
+    EXPECT_TRUE(model_input->IsBatchSharedActive());
+
+    ResetModelInputState();
+  }
+
+  // [-2,-2] 不与共享区重叠（共享前缀 0..1，消费端 slice 起点 2 在共享区之后）→ 不做跨请求校验，不抛异常
+  {
+    static std::vector<std::vector<int64_t>> shared_storage = {{}, {0, 0}};
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30, 40}, {10, 20, 30, 50}}, shared_storage);
+
+    auto con_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe con_desc;
+    con_desc.slice_pos = {{2, 2}};
+    con_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*con_target)["logits"] = con_desc;
+    forward_reqs[1].request_target = con_target;
+    forward_reqs[1].logits_custom_length = 1;
+
+    SetupModelInputState(2, 0, {0, 4, 8}, {0, 0, 0}, forward_reqs);
+
+    EXPECT_NO_THROW(model_input->PrepareBatchShared(forward_reqs));
+    EXPECT_TRUE(model_input->IsBatchSharedActive());
+
+    ResetModelInputState();
+  }
+
+  // [-2,-2] 与共享区重叠（共享前缀 0..2 覆盖起点 2）→ 只支持 [(0, R)]（从 0 起），起点非 0，抛异常
+  {
+    static std::vector<std::vector<int64_t>> shared_storage = {{}, {0, 0, 0}};
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30, 40}, {10, 20, 30, 50}}, shared_storage);
+
+    auto src_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe src_desc;
+    src_desc.slice_pos = {{0, 2}};
+    src_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*src_target)["logits"] = src_desc;
+    forward_reqs[0].request_target = src_target;
+    forward_reqs[0].logits_custom_length = 3;
+
+    auto con_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe con_desc;
+    con_desc.slice_pos = {{2, 2}};
+    con_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*con_target)["logits"] = con_desc;
+    forward_reqs[1].request_target = con_target;
+    forward_reqs[1].logits_custom_length = 1;
+
+    SetupModelInputState(2, 0, {0, 4, 8}, {0, 0, 0}, forward_reqs);
+
+    EXPECT_THROW(model_input->PrepareBatchShared(forward_reqs), std::runtime_error);
+
+    ResetModelInputState();
+  }
+
+  // 重叠时消费端为 [0,2] 但源为 [-2,-2]（起点非 0）→ 源非法，抛异常
+  {
+    static std::vector<std::vector<int64_t>> shared_storage = {{}, {0, 0, 0}};
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30, 40}, {10, 20, 30, 50}}, shared_storage);
+
+    auto src_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe src_desc;
+    src_desc.slice_pos = {{2, 2}};
+    src_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*src_target)["logits"] = src_desc;
+    forward_reqs[0].request_target = src_target;
+    forward_reqs[0].logits_custom_length = 1;
+
+    auto con_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe con_desc;
+    con_desc.slice_pos = {{0, 2}};
+    con_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*con_target)["logits"] = con_desc;
+    forward_reqs[1].request_target = con_target;
+    forward_reqs[1].logits_custom_length = 3;
+
+    SetupModelInputState(2, 0, {0, 4, 8}, {0, 0, 0}, forward_reqs);
+
+    EXPECT_THROW(model_input->PrepareBatchShared(forward_reqs), std::runtime_error);
+
+    ResetModelInputState();
+  }
+
+  // 重叠时消费端 slice 为 [0,1]（R < n-2 的 [(0,R)] 区间）→ 合法，不抛异常
+  {
+    static std::vector<std::vector<int64_t>> shared_storage = {{}, {0, 0, 0}};
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30, 40}, {10, 20, 30, 50}}, shared_storage);
+
+    auto src_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe src_desc;
+    src_desc.slice_pos = {{0, 2}};
+    src_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*src_target)["logits"] = src_desc;
+    forward_reqs[0].request_target = src_target;
+    forward_reqs[0].logits_custom_length = 3;
+
+    auto con_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe con_desc;
+    con_desc.slice_pos = {{0, 1}};
+    con_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*con_target)["logits"] = con_desc;
+    forward_reqs[1].request_target = con_target;
+    forward_reqs[1].logits_custom_length = 2;
+
+    SetupModelInputState(2, 0, {0, 4, 8}, {0, 0, 0}, forward_reqs);
+
+    EXPECT_NO_THROW(model_input->PrepareBatchShared(forward_reqs));
+    EXPECT_TRUE(model_input->IsBatchSharedActive());
+
+    ResetModelInputState();
+  }
+
+  // 重叠且双方均为 [(0, R)] → 不抛异常
+  {
+    static std::vector<std::vector<int64_t>> shared_storage = {{}, {0, 0, 0}};
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30, 40}, {10, 20, 30, 50}}, shared_storage);
+
+    auto src_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe src_desc;
+    src_desc.slice_pos = {{0, 2}};
+    src_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*src_target)["logits"] = src_desc;
+    forward_reqs[0].request_target = src_target;
+    forward_reqs[0].logits_custom_length = 3;
+
+    auto con_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+    TargetDescribe con_desc;
+    con_desc.slice_pos = {{0, 2}};
+    con_desc.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+    (*con_target)["logits"] = con_desc;
+    forward_reqs[1].request_target = con_target;
+    forward_reqs[1].logits_custom_length = 3;
+
+    SetupModelInputState(2, 0, {0, 4, 8}, {0, 0, 0}, forward_reqs);
+
+    EXPECT_NO_THROW(model_input->PrepareBatchShared(forward_reqs));
+    EXPECT_TRUE(model_input->IsBatchSharedActive());
+
+    ResetModelInputState();
+  }
+}
+
+TEST_F(ModelInputTest, CpFlashAdmitsMultiRowOnlyForTheDsparkDraftForward) {
+  // Reproduces the 1P(PCP4) + DSpark failure: the pd_v2 Prefill role forwards 1 real token +
+  // block_size draft rows as one short flash "prefill" and samples all of them, so own_logits_row_num
+  // is 1 + block_size instead of 1. CP must admit that step (every cp_rank holds the identical
+  // full-sequence trunk after each layer's attention all-gather), while still refusing any other
+  // multi-row flash step.
+  constexpr size_t kPrefixTokens = 17;
+  constexpr size_t kDraftRows = 5;  // DSpark block_size
+  std::vector<int> tokens(kPrefixTokens + kDraftRows, 1);
+  std::vector<FlexibleCachedCopyTask> empty_tasks;
+
+  auto make_draft_req = [&](size_t own_rows) {
+    ForwardRequest req{};
+    req.req_id = 7;
+    req.infer_stage = InferStage::kContext;
+    req.forwarding_tokens = std::make_shared<std::vector<int>>(tokens);
+    req.kv_cached_token_num = kPrefixTokens;
+    req.prefix_cache_len = kPrefixTokens;
+    req.flexible_cached_copy_tasks = &empty_tasks;
+    req.sampling_token_num = own_rows;
+    req.own_logits_row_num = own_rows;
+    return req;
+  };
+
+  model_input->cp_size_ = 4;
+  model_input->cp_rank_ = 0;
+  model_input->dp_total_prefix_len = kPrefixTokens;
+  ASSERT_EQ(make_draft_req(kDraftRows).GetType(), ForwardRequestType::kFlash);
+
+  // DSpark draft forward: admitted, and its logits rows are the last kDraftRows of the new span.
+  {
+    std::vector<ForwardRequest> reqs = {make_draft_req(kDraftRows)};
+    model_input->PrepareInputInfo(reqs);
+    model_input->total_sampling_token_num_ = kDraftRows;
+    ASSERT_NO_THROW(model_input->PrepareInputIds(reqs, RunMode::kDSpark));
+    EXPECT_EQ(model_input->input_ids_cpu.size(), kDraftRows);
+    EXPECT_EQ(model_input->dp_multi_token_request_max_new_tokens, kDraftRows);
+    std::vector<uint64_t> rows(kDraftRows);
+    Memcpy(rows.data(), model_input->logits_idx_uint64_tensor.GetPtr<void>(), rows.size() * sizeof(uint64_t),
+           MEMCPY_DEVICE_TO_HOST);
+    EXPECT_EQ(rows, (std::vector<uint64_t>{0, 1, 2, 3, 4}))
+        << "the draft forward must sample all kDraftRows rows of its own token span";
+  }
+
+  // The same shape on a main forward stays rejected -- this is the guard the CP draft pass needed relaxed.
+  {
+    std::vector<ForwardRequest> reqs = {make_draft_req(kDraftRows)};
+    model_input->PrepareInputInfo(reqs);
+    model_input->total_sampling_token_num_ = kDraftRows;
+    EXPECT_THROW(model_input->PrepareInputIds(reqs, RunMode::kMain), std::runtime_error);
+  }
+
+  // Regression: the ordinary one-row prefill under CP is still accepted.
+  {
+    std::vector<ForwardRequest> reqs = {make_draft_req(1)};
+    model_input->PrepareInputInfo(reqs);
+    model_input->total_sampling_token_num_ = 1;
+    ASSERT_NO_THROW(model_input->PrepareInputIds(reqs, RunMode::kMain));
+    std::vector<uint64_t> row(1);
+    Memcpy(row.data(), model_input->logits_idx_uint64_tensor.GetPtr<void>(), sizeof(uint64_t), MEMCPY_DEVICE_TO_HOST);
+    EXPECT_EQ(row[0], static_cast<uint64_t>(kDraftRows - 1));
+  }
+
+  // One-row DSpark forward under CP is also admitted.
+  {
+    std::vector<ForwardRequest> reqs = {make_draft_req(1)};
+    model_input->PrepareInputInfo(reqs);
+    model_input->total_sampling_token_num_ = 1;
+    ASSERT_NO_THROW(model_input->PrepareInputIds(reqs, RunMode::kDSpark));
+  }
+}
+
+#ifdef ENABLE_CUDA
+TEST_F(ModelInputTest, CpMixedIndicesUseCurrentDecodeGroupOffsetsAndPreserveFlashViews) {
+  SamplingConfig sampling;
+  sampling.max_new_tokens = 2;
+  auto request = [&](size_t cached, size_t rows, uint32_t group, bool flash) {
+    ForwardRequest req;
+    req.forwarding_tokens = std::make_shared<std::vector<int>>(cached + rows, 1);
+    req.kv_cached_token_num = cached;
+    req.prefix_cache_len = cached;
+    req.attn_dp_group_id = group;
+    req.sampling_config = &sampling;
+    req.force_flash_attention = flash;
+    req.force_paged_attention = !flash;
+    return req;
+  };
+  const std::vector<ForwardRequest> requests{request(10, 16, 0, true), request(20, 3, 0, false),
+                                             request(20, 1, 0, false), request(20, 2, 1, false),
+                                             request(20, 1, 1, false)};
+  auto& shared = *model_input->shared_attention_meta->GetStandard();
+  model_input->runtime_config_.parallel_basic_config.attn_cp_size = 2;
+  model_input->runtime_config_.parallel_basic_config.decode_grouping = 1;
+  model_input->attn_dp_group_id_ = 1;
+  model_input->attn_dp_group_size_ = 2;
+  model_input->attn_dp_group_offsets_ = {0, 99};  // Prior-step offsets must not enter the new index map.
+  model_input->cp_size_ = 2;
+  model_input->cp_rank_ = 1;
+  model_input->builder_config_->cp_size = model_input->cp_size_;
+  model_input->builder_config_->cp_rank = model_input->cp_rank_;
+  model_input->builder_config_->attn_dp_group_id = model_input->attn_dp_group_id_;
+  shared.decode_group_offsets_host.resize(2);
+  shared.decode_group_token_capacity = 64;
+  shared.decode_group_reverse_index_host.reserve(64);
+  shared.decode_group_reverse_index = Tensor(LOCATION_DEVICE, TYPE_INT32, {64});
+  Dsv41AttnConfig v41_attn_config;
+  const std::vector<int> prefill_indices{4, 5, 6, 7, 8, 9, 10, 11};
+  for (bool v41_mixed_gather : {false, true}) {
+    SCOPED_TRACE(v41_mixed_gather);
+    model_input->attn_dp_group_offsets_ = {0, 99};
+    model_config_->dsv41_attn = v41_mixed_gather ? &v41_attn_config : nullptr;
+    model_input->PrepareInputInfo(requests);
+    StreamSynchronize(context_->device->GetH2DStream());
+
+    std::vector<int> expected_indices = prefill_indices;
+    if (v41_mixed_gather) expected_indices.insert(expected_indices.end(), {20, 21, 22});
+    EXPECT_EQ(testing_utils::HostValues<int>(
+                  shared.cp_local_abs_positions_host.GetView({shared.cp_local_abs_positions.GetElementNumber()})),
+              expected_indices);
+    // V4.1 ForwardAttention reads this device tensor directly, including this group's decode rows.
+    EXPECT_EQ(testing_utils::Download<int>(shared.cp_local_abs_positions, context_->device->GetH2DStream()),
+              expected_indices);
+    const auto host_positions = model_input->flash_meta->local_abs_positions_host;
+    EXPECT_EQ(host_positions.GetPtr<void>(), shared.cp_local_abs_positions_host.GetPtr<void>());
+    EXPECT_EQ(testing_utils::HostValues<int>(host_positions), prefill_indices);
+    EXPECT_EQ(model_input->flash_meta->local_abs_positions.shape, (std::vector<size_t>{8}));
+    ASSERT_EQ(model_input->page_metas.size(), 2u);
+  }
+
+  // Decode-only V4.1 batches bypass the CP gather, so they must not generate or upload row indices.
+  const std::vector<ForwardRequest> decode_only_requests(requests.begin() + 1, requests.end());
+  model_input->PrepareInputInfo(decode_only_requests);
+  EXPECT_EQ(shared.cp_local_abs_positions.GetElementNumber(), 0u);
+  EXPECT_EQ(model_input->flash_meta->local_abs_positions.GetElementNumber(), 0u);
+  model_config_->dsv41_attn = nullptr;
+}
+#endif
+
+TEST_F(ModelInputTest, CpFullRotaryPosMatchesPrefillAndDecode) {
+  // Mixed batch under cp_size=4: one prefill request with prefix cache hit (skip=10, new=16)
+  // and one verify-style paged decode request (cached=20, new=1).
+  std::vector<int> prefill_tokens(26, 1);
+  std::vector<int> decode_tokens(21, 2);
+  std::vector<FlexibleCachedCopyTask> empty_tasks;
+  std::vector<ForwardRequest> forward_reqs(2);
+  forward_reqs[0].req_id = 1;
+  forward_reqs[0].infer_stage = InferStage::kContext;
+  forward_reqs[0].forwarding_tokens = std::make_shared<std::vector<int>>(prefill_tokens);
+  forward_reqs[0].kv_cached_token_num = 10;
+  forward_reqs[0].prefix_cache_len = 10;
+  forward_reqs[0].flexible_cached_copy_tasks = &empty_tasks;
+  forward_reqs[0].sampling_token_num = 1;
+  forward_reqs[0].own_logits_row_num = 1;
+
+  forward_reqs[1].req_id = 2;
+  forward_reqs[1].infer_stage = InferStage::kDecode;
+  forward_reqs[1].forwarding_tokens = std::make_shared<std::vector<int>>(decode_tokens);
+  forward_reqs[1].kv_cached_token_num = 20;
+  forward_reqs[1].prefix_cache_len = 20;
+  forward_reqs[1].flexible_cached_copy_tasks = &empty_tasks;
+  forward_reqs[1].sampling_token_num = 5;
+  forward_reqs[1].own_logits_row_num = 5;
+
+  model_input->cp_size_ = 4;
+  model_input->cp_rank_ = 1;
+  model_input->dp_total_prefix_len = 10;
+  model_input->builder_config_->cp_size = 4;
+  model_input->builder_config_->cp_rank = 1;
+  model_input->PrepareInputInfo(forward_reqs);
+
+  auto builder_cfg = MakeAttentionBuilderConfig();
+  builder_cfg.enable_blocked_multi_token_forwarding_kv = true;
+  builder_cfg.cp_size = 4;
+  builder_cfg.cp_rank = 1;
+  model_input->flash_builder_ = std::make_unique<StandardFlashAttentionMetaBuilder>(builder_cfg);
+  StandardPagedAttentionMetaBuilder paged_builder(builder_cfg);
+  auto& shared_meta = *model_input->shared_attention_meta;
+  auto& standard_shared = *shared_meta.GetStandard();
+  standard_shared.dp_dst_flexible_kv_cache_tensor.shape = {0};
+
+  model_input->flash_meta->use_cache = false;
+  model_input->PreparePrefill();
+  ASSERT_EQ(model_input->page_metas.size(), 1u);
+  paged_builder.PrepareDecodeRotary(*model_input->page_metas[0], shared_meta);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+
+  // Local rotary_embedding_pos only holds cp_rank=1's zigzag slice (4 prefill) + 1 decode = 5.
+  EXPECT_EQ(standard_shared.rotary_embedding_pos.shape[0], 5u);
+  // cp_full_rotary_embedding_pos holds full 16 prefill + 1 decode = 17 positions.
+  ASSERT_EQ(standard_shared.cp_full_rotary_embedding_pos.shape[0], 17u);
+  std::vector<int64_t> actual(17);
+  Memcpy(actual.data(), standard_shared.cp_full_rotary_embedding_pos.GetPtr<void>(), actual.size() * sizeof(int64_t),
+         MEMCPY_DEVICE_TO_HOST);
+  for (int i = 0; i < 16; ++i) {
+    EXPECT_EQ(actual[i], 10 + i);
+  }
+  EXPECT_EQ(actual[16], 20);
+}
+
+#ifdef ENABLE_KUNLUN
+class QwenMhaPrefixTest : public ATBKVCacheTest {
+ protected:
+  void SetUp() override {
+    use_qwen_mha_config_ = true;
+    ATBKVCacheTest::SetUp();
+    auto group = std::make_shared<MockBlockAllocatorGroupForATB>(10, reinterpret_cast<void*>(0x1000000));
+    BlockAllocatorGroupCreationFunc create_group =
+        [group](const BlockAllocatorGroupConfig&, std::shared_ptr<MemoryAllocatorInterface>, std::shared_ptr<Context>,
+                BlockAllocatorCreationFunc) { return group; };
+    block_manager_ = std::make_shared<BlockAllocatorManager>(
+        false, BlockAllocatorManagerConfig{{0, group->GetBlockAllocatorGroupConfig()}}, nullptr, model_input->context_,
+        nullptr, create_group);
+  }
+
+  ForwardRequest MakeRequest(int64_t req_id, std::vector<int>& tokens, size_t cached, std::vector<int32_t> blocks) {
+    ForwardRequest req{};
+    req.req_id = req_id;
+    req.infer_stage = InferStage::kContext;
+    req.forwarding_tokens = std::make_shared<std::vector<int>>(tokens);
+    req.block_allocator_manager = block_manager_;
+    req.flexible_cached_copy_tasks = &empty_flexible_tasks_;
+    req.kv_cached_token_num = cached;
+    req.prefix_cache_len = cached;
+    req.sampling_token_num = 1;
+    req.own_logits_row_num = 1;
+    req.atb_kv_cache_base_blk_ids = std::move(blocks);
+    return req;
+  }
+
+  std::shared_ptr<BlockAllocatorManager> block_manager_;
+  std::vector<FlexibleCachedCopyTask> empty_flexible_tasks_;
+};
+
+TEST_F(QwenMhaPrefixTest, SuffixOneUsesPagedAttention) {
+  ASSERT_EQ(model_input->base_cfg_->mla, nullptr);
+  ASSERT_FALSE(model_input->builder_config_->enable_blocked_multi_token_forwarding_kv);
+  std::vector<int> tokens(65, 1);
+  auto req = MakeRequest(101, tokens, 64, {0, 4});
+  ASSERT_EQ(req.GetType(), ForwardRequestType::kPage);
+  model_input->PrepareATBKVCache({req}, false);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(model_input->flash_max_blocks_per_seq_, 0u);
+  const uint64_t* attr = model_input->atb_attention_attr.GetPtr<uint64_t>();
+  EXPECT_EQ(attr[0], 1);
+  EXPECT_EQ(attr[1], 2);
+  for (size_t layer_idx = 0; layer_idx < model_input->layer_num_on_node_; ++layer_idx) {
+    EXPECT_EQ(model_input->layers_slot_mapping_host[layer_idx], (4 + layer_idx) * 64);
+  }
+  EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[0], 65);
+}
+
+TEST_F(QwenMhaPrefixTest, CachedFlashAndPageTablesHaveIndependentRowsAndStrides) {
+  std::vector<int> cached_tokens(80, 1);
+  std::vector<int> plain_tokens(8, 2);
+  std::vector<int> page_tokens(129, 3);
+  std::vector<ForwardRequest> reqs = {MakeRequest(101, cached_tokens, 64, {0, 4}),
+                                      MakeRequest(102, plain_tokens, 0, {8}),
+                                      MakeRequest(103, page_tokens, 128, {12, 16, 20})};
+  model_input->PrepareATBKVCache(reqs, true);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  ASSERT_EQ(model_input->flash_max_blocks_per_seq_, 2u);
+  ASSERT_EQ(model_input->layers_flash_block_table_host.size(), model_input->layer_num_on_node_ * 4);
+  const uint64_t* attr = model_input->atb_attention_attr.GetPtr<uint64_t>();
+  EXPECT_EQ(attr[0], 25);
+  EXPECT_EQ(attr[1], 3);
+  EXPECT_EQ(model_input->context_len_host.GetPtr<int32_t>()[0], 129);
+  std::vector<int32_t> flash_table(model_input->layers_flash_block_table_host.size());
+  std::vector<int32_t> page_table(model_input->layer_num_on_node_ * 3);
+  MemcpyAsync(flash_table.data(), model_input->layers_flash_block_table.GetPtr<void>(),
+              flash_table.size() * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST,
+              model_input->context_->device->GetD2HStream());
+  MemcpyAsync(page_table.data(), model_input->layers_block_table.GetPtr<void>(), page_table.size() * sizeof(int32_t),
+              MEMCPY_DEVICE_TO_HOST, model_input->context_->device->GetD2HStream());
+  StreamSynchronize(model_input->context_->device->GetD2HStream());
+  for (size_t layer_idx = 0; layer_idx < model_input->layer_num_on_node_; ++layer_idx) {
+    EXPECT_EQ(flash_table[layer_idx * 4], layer_idx);
+    EXPECT_EQ(flash_table[layer_idx * 4 + 1], 4 + layer_idx);
+    EXPECT_EQ(flash_table[layer_idx * 4 + 2], 8 + layer_idx);
+    EXPECT_EQ(flash_table[layer_idx * 4 + 3], static_cast<int32_t>(layer_idx))
+        << "flash empty columns must stay 'layer L's dummy page', not layer 0's";
+    EXPECT_EQ(page_table[layer_idx * 3], 12 + layer_idx);
+    EXPECT_EQ(page_table[layer_idx * 3 + 1], 16 + layer_idx);
+    EXPECT_EQ(page_table[layer_idx * 3 + 2], 20 + layer_idx);
+  }
+  model_input->total_sampling_token_num_ = reqs.size();
+  model_input->multi_token_request_num = 2;
+  model_input->single_token_request_num = 1;
+  model_input->PrepareInputIds(reqs);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  const auto* qlod = model_input->dp_prefill_q_offset_uint64_host.GetPtr<uint64_t>();
+  const auto* kvlod = model_input->dp_input_offset_uint64_host.GetPtr<uint64_t>();
+  EXPECT_EQ(qlod[1], 16u);
+  EXPECT_EQ(qlod[2], 24u);
+  EXPECT_EQ(kvlod[1], 80u);
+  EXPECT_EQ(kvlod[2], 88u);
+  EXPECT_EQ(model_input->input_ids_cpu.size(), 25u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_tokens, 80u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_prefix_tokens, 64u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_new_tokens, 16u);
+}
+
+TEST_F(QwenMhaPrefixTest, FlashLengthMaximaAreIndependentAndResetBetweenBatches) {
+  std::vector<int> plain_tokens(100, 1);
+  std::vector<int> cached_tokens(144, 2);
+  std::vector<int> page_tokens(257, 3);
+  std::vector<ForwardRequest> reqs = {MakeRequest(101, plain_tokens, 0, {0, 4}),
+                                      MakeRequest(102, cached_tokens, 128, {8, 12, 16}),
+                                      MakeRequest(103, page_tokens, 256, {20, 24, 28, 32, 36})};
+  model_input->PrepareInputInfo(reqs);
+  model_input->total_sampling_token_num_ = reqs.size();
+  model_input->PrepareInputIds(reqs);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(model_input->flash_meta->total_dp_input_ids_len, 116u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_tokens, 144u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_prefix_tokens, 128u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_new_tokens, 100u);
+  EXPECT_EQ(model_input->dp_single_token_request_max_tokens, 257u);
+  const auto* qlod = model_input->dp_prefill_q_offset_uint64_host.GetPtr<uint64_t>();
+  const auto* kvlod = model_input->dp_input_offset_uint64_host.GetPtr<uint64_t>();
+  EXPECT_EQ(qlod[1], 100u);
+  EXPECT_EQ(qlod[2], 116u);
+  EXPECT_EQ(kvlod[1], 100u);
+  EXPECT_EQ(kvlod[2], 244u);
+
+  std::vector<int> next_tokens(8, 4);
+  reqs = {MakeRequest(104, next_tokens, 0, {0})};
+  model_input->PrepareInputInfo(reqs);
+  model_input->total_sampling_token_num_ = reqs.size();
+  model_input->PrepareInputIds(reqs);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(model_input->flash_meta->total_dp_input_ids_len, 8u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_tokens, 8u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_prefix_tokens, 0u);
+  EXPECT_EQ(model_input->dp_multi_token_request_max_new_tokens, 8u);
+  EXPECT_EQ(model_input->dp_single_token_request_max_tokens, 0u);
+}
+
+TEST_F(QwenMhaPrefixTest, CachedExtendRotaryWithoutBlockedKv) {
+  std::vector<int> tokens(80, 1);
+  std::vector<ForwardRequest> reqs{MakeRequest(101, tokens, 64, {0, 4})};
+  model_input->PrepareInputInfo(reqs);
+  auto& meta = *model_input->flash_meta;
+  model_input->flash_builder_->Build(meta, *model_input->shared_attention_meta, 64);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  std::vector<int64_t> positions(16);
+  std::vector<int64_t> masks(16);
+  MemcpyAsync(positions.data(), meta.rotary_embedding_pos.GetPtr<void>(), 16 * sizeof(int64_t), MEMCPY_DEVICE_TO_HOST,
+              model_input->context_->device->GetD2HStream());
+  MemcpyAsync(masks.data(), meta.rotary_embedding_mask.GetPtr<void>(), 16 * sizeof(int64_t), MEMCPY_DEVICE_TO_HOST,
+              model_input->context_->device->GetD2HStream());
+  StreamSynchronize(model_input->context_->device->GetD2HStream());
+  for (size_t idx = 0; idx < positions.size(); ++idx) {
+    EXPECT_EQ(positions[idx], 64 + idx);
+    EXPECT_EQ(masks[idx], 1);
+  }
+}
+
+TEST_F(QwenMhaPrefixTest, FlashTableClearedForPlainPrefillAndPageOnlyBatch) {
+  std::vector<int> tokens(80, 1);
+  auto req = MakeRequest(101, tokens, 64, {0, 4});
+  model_input->PrepareATBKVCache({req}, true);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(model_input->flash_max_blocks_per_seq_, 2u);
+  req.kv_cached_token_num = 0;
+  req.prefix_cache_len = 0;
+  model_input->PrepareATBKVCache({req}, true);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(model_input->flash_max_blocks_per_seq_, 0u);
+  req.kv_cached_token_num = 79;
+  req.prefix_cache_len = 79;
+  model_input->PrepareATBKVCache({req}, false);
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(model_input->flash_max_blocks_per_seq_, 0u);
+}
+
+#endif
 
 }  // namespace ksana_llm

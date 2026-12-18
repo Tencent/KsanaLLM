@@ -27,13 +27,6 @@ import triton.language as tl
 import triton.language.extra.libdevice as tldevice  # noqa: F401  (re-exported)
 
 import torch
-from packaging.version import Version
-
-# Pin Triton 3.2: its value-1 arg specialization strips signature slots the
-# C++ side counts on; later versions changed that, silently shifting the ABI.
-_triton_version = Version(triton.__version__)
-assert _triton_version.release[:2] == (3, 2), \
-    f"GDN cubins are generated against the Triton 3.2 ABI, got {triton.__version__}"
 
 
 # ---------------------------------------------------------------------------

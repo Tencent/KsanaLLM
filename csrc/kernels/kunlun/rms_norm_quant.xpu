@@ -1,0 +1,316 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+// Single RMSNorm + INT8 quantization with compile-time row groups and resident
+// LM buffers with overlapped input/output DMA.
+#include "xpu/kernel/cluster.h"
+#include "xpu/kernel/cluster_partition.h"
+#include "xpu/kernel/cluster_primitive_template.h"
+#include "xpu/kernel/cluster_simd.h"
+
+namespace {
+
+using T = bfloat16;
+
+constexpr int kMaxWidth = 16384;
+constexpr int kBuffer = 1024;
+constexpr int kScaleRows = 8192;
+
+// process() pads weights to 64 elements; dynamic-width kernels retain the full capacity.
+template <int Width>
+constexpr int kWeightWidth = ((Width ? Width : kMaxWidth) + 63) / 64 * 64;
+
+template <int Cores>
+struct RowGroup {
+  int cid, id, lane;
+  static constexpr int kStride = Cores < 16 ? 16 : Cores;
+  unsigned mask;
+  __device__ RowGroup() {
+    cid = (core_id() % 16) * 4 + core_id() / 16;
+    id = cid / Cores;
+    lane = cid % Cores;
+    constexpr int hard_count = Cores >= 4 ? Cores / 4 : 1;
+    mask = ((1u << hard_count) - 1) << (Cores >= 4 ? id * hard_count : id / 2);
+  }
+
+  template <bool Maximum>
+  __device__ float read(__shared_ptr__ const float* scratch) const {
+    constexpr unsigned lanes = Cores >= 16 ? 0xffffu : (1u << Cores) - 1;
+    float32x16_t values = vload_sm_float32x16_mz(scratch + id * kStride, lanes);
+    if constexpr (Cores == 32) {
+      const auto other = vload_sm_float32x16_mz(scratch + id * kStride + 16);
+      values = Maximum ? vvmax_float32x16(values, other) : vvadd_float32x16(values, other);
+    }
+    if constexpr (Maximum) return vrmax_float32x16(values);
+    for (int shift = (Cores >= 16 ? 8 : Cores / 2) * 32; shift > 16; shift >>= 1)
+      values = vvadd_float32x16(values, vsrlp_float32x16(shift, values));
+    // XTDK uses a lane bitmask: mask=1 selects lane 0, which holds the horizontal sum.
+    return vextract_float32x16(values, /*mask=*/1);
+  }
+};
+
+// Keep the weighted values in FP32 until INT8 quantization.
+// The 6 KB LM budget holds 1024 FP32 products and 1024 input elements.
+template <int Cores, int Width = 0>
+__device__ void process_rows(__global_ptr__ const T* input, __shared_ptr__ const T* weights,
+                             __global_ptr__ int8_t* output, __global_ptr__ float* scales, int64_t begin, int64_t end,
+                             int width, float eps, T* buffers, __shared_ptr__ float* sums, __shared_ptr__ float* maxima,
+                             __shared_ptr__ float* row_scales) {
+  if constexpr (Width) width = Width;
+  const RowGroup<Cores> group;
+  const int span = (width + Cores * 32 - 1) / (Cores * 32) * 32;
+  const int start = span * group.lane;
+  const int length = Width ? Width / Cores : min(span, max(0, width - start));
+  const int padded = (length + 63) / 64 * 64;
+  constexpr bool use_registers = Width && Width / Cores <= 256;
+  constexpr int vector_count = use_registers ? ((Width / Cores + 63) / 64 * 64) / 16 : 1;
+  float32x16_t product_vectors[vector_count];
+  DoublePtr<kBuffer, LmPtr<T>> input_buffers(buffers);
+  T* values = use_registers ? input_buffers.ptr : buffers + 2 * kBuffer;
+  T* local_weights = buffers + 2 * kBuffer;
+  if constexpr (use_registers) {
+    for (int j = 0; j < length; j += 32)
+      vstore_lm_int16x32_mz(local_weights + j, vload_sm_int16x32_mz(weights + start + j));
+    mfence_lm();
+    for (int j = length; j < padded; ++j) local_weights[j] = static_cast<T>(0.f);
+    mfence_lm();
+  }
+  auto* products = reinterpret_cast<float*>(buffers);
+  auto* quantized = reinterpret_cast<int8_t*>(buffers);
+  for (int64_t batch = begin; batch < end; batch += kScaleRows) {
+    const int64_t batch_end = min(end, batch + kScaleRows);
+    const int64_t first_row = batch + group.id;
+    if (first_row < batch_end && length) GM2LM_ASYNC(input + first_row * width + start, values, length * sizeof(T));
+    for (int64_t row = first_row; row < batch_end; row += 64 / Cores) {
+      mfence_lm();
+      for (int j = length; j < padded; ++j) values[j] = static_cast<T>(0.f);
+      if (length != padded) mfence_lm();
+      const int64_t next_row = row + 64 / Cores;
+      if constexpr (use_registers) {
+        if (next_row < batch_end && length)
+          input_buffers.next().gm_load_async(input + next_row * width + start, length);
+      }
+      float32x16_t square = vset_zero(), maximum = vset_zero();
+#pragma clang loop unroll_count(use_registers ? (Width / Cores + 31) / 32 : 1)
+      for (int j = 0; j < length; j += 32) {
+        float32x16_t a, b, wa, wb;
+        vload2_lm(values + j, a, b);
+        if constexpr (use_registers)
+          vload2_lm(local_weights + j, wa, wb);
+        else
+          vload2_sm(weights + start + j, wa, wb);
+        square = vvmac_float32x16(a, a, square);
+        square = vvmac_float32x16(b, b, square);
+        a = vvmul_float32x16(a, wa);
+        b = vvmul_float32x16(b, wb);
+        maximum = vvmax_float32x16(maximum, vabs_float32x16(a));
+        maximum = vvmax_float32x16(maximum, vabs_float32x16(b));
+        if constexpr (use_registers) {
+          product_vectors[j / 16] = a;
+          product_vectors[j / 16 + 1] = b;
+        } else
+          vstore2_lm(products + j, a, b);
+      }
+      // Padding is only needed for the final 64-element INT8 packing block.
+#pragma clang loop unroll_count(1)
+      for (int j = (length + 31) / 32 * 32; j < padded; j += 16) {
+        if constexpr (use_registers)
+          product_vectors[j / 16] = vset_zero();
+        else
+          vstore_lm_float32x16(products + j, vset_zero());
+      }
+      if constexpr (!use_registers) {
+        mfence_lm();
+        if (next_row < batch_end && length) GM2LM_ASYNC(input + next_row * width + start, values, length * sizeof(T));
+      }
+      for (int shift = 256; shift > 16; shift >>= 1) square = vvadd_float32x16(square, vsrlp_float32x16(shift, square));
+      float sum = vextract_float32x16(square, /*mask=*/1), raw_max = vrmax_float32x16(maximum);
+      if constexpr (Cores > 1) {
+        const int slot = ((row - first_row) / (64 / Cores) % 2) * 256;
+        sums[slot + group.id * group.kStride + group.lane] = sum;
+        maxima[slot + group.id * group.kStride + group.lane] = raw_max;
+        mfence_sm();
+        sync_group(group.mask);
+        sum = group.template read<false>(sums + slot);
+        raw_max = group.template read<true>(maxima + slot);
+      }
+      const float inv = 1.f / sqrt(sum * (1.f / width) + eps);
+      const float absmax = raw_max * inv;
+      if (group.lane == 0) row_scales[row - batch] = absmax;
+      // The positive RMSNorm factor cancels in quantization; retain it in absmax.
+      const float inverse = raw_max == 0.f ? 0.f : 127.f / raw_max;
+#pragma clang loop unroll_count(use_registers ? (Width / Cores + 63) / 64 : 1)
+      for (int j = 0; j < length; j += 64) {
+        float32x16_t a, b, c, d;
+        if constexpr (use_registers) {
+          a = product_vectors[j / 16];
+          b = product_vectors[j / 16 + 1];
+          c = product_vectors[j / 16 + 2];
+          d = product_vectors[j / 16 + 3];
+        } else {
+          vload2_lm(products + j, a, b);
+          vload2_lm(products + j + 32, c, d);
+        }
+        int8x64_t packed = {};
+        packed = vfloat2fix8_ll_rn(packed, svmul_float32x16(inverse, a));
+        packed = vfloat2fix8_lh_rn(packed, svmul_float32x16(inverse, b));
+        packed = vfloat2fix8_hl_rn(packed, svmul_float32x16(inverse, c));
+        packed = vfloat2fix8_hh_rn(packed, svmul_float32x16(inverse, d));
+        vstore_lm_int8x64_mz((use_registers ? reinterpret_cast<int8_t*>(values) : quantized) + j, packed);
+      }
+      mfence_lm();
+      if (length)
+        LM2GM_ASYNC(use_registers ? reinterpret_cast<int8_t*>(values) : quantized, output + row * width + start,
+                    length);
+      if constexpr (use_registers) {
+        input_buffers.toggle();
+        values = input_buffers.ptr;
+      }
+    }
+    mfence_lm();
+    mfence_sm();
+    sync_all();
+    if (core_id() == 0) SM2GM(row_scales, scales + batch, (batch_end - batch) * sizeof(float));
+    sync_all();
+  }
+  mfence();
+}
+
+template <int Cores, int Width = 0>
+__device__ void process(__global_ptr__ const T* input, __global_ptr__ const T* weight, __global_ptr__ int8_t* output,
+                        __global_ptr__ float* scales, int64_t rows, int width, float eps, T* buffers,
+                        __shared_ptr__ T* weights, __shared_ptr__ float* sums, __shared_ptr__ float* maxima,
+                        __shared_ptr__ float* row_scales) {
+  if constexpr (Width) width = Width;
+  int64_t begin, end;
+  partition<int64_t>(cluster_id(), cluster_num(), rows, 1, &begin, &end);
+  if (begin >= end) return;
+  if (core_id() == 0) {
+    GM2SM_ASYNC(weight, weights, width * sizeof(T));
+    mfence_sm();
+    for (int j = width; j < (width + 63) / 64 * 64; ++j) weights[j] = static_cast<T>(0.f);
+  }
+  mfence_sm();
+  sync_all();
+  process_rows<Cores, Width>(input, weights, output, scales, begin, end, width, eps, buffers, sums, maxima, row_scales);
+}
+
+constexpr int kPrefillBuffer = 1536;
+template <int Cores, int Width>
+__device__ void process_prefill(__global_ptr__ const T* input, __global_ptr__ const T* weight,
+                                __global_ptr__ int8_t* output, __global_ptr__ float* scales, int64_t rows, float eps,
+                                T* buffers, __shared_ptr__ T* weights, __shared_ptr__ float* sums,
+                                __shared_ptr__ float* maxima, __shared_ptr__ float* row_scales) {
+  int64_t begin, end;
+  partition<int64_t>(cluster_id(), cluster_num(), rows, 1, &begin, &end);
+  if (begin >= end) return;
+  if (core_id() == 0) GM2SM_ASYNC(weight, weights, Width * sizeof(T));
+  mfence_sm();
+  sync_all();
+  constexpr int span = Width / Cores;
+  const RowGroup<Cores> group;
+  const int start = span * group.lane;
+  DoublePtr<kPrefillBuffer, LmPtr<T>> values(buffers);
+  for (int64_t batch = begin; batch < end; batch += kScaleRows) {
+    const int64_t batch_end = min(end, batch + kScaleRows);
+    const int64_t first_row = batch + group.id;
+    if (first_row < batch_end) values.gm_load_async(input + first_row * Width + start, span);
+    mfence_lm();
+    for (int64_t row = first_row; row < batch_end; row += 64 / Cores) {
+      const int64_t next_row = row + 64 / Cores;
+
+      float32x16_t square = vset_zero(), maximum = vset_zero();
+#pragma unroll 4
+      for (int j = 0; j < span; j += 32) {
+        float32x16_t a, b, wa, wb;
+        vload2_lm_unordered(values.ptr + j, a, b);
+        vload2_sm_unordered(weights + start + j, wa, wb);
+        square = vvmac_float32x16(a, a, square);
+        square = vvmac_float32x16(b, b, square);
+        maximum = vvmax_float32x16(maximum, vabs_float32x16(vvmul_float32x16(a, wa)));
+        maximum = vvmax_float32x16(maximum, vabs_float32x16(vvmul_float32x16(b, wb)));
+      }
+      // Current input is ready from the previous iteration. Its square/max pass
+      // can overlap the previous row's output DMA; fence only before reusing
+      // that output buffer for the next input prefetch.
+      mfence_lm();
+      if (next_row < batch_end) values.next().gm_load_async(input + next_row * Width + start, span);
+      for (int shift = 256; shift > 16; shift >>= 1) square = vvadd_float32x16(square, vsrlp_float32x16(shift, square));
+      float sum = vextract_float32x16(square, /*mask=*/1), raw_max = vrmax_float32x16(maximum);
+      if constexpr (Cores > 1) {
+        const int slot = ((row - first_row) / (64 / Cores) % 2) * 256;
+        sums[slot + group.id * group.kStride + group.lane] = sum;
+        maxima[slot + group.id * group.kStride + group.lane] = raw_max;
+        mfence_sm();
+        sync_group(group.mask);
+        sum = group.template read<false>(sums + slot);
+        raw_max = group.template read<true>(maxima + slot);
+      }
+      const float inv = 1.f / sqrt(sum * (1.f / Width) + eps);
+      const float absmax = raw_max * inv;
+      if (group.lane == 0) row_scales[row - batch] = absmax;
+      const float inverse = raw_max == 0.f ? 0.f : 127.f / raw_max;
+      auto* quantized = reinterpret_cast<int8_t*>(values.ptr);
+#pragma unroll 1
+      for (int j = 0; j < span; j += 64) {
+        float32x16_t a, b, c, d, wa, wb, wc, wd;
+        vload2_lm(values.ptr + j, a, b);
+        vload2_lm(values.ptr + j + 32, c, d);
+        vload2_sm(weights + start + j, wa, wb);
+        vload2_sm(weights + start + j + 32, wc, wd);
+        int8x64_t packed = {};
+        packed = vfloat2fix8_ll_rn(packed, svmul_float32x16(inverse, vvmul_float32x16(a, wa)));
+        packed = vfloat2fix8_lh_rn(packed, svmul_float32x16(inverse, vvmul_float32x16(b, wb)));
+        packed = vfloat2fix8_hl_rn(packed, svmul_float32x16(inverse, vvmul_float32x16(c, wc)));
+        packed = vfloat2fix8_hh_rn(packed, svmul_float32x16(inverse, vvmul_float32x16(d, wd)));
+        vstore_lm_int8x64_mz(quantized + j, packed);
+      }
+      mfence_lm();
+      LM2GM_ASYNC(quantized, output + row * Width + start, span);
+      values.toggle();
+    }
+    mfence_lm();
+    mfence_sm();
+    sync_all();
+    if (core_id() == 0) SM2GM(row_scales, scales + batch, (batch_end - batch) * sizeof(float));
+    sync_all();
+  }
+  mfence();
+}
+
+}  // namespace
+
+template <int Group, int Width = 0>
+__global__ void rms_norm_quant_kernel(const void* input, const void* weight, int8_t* output, float* scales,
+                                      int64_t rows, int width, float eps) {
+  __simd__ uint16_t buffers[kBuffer * 3];
+  __shared__ __simd__ uint16_t weights[kWeightWidth<Width>];
+  __shared__ __simd__ float sums[512], maxima[512], row_scales[kScaleRows];
+  process<Group, Width>(static_cast<__global_ptr__ const T*>(input), static_cast<__global_ptr__ const T*>(weight),
+                        output, scales, rows, width, eps, reinterpret_cast<T*>(buffers),
+                        reinterpret_cast<__shared_ptr__ T*>(weights), sums, maxima, row_scales);
+}
+
+#define INSTANTIATE(GROUP, WIDTH)                                                                                  \
+  template __global__ void rms_norm_quant_kernel<GROUP, WIDTH>(const void*, const void*, int8_t*, float*, int64_t, \
+                                                               int, float);
+INSTANTIATE(1, 0)
+INSTANTIATE(4, 0)
+INSTANTIATE(8, 0)
+INSTANTIATE(16, 0)
+INSTANTIATE(8, 5120)
+INSTANTIATE(32, 5120)
+#undef INSTANTIATE
+
+template <int Group, int Width>
+__global__ void rms_norm_quant_prefill_kernel(const void* input, const void* weight, int8_t* output, float* scales,
+                                              int64_t rows, float eps) {
+  __simd__ uint16_t buffers[kPrefillBuffer * 2];
+  __shared__ __simd__ uint16_t weights[kWeightWidth<Width>];
+  __shared__ __simd__ float sums[512], maxima[512], scales_sm[kScaleRows];
+  process_prefill<Group, Width>(
+      static_cast<__global_ptr__ const T*>(input), static_cast<__global_ptr__ const T*>(weight), output, scales, rows,
+      eps, reinterpret_cast<T*>(buffers), reinterpret_cast<__shared_ptr__ T*>(weights), sums, maxima, scales_sm);
+}
+template __global__ void rms_norm_quant_prefill_kernel<4, 5120>(const void*, const void*, int8_t*, float*, int64_t,
+                                                                float);

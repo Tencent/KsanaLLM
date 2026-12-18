@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <string>
 #include <vector>
 
 #include "device/device_context_impl.h"
@@ -24,6 +25,14 @@ class NvidiaDeviceContextExtension {
 
   ncclUniqueId& GetNCCLUniqueID() { return nccl_uid_; }
 
+  // Opaque identity of the existing node communication group. Reuse it for
+  // startup file coordination without a launcher-specific environment variable.
+  // A context without completed NCCL initialization cannot safely cooperate.
+  std::string GetNCCLGroupKey() const {
+    if (!init_done_.load(std::memory_order_acquire)) return {};
+    return std::string(nccl_uid_.internal, sizeof(nccl_uid_.internal));
+  }
+
   NCCLParam& GetNCCLParam() {
     while (!init_done_.load(std::memory_order_relaxed)) {
       std::this_thread::yield();
@@ -36,7 +45,10 @@ class NvidiaDeviceContextExtension {
   cublasLtHandle_t& GetCublasLtHandle() { return cublaslt_handle_; }
 
   void** GetCustomAllReduceSignals() { return reduce_signals_.data(); }
+  std::vector<size_t>& GetCustomAllReduceSignalSizes() { return reduce_signal_sizes_; }
   void** GetCustomAllReduceInputs() { return reduce_inputs_.data(); }
+  // Imported IPC bases, preserved across request views and NVLS address replacement.
+  void** GetCustomAllReduceInputsBackup() { return reduce_inputs_backup_.data(); }
 
   std::vector<void*>& GetTrtAllReduceBuffers() { return trt_reduce_buffers_; }
   std::vector<void*>& GetTrtAllReduceFlags() { return trt_reduce_flags_; }
@@ -62,7 +74,9 @@ class NvidiaDeviceContextExtension {
   void Destroy();
 
   // init nccl handle
-  void InitNcclParam(ncclUniqueId nccl_uid);
+  // attn_tp_size/cp_size default to 1 so the existing call sites (tests in particular)
+  // keep building a node communicator only; CP sub-groups are derived when they are > 1.
+  void InitNcclParam(ncclUniqueId nccl_uid, int attn_tp_size = 1, int cp_size = 1);
 
  private:
   // init gpu memory pool
@@ -95,9 +109,13 @@ class NvidiaDeviceContextExtension {
 
   // Stores the intermediate results for each gpu of custom all reduce.
   std::vector<void*> reduce_signals_;
+  std::vector<size_t> reduce_signal_sizes_;
 
   // Maintain the input tensor required by each gpu of custom all reduce.
   std::vector<void*> reduce_inputs_;
+
+  // Original input IPC mappings used for cleanup after request/NVLS pointer replacement.
+  std::vector<void*> reduce_inputs_backup_;
 
   // Maintain shared device pointers for trt allreduce
   std::vector<void*> trt_reduce_buffers_;
@@ -112,6 +130,7 @@ class NvidiaDeviceContextExtension {
   // The helper for providing the best performance gemm algo
   llm_kernels::nvidia::GPUGemmAlgoHelper gpu_gemm_algo_helper_;
 
+  std::atomic_bool nccl_init_started_{false};
   std::atomic_bool init_done_{false};
 
   bool is_p2p_supported_{false};

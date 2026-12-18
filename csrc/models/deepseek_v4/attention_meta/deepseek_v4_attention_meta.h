@@ -3,12 +3,10 @@
 ==============================================================================*/
 #pragma once
 
-#include <queue>
-#include <unordered_map>
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
-#include "configure/model_config.h"
+#include "layers/dsv4_attention_workspace.h"
 #include "models/base/attention_meta/attention_meta.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "models/base/attention_meta/c4_indexer_attention_meta.h"
@@ -19,6 +17,8 @@ namespace ksana_llm {
 
 // Forward declaration to avoid depending on executor/ from models/deepseek_v4/.
 class CompressorSlotResource;
+class ForwardingContext;
+class BlockAllocatorManager;
 
 // Compressor-specific shared tensors and persistent per-request state.
 // Pre-allocated once at model startup; shared tensors serve as the backing store
@@ -62,11 +62,7 @@ struct CompressorSharedAttentionMeta {
   int c128_slot_num = 1;
   int c4_layer_num_on_node = 0;
   int c128_layer_num_on_node = 0;
-  int layer_num_on_node = 0;
-  int layer_start_on_node = 0;
   int block_token_num = 0;
-  uint32_t attn_dp_group_id = 0;
-  uint32_t attn_dp_rank_id = 0;
 
   // Cached at registration time; used directly by PrepareCompressor / PrepareIndices
   // to avoid map lookup + dynamic_cast on every forward step.
@@ -79,9 +75,9 @@ struct CompressorSharedAttentionMeta {
   std::unordered_set<int64_t> tail_prepared_req_ids_;
 
   // Allocates all tensors and initialises slot management.
-  // No-op when use_dsv4_attn is false.
-  void Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int layer_num_on_node,
-            int layer_start_on_node, int rank, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+  // No-op when dsv4_attn is nullptr.
+  void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, int layer_start_on_node,
+            std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 };
 
 // MQA-specific shared tensors and persistent cross-batch state.
@@ -90,17 +86,22 @@ struct CompressorSharedAttentionMeta {
 struct MqaSharedAttentionMeta {
   // Kernel-defined layout constants (tightly coupled to flash_sparse_mla kernel)
   static constexpr size_t kSwaSize = 128;
-  static constexpr size_t kC4Ratio = 4;
+  static constexpr size_t kC4Ratio = C4IndexerSharedAttentionMeta::kC4Ratio;
   static constexpr size_t kC128Ratio = 128;
-  static constexpr size_t kTopkBlockSize = 64;  // FlashMLA kernel performs block-style index reads
   static_assert(kSwaSize % kTopkBlockSize == 0, "kSwaSize must be a multiple of kTopkBlockSize");
   static constexpr size_t kFallbackWriteAllThreshold = 9;  // for compressor kernel
 
   // Pre-allocated backing tensors (per-batch views are sliced from these)
-  Tensor raw_out_loc_tensor;                // DEVICE, INT32, [max_token_num]
-  Tensor swa_block_indices_tensor;          // DEVICE, INT32, [max_token_num, kSwaSize]
-  Tensor c128_block_indices_tensor;         // DEVICE, INT32, [max_token_num, aligned_max_c128_seq_len]
-  Tensor c128_topk_lengths_tensor;          // DEVICE, INT32, [max_batch_size]
+  Tensor raw_out_loc_tensor;         // DEVICE, INT32, [max_token_num]
+  Tensor swa_block_indices_tensor;   // DEVICE, INT32, [max_token_num, kSwaSize]
+  Tensor c128_block_indices_tensor;  // DEVICE, INT32, [max_token_num, aligned_max_c128_seq_len]
+  Tensor c128_topk_lengths_tensor;   // DEVICE, INT32, [max_batch_size]
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  // Backing storage belongs to the same model-input owner as the original indices.
+  Tensor sm120_swa_indices_tensor;
+  Tensor sm120_swa_lengths_tensor;
+  bool reuse_sm120_swa_metadata = false;
+#endif
 
   // tile_scheduler_metadatas (one entry per q_seq_len [1..threshold], plus one extra for flash prefill)
   std::vector<Tensor> c4_tile_scheduler_metadatas;
@@ -130,6 +131,17 @@ struct MqaSharedAttentionMeta {
   int swa_buffer_num_blocks = 0;
   int per_layer_swa_block_size = 0;  // = swa_block_size / layer_num_on_node; stride per buffer slot
 
+  // Step-scoped cursor into swa_cache_buffer: the next free slot. One batch step can invoke
+  // PrepareMqaFlash once AND PrepareMqaPaged once per page_meta bucket (q_seq_len-sorted decode
+  // groups) -- each call reserves its own disjoint slice of
+  // the shared buffer by reading and advancing this cursor (see ReserveSwaBufferRegion in
+  // deepseek_v4_mqa_builder.cpp), so two meta groups in the same step never alias the same
+  // physical slots. Previously each call independently started counting from slot 0, so a flash
+  // group and a paged bucket (or two paged buckets) processed in the same step silently wrote
+  // their SWA K/V into the same buffer bytes, corrupting one request's context with another's.
+  // Reset to 0 once per step in ResetCursor(), before any Prepare* call for that step.
+  int swa_buffer_cursor = 0;
+
   // Backing device tensors for BatchMemoryD2D addr lists (per-batch views sliced from these).
   Tensor swa_pre_copy_src_tensor;  // DEVICE, UINT64, [swa_buffer_num_blocks]
   Tensor swa_pre_copy_dst_tensor;
@@ -146,20 +158,35 @@ struct MqaSharedAttentionMeta {
 
   // Configuration (set by Init, read-only during Prepare*)
   int layer_num_on_node = 0;
-  int block_size = 0;
   int swa_block_size = 0;
   int block_token_num = 0;
-  int index_topk = 0;
-  uint32_t attn_dp_group_id = 0;
-  uint32_t attn_dp_rank_id = 0;
 
-  // Persistent cross-batch state: SWA / tail base addresses are resolved on first Prepare
+  // Persistent cross-batch state: SWA / tail base addresses are resolved eagerly at executor
+  // startup via ResolveSwaBasePointers (no longer on first Prepare).
   bool layer_kv_cache_ptr_initialized = false;
 
-  // Allocates all tensors and initialises configuration. No-op when use_dsv4_attn is false.
-  void Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int layer_num_on_node, int rank,
+  // Allocates all tensors and initialises configuration. No-op when dsv4_attn is nullptr.
+  void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, int rank,
             std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+
+  // Resets shared tensor write cursors before each batch.
+  void ResetCursor();
+
+  // Resolves SWA pool base addresses eagerly: converts the per-layer offsets written by Init()
+  // in layer_swa_kv_cache_ptr_tensor (slots 2..2+N-1), layer_tail_attn_cache_ptr_tensor and
+  // layer_tail_indexer_cache_ptr_tensor (slots 1..N) into absolute pointers (pool_base + offset),
+  // and fills slot 0 of all three tables with pool_block_num. Must be called once at executor
+  // startup, before any forward uploads the meta to device — KV-write paths that bypass
+  // PrepareMqa (e.g. DSpark InjectKV) dereference these pointers unconditionally. A second call
+  // is a contract violation (in-place offset→pointer conversion is not reversible).
+  // pool_base: base address of this rank's SWA device block pool (block 0 of the allocator).
+  // pool_block_num: number of device blocks in the pool.
+  Status ResolveSwaBasePointers(const void* pool_base, int64_t pool_block_num);
 };
+
+// Eagerly resolves MQA SWA base pointers on every ModelInput slot's shared attention meta.
+Status ResolveMqaSwaBasePointers(ForwardingContext* forwarding_context,
+                                 const std::shared_ptr<BlockAllocatorManager>& swa_block_allocator_manager);
 
 // Compressor-specific per-batch attention input tensors.
 // Each tensor is a view sliced from CompressorSharedAttentionMeta's backing tensors.
@@ -220,6 +247,11 @@ struct MqaAttentionMeta {
   // Tensor views of the shared backing tensors
   Tensor raw_out_loc_tensor;
   Tensor swa_block_indices_tensor;
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+  // Disjoint slices for this flash/paged group, never shared with C1/C2 top-k.
+  Tensor sm120_swa_indices_tensor;
+  Tensor sm120_swa_lengths_tensor;
+#endif
   Tensor c128_block_indices_tensor;
   Tensor c128_topk_lengths_tensor;
 
@@ -235,6 +267,11 @@ struct MqaAttentionMeta {
   // Non-contiguous SWA cache buffer support.
   // True when any request in this flash batch has non-contiguous swa_kv_cache_block_idx_offsets.
   bool has_non_contiguous_swa = false;
+  // This meta group's reserved starting slot in MqaSharedAttentionMeta::swa_cache_buffer (see its
+  // swa_buffer_cursor comment). Set once per PrepareMqaFlash/PrepareMqaPaged call by
+  // ReserveSwaBufferRegion, before PrepareSwaCopyLists/PrepareOutLoc/PrepareBlockIndicesAndTopkLengths
+  // run -- all three must start their own per-request slot accumulation from this same value.
+  int swa_buffer_region_start = 0;
   // Device tensor views (sliced from MqaSharedAttentionMeta backing tensors) for BatchMemoryD2D.
   Tensor swa_pre_copy_src_tensor;  // pool blocks → buffer (historical SWA window)
   Tensor swa_pre_copy_dst_tensor;
@@ -247,8 +284,15 @@ struct MqaAttentionMeta {
   std::vector<uint64_t> swa_post_copy_dst_host;
 
   void Reset() {
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+    sm120_swa_indices_tensor = Tensor{};
+    sm120_swa_lengths_tensor = Tensor{};
+#endif
     raw_out_loc_host.clear();
     has_non_contiguous_swa = false;
+    swa_buffer_region_start = 0;
+    // Drop last batch's views: a fresh Prepare* call re-slices them, and a flash-only or decode-only
+    // batch must not leave a stale view pointing into another meta's rows.
     swa_pre_copy_src_host.clear();
     swa_pre_copy_dst_host.clear();
     swa_post_copy_src_host.clear();

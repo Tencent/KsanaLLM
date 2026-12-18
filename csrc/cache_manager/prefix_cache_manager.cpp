@@ -6,25 +6,83 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 #include "cache_manager/base_cache_manager.h"
+#include "cache_manager/cache_event_ring.h"
+#include "configure/environment.h"
 #include "runtime/request_state.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"
+#include "utils/singleton.h"
 #include "utils/status.h"
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
+
+// skip = align_down(FA命中token − window, block)。FA 不足 window 时为 0。
+static size_t AlignDownSwaEncoderReplaySkip(size_t fa_tokens, size_t sliding_window_size, size_t block_token_num) {
+  if (block_token_num == 0 || fa_tokens <= sliding_window_size) {
+    return 0;
+  }
+  return ((fa_tokens - sliding_window_size) / block_token_num) * block_token_num;
+}
+
+// 现网空 mask=全入库。encoder replay 空 mask=不入库，避免漏打标把近似 SWA 写进共享池。
+static bool ShouldPersistSwaBlock(const PrefixCachedRequest* request, size_t block_index, bool encoder_replay) {
+  if (request->swa_block_persist.empty()) {
+    return !encoder_replay;
+  }
+  if (block_index >= request->swa_block_persist.size()) {
+    return false;
+  }
+  return request->swa_block_persist[block_index] != 0;
+}
+
+// persist=false 时不得 SetSWABlockContentFixed，否则后续查询会把 SWA 当命中终点。
+// Returns whether the block's state was actually marked persisted. Callers must key endpoint flags off this
+// value: the function silently skips in request-private mode and when the encoder-replay mask says 0.
+static bool MaybePersistSwaBlock(SWACacheManager* swa_cache_manager, PrefixCachedRequest* request, size_t block_index,
+                                 size_t fa_block_id, bool encoder_replay) {
+  if (swa_cache_manager == nullptr) {
+    return false;
+  }
+  const bool persist =
+      !swa_cache_manager->IsRequestPrivateMode() && ShouldPersistSwaBlock(request, block_index, encoder_replay);
+  KLLM_LOG_DEBUG << "SWA persist decision req_id=" << request->req_id << " block_index=" << block_index
+                 << " persist_len=" << request->swa_block_persist.size() << " persist=" << persist
+                 << " fa_block_id=" << fa_block_id;
+  if (persist) {
+    swa_cache_manager->SetSWABlockContentFixed(fa_block_id);
+  }
+  return persist;
+}
+
+bool PrefixCacheManager::IsKdaSnapshotPool() const {
+  return swa_cache_manager_ != nullptr && cache_manager_config_.sliding_window_size == 1;
+}
 
 PrefixCacheManager::PrefixCacheManager(const CacheManagerConfig& cache_manager_config,
                                        std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group,
                                        std::shared_ptr<BlockAllocatorGroupInterface> swa_block_allocator_group)
     : BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>(cache_manager_config, block_allocator_group) {
   cache_manager_config_ = cache_manager_config;
+
+  // GDN（linear attn）语义标记（= use_linear_attn，prefix cache 关也成立）。
+  const auto& model_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
+  use_linear_attn_ = model_cfg != nullptr && model_cfg->use_linear_attn;
+  BatchSchedulerConfig batch_cfg;
+  if (Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_cfg).OK() &&
+      batch_cfg.dspark_block_size == 0) {
+    // DSpark reuses mtp_step_num for its draft block size, writes to private SWA without shifting
+    // the prefix boundary row, and never replays NextN boundaries. Only NextN MTP needs COW.
+    mtp_step_num_ = batch_cfg.mtp_step_num;
+  }
 
   root_cached_block_ = new PrefixCachedBlock();
   root_cached_block_->is_root = true;
@@ -35,6 +93,12 @@ PrefixCacheManager::PrefixCacheManager(const CacheManagerConfig& cache_manager_c
     swa_cache_manager_ =
         std::make_unique<SWACacheManager>(swa_block_allocator_group, cache_manager_config_.sliding_window_size,
                                           cache_manager_config_.block_token_num, is_contiguous_swa_mode);
+    // Kunlun bounded replay maps every below-floor window slot to the reserved zero block (physical row 0).
+    // ReserveReplayZeroBlock is a no-op on backends that do not map a zero row.
+    if (cache_manager_config_.enable_request_private_swa || cache_manager_config_.enable_swa_encoder_replay) {
+      swa_cache_manager_->ReserveReplayZeroBlock();
+    }
+    swa_cache_manager_->SetRequestPrivateMode(cache_manager_config_.enable_request_private_swa);
   }
 }
 
@@ -42,6 +106,12 @@ PrefixCacheManager::~PrefixCacheManager() {
   KLLM_LOG_DEBUG << "PrefixCacheManager destroyed.";
   delete root_cached_block_;
 }
+
+bool PrefixCacheManager::TryReserveDummyPage(PrefixCachedBlock* /*cached_block*/, int /*memory_block_id*/) {
+  return false;
+}
+
+void PrefixCacheManager::CheckDummyReservation() {}
 
 void PrefixCacheManager::InitializeCachedBlocks() {
   size_t total_device_block_num = block_allocator_group_->GetDeviceBlockAllocator()->GetFreeBlockNumber();
@@ -54,11 +124,33 @@ void PrefixCacheManager::InitializeCachedBlocks() {
     std::vector<int> blocks;
     block_allocator_group_->GetDeviceBlockAllocator(0)->AllocateBlocks(1, blocks);
     cached_block->memory_block_id = blocks[0];
+    if (TryReserveDummyPage(cached_block, blocks[0])) {
+      continue;
+    }
     free_cached_blocks_.push(cached_block);
   }
+  CheckDummyReservation();
   KLLM_LOG_DEBUG << "PrefixCacheManager initialized, device num:" << block_device_num_
                  << ", device block num:" << free_cached_blocks_.size()
                  << ", host block num:" << block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber();
+}
+
+void PrefixCacheManager::SetCacheEventRing(CacheEventRing* ring, size_t rank) {
+  // The full-attention prefix metric does not account for hybrid state.
+  if (swa_cache_manager_ || use_linear_attn_) {
+    if (rank == 0) KLLM_LOG_WARNING << "Cache event reporting uses load only for SWA or linear attention";
+    return;
+  }
+  cache_events_ = ring;
+  cache_event_rank_ = rank;
+}
+
+bool PrefixCacheManager::ClearCacheForEventRecovery() {
+  size_t freed_fa = 0;
+  size_t freed_swa = 0;
+  size_t skipped_swa = 0;
+  ClearAllCachedBlocks(freed_fa, freed_swa, skipped_swa);
+  return root_cached_block_->children.empty() && skipped_swa == 0;
 }
 
 std::shared_ptr<BlockAllocatorGroupInterface> PrefixCacheManager::GetBlockAllocatorGroup() const {
@@ -94,16 +186,30 @@ size_t PrefixCacheManager::GetUsedBlockNumber() {
   return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::GetDeviceUsedBlockNumber() - GetUsableBlockNumber();
 }
 
-size_t PrefixCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens, size_t mtp_step_num) {
+size_t PrefixCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens, size_t draft_token_num) {
   const auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     KLLM_THROW(FormatStr("Get step block number for req %d error, req not exist.", req_id));
   }
   const size_t block_token_num = cache_manager_config_.block_token_num;
-  // 与 DirectCacheManager 保持一致：input 和 mtp_step_num 分别按 block 向上取整。
+  // 与 DirectCacheManager 保持一致：input 和 draft_token_num 分别按 block 向上取整。
   const size_t input_blocks = (input_token_lens + block_token_num) / block_token_num;
-  const size_t mtp_blocks = (mtp_step_num + block_token_num - 1) / block_token_num;
-  const size_t total_require_block_num = input_blocks + mtp_blocks;
+  const size_t draft_blocks = (draft_token_num + block_token_num - 1) / block_token_num;
+  if (use_linear_attn_ && cache_manager_config_.linear_attn_sparse_snapshot_enabled) {
+    it->second->swa_snapshot_lookahead_blocks = std::max(it->second->swa_snapshot_lookahead_blocks, draft_blocks);
+  }
+  if (cache_manager_config_.linear_attn_prefill_snapshot_enabled && it->second->req_state == RequestState::kWaiting) {
+    auto& checkpoints = it->second->prefill_snapshot_blocks;
+    checkpoints.clear();
+    const size_t reusable_blocks = input_token_lens == 0 ? 0 : (input_token_lens - 1) / block_token_num;
+    const size_t branch_blocks = it->second->prefill_snapshot_boundary / block_token_num;
+    for (size_t blocks : {branch_blocks, reusable_blocks}) {
+      if (blocks > it->second->shared_block_num && blocks <= reusable_blocks) checkpoints.push_back(blocks - 1);
+    }
+    std::sort(checkpoints.begin(), checkpoints.end());
+    checkpoints.erase(std::unique(checkpoints.begin(), checkpoints.end()), checkpoints.end());
+  }
+  const size_t total_require_block_num = input_blocks + draft_blocks;
   return total_require_block_num - std::min(total_require_block_num, it->second->cached_blocks.size());
 }
 
@@ -132,6 +238,10 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
       FormatStr("GetRequestPrefixBlockNumber(Internal): req %d is in state %d, expected kWaiting or kRemoteLoading.",
                 req_id, static_cast<int>(request->req_state)));
 
+  // SWA window sizing uses the physical block size because the SWA window is measured in tokens.
+  const size_t physical_block_token_num = cache_manager_config_.block_token_num;
+  const size_t block_token_num = physical_block_token_num;
+
   // Check whether existed blocks is still valid.
   if (!request->cached_blocks.empty()) {
     for (size_t i = 0; i < request->cached_blocks.size(); ++i) {
@@ -140,8 +250,7 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
 
       // Make sure the block is not changed. Not check token size, just believe it.
       if (cb->parent == cb_prev && cb->is_shareable && cb->is_device_location &&
-          CheckSameTokens(cb, input_token_ids.data() + (i * cache_manager_config_.block_token_num),
-                          cache_manager_config_.block_token_num)) {
+          CheckSameTokens(cb, input_token_ids.data() + (i * block_token_num), block_token_num)) {
         continue;
       }
 
@@ -166,7 +275,6 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
   //   candidate last=6: window=[4,5], both present  → valid ✓
   //   → last_swa_valid_idx = 6
 
-  const size_t block_token_num = cache_manager_config_.block_token_num;
   // 查询上限：match_token_num = check_token_num - 1，再按 block 下取整。
   // 效果：至少留 1 个 token（最多少匹配 1 整块）参与 prefill 算 Q/logits，无需查询侧全命中回退。
   // 当 check_token_num 为 block_token_num 整数倍时，实际少匹配一个完整 block。
@@ -181,7 +289,8 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
   size_t sliding_window_blocks = 0;
   if (swa_cache_manager_ != nullptr && cache_manager_config_.sliding_window_size > 0) {
     // Round up so that a partial block at the window boundary is included.
-    sliding_window_blocks = (cache_manager_config_.sliding_window_size + block_token_num - 1) / block_token_num;
+    sliding_window_blocks =
+        (cache_manager_config_.sliding_window_size + physical_block_token_num - 1) / physical_block_token_num;
   }
 
   // Phase 1: pure FA-tree scan — find the furthest valid position.
@@ -243,6 +352,16 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
     // Update the consecutive-streak counter:
     //   - If the new block has a valid SWA entry, extend the streak.
     //   - Otherwise the streak is broken; reset to 0.
+    if (IsKdaSnapshotPool()) {
+      // KDA: a legal endpoint needs BOTH conditions. The flag only says "a prefill step ended here";
+      // it is not cleared when the slot is released, so an evicted slot would re-bind empty and the
+      // model would restore uninitialised state -- a silent false hit. IsSWABlockValid also has to
+      // pass, keyed by the tree block id (same id the slot was bound with).
+      if (cur_block->has_linear_attn_snapshot && swa_cache_manager_->IsSWABlockValid(cur_block->block_id)) {
+        last_swa_valid_idx = i + 1;
+      }
+      continue;
+    }
     if (swa_cache_manager_->IsSWABlockValid(cur_block->block_id)) {
       ++swa_valid_in_window;
     } else {
@@ -260,11 +379,18 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
 
   // last_fa_valid_idx: the full FA-matched count before any SWA truncation.
   const size_t last_fa_valid_idx = request->cached_blocks.size();
+  // A branch can match FA pages without having a usable state snapshot yet.
+  // Preserve that boundary before clipping the hit to its materialized state.
+  request->prefill_snapshot_boundary = cache_manager_config_.linear_attn_prefill_snapshot_enabled && use_linear_attn_ &&
+                                               swa_cache_manager_ != nullptr && last_fa_valid_idx > last_swa_valid_idx
+                                           ? last_fa_valid_idx * block_token_num
+                                           : 0;
+
+  const bool encoder_replay = cache_manager_config_.enable_swa_encoder_replay && sliding_window_blocks > 0;
 
   if (need_swa_align) {
-    // Truncate cached_blocks to the furthest fully-valid SWA position.
-    // When SWA is disabled the full FA-matched set is kept unchanged.
-    if (sliding_window_blocks > 0) {
+    // encoder replay 保全部 FA 命中，不截断、不进 remote loading。
+    if (sliding_window_blocks > 0 && !encoder_replay) {
       request->cached_blocks.resize(last_swa_valid_idx);
     }
   } else {
@@ -273,6 +399,13 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
     // fa_prefix_block_num records the full FA-matched count for AllocateBlocksForRemoteCache.
     request->fa_prefix_block_num = last_fa_valid_idx;
     request->is_remote_loading = true;
+  }
+
+  // A prefix lookup is a real FA cache hit. Refresh every block on the usable
+  // matched path, including blocks retained from a previous lookup of this
+  // waiting request. This does not reserve KV; allocation still does that.
+  for (PrefixCachedBlock* cb : request->cached_blocks) {
+    TouchCachedBlock(cb);
   }
 
   // Phase 2: Populate swa_window_fa_block_ids with the FA block ids in the SWA window
@@ -295,9 +428,33 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
     // For need_swa_align=true, cached_blocks was truncated to last_swa_valid_idx, so
     // cached_blocks.size() == last_swa_valid_idx.
     // For need_swa_align=false, cached_blocks.size() == last_fa_valid_idx >= last_swa_valid_idx.
+    //
+    // Release any real holder registrations before dropping this request's own reference to
+    // them. The state guard above only guarantees req_state is kWaiting/kRemoteLoading *now* --
+    // it does not guarantee this is this request's *first* time through this function. A request
+    // that previously reached kRunning (AllocateRequestBlocksInternal called AcquireSWABlock for
+    // every entry then in this list) and was later reset back to kWaiting for recompute (see
+    // ContinuousBatchingStrategy::ResetRequest / SyncRecomputeRequest) is exactly such a
+    // re-entry: ResetRequest's normal path already calls DestroyFinishedRequest, which releases
+    // these holders, but the deferred-destroy branch (pending async global-cache put) is designed
+    // to park the request out of waiting_queue until the real destroy runs -- a future bug in that
+    // gate (or a yet-undiscovered path that resets req_state without a full DestroyFinishedRequest)
+    // would otherwise let this blind clear() orphan live holders: the SWA cache manager would keep
+    // considering req_id an active holder of these fa_block_ids forever (active_req_ids never
+    // emptied), permanently denying them to every other request and eventually draining the pool
+    // into the scheduler livelock this comment is here to prevent. SetReclaimable is a no-op for
+    // any entry that was never a real holder (e.g. a prior call's Phase-2 prediction that never
+    // reached AllocateRequestBlocks), so this is safe to run unconditionally on every re-entry.
+    for (size_t fa_id : request->swa_window_fa_block_ids) {
+      swa_cache_manager_->SetReclaimable(req_id, fa_id);
+    }
     request->swa_window_fa_block_ids.clear();
     request->swa_window_block_idxs.clear();
-    if (last_swa_valid_idx > 0) {
+    // 窗口重算：绑定标志必须跟随窗口内容复位，否则后续 Allocate 会误判"已绑定"而跳过重绑，
+    // replay 窗口的行会退回 -1（本功能要修的空洞）；反之窗口已空而标志仍为真也会漏算 holder。
+    request->replay_tail_swa_bound = false;
+    request->encoder_replay_fa_preallocated = false;
+    if (last_swa_valid_idx > 0 && !encoder_replay) {
       // 查询已硬上限 match_token_num=check-1，无需为全命中回退额外扩展窗口。
       const size_t win_start =
           (last_swa_valid_idx >= sliding_window_blocks) ? last_swa_valid_idx - sliding_window_blocks : 0;
@@ -318,6 +475,9 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
   // number of matched blocks from the FA tree instead.
   swa_shared_block_num = (sliding_window_blocks == 0) ? last_fa_valid_idx : last_swa_valid_idx;
   fa_shared_block_num = (need_swa_align || sliding_window_blocks == 0) ? swa_shared_block_num : last_fa_valid_idx;
+  if (encoder_replay && need_swa_align) {
+    fa_shared_block_num = last_fa_valid_idx;
+  }
 
   const size_t total_blocks_needed = (check_token_num + block_token_num - 1) / block_token_num;
   fa_unique_block_num = total_blocks_needed - std::min(total_blocks_needed, fa_shared_block_num);
@@ -325,6 +485,30 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
   fa_shared_token_num = fa_shared_block_num * block_token_num;
   swa_shared_token_num = swa_shared_block_num * block_token_num;
   request->shared_block_num = swa_shared_block_num;
+  if (encoder_replay && need_swa_align) {
+    fa_shared_token_num = AlignDownSwaEncoderReplaySkip(last_fa_valid_idx * block_token_num,
+                                                        cache_manager_config_.sliding_window_size, block_token_num);
+    request->shared_block_num = last_fa_valid_idx;
+  }
+  // Freeze the external hit. UpdateRequestTokens later stores the publish
+  // cursor in shared_block_num, and that cursor must not become the COW index.
+  request->nextn_hit_block_num = request->shared_block_num;
+
+  // last_swa>0 才是 SWA 树命中；encoder replay skip 来自 last_fa，两者必须拆开看。
+  if (encoder_replay) {
+    size_t swa_valid_block_num = 0;
+    if (swa_cache_manager_ != nullptr) {
+      for (const PrefixCachedBlock* block : request->cached_blocks) {
+        if (swa_cache_manager_->IsSWABlockValid(block->block_id)) {
+          ++swa_valid_block_num;
+        }
+      }
+    }
+    KLLM_LOG_DEBUG << "encoder replay prefix query req_id=" << req_id
+                   << " encoder_replay=1 last_fa=" << last_fa_valid_idx << " last_swa=" << last_swa_valid_idx
+                   << " swa_valid_blocks=" << swa_valid_block_num << " skip_tokens=" << fa_shared_token_num
+                   << " shared_blocks=" << request->shared_block_num;
+  }
 
   return Status();
 }
@@ -332,8 +516,8 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberInternal(
 Status PrefixCacheManager::GetRequestPrefixBlockNumber(int64_t req_id, const std::vector<int>& input_token_ids,
                                                        size_t check_token_num, size_t& shared_block_num,
                                                        size_t& unique_block_num, size_t& shared_token_num) {
-  // need_swa_align=true: fa_shared_block_num == swa_shared_block_num after the call.
-  // Expose FA-side values as the canonical shared/unique/token counts.
+  // 现网：shared_token_num == shared_block_num * block_token_num。
+  // encoder replay：shared_block_num 为 FA 块数，shared_token_num 为 skip（少一个末窗 block）。
   size_t swa_shared_block_num = 0;
   size_t swa_unique_block_num = 0;
   size_t swa_shared_token_num = 0;
@@ -351,6 +535,15 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumberBeforeRemoteCacheLoading(
                                              /*need_swa_align=*/false, fa_shared_block_num, fa_unique_block_num,
                                              fa_shared_token_num, swa_shared_block_num, swa_unique_block_num,
                                              swa_shared_token_num);
+}
+
+void PrefixCacheManager::SetSwaBlockPersist(int64_t req_id, const std::vector<uint8_t>& persist) {
+  // 找不到请求时忽略：调度可能在 Destroy 之后补一次空 persist。
+  auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end()) {
+    return;
+  }
+  it->second->swa_block_persist = persist;
 }
 
 bool PrefixCacheManager::CheckSameTokens(const PrefixCachedBlock* block, const int* start, size_t len) {
@@ -385,9 +578,16 @@ PrefixCachedBlock* PrefixCacheManager::CreateCachedBlock(size_t block_id) {
 }
 
 void PrefixCacheManager::ResetCachedBlock(PrefixCachedBlock* cached_block) {
-  // Keep block id unchanged, reset hashcode.
+  // A tree block must leave evictable_cached_leaves_ before its sequence is reset.
+  // FreeCachedBlocks removes the candidate first and calls ForgetCachedBlock after reset.
 
+  if (cached_block->event_id != CacheEventRing::kNoEventId) {
+    cache_events_->Remove(cache_event_rank_, cached_block->event_id);
+    cached_block->event_id = CacheEventRing::kNoEventId;
+  }
+  cached_block->last_access_seq = 0;
   cached_block->is_shareable = false;
+  cached_block->has_linear_attn_snapshot = false;
   cached_block->is_device_location = true;
   EraseFlexibleCacheMap(cached_block);
   cached_block->token_ids.clear();
@@ -632,7 +832,7 @@ void PrefixCacheManager::FreeCachedBlockRecursively(PrefixCachedBlock* cached_bl
   }
 
   // First process all children.
-  for (auto pair : cached_block->children) {
+  for (const auto& pair : cached_block->children) {
     FreeCachedBlockRecursively(pair.second, free_blocks, free_num);
   }
 
@@ -650,71 +850,111 @@ void PrefixCacheManager::FreeCachedBlockRecursively(PrefixCachedBlock* cached_bl
   free_num += 1;
 }
 
-void PrefixCacheManager::ClearAllCachedBlocksForTest(size_t& freed_fa_block_num, size_t& freed_swa_block_num) {
-  // FreeCachedBlocks 会按 FA 树回收，并对解绑的 FA 调 FreeSWABlock；再扫一遍兜底残留 SWA。
+void PrefixCacheManager::ClearAllCachedBlocks(size_t& freed_fa_block_num, size_t& freed_swa_block_num,
+                                              size_t& skipped_active_swa_block_num) {
+  // FreeCachedBlocks 只从可回收叶子（active_requests 为空）里选，不会碰在途请求的 FA 块；
+  // 随后再扫一遍兜底残留 SWA，但只回收 ref_count==0 的块，仍被在途请求持有的一律保留。
   FreeCachedBlocks(static_cast<size_t>(1e8), freed_fa_block_num);
   freed_swa_block_num = 0;
+  skipped_active_swa_block_num = 0;
   if (swa_cache_manager_ != nullptr) {
-    freed_swa_block_num = swa_cache_manager_->FreeAllBlocks();
+    freed_swa_block_num = swa_cache_manager_->FreeAllReclaimableBlocks(skipped_active_swa_block_num);
   }
 }
 
 bool PrefixCacheManager::FreeCachedBlocks(size_t block_num, size_t& free_block_num,
                                           const std::vector<PrefixCachedBlock*>& reserved_blocks) {
   free_block_num = 0;
+  if (block_num == 0) {
+    return true;
+  }
   std::vector<PrefixCachedBlock*> free_blocks;
 
-  // Build an O(1) lookup set for reserved blocks. The reserved vector is a full copy of the
-  // requesting request's cached_blocks (~1000 ptrs for a 16k-token req); a per-scanned-block
-  // std::find made FreeCachedBlocks O(scanned x reserved), which collapsed decode throughput
-  // once the free pool stayed exhausted under a large awaiting-prefill backlog.
-  std::unordered_set<PrefixCachedBlock*> reserved_set(reserved_blocks.begin(), reserved_blocks.end());
+  // Only build the reserved lookup when needed. The vector may be a full copy of
+  // the requesting request's cached_blocks; repeated linear membership checks
+  // made FreeCachedBlocks O(scanned x reserved) under Decode pressure.
+  std::unordered_set<PrefixCachedBlock*> reserved_set;
 
-  // Loop timeline from end to begin.
-  for (auto it = timed_cached_blocks_.rbegin(); it != timed_cached_blocks_.rend(); ++it) {
-    PrefixCachedBlock* cb = *it;
-
-    // Skip reserved blocks.
-    if (!reserved_set.empty()) {
-      if (reserved_set.count(cb) != 0) {
-        continue;
+  // Evict the least recently used reclaimable leaf. Removing an internal node
+  // would discard its entire suffix subtree, often freeing far more than the
+  // requested number of blocks and losing shared prefixes. Build the heap
+  // only on eviction: a prefix hit updates each matched block's timestamp
+  // in O(1) time instead of reordering a tree on every touch.
+  using EvictableLeafKey = std::pair<uint64_t, PrefixCachedBlock*>;
+  auto more_recent = [](const EvictableLeafKey& a, const EvictableLeafKey& b) { return a.first > b.first; };
+  std::vector<EvictableLeafKey> eviction_heap;
+  if (block_num == 1) {
+    // Usually the oldest leaf is not reserved. Check it once before building
+    // either a heap or a reserved lookup set.
+    const auto it = std::min_element(
+        evictable_cached_leaves_.begin(), evictable_cached_leaves_.end(),
+        [](const PrefixCachedBlock* a, const PrefixCachedBlock* b) { return a->last_access_seq < b->last_access_seq; });
+    PrefixCachedBlock* oldest = it == evictable_cached_leaves_.end() ? nullptr : *it;
+    if (oldest != nullptr &&
+        std::find(reserved_blocks.begin(), reserved_blocks.end(), oldest) != reserved_blocks.end()) {
+      reserved_set.insert(reserved_blocks.begin(), reserved_blocks.end());
+      oldest = nullptr;
+      for (PrefixCachedBlock* cb : evictable_cached_leaves_) {
+        if (reserved_set.count(cb) == 0 && (oldest == nullptr || cb->last_access_seq < oldest->last_access_seq)) {
+          oldest = cb;
+        }
       }
     }
-
-    // Skip if unfilled, unexpected, all block in timeline should be filled.
-    if (!cb->is_shareable) {
-      KLLM_LOG_DEBUG << "FreeCachedBlocks should not arrive here, unfilled block in timeline.";
-      continue;
+    if (oldest != nullptr) {
+      eviction_heap.emplace_back(oldest->last_access_seq, oldest);
     }
-
-    if (cb->active_requests.empty()) {
-      // Take it and all its children from tree.
-      auto it2 = cb->parent->children.find(cb->token_ids);
-      if (it2 != cb->parent->children.end()) {
-        cb->parent->children.erase(it2);
+  } else {
+    reserved_set.insert(reserved_blocks.begin(), reserved_blocks.end());
+    eviction_heap.reserve(evictable_cached_leaves_.size());
+    for (PrefixCachedBlock* cb : evictable_cached_leaves_) {
+      if (reserved_set.count(cb) == 0) {
+        eviction_heap.emplace_back(cb->last_access_seq, cb);
       }
-      FreeCachedBlockRecursively(cb, free_blocks, free_block_num);
     }
-
-    if (free_block_num >= block_num) {
-      break;
-    }
+    std::make_heap(eviction_heap.begin(), eviction_heap.end(), more_recent);
   }
 
-  // Remove from timed block list here, because could not erase in itself's loop.
-  for (PrefixCachedBlock* cb : free_blocks) {
-    RemoveCachedBlockFromTimedList(cb);
+  while (free_block_num < block_num && !eviction_heap.empty()) {
+    std::pop_heap(eviction_heap.begin(), eviction_heap.end(), more_recent);
+    PrefixCachedBlock* cb = eviction_heap.back().second;
+    eviction_heap.pop_back();
+    if (evictable_cached_leaves_.erase(cb) == 0) {
+      continue;
+    }
+    KLLM_CHECK_WITH_INFO(cb->is_shareable && cb->children.empty() && cb->active_requests.empty(),
+                         "FA LRU selected a non-reclaimable leaf.");
+    PrefixCachedBlock* parent = cb->parent;
+    KLLM_CHECK_WITH_INFO(parent != nullptr, "FA LRU selected a block without a parent.");
+    // A same-key child may already have replaced this entry. Only detach the
+    // selected block if it is still the mapped child.
+    auto child_it = parent->children.find(cb->token_ids);
+    if (child_it != parent->children.end() && child_it->second == cb) {
+      parent->children.erase(child_it);
+    }
+    FreeCachedBlockRecursively(cb, free_blocks, free_block_num);
+    for (PrefixCachedBlock* freed : free_blocks) {
+      ForgetCachedBlock(freed);
+    }
+    // Scratch buffer: cleared so each pass forgets only the blocks it freed.
+    free_blocks.clear();
+    // The parent only joins the candidate set after its last child is gone.
+    RefreshEvictableLeaf(parent);
+    // Only the multi-block path reaches this point: one reclaimed block already
+    // satisfies block_num == 1, and that path is the one that fills reserved_set,
+    // so the reserved check below is reliable.
+    if (free_block_num < block_num && evictable_cached_leaves_.count(parent) != 0 && reserved_set.count(parent) == 0) {
+      eviction_heap.emplace_back(parent->last_access_seq, parent);
+      std::push_heap(eviction_heap.begin(), eviction_heap.end(), more_recent);
+    }
   }
 
   return free_block_num >= block_num;
 }
 
-Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* cached_request, int64_t req_id,
-                                                         std::vector<int>& req_block_ids, size_t fa_block_num,
-                                                         size_t minimum_swa_block_num,
-                                                         bool disable_swa_block_num_adjust,
-                                                         std::vector<int>& new_fa_block_ids,
-                                                         std::vector<int>& new_swa_fa_offsets) {
+Status PrefixCacheManager::AllocateRequestBlocksInternal(
+    PrefixCachedRequest* cached_request, int64_t req_id, std::vector<int>& req_block_ids, size_t fa_block_num,
+    size_t minimum_swa_block_num, bool disable_swa_block_num_adjust, std::vector<int>& new_fa_block_ids,
+    std::vector<int>& new_swa_fa_offsets, bool defer_encoder_replay_binding) {
   // SWA 只能绑在本轮新分配的 FA 上；调用方若算出 minimum_swa > fa_block_num，属参数错误。
   // 这里返回 Status 而不是 abort，避免线上误算直接打崩整个 serving。
   if (fa_block_num < minimum_swa_block_num) {
@@ -742,6 +982,41 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
                     FormatStr("AllocateRequestBlocksInternal: GetAllocatableSWACache failed for req %d.", req_id));
     }
   }
+  if (swa_cache_manager_ != nullptr && cache_manager_config_.linear_attn_prefill_snapshot_enabled) {
+    const size_t first_new_block = cached_request->cached_blocks.size();
+    for (size_t block : cached_request->prefill_snapshot_blocks) {
+      if (block >= first_new_block && block < first_new_block + fa_block_num) {
+        new_swa_fa_offsets.push_back(static_cast<int>(block));
+      }
+    }
+    std::sort(new_swa_fa_offsets.begin(), new_swa_fa_offsets.end());
+    new_swa_fa_offsets.erase(std::unique(new_swa_fa_offsets.begin(), new_swa_fa_offsets.end()),
+                             new_swa_fa_offsets.end());
+    if (new_swa_fa_offsets.size() >
+        swa_cache_manager_->GetAvailableBlockCount(cached_request->swa_window_fa_block_ids)) {
+      return Status(RET_OUT_OF_DEVICE_MEMORY, "Insufficient SWA capacity for intermediate prefill checkpoints");
+    }
+  }
+  if (!defer_encoder_replay_binding && swa_cache_manager_ && swa_cache_manager_->IsRequestPrivateMode() &&
+      cache_manager_config_.enable_swa_encoder_replay && !cached_request->replay_tail_swa_bound) {
+    const size_t fa_tokens = cached_request->shared_block_num * cache_manager_config_.block_token_num;
+    const size_t skip_block = AlignDownSwaEncoderReplaySkip(fa_tokens, cache_manager_config_.sliding_window_size,
+                                                            cache_manager_config_.block_token_num) /
+                              cache_manager_config_.block_token_num;
+    const size_t end = std::min(cached_request->shared_block_num, cached_request->cached_blocks.size());
+    size_t missing = new_swa_fa_offsets.size();
+    const std::unordered_set<size_t> existing(cached_request->swa_window_block_idxs.begin(),
+                                              cached_request->swa_window_block_idxs.end());
+    for (size_t b = skip_block; b < end; ++b) {
+      if (!existing.count(b) &&
+          swa_cache_manager_->GetSWAMemoryBlockId(req_id, cached_request->cached_blocks[b]->block_id) < 0) {
+        ++missing;
+      }
+    }
+    if (missing > swa_cache_manager_->GetAvailableBlockCount()) {
+      return Status(RET_OUT_OF_DEVICE_MEMORY, "Insufficient private SWA capacity for replay and new token blocks");
+    }
+  }
   // ── End SWA resource check ───────────────────────────────────────────────────
 
   // Ensure enough FA blocks are available; evict unreferenced cached blocks if needed.
@@ -750,10 +1025,11 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
     needed_blocks = fa_block_num - free_cached_blocks_.size();
   }
 
-  const std::vector<PrefixCachedBlock*> reserved_blocks =
+  const std::vector<PrefixCachedBlock*> empty_reserved_blocks;
+  const std::vector<PrefixCachedBlock*>& reserved_blocks =
       (cached_request->req_state == RequestState::kWaiting || cached_request->req_state == RequestState::kRunning)
           ? cached_request->cached_blocks
-          : std::vector<PrefixCachedBlock*>();
+          : empty_reserved_blocks;
 
   size_t free_block_num = 0;
   bool free_ok = true;
@@ -766,11 +1042,13 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
     size_t reusable_blocked_by_active = 0;
     size_t reusable_truly_free = 0;
     size_t reusable_in_reserved = 0;
+    size_t evictable_reserved = 0;
+    const std::unordered_set<PrefixCachedBlock*> reserved_set(reserved_blocks.begin(), reserved_blocks.end());
     for (PrefixCachedBlock* cb : reusable_cached_blocks_) {
-      const bool in_reserved = !reserved_blocks.empty() &&
-                               std::find(reserved_blocks.begin(), reserved_blocks.end(), cb) != reserved_blocks.end();
+      const bool in_reserved = reserved_set.count(cb) != 0;
       if (in_reserved) {
         ++reusable_in_reserved;
+        evictable_reserved += evictable_cached_leaves_.count(cb);
       } else if (!cb->active_requests.empty()) {
         ++reusable_blocked_by_active;
       } else {
@@ -788,7 +1066,10 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
                      << ", reusable_truly_free=" << reusable_truly_free
                      << ", reusable_blocked_by_active=" << reusable_blocked_by_active
                      << ", reusable_in_reserved=" << reusable_in_reserved
-                     << " | timed_total=" << timed_cached_blocks_.size()
+                     << ", evictable_leaves=" << evictable_cached_leaves_.size()
+                     << ", evictable_reserved=" << evictable_reserved
+                     << " | timed_total=" << timestamped_cached_blocks_.size()
+                     << ", dummy_reserved=" << GetDummyReservedBlockNumber()
                      << ", reserved_blocks=" << reserved_blocks.size() << ", cached_reqs=" << cached_requests_.size()
                      << ", host_free=" << host_free;
     return Status(RET_OUT_OF_DEVICE_MEMORY, FormatStr("AllocateRequestBlocksInternal: not enough FA blocks "
@@ -800,20 +1081,74 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
   // FA blocks pre-computed in the query phase (§4.0.3: SWA registration must follow FA
   // availability confirmation).  IncrementHitCount was already called in Phase 2; here we
   // only call AcquireSWABlock to register req_id as an active holder.
-  if (swa_cache_manager_ != nullptr) {
+  //
+  // A prefix-cache-hit window position's FA tree node and its paired SWA sub-block do NOT share
+  // a lifecycle: the FA node stays in the tree (and thus matchable) for as long as any request
+  // references it, but the SWA sub-block is independently reclaimable (UpdateRequestTokens calls
+  // SetReclaimable once a position slides out of a holder's own window) and can be evicted by
+  // SWACacheManager's LFU policy for a *different* fa_block_id once it has zero active holders --
+  // even though the FA tree node this virtual id is paired with is still perfectly valid. A later
+  // request whose Phase-2 query re-matches that same FA position then predicts a window entry
+  // whose SWA sub-block no longer exists. AcquireSWABlock alone is a silent no-op on a missing
+  // entry (see its early-return guard), so without the fallback below, "Fill SWA output
+  // parameters" (GetSWAMemoryBlockId < 0) would later drop that entry from this request's output
+  // offsets -- desyncing swa_kv_cache_block_idx_offsets from the window length other code
+  // (UpdateRequestTokens' trim, the compressor's tail-read bounds check) assumes, eventually
+  // aborting there. Re-materialize it instead of losing it.
+  // Tracks SWA references this call registered on req_id, so EVERY failure path below can undo
+  // them. Mirrors the encoder-replay branch's acquired_ids/allocated_ids handling.
+  //
+  // Why this matters: AcquireSWABlock inserts req_id into that block's active_req_ids, which makes
+  // it non-reclaimable and makes AllocateSWABlock refuse to replace it ("already has a
+  // non-reclaimable SWA block"). A request that fails to launch stays in waiting_queue and retries
+  // every schedule tick -- if its earlier acquisitions are not undone, it keeps holding those SWA
+  // blocks forever, every other request targeting the same fa_block_id is refused, and sustained
+  // prefix-cache pressure drains the pool until the scheduler livelocks (service stays up, nothing
+  // ever gets scheduled).
+  std::vector<size_t> swa_acquired_ids;
+  std::vector<size_t> swa_allocated_ids;
+  if (swa_cache_manager_ != nullptr && !defer_encoder_replay_binding) {
+    Status bind_status;
     for (size_t fa_id : cached_request->swa_window_fa_block_ids) {
-      swa_cache_manager_->AcquireSWABlock(req_id, fa_id);
+      if (swa_cache_manager_->GetSWAMemoryBlockId(fa_id) >= 0) {
+        swa_cache_manager_->AcquireSWABlock(req_id, fa_id);
+        swa_acquired_ids.push_back(fa_id);
+      } else if (swa_cache_manager_->AllocateSWABlock(req_id, fa_id, fa_id) < 0) {
+        bind_status = Status(RET_OUT_OF_DEVICE_MEMORY,
+                             FormatStr("AllocateRequestBlocksInternal: failed to re-materialize an evicted SWA block "
+                                       "(fa_block_id=%zu) for req %d's prefix-cache-hit window.",
+                                       fa_id, req_id));
+        break;
+      } else {
+        swa_allocated_ids.push_back(fa_id);
+      }
+    }
+    if (!bind_status.OK()) {
+      // No FA block has been popped yet at this point, so only this step's SWA bindings need undoing.
+      for (size_t fa_block_id : swa_acquired_ids) {
+        swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
+      }
+      for (size_t fa_block_id : swa_allocated_ids) {
+        swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
+        swa_cache_manager_->FreeSWABlock(fa_block_id);
+      }
+      return bind_status;
     }
   }
 
   // I donot want to check req block size here, because caller should guard this.
   const size_t req_block_num = req_block_ids.size();
-  // G3: Do not transition to kRunning when the request is in remote-loading state.
-  // AllocateBlocksForRemoteCache will set is_remote_loading_block_allocated=true, and
-  // ConfirmRemoteCacheLoadingResult will perform the correct kWaiting→kRunning transition.
-  if (req_block_num == 0 && !cached_request->is_remote_loading) {
-    cached_request->req_state = RequestState::kRunning;
-  }
+  // NOTE: the kWaiting->kRunning transition used to live here, gated on req_block_num==0.
+  // That is wrong: req_block_ids is the caller's (still-empty) output vector on every request's
+  // very first allocation call, so req_block_num==0 is trivially true regardless of whether
+  // fa_block_num>0 genuinely needs new blocks -- it does NOT mean "allocation already succeeded".
+  // The per-position loop below (fa_block_num>0 case) can still fail and return an OOM Status
+  // AFTER this point, leaving req_state stuck at kRunning with no new blocks actually bound.
+  // A later retry of this same still-kWaiting-from-the-scheduler's-view request then calls
+  // GetRequestPrefixBlockNumberInternal again and trips its "expected kWaiting or
+  // kRemoteLoading" state guard (observed crash, DCP+prefix+DSpark high concurrency / OOM
+  // pressure). Moved to just before the function's successful return (see below), where
+  // reaching that point unconditionally means every allocation step actually succeeded.
 
   // The prefix cache may be invalid. Refer to cached_request for the authoritative data and clean up the invalid parts.
   req_block_ids.resize(std::min(req_block_ids.size(), cached_request->cached_blocks.size()));
@@ -831,10 +1166,159 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
 
     // Associate request to prefill cached block.
     cb->active_requests[req_id] = std::make_pair(i, cached_request);
+    RefreshEvictableLeaf(cb);
   }
 
   // Build a fast lookup set from the positions returned by GetAllocatableSWACache.
   const std::unordered_set<int> swa_positions(new_swa_fa_offsets.begin(), new_swa_fa_offsets.end());
+
+  // ── encoder replay: bind the shared tail blocks the replayed window lands in ──────────────────
+  // The replay window [skip, fa_cached) sits inside FA blocks matched from the prefix tree, so no
+  // newly allocated block covers it and its rows would otherwise have no destination (raw_out_loc
+  // stays -1) and no reader. Binding SWA to those blocks gives the replayed KV a home and puts the
+  // window floor at the replay start. Nothing is marked content-fixed here, so this never turns into
+  // a cross-request SWA hit. Decoder replay uses request-private bindings even when another
+  // request already owns a physical SWA block for the same FA prefix; holders alone cannot
+  // isolate concurrent writes. The ordinary encoder-only path retains its existing binding policy.
+  //
+  // Idempotency is decided by the window *content*, not by `replay_tail_swa_bound`: shared_block_num
+  // also grows through paths that do not recompute the window (the decode-step fill after the request
+  // left prefill), so entries bound earlier can still be in the list while the flag is false.
+  // Re-binding them would append a duplicate index and break the strictly-ascending contract that
+  // V41SwaPoolTokenPos (offsets[0] + i) and the window front-trim rely on.
+  if (!defer_encoder_replay_binding && swa_cache_manager_ != nullptr &&
+      cache_manager_config_.enable_swa_encoder_replay &&
+      (!swa_cache_manager_->IsRequestPrivateMode() || !cached_request->replay_tail_swa_bound)) {
+    const size_t replay_block_token_num = cache_manager_config_.block_token_num;
+    const size_t fa_tokens = cached_request->shared_block_num * replay_block_token_num;
+    const size_t skip_tokens =
+        AlignDownSwaEncoderReplaySkip(fa_tokens, cache_manager_config_.sliding_window_size, replay_block_token_num);
+    const size_t skip_block = skip_tokens / replay_block_token_num;
+    const size_t replay_end_block = std::min(cached_request->shared_block_num, cached_request->cached_blocks.size());
+
+    auto& window_ids = cached_request->swa_window_fa_block_ids;
+    auto& window_idxs = cached_request->swa_window_block_idxs;
+    const std::unordered_set<size_t> window_idx_set(window_idxs.begin(), window_idxs.end());
+
+    if (skip_block < replay_end_block && window_idx_set.count(skip_block) == 0) {
+      size_t missing_num = 0;
+      for (size_t idx = skip_block; idx < replay_end_block; ++idx) {
+        if (window_idx_set.count(idx) != 0) {
+          continue;
+        }
+        if (swa_cache_manager_->GetSWAMemoryBlockId(req_id, cached_request->cached_blocks[idx]->block_id) < 0) {
+          ++missing_num;
+        }
+      }
+      if (missing_num > swa_cache_manager_->GetAvailableBlockCount(cached_request->swa_window_fa_block_ids)) {
+        return Status(RET_OUT_OF_DEVICE_MEMORY,
+                      FormatStr("AllocateRequestBlocksInternal: no SWA block for the encoder-replay window of req %d "
+                                "(missing=%zu, fa_tokens=%zu, skip=%zu).",
+                                req_id, missing_num, fa_tokens, skip_tokens));
+      }
+
+      std::vector<size_t> bound_ids;
+      std::vector<size_t> bound_idxs;
+      std::vector<size_t> allocated_ids;
+      std::vector<size_t> acquired_ids;
+      Status bind_status;
+      for (size_t idx = skip_block; idx < replay_end_block && bind_status.OK(); ++idx) {
+        if (window_idx_set.count(idx) != 0) {
+          // 该下标早前步骤已绑定并登记过 holder，重复绑定会多加一次引用。
+          continue;
+        }
+        const size_t fa_block_id = cached_request->cached_blocks[idx]->block_id;
+#ifdef ENABLE_KUNLUN
+        if (swa_cache_manager_->GetSWAMemoryBlockId(req_id, fa_block_id) >= 0) {
+          // Private bindings already belong exclusively to this request; observing one does not
+          // acquire new state and therefore must not add it to this step's rollback set.
+          if (!swa_cache_manager_->IsRequestPrivateMode()) {
+            swa_cache_manager_->AcquireSWABlock(req_id, fa_block_id);
+            acquired_ids.push_back(fa_block_id);
+          }
+#else
+        if (swa_cache_manager_->GetSWAMemoryBlockId(req_id, fa_block_id) >= 0) {
+          swa_cache_manager_->AcquireSWABlock(req_id, fa_block_id);
+          acquired_ids.push_back(fa_block_id);
+#endif
+        } else if (swa_cache_manager_->AllocateSWABlock(req_id, fa_block_id, idx) < 0) {
+          bind_status = Status(RET_OUT_OF_DEVICE_MEMORY,
+                               FormatStr("AllocateRequestBlocksInternal: failed to bind SWA for the encoder-replay "
+                                         "window of req %d (fa_block_id=%zu).",
+                                         req_id, fa_block_id));
+        } else {
+          allocated_ids.push_back(fa_block_id);
+        }
+        if (bind_status.OK()) {
+          bound_ids.push_back(fa_block_id);
+          bound_idxs.push_back(idx);
+        }
+      }
+      if (!bind_status.OK()) {
+        // Roll back only this step's bindings: no FA block has been popped yet at this point.
+        for (size_t fa_block_id : acquired_ids) {
+          swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
+        }
+        for (size_t fa_block_id : allocated_ids) {
+          if (swa_cache_manager_->IsRequestPrivateMode()) {
+            // 本步新分配、尚未进入窗口列表：private mode 下只回滚当前请求的精确 binding，
+            // 不能调用全局 FreeSWABlock，否则物理块仍留在 private map 中。
+            swa_cache_manager_->FreeRequestBlock(req_id, fa_block_id);
+          } else {
+            // 非 private mode（例如只开 encoder replay）：与全文件其它清理路径一致，先置
+            // reclaimable 再释放，否则会命中 FreeSWABlock 的 lifecycle 告警分支（该告警用于指示
+            // 调用方生命周期 bug）。这里不能走 FreeRequestBlock，它要求 private mode。
+            swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
+            swa_cache_manager_->FreeSWABlock(fa_block_id);
+          }
+        }
+        return bind_status;
+      }
+
+      // 按下标归并插入（而非无脑前插）：列表里可能已含 replay 起点之后的条目（例如 prefill 阶段
+      // 绑定并随窗口前向裁剪保留下来的尾块），归并后窗口下标保持严格升序。
+      if (!bound_idxs.empty()) {
+        std::vector<std::pair<size_t, size_t>> merged;
+        merged.reserve(window_idxs.size() + bound_idxs.size());
+        for (size_t i = 0; i < window_idxs.size(); ++i) {
+          merged.emplace_back(window_idxs[i], window_ids[i]);
+        }
+        for (size_t i = 0; i < bound_idxs.size(); ++i) {
+          merged.emplace_back(bound_idxs[i], bound_ids[i]);
+        }
+        std::stable_sort(merged.begin(), merged.end(),
+                         [](const std::pair<size_t, size_t>& lhs, const std::pair<size_t, size_t>& rhs) {
+                           return lhs.first < rhs.first;
+                         });
+        window_ids.clear();
+        window_idxs.clear();
+        for (const auto& entry : merged) {
+          window_idxs.push_back(entry.first);
+          window_ids.push_back(entry.second);
+        }
+      }
+      cached_request->replay_tail_swa_bound = true;
+      KLLM_LOG_DEBUG << "encoder replay swa window bound req=" << req_id << " fa_tokens=" << fa_tokens
+                     << " skip=" << skip_tokens << " skip_block=" << skip_block << " bound_blocks=" << bound_ids.size()
+                     << " window_size=" << cached_request->swa_window_fa_block_ids.size();
+    } else if (window_idx_set.count(skip_block) != 0 ||
+               (swa_cache_manager_->IsRequestPrivateMode() && skip_block == replay_end_block)) {
+      // 起点已在窗口内：绑定早前已完成（标志可能因窗口重算丢失），这里只把标志补回一致。
+      cached_request->replay_tail_swa_bound = true;
+    }
+
+    // 可执行不变量：模型侧按 offsets[0] + i 定位 SWA 行，窗口下标必须与数组等长且严格升序连续。
+    const auto& check_ids = cached_request->swa_window_fa_block_ids;
+    const auto& check_idxs = cached_request->swa_window_block_idxs;
+    bool window_ok = check_ids.size() == check_idxs.size();
+    for (size_t i = 0; window_ok && i < check_idxs.size(); ++i) {
+      window_ok = (check_idxs[i] == check_idxs[0] + i);
+    }
+    KLLM_CHECK_WITH_INFO(
+        window_ok, FormatStr("AllocateRequestBlocksInternal: req %d SWA window offsets must be strictly "
+                             "ascending and contiguous (ids=%zu, idxs=%zu, first=%zu).",
+                             req_id, check_ids.size(), check_idxs.size(), check_idxs.empty() ? 0 : check_idxs[0]));
+  }
 
   new_fa_block_ids.clear();
   new_fa_block_ids.reserve(fa_block_num);
@@ -851,6 +1335,18 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
                     req_id, alloc_guard.size(), cached_request->cached_blocks.size()));
     }
   }
+
+  // Tracks every fa_block_id in *this* loop that completed its SWA block binding (i.e. every
+  // position this loop has already committed, not just the one currently failing). The failure
+  // rollback below must release these too: when position i fails, the rollback pops FA blocks
+  // j=0..i (including the fully-bound j<i ones) back into free_cached_blocks_ for reuse by a
+  // *different* future allocation, but that reset only touches the FA side -- it does not know
+  // anything about SWA. Without this list, blocks 0..i-1's SWA blocks stay registered under
+  // req_id in the SWA cache manager forever (their FA block_id now floats free in the FA pool
+  // with no paired SWA entry pointing at it, and no release path ever visits them again, since
+  // cached_request->swa_window_fa_block_ids/idxs were never updated to include them -- that
+  // update only happens on this function's successful return, in the caller AllocateRequestBlocks).
+  std::vector<std::pair<size_t, size_t>> fully_bound_in_loop;  // (global_idx, fa_block_id)
 
   // Allocate fa_block_num FA blocks; bind SWA blocks only at positions in swa_positions.
   for (size_t i = 0; i < fa_block_num; ++i) {
@@ -872,15 +1368,35 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
 
     if (swa_cache_manager_ != nullptr && swa_positions.count(static_cast<int>(global_idx))) {
       const size_t fa_block_id = cached_block->block_id;
-      int swa_mem_id = swa_cache_manager_->AllocateSWABlock(cached_request->req_id, fa_block_id, global_idx);
-      if (swa_mem_id < 0) {
+      if (swa_cache_manager_->AllocateSWABlock(cached_request->req_id, fa_block_id, global_idx) < 0) {
         // Unexpected: GetAllocatableSWACache already confirmed availability.
-        // Roll back all FA blocks allocated so far (including this one).
+        // Roll back the SWA block allocated for this FA block, then all FA blocks so far.
+        swa_cache_manager_->SetReclaimable(cached_request->req_id, fa_block_id);
+        swa_cache_manager_->FreeSWABlock(fa_block_id);
+        // Earlier iterations of *this* loop (j<i) may have already bound their own SWA blocks --
+        // those must be released too before their FA block is reset and handed back to the shared
+        // free pool below, or they orphan forever (see fully_bound_in_loop's declaration comment).
+        for (const auto& bound : fully_bound_in_loop) {
+          const size_t bound_fa_block_id = bound.second;
+          swa_cache_manager_->SetReclaimable(cached_request->req_id, bound_fa_block_id);
+          swa_cache_manager_->FreeSWABlock(bound_fa_block_id);
+        }
         for (size_t j = 0; j <= i; ++j) {
           PrefixCachedBlock* cb = cached_request->cached_blocks.back();
           cached_request->cached_blocks.pop_back();
+          swa_cache_manager_->SetReclaimable(req_id, cb->block_id);
+          if (!swa_cache_manager_->IsRequestPrivateMode()) swa_cache_manager_->FreeSWABlock(cb->block_id);
           ResetCachedBlock(cb);
           free_cached_blocks_.push(cb);
+        }
+        // Also undo the window-position references acquired earlier in this same call, otherwise
+        // this request keeps holding them across retries and eventually livelocks the pool.
+        for (size_t fa_block_id_undo : swa_acquired_ids) {
+          swa_cache_manager_->SetReclaimable(req_id, fa_block_id_undo);
+        }
+        for (size_t fa_block_id_undo : swa_allocated_ids) {
+          swa_cache_manager_->SetReclaimable(req_id, fa_block_id_undo);
+          swa_cache_manager_->FreeSWABlock(fa_block_id_undo);
         }
         new_fa_block_ids.clear();
         new_swa_fa_offsets.clear();
@@ -889,9 +1405,18 @@ Status PrefixCacheManager::AllocateRequestBlocksInternal(PrefixCachedRequest* ca
                                 "at global_idx=%zu for req %d.",
                                 global_idx, req_id));
       }
+      fully_bound_in_loop.emplace_back(global_idx, fa_block_id);
     }
   }
 
+  // Every allocation step above (SWA resource check, FA eviction, SWA re-materialization, and
+  // the fa_block_num per-position loop) has now unconditionally succeeded -- any failure path
+  // returned early instead of reaching here. Safe to mark the request running (see the comment
+  // by req_block_num's declaration for why this must NOT be done earlier, and why
+  // req_block_num==0 is not a useful signal for it).
+  if (!cached_request->is_remote_loading) {
+    cached_request->req_state = RequestState::kRunning;
+  }
   return Status();
 }
 
@@ -916,20 +1441,27 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
                     cache_manager_config_.block_token_num +
                 1
           : 0;
+  // swa_window_block_idxs stores FA block indices; cur_swa_end is therefore derived directly from
+  // its last entry before comparing against new_fa_total.
   const size_t cur_swa_end =
       cached_request->swa_window_block_idxs.empty() ? 0 : cached_request->swa_window_block_idxs.back() + 1;
   const size_t new_fa_total = cached_request->cached_blocks.size() + block_num;
   const size_t swa_gap = (new_fa_total > cur_swa_end) ? (new_fa_total - cur_swa_end) : 0;
+  // The tail window must include the logical checkpoint before speculative FA reservations.
+  const size_t snapshot_window =
+      sliding_window_blocks + (use_linear_attn_ && cache_manager_config_.linear_attn_sparse_snapshot_enabled
+                                   ? cached_request->swa_snapshot_lookahead_blocks
+                                   : 0);
   const size_t minimum_swa_block_num = (swa_cache_manager_ != nullptr && sliding_window_blocks > 0)
-                                           ? std::min({swa_gap, sliding_window_blocks, block_num})
+                                           ? std::min({swa_gap, snapshot_window, block_num})
                                            : 0;
 
   // Allocate new FA blocks; SWA binding is determined by GetAllocatableSWACache inside.
   std::vector<int> new_fa_block_ids;
   std::vector<int> new_swa_fa_offsets;
-  Status status =
-      AllocateRequestBlocksInternal(cached_request, req_id, req_block_ids, block_num, minimum_swa_block_num,
-                                    /*disable_swa_block_num_adjust*/ false, new_fa_block_ids, new_swa_fa_offsets);
+  Status status = AllocateRequestBlocksInternal(cached_request, req_id, req_block_ids, block_num, minimum_swa_block_num,
+                                                /*disable_swa_block_num_adjust*/ false, new_fa_block_ids,
+                                                new_swa_fa_offsets, cached_request->encoder_replay_fa_preallocated);
   if (!status.OK()) {
     return Status(status.GetCode(),
                   FormatStr("Allocate %d blocks for req %d error: %s", block_num, req_id, status.GetMessage()));
@@ -958,7 +1490,7 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
     swa_req_block_ids.clear();
     swa_block_idx_offsets.clear();
     for (size_t i = 0; i < cached_request->swa_window_fa_block_ids.size(); ++i) {
-      int mem_id = swa_cache_manager_->GetSWAMemoryBlockId(cached_request->swa_window_fa_block_ids[i]);
+      int mem_id = swa_cache_manager_->GetSWAMemoryBlockId(req_id, cached_request->swa_window_fa_block_ids[i]);
       if (mem_id >= 0) {
         swa_req_block_ids.push_back(mem_id);
         swa_block_idx_offsets.push_back(cached_request->swa_window_block_idxs[i]);
@@ -968,6 +1500,7 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
       }
     }
   }
+  ApplyNextnBoundaryCow(cached_request, req_block_ids);
   KLLM_LOG_SCHEDULER << "AllocateRequestBlocks, req_id=" << req_id << ", block_num=" << block_num
                      << ", req_block_num=" << cached_request->cached_blocks.size()
                      << ", swa_block_idx_offsets.size=" << swa_block_idx_offsets.size() << ", "
@@ -976,10 +1509,195 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
   return Status();
 }
 
+Status PrefixCacheManager::AllocateRequestBlocksWithoutSwa(int64_t req_id, size_t block_num,
+                                                           std::vector<int>& req_block_ids,
+                                                           int& mamba_kv_cache_block_id) {
+  auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end()) {
+    return Status(RET_RUNTIME_FAILED, FormatStr("Allocate block for req %d error, req not exist.", req_id));
+  }
+  PrefixCachedRequest* cached_request = it->second.get();
+
+  // minimum_swa_block_num = 0：不查 SWA 容量也不绑块。defer_encoder_replay_binding 保证
+  // replay 尾块的绑定也一并推迟——此时最终命中长度未知，按本地命中算窗口会错位。
+  std::vector<int> new_fa_block_ids;
+  std::vector<int> new_swa_fa_offsets;
+  Status status = AllocateRequestBlocksInternal(cached_request, req_id, req_block_ids, block_num,
+                                                /*minimum_swa_block_num=*/0,
+                                                /*disable_swa_block_num_adjust=*/false, new_fa_block_ids,
+                                                new_swa_fa_offsets, /*defer_encoder_replay_binding=*/true);
+  if (!status.OK()) {
+    return Status(status.GetCode(),
+                  FormatStr("Allocate %d FA-only blocks for req %d error: %s", block_num, req_id, status.GetMessage()));
+  }
+
+  for (int mem_id : new_fa_block_ids) {
+    req_block_ids.push_back(mem_id);
+  }
+
+  // ApplyNextnBoundaryCow 会把边界块替换成请求私有副本，与 AllocateRequestBlocks 保持一致；
+  // 否则后续 replay 的窗口写入会落在共享块上。
+  ApplyNextnBoundaryCow(cached_request, req_block_ids);
+
+  cached_request->encoder_replay_fa_preallocated = true;
+  mamba_kv_cache_block_id = -1;  // Prefix has no mamba support（与 AllocateRequestBlocks 一致）。
+  KLLM_LOG_SCHEDULER << "AllocateRequestBlocksWithoutSwa, req_id=" << req_id << ", block_num=" << block_num
+                     << ", req_block_num=" << cached_request->cached_blocks.size()
+                     << ", swa_bound_so_far=" << cached_request->swa_window_fa_block_ids.size();
+  return Status();
+}
+
+Status PrefixCacheManager::BindSwaForEncoderReplay(int64_t req_id, size_t cached_token_num,
+                                                   std::vector<int>& swa_req_block_ids,
+                                                   std::vector<size_t>& swa_block_idx_offsets) {
+  auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end()) {
+    return Status(RET_RUNTIME_FAILED, FormatStr("BindSwaForEncoderReplay: req %d not found.", req_id));
+  }
+  if (swa_cache_manager_ == nullptr) {
+    // 没有 SWA 分配器（Direct / 单测旁路）：没有窗口概念，保持出参不变。
+    return Status();
+  }
+  PrefixCachedRequest* cached_request = it->second.get();
+
+  const size_t block_token_num = cache_manager_config_.block_token_num;
+  const size_t skip_block =
+      AlignDownSwaEncoderReplaySkip(cached_token_num, cache_manager_config_.sliding_window_size, block_token_num) /
+      block_token_num;
+  if (cached_token_num / block_token_num > cached_request->cached_blocks.size()) {
+    return Status(RET_INVALID_ARGUMENT, "Encoder replay hit exceeds allocated FA blocks");
+  }
+  Status status = AppendEncoderReplaySwa(*cached_request, skip_block, cached_token_num / block_token_num,
+                                         swa_req_block_ids, swa_block_idx_offsets);
+  if (status.OK()) {
+    cached_request->replay_tail_swa_bound = true;
+  }
+  return status;
+}
+
+// 只扩展已有 FA。右端与 GetRequestStepBlockNumber 的预留口径一致，避免与新 FA 之间留洞。
+Status PrefixCacheManager::ExtendSwaForEncoderReplay(int64_t req_id, size_t start_token_num, size_t end_token_num,
+                                                     size_t extra_kv_tokens, std::vector<int>& swa_req_block_ids,
+                                                     std::vector<size_t>& swa_block_idx_offsets) {
+  auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end() || !it->second->encoder_replay_fa_preallocated || swa_cache_manager_ == nullptr) {
+    return Status();
+  }
+  auto& request = *it->second;
+  const size_t block_token_num = cache_manager_config_.block_token_num;
+  const size_t end_block =
+      (end_token_num + block_token_num) / block_token_num + (extra_kv_tokens + block_token_num - 1) / block_token_num;
+  return AppendEncoderReplaySwa(request, start_token_num / block_token_num,
+                                std::min(end_block, request.cached_blocks.size()), swa_req_block_ids,
+                                swa_block_idx_offsets);
+}
+
+// V41 用 offsets.front() + i 寻址；保留已绑定前缀，只向右扩展且不留下空洞。
+Status PrefixCacheManager::AppendEncoderReplaySwa(PrefixCachedRequest& request, size_t begin_block, size_t end_block,
+                                                  std::vector<int>& swa_req_block_ids,
+                                                  std::vector<size_t>& swa_block_idx_offsets) {
+  auto& ids = request.swa_window_fa_block_ids;
+  auto& offsets = request.swa_window_block_idxs;
+  const size_t first_new_block = offsets.empty() ? begin_block : offsets.back() + 1;
+  std::vector<int> memory_ids;
+  for (size_t fa_id : ids) {
+    const int memory_id = swa_cache_manager_->GetSWAMemoryBlockId(request.req_id, fa_id);
+    if (memory_id < 0) {
+      return Status(RET_RUNTIME_FAILED, "Missing SWA memory block in encoder replay window");
+    }
+    memory_ids.push_back(memory_id);
+  }
+  for (size_t idx = first_new_block; idx < end_block; ++idx) {
+    const size_t fa_id = request.cached_blocks[idx]->block_id;
+    int memory_id = swa_cache_manager_->GetSWAMemoryBlockId(request.req_id, fa_id);
+    if (memory_id >= 0) {
+      swa_cache_manager_->AcquireSWABlock(request.req_id, fa_id);
+    } else {
+      memory_id = swa_cache_manager_->AllocateSWABlock(request.req_id, fa_id, idx);
+    }
+    if (memory_id < 0) {
+      for (size_t bound = first_new_block; bound < idx; ++bound) {
+        swa_cache_manager_->SetReclaimable(request.req_id, request.cached_blocks[bound]->block_id);
+      }
+      return Status(RET_OUT_OF_DEVICE_MEMORY,
+                    FormatStr("Encoder replay SWA allocation failed for req %ld at block %zu", request.req_id, idx));
+    }
+    memory_ids.push_back(memory_id);
+  }
+  for (size_t idx = first_new_block; idx < end_block; ++idx) {
+    ids.push_back(request.cached_blocks[idx]->block_id);
+    offsets.push_back(idx);
+  }
+  swa_req_block_ids = std::move(memory_ids);
+  swa_block_idx_offsets = offsets;
+  return Status();
+}
+
+void PrefixCacheManager::ApplyNextnBoundaryCow(PrefixCachedRequest* cached_request, std::vector<int>& req_block_ids) {
+  // nextn_hit_block_num is the radix match. shared_block_num also counts blocks
+  // this request has since published; those pages already hold its KV.
+  // DCP is gone upstream, so the old `dcp_size > 1` guard is dropped with it.
+  if (mtp_step_num_ == 0 || cached_request->nextn_hit_block_num == 0) {
+    return;
+  }
+  // Same block as NextnBoundaryIndex(prefix_cache_len, block_token_num) in the executor: nextn_hit_block_num is
+  // already the matched block count, so the "-1" is the boundary block. The hit length is block aligned by
+  // construction (LinearAttnShareableTokens rounds it down), which is what makes the two forms agree.
+  const size_t idx = cached_request->nextn_hit_block_num - 1;
+  if (idx >= req_block_ids.size() || idx >= cached_request->cached_blocks.size()) {
+    KLLM_LOG_WARNING << "ApplyNextnBoundaryCow req " << cached_request->req_id << ": boundary index " << idx
+                     << " is outside req_block_ids(" << req_block_ids.size() << ")/cached_blocks("
+                     << cached_request->cached_blocks.size() << "); leaving the NextN ledger as is.";
+    return;
+  }
+  const int src = cached_request->cached_blocks[idx]->memory_block_id;
+  if (cached_request->nextn_boundary_block == nullptr) {
+    if (free_cached_blocks_.empty()) {
+      // Tolerant by design, same as upstream NoteNextnCacheWrite: a per-request NextN boundary hole must not
+      // fail the allocation (or the step) for every other request on the rank. The request keeps its hit
+      // without a private boundary block, the shifted NextN row is simply not reused, and the ledger check
+      // downstream logs instead of aborting.
+      KLLM_LOG_WARNING << "NextN boundary copy skipped for req " << cached_request->req_id
+                       << ": no free block. The shifted NextN row will not be reused.";
+      return;
+    }
+    PrefixCachedBlock* block = free_cached_blocks_.front();
+    free_cached_blocks_.pop();
+    ResetCachedBlock(block);
+    cached_request->nextn_boundary_block = block;
+    cached_request->nextn_boundary_src_block = src;
+    KLLM_LOG_INFO << "NextN boundary block req=" << cached_request->req_id << " src=" << src
+                  << " private=" << block->memory_block_id << " hit_blocks=" << cached_request->nextn_hit_block_num;
+  }
+  req_block_ids[idx] = cached_request->nextn_boundary_block->memory_block_id;
+}
+
+void PrefixCacheManager::ReleaseNextnBoundaryBlock(PrefixCachedRequest* cached_request) {
+  PrefixCachedBlock* block = cached_request->nextn_boundary_block;
+  if (block == nullptr) {
+    return;
+  }
+  cached_request->nextn_boundary_block = nullptr;
+  cached_request->nextn_boundary_src_block = -1;
+  ResetCachedBlock(block);
+  free_cached_blocks_.push(block);
+}
+
+int PrefixCacheManager::GetNextnBoundarySrcBlock(int64_t req_id) {
+  const auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end()) {
+    return -1;
+  }
+  return it->second->nextn_boundary_src_block;
+}
+
 Status PrefixCacheManager::AllocateBlocksForRemoteCache(int64_t req_id, std::vector<int>& req_block_ids,
                                                         size_t fa_block_num, size_t swa_block_num,
                                                         std::vector<int>& remote_fa_block_ids,
                                                         std::vector<int>& remote_swa_block_ids) {
+  if (swa_cache_manager_ && swa_cache_manager_->IsRequestPrivateMode()) {
+    return Status(RET_INVALID_ARGUMENT, "Request-private replay SWA cannot load a shared remote SWA snapshot");
+  }
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     return Status(RET_RUNTIME_FAILED, FormatStr("AllocateBlocksForRemoteCache: req %d not found.", req_id));
@@ -1021,7 +1739,7 @@ Status PrefixCacheManager::AllocateBlocksForRemoteCache(int64_t req_id, std::vec
   remote_swa_block_ids.clear();
   if (swa_cache_manager_ != nullptr) {
     for (size_t fa_id : cached_request->remote_cache_swa_fa_block_ids) {
-      int mem_id = swa_cache_manager_->GetSWAMemoryBlockId(fa_id);
+      int mem_id = swa_cache_manager_->GetSWAMemoryBlockId(req_id, fa_id);
       if (mem_id >= 0) {
         remote_swa_block_ids.push_back(mem_id);
       }
@@ -1048,8 +1766,16 @@ Status PrefixCacheManager::AllocateBlocksForRemoteCache(int64_t req_id, std::vec
 // Does NOT touch swa_window_fa_block_ids or remote_cache_swa_fa_block_ids; callers are
 // responsible for managing those lists before calling this method.
 void PrefixCacheManager::TruncateRequestBlocks(PrefixCachedRequest* cached_request, size_t trunc_start_offset) {
+  KLLM_LOG_SCHEDULER << "TruncateRequestBlocks req=" << cached_request->req_id << " trunc_start=" << trunc_start_offset
+                     << " cached_blocks.size=" << cached_request->cached_blocks.size();
   for (size_t i = trunc_start_offset; i < cached_request->cached_blocks.size(); ++i) {
     PrefixCachedBlock* cb = cached_request->cached_blocks[i];
+    KLLM_LOG_SCHEDULER << "TruncateRequestBlocks req=" << cached_request->req_id << " block[" << i
+                       << "] id=" << cb->block_id << " is_shareable=" << cb->is_shareable
+                       << " active_reqs=" << cb->active_requests.size();
+    if (swa_cache_manager_ && swa_cache_manager_->IsRequestPrivateMode()) {
+      swa_cache_manager_->SetReclaimable(cached_request->req_id, cb->block_id);
+    }
     if (!cb->is_shareable) {
       // Non-shareable block: free its SWA block and return the FA block to the free pool.
       if (swa_cache_manager_ != nullptr) {
@@ -1067,6 +1793,7 @@ void PrefixCacheManager::TruncateRequestBlocks(PrefixCachedRequest* cached_reque
     if (cb->active_requests.empty()) {
       reusable_cached_blocks_.insert(cb);
     }
+    RefreshEvictableLeaf(cb);
   }
   cached_request->cached_blocks.resize(trunc_start_offset);
 }
@@ -1118,6 +1845,7 @@ Status PrefixCacheManager::ConfirmRemoteCacheLoadingResult(int64_t req_id, const
     TruncateRequestBlocks(cached_request, shareable_block_num);
 
     cached_request->shared_block_num = fa_prefix_block_num;
+    cached_request->nextn_hit_block_num = fa_prefix_block_num;
     cached_request->is_remote_loading = false;
     cached_request->fa_prefix_block_num = 0;
     // G4a: Transition to kRunning only if blocks were allocated (kRemoteLoadingBlockAllocated).
@@ -1214,8 +1942,9 @@ Status PrefixCacheManager::ConfirmRemoteCacheLoadingResult(int64_t req_id, const
       // Transfer re-keys the SWA block from the remote FA block to the prefix-tree FA block.
       swa_cache_manager_->Transfer(old_fa_block_id, dst_fa_block_id, shareable_block_num - 1);
     } else {
-      // The remote FA block is already the correct prefix-tree FA block; just mark it fixed.
-      swa_cache_manager_->SetSWABlockContentFixed(dst_fa_block_id);
+      // 与本地 AppendFilled 共用 persist 门控；encoder replay persist=0 时不得 content-fixed。
+      MaybePersistSwaBlock(swa_cache_manager_.get(), cached_request, shareable_block_num - 1, dst_fa_block_id,
+                           cache_manager_config_.enable_swa_encoder_replay);
     }
 
     // Rebuild the SWA window pointing to the new rightmost FA block.
@@ -1233,6 +1962,8 @@ Status PrefixCacheManager::ConfirmRemoteCacheLoadingResult(int64_t req_id, const
   // so cached_blocks.size() == cached_request->cached_blocks.size() is the correct shared count.
   cached_request->shared_block_num =
       matched_remote_swa_block_indexs.empty() ? cached_request->cached_blocks.size() : shareable_block_num;
+  // nextn_hit_block_num 是外部命中的冻结值（见 GetRequestPrefixBlockNumberInternal），
+  // 这里的 shared_block_num 只是发布游标，不能用它覆盖 COW 索引。
   cached_request->is_remote_loading = false;
   cached_request->fa_prefix_block_num = 0;
   // G4b: Same sub-state branching as G4a for the SWA-enabled path.
@@ -1262,6 +1993,8 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
   EndSwaPutHold(req_id);
 
   PrefixCachedRequest& cached_request = *it->second.get();
+  ReleaseNextnBoundaryBlock(&cached_request);
+  RecycleDeferredBlocks(&cached_request);
 
   // G5: Sub-state branching for remote-loading cleanup.
   if (cached_request.is_remote_loading) {
@@ -1274,6 +2007,7 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
       // Just clear the list references to avoid stale FA block IDs after truncation.
       cached_request.remote_cache_swa_fa_block_ids.clear();
       cached_request.swa_window_fa_block_ids.clear();
+      cached_request.replay_tail_swa_bound = false;
       cached_request.req_state = RequestState::kRunning;
       TruncateRequestBlocks(&cached_request, 0);
     } else {
@@ -1285,6 +2019,7 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
           swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
         }
         cached_request.swa_window_fa_block_ids.clear();
+        cached_request.replay_tail_swa_bound = false;
       }
       cached_request.cached_blocks.clear();
     }
@@ -1299,6 +2034,7 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
         swa_cache_manager_->SetReclaimable(req_id, fa_block_id);
       }
       cached_request.swa_window_fa_block_ids.clear();
+      cached_request.replay_tail_swa_bound = false;
     }
 
     // If not waiting, remove request from associated cache blocks and return non-shareable
@@ -1308,11 +2044,12 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
     }
   }
 
+  if (swa_cache_manager_ != nullptr) swa_cache_manager_->FreeRequestBlocks(req_id);
   const size_t released_block_count = cached_request.cached_blocks.size();
   cached_requests_.erase(it);
   KLLM_LOG_SCHEDULER << "DestroyFinishedRequest req " << req_id << " released, blocks=" << released_block_count
                      << ", free=" << free_cached_blocks_.size() << ", reusable=" << reusable_cached_blocks_.size()
-                     << ", timed=" << timed_cached_blocks_.size() << ", cached_reqs=" << cached_requests_.size()
+                     << ", timed=" << timestamped_cached_blocks_.size() << ", cached_reqs=" << cached_requests_.size()
                      << ", usable=" << GetUsableBlockNumber() << ", device_used=" << GetDeviceUsedBlockNumber();
 }
 
@@ -1321,7 +2058,12 @@ Status PrefixCacheManager::MergeFilledCachedBlocks(PrefixCachedRequest* cached_r
                                                    PrefixCachedBlock* src_cached_block,
                                                    std::vector<int>& req_block_ids) {
   // No children, no requests, just update request which reference src cached block.
+  // The merged node gains a reference, so it is no longer reclaimable, and the
+  // merge itself counts as a hit on it.
+  reusable_cached_blocks_.erase(dst_cached_block);
   dst_cached_block->active_requests[cached_request->req_id] = std::make_pair(block_index, cached_request);
+  RefreshEvictableLeaf(dst_cached_block);
+  TouchCachedBlock(dst_cached_block);
 
   // Update request's block to new one.
   cached_request->cached_blocks[block_index] = dst_cached_block;
@@ -1334,14 +2076,30 @@ Status PrefixCacheManager::MergeFilledCachedBlocks(PrefixCachedRequest* cached_r
 
 Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_request, size_t block_index,
                                                    PrefixCachedBlock* cached_block, std::vector<int>& req_block_ids,
-                                                   bool& block_merged) {
+                                                   bool& block_merged, bool defer_merged_block_recycle,
+                                                   size_t snapshot_ready_block) {
   PrefixCachedBlock* shadow_parent =
       (block_index == 0) ? root_cached_block_ : cached_request->cached_blocks[block_index - 1];
 
   // Try to find a brother block that have same data
   auto it = shadow_parent->children.find(cached_block->token_ids);
-  if (it != shadow_parent->children.end()) {
+  const bool snapshot_ready = snapshot_ready_block == SIZE_MAX || block_index == snapshot_ready_block;
+  // Sparse state snapshots do not prevent merging identical FA pages. Endpoint lookup
+  // still requires a valid snapshot. A fresh checkpoint may transfer into an unbound
+  // node, but must not be discarded in favor of an existing, unmaterialized binding.
+  const bool sparse_snapshots = cache_manager_config_.linear_attn_sparse_snapshot_enabled;
+  const bool sparse_fa_merge =
+      sparse_snapshots && use_linear_attn_ && swa_cache_manager_ != nullptr && it != shadow_parent->children.end() &&
+      cache_manager_config_.enable_non_contiguous_swa_mode &&
+      (!snapshot_ready || swa_cache_manager_->GetSWAMemoryBlockId(cached_request->req_id, it->second->block_id) < 0);
+  if (it != shadow_parent->children.end() &&
+      (!use_linear_attn_ || swa_cache_manager_ == nullptr ||
+       (IsKdaSnapshotPool() && (!sparse_snapshots || !cache_manager_config_.enable_non_contiguous_swa_mode)) ||
+       sparse_fa_merge || swa_cache_manager_->IsSWABlockValid(it->second->block_id))) {
     PrefixCachedBlock* dst_cached_block = it->second;
+    KLLM_LOG_SCHEDULER << "AppendFilledCachedBlock req=" << cached_request->req_id << " block_index=" << block_index
+                       << " MERGE path: dst_block_id=" << dst_cached_block->block_id
+                       << " dst_active_reqs=" << dst_cached_block->active_requests.size();
     // Found it, merge to existed block.
     MergeFilledCachedBlocks(cached_request, block_index, dst_cached_block, cached_block, req_block_ids);
     // The new FA block is being merged into an existing tree node; its SWA block
@@ -1350,68 +2108,111 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
     // src 无 SWA 绑定时整段跳过：此时 dst 也保持无 SWA，语义即「该位置不是合法命中终点」。
     // 全局 cache 命中范围内的 SWA 会被 DropUnbackedSwaBlocks 释放，非连续 SWA 模式下中段
     // FA block 本来也不绑 SWA；这两种情况若继续往下走会让 Transfer 因前置条件 1 失败而 abort。
-    if (swa_cache_manager_ != nullptr && swa_cache_manager_->GetSWAMemoryBlockId(cached_block->block_id) >= 0) {
-      const size_t src_fa_block_id = cached_block->block_id;
-      const size_t dst_fa_block_id = dst_cached_block->block_id;
-      const int dst_mem_id = swa_cache_manager_->GetSWAMemoryBlockId(dst_fa_block_id);
-
-      // Replace the old FA block id with the merged block's FA block id in
-      // swa_window_fa_block_ids so that the window remains consistent.
-      // Locate the entry by searching swa_window_block_idxs for block_index.
+    //
+    // SwaCacheManager calls below use the req_id-aware overloads: when request_private_mode_ is
+    // off they delegate straight through to the plain (non-req_id) ones keyed by the same
+    // fa_block_id, while also supporting per-request private SWA allocation when that mode is
+    // enabled.
+    if (swa_cache_manager_ != nullptr &&
+        swa_cache_manager_->GetSWAMemoryBlockId(cached_request->req_id, cached_block->block_id) >= 0) {
       auto& ids = cached_request->swa_window_fa_block_ids;
       const auto& idxs = cached_request->swa_window_block_idxs;
 
+      const size_t src_fa_block_id = cached_block->block_id;
+      const size_t dst_fa_block_id = dst_cached_block->block_id;
+      const size_t virtual_block_index = block_index;
+      const int dst_mem_id = swa_cache_manager_->GetSWAMemoryBlockId(cached_request->req_id, dst_fa_block_id);
+
+      // Replace the old FA block id with the merged block's FA block id in
+      // swa_window_fa_block_ids so that the window remains consistent.
+      // Locate the entry by searching swa_window_block_idxs for virtual_block_index.
       if (dst_mem_id < 0) {
-        // dst 尚无 SWA 绑定（例如历史节点或 SWA 曾被驱逐）：将 src 的 SWA 内存转交给 dst，
-        // 避免 Free 后 dst 无可用 SWA block。
-        const bool transferred = swa_cache_manager_->Transfer(src_fa_block_id, dst_fa_block_id, block_index);
+        // Transfer a newly published checkpoint into an existing FA node without a snapshot.
+        const bool transferred =
+            swa_cache_manager_->Transfer(cached_request->req_id, src_fa_block_id, dst_fa_block_id, virtual_block_index);
         KLLM_CHECK_WITH_INFO(transferred, FormatStr("Transfer SWA block from fa_block_id %zu to %zu failed on merge.",
                                                     src_fa_block_id, dst_fa_block_id));
-        swa_cache_manager_->SetSWABlockContentFixed(dst_fa_block_id);
+        if (!sparse_snapshots || snapshot_ready) {
+          const bool persisted = MaybePersistSwaBlock(swa_cache_manager_.get(), cached_request, block_index,
+                                                      dst_fa_block_id, cache_manager_config_.enable_swa_encoder_replay);
+          if (IsKdaSnapshotPool() && persisted && snapshot_ready) {
+            dst_cached_block->has_linear_attn_snapshot = true;
+          }
+        }
         for (size_t k = 0; k < idxs.size(); ++k) {
-          if (idxs[k] == block_index) {
+          if (idxs[k] == virtual_block_index) {
             ids[k] = dst_fa_block_id;
             break;
           }
         }
       } else {
-        // dst 已有 SWA：释放 src 的冗余 SWA，复用 dst 上 content-fixed 的 SWA block。
-        // 先把当前 req 从源 SWA block 的 active_req_ids 里 erase, 否则下面的
-        // FreeSWABlock 会因检测到非空 active_req_ids 而报 lifecycle warn。
-        swa_cache_manager_->SetReclaimable(cached_request->req_id, src_fa_block_id);
-        swa_cache_manager_->FreeSWABlock(src_fa_block_id);
+        // dst 已有 SWA：live request 改用 dst。若已有 successor 使用 src metadata，
+        // src SWA 与 FA 一起延迟回收；否则保持原来的即时释放。
+        if (!defer_merged_block_recycle) {
+          swa_cache_manager_->SetReclaimable(cached_request->req_id, src_fa_block_id);
+          swa_cache_manager_->FreeSWABlock(src_fa_block_id);
+        }
         for (size_t k = 0; k < idxs.size(); ++k) {
-          if (idxs[k] == block_index) {
+          if (idxs[k] == virtual_block_index) {
             ids[k] = dst_fa_block_id;
-            swa_cache_manager_->ReuseSWABlock(cached_request->req_id, dst_fa_block_id);
+            // A destination that is a replay-window binding is never content-fixed: ReuseSWABlock would
+            // push it onto the content-fixed LFU list while AcquireSWABlock only clears
+            // reclaimable_non_content_fixed_, leaving a stale LFU entry that could later evict the block
+            // while other requests still hold it. Decide by the destination's own state so ordinary
+            // content-fixed destinations keep accumulating hit_count and LFU order.
+            if (swa_cache_manager_->IsSWABlockValid(dst_fa_block_id)) {
+              swa_cache_manager_->ReuseSWABlock(cached_request->req_id, dst_fa_block_id);
+            } else {
+              swa_cache_manager_->AcquireSWABlock(cached_request->req_id, dst_fa_block_id);
+            }
             break;
           }
         }
       }
-      // If block_index is not found in idxs, the block has already slid out of the window.
+      // If virtual_block_index is not found in idxs, the block has already slid out of the window.
     }
-    // Reset it and move to free list.
-    ResetCachedBlock(cached_block);
-    free_cached_blocks_.push(cached_block);
+    if (defer_merged_block_recycle) {
+      cached_request->deferred_recycle_blocks.push_back(cached_block);
+    } else {
+      ResetCachedBlock(cached_block);
+      free_cached_blocks_.push(cached_block);
+    }
     block_merged = true;
     return Status();
   }
 
   // Not found, mark it shareable, trace request info.
+  KLLM_LOG_SCHEDULER << "AppendFilledCachedBlock req=" << cached_request->req_id << " block_index=" << block_index
+                     << " NON-MERGE path: block_id=" << cached_block->block_id;
   cached_block->is_shareable = true;
   cached_block->active_requests[cached_request->req_id] = std::make_pair(block_index, cached_request);
 
-  // Mark the associated SWA block as content-fixed (fully written, can be reused).
-  if (swa_cache_manager_ != nullptr) {
-    swa_cache_manager_->SetSWABlockContentFixed(cached_block->block_id);
+  // GDN 每批只有 snapshot_ready 的块有快照；encoder replay 再按 persist 掩码决定是否盖章。
+  // has_linear_attn_snapshot 跟着这次发布一起置位：命中侧只认带快照的块，所以它必须
+  // 和「state 真的落盘」严格同步，不能由块序号倒推（尾块对齐后的位置不落在 stride 上）。
+  if (snapshot_ready) {
+    // The flag is the hit side's only "a state was published here" marker, so it follows the persist result:
+    // request-private mode and a zero encoder-replay mask skip the SetSWABlockContentFixed call.
+    const bool persisted =
+        MaybePersistSwaBlock(swa_cache_manager_.get(), cached_request, block_index, cached_block->block_id,
+                             cache_manager_config_.enable_swa_encoder_replay);
+    cached_block->has_linear_attn_snapshot = IsKdaSnapshotPool() && persisted;
   }
 
   // add to tree block.
   cached_block->parent = shadow_parent;
   cached_block->parent->children[cached_block->token_ids] = cached_block;
+  // A block without an event ID cannot be the parent of a published event.
+  if (cache_events_ && (shadow_parent->is_root || shadow_parent->event_id != CacheEventRing::kNoEventId)) {
+    const auto event_id = cache_events_->Store(cache_event_rank_, shadow_parent->event_id, cached_block->token_ids);
+    if (event_id != CacheEventRing::kNoEventId) {
+      cached_block->event_id = event_id;
+    }
+  }
+  // The parent has a child now, so it must leave the candidate set.
+  RefreshEvictableLeaf(shadow_parent);
   InsertFlexibleCacheMap(cached_block);
-  // Record timeline.
-  AppendCachedBlockToTimedList(cached_block);
+  TouchCachedBlock(cached_block);
 
   // Not reusable now.
   reusable_cached_blocks_.erase(cached_block);
@@ -1419,10 +2220,24 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
   return Status();
 }
 
+void PrefixCacheManager::RecycleDeferredBlocks(PrefixCachedRequest* cached_request) {
+  for (PrefixCachedBlock* cached_block : cached_request->deferred_recycle_blocks) {
+    if (swa_cache_manager_ != nullptr &&
+        swa_cache_manager_->GetSWAMemoryBlockId(cached_request->req_id, cached_block->block_id) >= 0) {
+      swa_cache_manager_->SetReclaimable(cached_request->req_id, cached_block->block_id);
+      swa_cache_manager_->FreeSWABlock(cached_block->block_id);
+    }
+    ResetCachedBlock(cached_block);
+    free_cached_blocks_.push(cached_block);
+  }
+  cached_request->deferred_recycle_blocks.clear();
+}
+
 Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
                                                size_t shareable_kvcache_token_num, std::vector<int>& req_block_ids,
                                                bool& block_merged, std::vector<int>& swa_req_block_ids,
-                                               std::vector<size_t>& swa_block_idx_offsets) {
+                                               std::vector<size_t>& swa_block_idx_offsets,
+                                               bool defer_merged_block_recycle) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     return Status(RET_RUNTIME_FAILED, FormatStr("Update request token error, req %d is not found.", req_id));
@@ -1436,9 +2251,17 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
                             kvcached_token_ids.size(), shareable_kvcache_token_num));
   }
 
+  RecycleDeferredBlocks(cached_request);
+
   // Return if block is not full.
-  const size_t block_token_num = cache_manager_config_.block_token_num;
-  const size_t filled_block_num = shareable_kvcache_token_num / block_token_num;
+  const size_t physical_block_token_num = cache_manager_config_.block_token_num;
+  const size_t effective_block_token_num = physical_block_token_num;
+  const size_t filled_block_num = shareable_kvcache_token_num / effective_block_token_num;
+  KLLM_LOG_SCHEDULER << "UpdateRequestTokens req=" << req_id << " shareable_token_num=" << shareable_kvcache_token_num
+                     << " effective_block_token_num=" << effective_block_token_num
+                     << " filled_block_num=" << filled_block_num
+                     << " shared_block_num=" << cached_request->shared_block_num
+                     << " cached_blocks.size=" << cached_request->cached_blocks.size();
   if (filled_block_num <= cached_request->shared_block_num) {
     // Even if no new blocks are filled, the SWA window may have advanced.
     // Fall through to the SWA window slide logic below.
@@ -1450,15 +2273,26 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
     }
 
     // Maybe there are more than one blocks should be process.
+    // Normally only the final filled block has a GDN state. Inline prefill also materializes
+    // the explicitly reserved checkpoints; publish them only after this successful forward.
+    const bool linear_attn_snapshot = use_linear_attn_ && swa_cache_manager_ != nullptr;
     for (size_t i = cached_request->shared_block_num; i < filled_block_num; ++i) {
-      // Fill token ids
-      memcpy(cached_request->cached_blocks[i]->token_ids.data(), kvcached_token_ids.data() + (i * block_token_num),
-             block_token_num * sizeof(int));
+      // Fill token ids: stride by effective_block_token_num so each tree node gets the token IDs
+      // for its corresponding global token range.
+      memcpy(cached_request->cached_blocks[i]->token_ids.data(),
+             kvcached_token_ids.data() + (i * effective_block_token_num), effective_block_token_num * sizeof(int));
 
       // Append new filled block to tree.
-      AppendFilledCachedBlock(cached_request, i, cached_request->cached_blocks[i], req_block_ids, block_merged);
+      const bool prefill_checkpoint = cache_manager_config_.linear_attn_prefill_snapshot_enabled &&
+                                      std::binary_search(cached_request->prefill_snapshot_blocks.begin(),
+                                                         cached_request->prefill_snapshot_blocks.end(), i);
+      AppendFilledCachedBlock(cached_request, i, cached_request->cached_blocks[i], req_block_ids, block_merged,
+                              defer_merged_block_recycle,
+                              linear_attn_snapshot ? (prefill_checkpoint ? i : filled_block_num - 1) : SIZE_MAX);
     }
     cached_request->shared_block_num = filled_block_num;
+    auto& checkpoints = cached_request->prefill_snapshot_blocks;
+    checkpoints.erase(checkpoints.begin(), std::lower_bound(checkpoints.begin(), checkpoints.end(), filled_block_num));
   }
 
   // SWA window sliding: release SWA blocks that have slid out of the window.
@@ -1467,7 +2301,9 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
     size_t swa_left_block = 0;
     if (shareable_kvcache_token_num > sliding_window_size) {
       const size_t swa_left_token = shareable_kvcache_token_num - sliding_window_size;
-      swa_left_block = swa_left_token / block_token_num;
+      // idxs (swa_window_block_idxs) holds SWA block indices; one index unit covers exactly
+      // physical_block_token_num global tokens.
+      swa_left_block = swa_left_token / physical_block_token_num;
     }
 
     // Release SWA blocks whose FA block index < swa_left_block.
@@ -1480,18 +2316,20 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
     // swa_kv_cache_blocks / offsets。摘掉后 DSv4（W≈1）只剩尾部不满块，满块选点为空。
     // 也不 SetReclaimable，避免异步 D2H 读到被回收的显存。真正的滑窗回收放到 EndSwaPutHold。
     if (!put_hold) {
-      while (!ids.empty() && idxs.front() < swa_left_block) {
-        swa_cache_manager_->SetReclaimable(req_id, ids.front());
-        ids.erase(ids.begin());
-        idxs.erase(idxs.begin());
+      size_t released = 0;
+      while (released < ids.size() && released < idxs.size() && idxs[released] < swa_left_block) {
+        swa_cache_manager_->SetReclaimable(req_id, ids[released]);
+        ++released;
       }
+      ids.erase(ids.begin(), ids.begin() + released);
+      idxs.erase(idxs.begin(), idxs.begin() + released);
     }
 
     // Rebuild swa_req_block_ids and swa_block_idx_offsets from the per-block index arrays.
     swa_req_block_ids.clear();
     swa_block_idx_offsets.clear();
-    for (size_t i = 0; i < ids.size(); ++i) {
-      int mem_id = swa_cache_manager_->GetSWAMemoryBlockId(ids[i]);
+    for (size_t i = 0; i < ids.size() && i < idxs.size(); ++i) {
+      int mem_id = swa_cache_manager_->GetSWAMemoryBlockId(req_id, ids[i]);
       if (mem_id >= 0) {
         swa_req_block_ids.push_back(mem_id);
         swa_block_idx_offsets.push_back(idxs[i]);
@@ -1515,6 +2353,23 @@ Status PrefixCacheManager::DropUnbackedSwaBlocks(int64_t req_id, size_t keep_sta
   }
   PrefixCachedRequest* cached_request = it->second.get();
 
+  // encoder replay: the entries of the replay window [skip, fa_cached) are bound by this request and are
+  // never backed by remote SWA content, so the index-based trim below must not remove them — doing so
+  // would reopen the window hole this feature exists to close. Only those entries are protected: other
+  // entries keep the original trimming semantics, and requests that never bound a replay window
+  // (replay_tail_swa_bound false, e.g. plain decode or PD-v2 requests on a replay-enabled deployment)
+  // are trimmed exactly as before.
+  bool has_replay_floor = false;
+  size_t replay_floor_idx = 0;
+  if (cache_manager_config_.enable_swa_encoder_replay && cached_request->replay_tail_swa_bound) {
+    const size_t replay_block_token_num = cache_manager_config_.block_token_num;
+    const size_t fa_tokens = cached_request->shared_block_num * replay_block_token_num;
+    const size_t skip_tokens =
+        AlignDownSwaEncoderReplaySkip(fa_tokens, cache_manager_config_.sliding_window_size, replay_block_token_num);
+    replay_floor_idx = skip_tokens / replay_block_token_num;
+    has_replay_floor = true;
+  }
+
   auto& ids = cached_request->swa_window_fa_block_ids;
   auto& idxs = cached_request->swa_window_block_idxs;
   if (ids.size() != idxs.size()) {
@@ -1528,7 +2383,7 @@ Status PrefixCacheManager::DropUnbackedSwaBlocks(int64_t req_id, size_t keep_sta
   size_t freed_num = 0;
   size_t released_num = 0;
   for (size_t i = 0; i < idxs.size(); ++i) {
-    if (idxs[i] >= keep_start_block_idx) {
+    if (idxs[i] >= keep_start_block_idx || (has_replay_floor && idxs[i] >= replay_floor_idx)) {
       kept_ids.push_back(ids[i]);
       kept_idxs.push_back(idxs[i]);
       continue;
@@ -1553,7 +2408,7 @@ Status PrefixCacheManager::DropUnbackedSwaBlocks(int64_t req_id, size_t keep_sta
   swa_req_block_ids.clear();
   swa_block_idx_offsets.clear();
   for (size_t i = 0; i < ids.size(); ++i) {
-    const int mem_id = swa_cache_manager_->GetSWAMemoryBlockId(ids[i]);
+    const int mem_id = swa_cache_manager_->GetSWAMemoryBlockId(req_id, ids[i]);
     if (mem_id >= 0) {
       swa_req_block_ids.push_back(mem_id);
       swa_block_idx_offsets.push_back(idxs[i]);
@@ -1587,24 +2442,25 @@ void PrefixCacheManager::EndSwaPutHold(int64_t req_id) {
   // EndSwaPutHold 仅在 scheduler 线程经 GlobalCachePutTracker::DrainPutCompletions 调用，
   // 与 UpdateRequestTokens 同线程，避免并发改 SWA LFU。
   PrefixCachedRequest* cached_request = it->second.get();
-  const size_t block_token_num = cache_manager_config_.block_token_num;
+  const size_t physical_block_token_num = cache_manager_config_.block_token_num;
+  const size_t effective_block_token_num = physical_block_token_num;
   const size_t sliding_window_size = cache_manager_config_.sliding_window_size;
   // hold 期间跳过的滑窗回收在这里补做。shareable 用已填满块数近似即可（偏保守）。
-  const size_t shareable_token_num = cached_request->shared_block_num * block_token_num;
+  const size_t shareable_token_num = cached_request->shared_block_num * effective_block_token_num;
   size_t swa_left_block = 0;
   if (sliding_window_size > 0 && shareable_token_num > sliding_window_size) {
-    swa_left_block = (shareable_token_num - sliding_window_size) / block_token_num;
+    swa_left_block = (shareable_token_num - sliding_window_size) / physical_block_token_num;
   }
 
   auto& ids = cached_request->swa_window_fa_block_ids;
   auto& idxs = cached_request->swa_window_block_idxs;
   size_t released = 0;
-  while (!ids.empty() && !idxs.empty() && idxs.front() < swa_left_block) {
-    swa_cache_manager_->SetReclaimable(req_id, ids.front());
-    ids.erase(ids.begin());
-    idxs.erase(idxs.begin());
+  while (released < ids.size() && released < idxs.size() && idxs[released] < swa_left_block) {
+    swa_cache_manager_->SetReclaimable(req_id, ids[released]);
     ++released;
   }
+  ids.erase(ids.begin(), ids.begin() + released);
+  idxs.erase(idxs.begin(), idxs.begin() + released);
 
   // 兼容旧路径：若仍有显式寄存列表，一并回收。
   auto& held = cached_request->swa_put_held_fa_block_ids;
@@ -1620,26 +2476,43 @@ void PrefixCacheManager::EndSwaPutHold(int64_t req_id) {
   }
 }
 
-void PrefixCacheManager::AppendCachedBlockToTimedList(PrefixCachedBlock* cached_block) {
-  auto it = timed_cached_block_iters_.find(cached_block);
-  if (it != timed_cached_block_iters_.end()) {
-    timed_cached_blocks_.erase(it->second);
+void PrefixCacheManager::RefreshEvictableLeaf(PrefixCachedBlock* cached_block) {
+  if (cached_block == nullptr || cached_block->is_root) {
+    return;
   }
-
-  timed_cached_blocks_.push_back(cached_block);
-  timed_cached_block_iters_[cached_block] = --timed_cached_blocks_.end();
+  if (cached_block->last_access_seq != 0 && reusable_cached_blocks_.count(cached_block) != 0 &&
+      cached_block->is_shareable && cached_block->active_requests.empty() && cached_block->children.empty()) {
+    evictable_cached_leaves_.insert(cached_block);
+  } else {
+    evictable_cached_leaves_.erase(cached_block);
+  }
 }
 
-void PrefixCacheManager::RemoveCachedBlockFromTimedList(PrefixCachedBlock* cached_block) {
-  auto it = timed_cached_block_iters_.find(cached_block);
-  if (it != timed_cached_block_iters_.end()) {
-    timed_cached_blocks_.erase(it->second);
-    timed_cached_block_iters_.erase(it);
+void PrefixCacheManager::TouchCachedBlock(PrefixCachedBlock* cached_block) {
+  if (cached_block->last_access_seq == 0) {
+    timestamped_cached_blocks_.insert(cached_block);
   }
+  cached_block->last_access_seq = ++next_cached_block_lru_seq_;
+}
+
+void PrefixCacheManager::ForgetCachedBlock(PrefixCachedBlock* cached_block) {
+  evictable_cached_leaves_.erase(cached_block);
+  timestamped_cached_blocks_.erase(cached_block);
 }
 
 bool PrefixCacheManager::IsPrefixCachingEnabled() {
   return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::IsPrefixCachingEnabled();
+}
+
+void PrefixCacheManager::AddBatchShared(int64_t req_id, const std::vector<int>& input_token_ids,
+                                        const size_t shared_token_num, const size_t seq_token_num,
+                                        const size_t logits_slice_begin, std::vector<int64_t>& shared_req_ids) {
+  BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::AddBatchShared(
+      req_id, input_token_ids, shared_token_num, seq_token_num, logits_slice_begin, shared_req_ids);
+}
+
+void PrefixCacheManager::ClearBatchShared() {
+  BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::ClearBatchShared();
 }
 
 }  // namespace ksana_llm

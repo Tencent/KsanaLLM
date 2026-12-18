@@ -1,0 +1,15 @@
+{
+  "batch_config": "batch_config.json",
+  "output_level": "detail",
+  "metrics_granularity": "batch",
+  "token_seed": 42,
+  "sync_ops": true,
+  "profile_tool": "none",
+  "capture_stat_range": false,
+  "input_token_generator": "file",
+  "input_token_file": "input_tokens.txt",
+  "generate_input_token_kv_cache": true,
+  "save_tensor_at_n_round": 1,
+  "save_tensor_format": "safetensors",
+  "saved_tensor_txt_elemt_size": 2
+}

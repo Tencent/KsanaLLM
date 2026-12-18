@@ -8,7 +8,12 @@ file(GLOB_RECURSE torch_op_SRCS
 list(FILTER torch_op_SRCS EXCLUDE REGEX ".*test.cpp")
 message(STATUS "torch_op_SRCS: ${torch_op_SRCS}")
 
-add_library(torch_serving SHARED ${torch_op_SRCS} ${host_stub_SRCS})
+add_library(torch_serving SHARED ${torch_op_SRCS} ${host_stub_SRCS}
+  ${PROJECT_SOURCE_DIR}/csrc/multimodal/native_encoder_binding.cpp)
+if(WITH_CUDA)
+  target_sources(torch_serving PRIVATE ${PROJECT_SOURCE_DIR}/csrc/multimodal/vision_op.cpp)
+  target_link_libraries(torch_serving PRIVATE ${TORCH_PYTHON_LIBRARY})
+endif()
 
 set_target_properties(torch_serving PROPERTIES
   BUILD_RPATH "$ORIGIN:$ORIGIN/lib:$ORIGIN/../lib"
@@ -46,7 +51,7 @@ function(_kllm_flatten_link_libs _out)
   set(${_out} "${_acc}" PARENT_SCOPE)
 endfunction()
 
-if(WITH_CUDA OR WITH_TOPS)
+if(WITH_CUDA OR WITH_TOPS OR WITH_DCU)
   # Use --whole-archive to ensure ALL symbols from static libs are exported into the .so,
   # so that test binaries (which link ONLY torch_serving.so) can resolve every symbol —
   # including those referenced solely by unit tests.
@@ -107,6 +112,7 @@ if(WITH_KUNLUN)
     engine
     executor
     ipc
+    encoder_client
     -Wl,--whole-archive batch_scheduler -Wl,--no-whole-archive
     cache_manager
     distributed
@@ -153,10 +159,39 @@ if(WITH_KUNLUN)
   )
 endif()
 
-# for test
-if(WITH_STANDALONE_TEST)
-  file(GLOB_RECURSE serving_op_test_SRCS
-    ${PROJECT_SOURCE_DIR}/csrc/torch_op/*test.cpp)
-  message(STATUS "serving_op_test_SRCS: ${serving_op_test_SRCS}")
-  cpp_test(serving_op_test SRCS ${serving_op_test_SRCS} DEPS torch_serving runtime utils)
+# LLM_kernels cc_test binaries (created during add_subdirectory(3rdparty/LLM_kernels)
+# before this target exists) resolve kernel symbols from torch_serving.so.
+if(TARGET llm_kernels_cc_test_runtime AND TARGET torch_serving)
+  target_link_libraries(llm_kernels_cc_test_runtime INTERFACE
+    -Wl,--copy-dt-needed-entries -Wl,--allow-shlib-undefined
+    torch_serving)
+endif()
+
+# 绑定单测与 serving_op_test 使用相同的 cpp_test 入口，随 WITH_TESTING 构建和运行。
+cpp_test(serving_op_test SRCS ${PROJECT_SOURCE_DIR}/csrc/torch_op/serving_op_test.cpp DEPS torch_serving runtime utils)
+cpp_test(native_encoder_binding_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/multimodal/native_encoder_binding_test.cpp
+  DEPS torch_serving runtime utils encoder_client cppzmq)
+if(WITH_CUDA)
+  cpp_test(vision_op_test SRCS ${PROJECT_SOURCE_DIR}/csrc/multimodal/vision_op_test.cpp DEPS torch_serving runtime utils)
+endif()
+if(WITH_TESTING)
+  execute_process(COMMAND ${PYTHON_EXECUTABLE} -c "import sysconfig; print(sysconfig.get_path('purelib'))"
+    OUTPUT_VARIABLE binding_test_python_packages OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE binding_test_python_result)
+  if(NOT binding_test_python_result EQUAL 0)
+    message(FATAL_ERROR "Unable to locate Python packages for binding tests")
+  endif()
+  set(binding_test_targets native_encoder_binding_test)
+  if(WITH_CUDA)
+    list(APPEND binding_test_targets vision_op_test)
+    set_tests_properties(vision_op_test PROPERTIES TIMEOUT 120)
+  endif()
+  # 将导入路径编入测试，支持直接运行二进制。
+  foreach(binding_test_target IN LISTS binding_test_targets)
+    target_compile_definitions(${binding_test_target} PRIVATE
+      BINDING_TEST_PYTHON_PACKAGES="${binding_test_python_packages}"
+      BINDING_TEST_LIBRARY_DIR="$<TARGET_FILE_DIR:torch_serving>")
+  endforeach()
+  set_tests_properties(native_encoder_binding_test PROPERTIES TIMEOUT 60)
 endif()

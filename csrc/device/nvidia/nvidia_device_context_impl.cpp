@@ -7,6 +7,7 @@
 #include <csignal>
 
 #include "3rdparty/LLM_kernels/csrc/utils/nvidia/cuda_utils.h"
+#include "device/cp_comm_group.h"
 #include "device/nvidia/deepseek_deepgemm_bridge.h"
 
 namespace ksana_llm {
@@ -64,8 +65,9 @@ void NvidiaDeviceContextExtension<T>::InitCublasHandle() {
 }
 
 template <int T>
-void NvidiaDeviceContextExtension<T>::InitNcclParam(ncclUniqueId nccl_uid) {
+void NvidiaDeviceContextExtension<T>::InitNcclParam(ncclUniqueId nccl_uid, int attn_tp_size, int cp_size) {
   KLLM_LOG_DEBUG << "Init nvidia nccl param.";
+  nccl_init_started_.store(true, std::memory_order_relaxed);
   nccl_uid_ = nccl_uid;
 
   // Init nccl
@@ -74,9 +76,40 @@ void NvidiaDeviceContextExtension<T>::InitNcclParam(ncclUniqueId nccl_uid) {
     int device_rank = base_ptr_->device_id_;
     KLLM_LOG_DEBUG << "Invoke ncclCommInitRank, node_device_num:" << node_device_num << ", device_rank:" << device_rank;
     NCCL_CHECK(ncclCommInitRank(&(nccl_param_.nccl_comm), node_device_num, nccl_uid_, device_rank));
+
+    // Derive CP sub-communicators from the node communicator. ncclCommSplit is collective, so
+    // every rank must reach here with a consistent topology (see CP design §03 decision 1).
+    if (cp_size > 1) {
+      // The topology is derived from device_rank over `attn_tp_size * cp_size` ranks (== tp_size), so
+      // the node communicator must span exactly that many ranks; otherwise ranks beyond tp_size would
+      // land in degenerate size-1 groups instead of a correct CP topology.
+      const int cp_rank_span = attn_tp_size * cp_size;
+      KLLM_CHECK_WITH_INFO(node_device_num == cp_rank_span,
+                           fmt::format("CP requires the node communicator to span attn_tp_size*cp_size = {}*{} = {} "
+                                       "ranks, but node_device_num is {}",
+                                       attn_tp_size, cp_size, cp_rank_span, node_device_num));
+
+      const CpGroupTopology topo = ComputeCpGroupTopology(device_rank, attn_tp_size, cp_size);
+      NCCL_CHECK(
+          ncclCommSplit(nccl_param_.nccl_comm, topo.cp_color, topo.cp_key, &nccl_param_.cp_comm.comm, nullptr));
+      nccl_param_.cp_comm.rank = topo.cp_rank;
+      nccl_param_.cp_comm.world_size = topo.cp_size;
+      KLLM_LOG_INFO << fmt::format("Init CP sub-communicators: device_rank {}, cp_rank {}/{}", device_rank,
+                                   topo.cp_rank, topo.cp_size);
+
+      // ATTN_TP: the complement of cp_comm above -- group by cp_key (same cp_rank, i.e. same local
+      // zigzag token subset), ordered within the group by cp_color (matches attn_dev_rank = dev_rank
+      // % attn_tp_size, the shard index weight loading already uses). See NCCLParam::attn_tp_comm.
+      NCCL_CHECK(
+          ncclCommSplit(nccl_param_.nccl_comm, topo.cp_key, topo.cp_color, &nccl_param_.attn_tp_comm.comm, nullptr));
+      nccl_param_.attn_tp_comm.rank = topo.cp_color;
+      nccl_param_.attn_tp_comm.world_size = attn_tp_size;
+      KLLM_LOG_INFO << fmt::format("Init ATTN_TP sub-communicator: device_rank {}, attn_tp_rank {}/{}", device_rank,
+                                   topo.cp_color, attn_tp_size);
+    }
   }
 
-  init_done_.store(true, std::memory_order_relaxed);
+  init_done_.store(true, std::memory_order_release);
   KLLM_LOG_DEBUG << "Init nvidia nccl param done.";
 }
 
@@ -126,7 +159,9 @@ void NvidiaDeviceContextExtension<T>::Initialize() {
   // Resize shared pointers for custom all reduce
   const size_t node_device_num = base_ptr_->node_device_num_;
   reduce_signals_.resize(node_device_num);
+  reduce_signal_sizes_.resize(node_device_num, 0);
   reduce_inputs_.resize(node_device_num);
+  reduce_inputs_backup_.resize(node_device_num, nullptr);
 
   // Used to store data buffer, flag buffer, and lamport buffer for each rank respectively
   trt_reduce_buffers_.resize(3 * node_device_num);
@@ -161,15 +196,26 @@ void NvidiaDeviceContextExtension<T>::Initialize() {
 
 template <int T>
 void NvidiaDeviceContextExtension<T>::Destroy() {
-  // wait nccl async init finish
-  GetNCCLParam();
-
   // Finalize DeepGEMM runtime before destroying other resources
   deepseek::FinalizeDeepGemm();
 
   CUDA_CHECK(cublasDestroy(cublas_handle_));
   CUDA_CHECK(cublasLtDestroy(cublaslt_handle_));
-  NCCL_CHECK(DestroyNCCLParam(nccl_param_));
+
+  // Only wait for async NCCL init and destroy comm if InitNcclParam was called.
+  // Skipping the spin avoids an infinite loop in unit-test contexts where no
+  // NCCL cluster is set up and InitNcclParam is never invoked.
+  if (nccl_init_started_.load(std::memory_order_relaxed)) {
+    GetNCCLParam();
+
+    // Sub-communicators must be destroyed before the parent node communicator they were split from.
+    if (nccl_param_.cp_comm.comm != nullptr) {
+      NCCL_CHECK(ncclCommDestroy(nccl_param_.cp_comm.comm));
+      nccl_param_.cp_comm.comm = nullptr;
+    }
+
+    NCCL_CHECK(DestroyNCCLParam(nccl_param_));
+  }
 }
 
 template <>
@@ -185,6 +231,6 @@ void DeviceContextT<DEVICE_TYPE_NVIDIA>::DestroyExtension() {
 }
 
 // Explicit initialize.
-template void NvidiaDeviceContextExtension<DEVICE_TYPE_NVIDIA>::InitNcclParam(ncclUniqueId);
+template void NvidiaDeviceContextExtension<DEVICE_TYPE_NVIDIA>::InitNcclParam(ncclUniqueId, int, int);
 
 }  // namespace ksana_llm

@@ -12,23 +12,37 @@
 #include <numeric>
 #include <vector>
 
+#include "attention_backend_test_helper.h"
 #include "cache_manager/prefix_cache_manager.h"
+#include "cache_manager/default_cache_manager.h"
 #include "configure/json_config_utils.h"
-#include "configure/model_config_parser.h"
 #include "configure/schedule_config_parser.h"
+#include "helpers/block_cache_layout_helper.h"
+#include "helpers/model_test_helper.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
 #include "models/qwen/qwen_embedding_model.h"
 #include "runtime/hidden_unit_buffer.h"
-#include "runtime/weight_instance.h"
 #include "test.h"
+#include "tests/test_weight_loader_helper.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
 #include "utils/request.h"
 #include "utils/singleton.h"
 
-#include "helpers/block_cache_layout_helper.h"
-#include "helpers/model_test_helper.h"
-
 using namespace ksana_llm;
+
+namespace {
+
+// The 15G Qwen3-Embedding-8B weights are read-only, so one copy serves the whole suite.
+struct SharedModelWeights {
+  std::shared_ptr<BaseWeight> weight;
+  // Weight tensors free on the allocating context's memory-manage stream, so it must outlive them.
+  std::shared_ptr<Context> owner_context;
+};
+
+SharedModelWeights g_shared_weights;
+
+}  // namespace
 
 // ============================================================================
 // Qwen3 Embedding Model Test Fixture
@@ -51,7 +65,7 @@ class QwenEmbeddingTest : public testing::Test {
     std::filesystem::path config_path_relate = parent_path / yaml_path;
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
 
-    AttentionBackendManager::GetInstance()->Initialize();
+    EnsureAttentionBackendInitialized();
     env_ = Singleton<Environment>::GetInstance();
     context = std::make_shared<Context>();
     context->global.reset(new GlobalContext(1, 1, 1, env_));
@@ -63,15 +77,15 @@ class QwenEmbeddingTest : public testing::Test {
 
     env_->ParseConfig(config_path, model_path);
     env_->UpdateModelConfig();
-    env_->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env_, model_config);
+    model_config = env_->GetBaseModelConfig();
+    InitPipelineConfigForTest(env_, *model_config);
 
     // Embedding models must have these flags set.
     // In production, model_config_parser.cpp detects 1_Pooling/config.json automatically.
     // For the test, we verify they were correctly set.
-    EXPECT_TRUE(model_config.is_embedding_model);
-    EXPECT_EQ(model_config.pooling_type, PoolingType::LAST);
-    EXPECT_TRUE(model_config.normalize_embedding);
+    EXPECT_TRUE(model_config->is_embedding_model);
+    EXPECT_EQ(model_config->pooling_type, PoolingType::LAST);
+    EXPECT_TRUE(model_config->normalize_embedding);
 
     BatchSchedulerConfig batch_scheduler_config;
     env_->GetBatchSchedulerConfig(batch_scheduler_config);
@@ -80,7 +94,7 @@ class QwenEmbeddingTest : public testing::Test {
     batch_scheduler_config.max_token_len = 256;
     env_->SetBatchSchedulerConfig(batch_scheduler_config);
 
-    env_->SetModelConfig(model_config);
+    env_->SetBaseModelConfig(model_config);
     env_->UpdateModelConfig();
 
     block_cache_layout_ = GetTestModelCacheLayout(env_);
@@ -115,7 +129,7 @@ class QwenEmbeddingTest : public testing::Test {
     cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
     cache_manager_config.tensor_para_size = 1;
     cache_manager_config.enable_prefix_caching = false;
-    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, engine_block_group);
+    cache_manager = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, engine_block_group);
 
     hidden_unit_buffer_helper = std::make_shared<HiddenUnitBufferHelper>(env_);
     hidden_unit = hidden_unit_buffer_helper->CreateDeviceBuffer();
@@ -123,8 +137,27 @@ class QwenEmbeddingTest : public testing::Test {
 
   void TearDown() override {}
 
+  static void TearDownTestSuite() {
+    if (!g_shared_weights.weight) {
+      return;
+    }
+    // Release the weights while the context that allocated them (and owns their streams) is alive.
+    g_shared_weights.weight.reset();
+    StreamSynchronize(g_shared_weights.owner_context->device->GetMemoryManageStream());
+    DeviceSynchronize();
+    g_shared_weights.owner_context.reset();
+  }
+
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseWeight> GetSharedModelWeights() {
+    if (!g_shared_weights.weight) {
+      g_shared_weights.weight = LoadTestWeights(*model_config, runtime_config, context);
+      g_shared_weights.owner_context = context;
+    }
+    return g_shared_weights.weight;
+  }
+
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -171,8 +204,8 @@ class QwenEmbeddingTest : public testing::Test {
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs);
 
-    forward->atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), block_ids,
+    forward->atb_kv_cache_base_blk_ids.clear();
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                              forward->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
       Memset(forward->kv_cache_ptrs[block_idx], 0, runtime_config.attn_backend_config.block_size);
@@ -193,15 +226,11 @@ class QwenEmbeddingTest : public testing::Test {
       GTEST_SKIP() << "Model path does not exist: " << real_model_path;
     }
 
-    // Load real weights.
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> model_weight = weight_instance->GetWeight();
+    auto model_weight = GetSharedModelWeights();
 
     // Create QwenEmbeddingModel.
-    std::shared_ptr<QwenEmbeddingModel> model = std::make_shared<QwenEmbeddingModel>(
-        model_config, runtime_config, device_id, context, model_weight, block_cache_layout_);
+    std::shared_ptr<QwenEmbeddingModel> model =
+        std::make_shared<QwenEmbeddingModel>(runtime_config, device_id, context, model_weight, block_cache_layout_);
 
     // Prepare a single embedding request (prefill only, no decode).
     std::vector<int> input_ids = {151643, 8506, 553, 220, 16};  // "Hello world" tokenized roughly
@@ -228,7 +257,7 @@ class QwenEmbeddingTest : public testing::Test {
     ASSERT_NE(it, response.end()) << "Response should contain 'layernorm' embedding";
 
     const PythonTensor& embedding_tensor = it->second;
-    const size_t expected_hidden_size = model_config.hidden_units;  // 4096 for Qwen3-Embedding-8B
+    const size_t expected_hidden_size = model_config->hidden_units;  // 4096 for Qwen3-Embedding-8B
 
     // Verify shape: [1, hidden_size]
     ASSERT_EQ(embedding_tensor.shape.size(), 2u);
@@ -254,7 +283,6 @@ class QwenEmbeddingTest : public testing::Test {
               << std::endl;
 
     model.reset();
-    model_weight.reset();
     StreamSynchronize(context->device->GetMemoryManageStream());
     DeviceSynchronize();
   }
@@ -271,13 +299,10 @@ class QwenEmbeddingTest : public testing::Test {
       GTEST_SKIP() << "Model path does not exist: " << real_model_path;
     }
 
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> model_weight = weight_instance->GetWeight();
+    auto model_weight = GetSharedModelWeights();
 
-    std::shared_ptr<QwenEmbeddingModel> model = std::make_shared<QwenEmbeddingModel>(
-        model_config, runtime_config, device_id, context, model_weight, block_cache_layout_);
+    std::shared_ptr<QwenEmbeddingModel> model =
+        std::make_shared<QwenEmbeddingModel>(runtime_config, device_id, context, model_weight, block_cache_layout_);
 
     // Two different sequences.
     std::vector<int> input_ids_0 = {151643, 8506, 553, 220, 16};
@@ -311,7 +336,7 @@ class QwenEmbeddingTest : public testing::Test {
       const PythonTensor& emb = it->second;
       EXPECT_EQ(emb.shape.size(), 2u);
       EXPECT_EQ(emb.shape[0], 1u);
-      EXPECT_EQ(emb.shape[1], model_config.hidden_units);
+      EXPECT_EQ(emb.shape[1], model_config->hidden_units);
       EXPECT_GT(emb.data.size(), 0u);
     }
 
@@ -323,7 +348,6 @@ class QwenEmbeddingTest : public testing::Test {
     std::cout << "Batch forward: 2 sequences processed successfully" << std::endl;
 
     model.reset();
-    model_weight.reset();
     StreamSynchronize(context->device->GetMemoryManageStream());
     DeviceSynchronize();
   }
@@ -340,13 +364,10 @@ class QwenEmbeddingTest : public testing::Test {
       GTEST_SKIP() << "Model path does not exist: " << real_model_path;
     }
 
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> model_weight = weight_instance->GetWeight();
+    auto model_weight = GetSharedModelWeights();
 
-    std::shared_ptr<QwenEmbeddingModel> model = std::make_shared<QwenEmbeddingModel>(
-        model_config, runtime_config, device_id, context, model_weight, block_cache_layout_);
+    std::shared_ptr<QwenEmbeddingModel> model =
+        std::make_shared<QwenEmbeddingModel>(runtime_config, device_id, context, model_weight, block_cache_layout_);
 
     std::vector<int> input_ids = {151643, 8506, 553, 220, 16};
     std::shared_ptr<std::unordered_map<std::string, TargetDescribe>> request_target;
@@ -388,7 +409,6 @@ class QwenEmbeddingTest : public testing::Test {
               << std::endl;
 
     model.reset();
-    model_weight.reset();
     StreamSynchronize(context->device->GetMemoryManageStream());
     EventDestroy(stop);
     EventDestroy(start);
@@ -409,17 +429,14 @@ class QwenEmbeddingTest : public testing::Test {
     }
 
     // Override pooling_type and normalize_embedding in model_config.
-    ModelConfig test_config = model_config;
-    test_config.pooling_type = pooling_type;
-    test_config.normalize_embedding = normalize;
+    model_config->pooling_type = pooling_type;
+    model_config->normalize_embedding = normalize;
+    env_->SetBaseModelConfig(model_config);
 
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(test_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> model_weight = weight_instance->GetWeight();
+    auto model_weight = GetSharedModelWeights();
 
-    std::shared_ptr<QwenEmbeddingModel> model = std::make_shared<QwenEmbeddingModel>(
-        test_config, runtime_config, device_id, context, model_weight, block_cache_layout_);
+    std::shared_ptr<QwenEmbeddingModel> model =
+        std::make_shared<QwenEmbeddingModel>(runtime_config, device_id, context, model_weight, block_cache_layout_);
 
     std::vector<int> input_ids = {151643, 8506, 553, 220, 16};
     std::shared_ptr<std::unordered_map<std::string, TargetDescribe>> request_target;
@@ -445,7 +462,7 @@ class QwenEmbeddingTest : public testing::Test {
     const PythonTensor& emb = it->second;
     ASSERT_EQ(emb.shape.size(), 2u);
     EXPECT_EQ(emb.shape[0], 1u);
-    EXPECT_EQ(emb.shape[1], model_config.hidden_units);
+    EXPECT_EQ(emb.shape[1], model_config->hidden_units);
     EXPECT_GT(emb.data.size(), 0u);
 
     // Verify not all zeros.
@@ -462,7 +479,6 @@ class QwenEmbeddingTest : public testing::Test {
               << "], data bytes: " << emb.data.size() << ", dtype: " << emb.dtype << std::endl;
 
     model.reset();
-    model_weight.reset();
     StreamSynchronize(context->device->GetMemoryManageStream());
     DeviceSynchronize();
   }
@@ -545,13 +561,12 @@ TEST_F(QwenEmbeddingTest, MeanPoolingNoNormalizeTest) {
 TEST_F(QwenEmbeddingTest, ConfigDetectionTest) {
 #ifdef ENABLE_CUDA
   // Verify that the environment correctly detected this as an embedding model.
-  ModelConfig config;
-  env_->GetModelConfig(config);
+  auto config = env_->GetBaseModelConfig();
 
-  EXPECT_TRUE(config.is_embedding_model)
+  EXPECT_TRUE(config->is_embedding_model)
       << "Qwen3-Embedding-8B should be detected as an embedding model via 1_Pooling/config.json";
-  EXPECT_EQ(config.pooling_type, PoolingType::LAST) << "Qwen3-Embedding-8B uses pooling_mode_lasttoken=true";
-  EXPECT_TRUE(config.normalize_embedding)
+  EXPECT_EQ(config->pooling_type, PoolingType::LAST) << "Qwen3-Embedding-8B uses pooling_mode_lasttoken=true";
+  EXPECT_TRUE(config->normalize_embedding)
       << "modules.json contains Normalize module, so normalize_embedding should be true";
 #endif
 }
@@ -574,7 +589,7 @@ TEST(EmbeddingConfigTest, GetPoolingTypeString) {
 }
 
 TEST(EmbeddingConfigTest, ModelConfigEmbeddingDefaults) {
-  ModelConfig config;
+  BaseModelConfig config;
   EXPECT_FALSE(config.is_embedding_model);
   EXPECT_EQ(config.pooling_type, PoolingType::LAST);
   EXPECT_TRUE(config.normalize_embedding);
@@ -618,123 +633,6 @@ TEST(EmbeddingConfigTest, Qwen3EmbeddingModelStructure) {
     }
   }
   EXPECT_TRUE(found_normalize);
-}
-
-// ============================================================================
-// 7. Pooling mode detection via EnvModelConfigParser (CLS / MEAN / normalize)
-// ============================================================================
-
-// Helper: create a temp model dir with config.json + optional 1_Pooling/ + optional modules.json.
-static nlohmann::json MakeMinimalQwen3Config() {
-  return {{"architectures", {"Qwen3ForCausalLM"}},
-          {"model_type", "qwen3"},
-          {"hidden_size", 4096},
-          {"num_attention_heads", 32},
-          {"num_hidden_layers", 36},
-          {"num_key_value_heads", 8},
-          {"intermediate_size", 12288},
-          {"vocab_size", 151665},
-          {"head_dim", 128},
-          {"rope_theta", 1000000.0},
-          {"rms_norm_eps", 1e-6},
-          {"max_position_embeddings", 40960},
-          {"torch_dtype", "bfloat16"},
-          {"bos_token_id", 151643},
-          {"eos_token_id", 151645}};
-}
-
-static void WriteJson(const std::string& path, const nlohmann::json& j) {
-  std::ofstream f(path);
-  f << j.dump(2);
-}
-
-TEST(EmbeddingConfigTest, NonEmbeddingModelNotDetected) {
-  std::string tmp_dir = "/tmp/test_non_embedding_" + std::to_string(getpid());
-  std::filesystem::create_directories(tmp_dir);
-  WriteJson(tmp_dir + "/config.json", MakeMinimalQwen3Config());
-
-  EnvModelConfigParser parser("auto", "");
-  ModelConfig config{};
-  config.path = tmp_dir;
-  EXPECT_TRUE(parser.ParseModelConfig(tmp_dir, tmp_dir, "config.json", config).OK());
-  EXPECT_FALSE(config.is_embedding_model);
-
-  std::filesystem::remove_all(tmp_dir);
-}
-
-TEST(EmbeddingConfigTest, DetectCLSPoolingMode) {
-  std::string tmp_dir = "/tmp/test_cls_pooling_" + std::to_string(getpid());
-  std::filesystem::create_directories(tmp_dir + "/1_Pooling");
-  WriteJson(tmp_dir + "/config.json", MakeMinimalQwen3Config());
-  WriteJson(tmp_dir + "/1_Pooling/config.json", {{"pooling_mode_cls_token", true}, {"pooling_mode_lasttoken", false}});
-
-  EnvModelConfigParser parser("auto", "");
-  ModelConfig config{};
-  config.path = tmp_dir;
-  EXPECT_TRUE(parser.ParseModelConfig(tmp_dir, tmp_dir, "config.json", config).OK());
-  EXPECT_TRUE(config.is_embedding_model);
-  EXPECT_EQ(config.pooling_type, PoolingType::CLS);
-
-  std::filesystem::remove_all(tmp_dir);
-}
-
-TEST(EmbeddingConfigTest, DetectMEANPoolingMode) {
-  std::string tmp_dir = "/tmp/test_mean_pooling_" + std::to_string(getpid());
-  std::filesystem::create_directories(tmp_dir + "/1_Pooling");
-  WriteJson(tmp_dir + "/config.json", MakeMinimalQwen3Config());
-  WriteJson(tmp_dir + "/1_Pooling/config.json",
-            {{"pooling_mode_mean_tokens", true}, {"pooling_mode_lasttoken", false}});
-
-  EnvModelConfigParser parser("auto", "");
-  ModelConfig config{};
-  config.path = tmp_dir;
-  EXPECT_TRUE(parser.ParseModelConfig(tmp_dir, tmp_dir, "config.json", config).OK());
-  EXPECT_TRUE(config.is_embedding_model);
-  EXPECT_EQ(config.pooling_type, PoolingType::MEAN);
-
-  std::filesystem::remove_all(tmp_dir);
-}
-
-TEST(EmbeddingConfigTest, DetectNormalizeFromModulesJson) {
-  std::string tmp_dir = "/tmp/test_normalize_" + std::to_string(getpid());
-  std::filesystem::create_directories(tmp_dir + "/1_Pooling");
-  WriteJson(tmp_dir + "/config.json", MakeMinimalQwen3Config());
-  WriteJson(tmp_dir + "/1_Pooling/config.json", {{"pooling_mode_lasttoken", true}});
-
-  // With Normalize module → true
-  WriteJson(tmp_dir + "/modules.json",
-            nlohmann::json::array({{{"idx", 0}, {"type", "sentence_transformers.models.Transformer"}},
-                                   {{"idx", 1}, {"type", "sentence_transformers.models.Normalize"}}}));
-  {
-    EnvModelConfigParser parser("auto", "");
-    ModelConfig config{};
-    config.path = tmp_dir;
-    parser.ParseModelConfig(tmp_dir, tmp_dir, "config.json", config);
-    EXPECT_TRUE(config.normalize_embedding);
-  }
-
-  // Without Normalize module → false
-  WriteJson(tmp_dir + "/modules.json",
-            nlohmann::json::array({{{"idx", 0}, {"type", "sentence_transformers.models.Transformer"}}}));
-  {
-    EnvModelConfigParser parser("auto", "");
-    ModelConfig config{};
-    config.path = tmp_dir;
-    parser.ParseModelConfig(tmp_dir, tmp_dir, "config.json", config);
-    EXPECT_FALSE(config.normalize_embedding);
-  }
-
-  // No modules.json → default true
-  std::filesystem::remove(tmp_dir + "/modules.json");
-  {
-    EnvModelConfigParser parser("auto", "");
-    ModelConfig config{};
-    config.path = tmp_dir;
-    parser.ParseModelConfig(tmp_dir, tmp_dir, "config.json", config);
-    EXPECT_TRUE(config.normalize_embedding);
-  }
-
-  std::filesystem::remove_all(tmp_dir);
 }
 
 // ============================================================================

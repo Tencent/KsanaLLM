@@ -10,22 +10,23 @@
 #include <string>
 
 #include "cache_manager/prefix_cache_manager.h"
+#include "cache_manager/default_cache_manager.h"
 #include "configure/json_config_utils.h"
 #include "configure/schedule_config_parser.h"
+#include "helpers/block_cache_layout_helper.h"
+#include "helpers/model_test_helper.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
 #include "models/internlm2/internlm2_config.h"
 #include "models/internlm2/internlm2_model.h"
 #include "models/internlm2/new_internlm2_config_parser.h"
 #include "nlohmann/json.hpp"
 #include "runtime/hidden_unit_buffer.h"
-#include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
 #include "test.h"
+#include "tests/test_weight_loader_helper.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
 #include "utils/singleton.h"
-
-#include "helpers/block_cache_layout_helper.h"
-#include "helpers/model_test_helper.h"
 
 using namespace ksana_llm;
 
@@ -59,8 +60,8 @@ class Internlm2Test : public testing::Test {
 
     env->ParseConfig(config_path, model_path);
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config);
+    model_config = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config);
 
     block_cache_layout_ = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout_);
@@ -94,7 +95,7 @@ class Internlm2Test : public testing::Test {
     cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
     cache_manager_config.tensor_para_size = 1;
     cache_manager_config.enable_prefix_caching = false;
-    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, engine_block_group);
+    cache_manager = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, engine_block_group);
 
     hidden_unit_buffer_helper = std::make_shared<HiddenUnitBufferHelper>(env);
     hidden_unit = hidden_unit_buffer_helper->CreateDeviceBuffer();
@@ -103,7 +104,7 @@ class Internlm2Test : public testing::Test {
   void TearDown() override {}
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -150,9 +151,9 @@ class Internlm2Test : public testing::Test {
   void TestInternlm2Forward() {
     int device_id = 0;
     SetDevice(device_id);
-    std::filesystem::path model_path(model_config.path);
+    std::filesystem::path model_path(model_config->path);
     if (!std::filesystem::exists(model_path)) {
-      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config.path);
+      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config->path);
       EXPECT_TRUE(std::filesystem::exists(model_path));
     }
     Event start;
@@ -162,12 +163,9 @@ class Internlm2Test : public testing::Test {
     EventCreate(&start);
     EventCreate(&stop);
 
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> internlm2_weight = weight_instance->GetWeight();
-    std::shared_ptr<Internlm2Model> internlm2 = std::make_shared<Internlm2Model>(
-        model_config, runtime_config, device_id, context, internlm2_weight, block_cache_layout_);
+    auto internlm2_weight = LoadTestWeights(*model_config, runtime_config, context);
+    std::shared_ptr<Internlm2Model> internlm2 =
+        std::make_shared<Internlm2Model>(runtime_config, device_id, context, internlm2_weight, block_cache_layout_);
 
     auto forward = std::make_unique<ForwardRequest>();
     std::vector<int> input_ids = {233, 1203};
@@ -188,8 +186,8 @@ class Internlm2Test : public testing::Test {
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs);
 
-    forward->atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), {block_ids},
+    forward->atb_kv_cache_base_blk_ids.clear();
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), {block_ids},
                              forward->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
       Memset(forward->kv_cache_ptrs[block_idx], 0, runtime_config.attn_backend_config.block_size);
@@ -350,12 +348,12 @@ TEST_F(Internlm2Test, ParseModelConfigBasic) {
   EXPECT_EQ(internlm2_config->max_position_embeddings, 32768);
   EXPECT_FALSE(internlm2_config->tie_word_embeddings);
 
-  EXPECT_TRUE(internlm2_config->is_quant);
+  EXPECT_NE(internlm2_config->quant, nullptr);
   EXPECT_EQ(internlm2_config->quant_config.method, QUANT_W4A8_AWQ);
 
   nlohmann::json config_no_quant = CreateBaseConfig();
   auto internlm2_config_no_quant = ParseConfig(config_no_quant);
-  EXPECT_FALSE(internlm2_config_no_quant->is_quant);
+  EXPECT_EQ(internlm2_config_no_quant->quant, nullptr);
 }
 
 TEST_F(Internlm2Test, ParseModelConfigSpecialFields) {
@@ -385,22 +383,22 @@ TEST_F(Internlm2Test, ParseQuantConfig) {
   nlohmann::json config_w4a8 = CreateBaseConfig();
   config_w4a8["quantization_config"] = {{"quant_method", "modelopt"}, {"quant_algo", "W4A8_AWQ"}};
   auto internlm2_config = ParseConfig(config_w4a8);
-  EXPECT_TRUE(internlm2_config->is_quant);
+  EXPECT_NE(internlm2_config->quant, nullptr);
   EXPECT_EQ(internlm2_config->quant_config.method, QUANT_W4A8_AWQ);
 
   nlohmann::json config_no_quant = CreateBaseConfig();
   auto config_no_quant_parsed = ParseConfig(config_no_quant);
-  EXPECT_FALSE(config_no_quant_parsed->is_quant);
+  EXPECT_EQ(config_no_quant_parsed->quant, nullptr);
 
   nlohmann::json config_unsupported = CreateBaseConfig();
   config_unsupported["quantization_config"] = {{"quant_method", "unsupported"}};
   auto config_unsupported_parsed = ParseConfig(config_unsupported);
-  EXPECT_TRUE(config_unsupported_parsed->is_quant);
+  EXPECT_NE(config_unsupported_parsed->quant, nullptr);
 
   nlohmann::json config_bad_algo = CreateBaseConfig();
   config_bad_algo["quantization_config"] = {{"quant_method", "modelopt"}, {"quant_algo", "UNSUPPORTED"}};
   auto config_bad_algo_parsed = ParseConfig(config_bad_algo);
-  EXPECT_TRUE(config_bad_algo_parsed->is_quant);
+  EXPECT_NE(config_bad_algo_parsed->quant, nullptr);
 }
 
 TEST_F(Internlm2Test, ParseModelConfigDefaultsAndComprehensive) {
@@ -442,6 +440,6 @@ TEST_F(Internlm2Test, ParseModelConfigDefaultsAndComprehensive) {
   EXPECT_FLOAT_EQ(internlm2_config->rope_theta, 10000.0f);
   EXPECT_TRUE(internlm2_config->tie_word_embeddings);
   EXPECT_EQ(internlm2_config->vocab_size, 50000);
-  EXPECT_TRUE(internlm2_config->is_quant);
+  EXPECT_NE(internlm2_config->quant, nullptr);
   EXPECT_EQ(internlm2_config->quant_config.method, QUANT_W4A8_AWQ);
 }

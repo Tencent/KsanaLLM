@@ -1,0 +1,96 @@
+# DeepSeek V4.1 昆仑 P800 独立 Encoder，LLM TP8 与 Encoder 共用 0–7 卡。
+# 使用前替换 model_dir；图片特征通过同机共享内存返回。
+setting:
+  global:
+    tensor_para_size: 8
+    pipeline_para_size: 1
+    attn_data_para_size: 1
+    expert_world_size: 1
+    expert_para_size: 8
+    embed_tokens_use_cpu: false
+    enable_cuda_graph: false
+    enable_full_shared_expert: false
+    enable_fast_xbfp16_attn: true
+    enable_kunlun_mixed_forward: true
+  log:
+    log_dir: ./logs/dsv41_kunlun_native
+    max_file_size: 512mb
+    max_backup_count: 2
+  batch_scheduler:
+    scheduler_type: 1
+    schedule_strategy: 0
+    waiting_timeout_in_ms: 3600000
+    max_waiting_queue_len: 1200
+    # DeepSeek-V4.1 自动启用 blocked KV；每步总量与单请求分块分别受这两个字段限制。
+    max_step_tokens: 12288
+    # 多模态长 prefill 混批时限制同时生成的请求，减少短输出的生成停顿。
+    max_batch_size: 16
+    max_token_len: 131072
+    swapout_block_threshold: 1.0
+    swapin_block_threshold: 2.0
+    launch_block_threshold: 2.0
+    enable_auto_prefix_cache: true
+    split_fuse_token_num: 8192
+    swap_threadpool_size: 4
+    preempt_mode: 0
+    min_flexible_cache_num: 0
+    # DSpark 由 mtp_step_num 控制；false 仅关闭另一条推测解码路径。
+    enable_speculative_decoding: false
+    mtp_step_num: 5
+    enable_xgrammar: true
+    attention_dp_lb_config:
+      enable_balance: false
+      min_qps_for_waiting: -1
+      max_waiting_steps: 50
+      max_waiting_time_in_ms: 1000
+    enable_async: true
+    # 后半段层只计算尾部窗口；需要 encoder replay 重建请求私有 SWA 缓存。
+    enable_decoder_swa_bounded_replay: true
+    enable_swa_encoder_replay: true
+  block_manager:
+    block_token_num: 64
+    reserved_device_memory_ratio: 0.15
+    block_device_memory_ratio: -1.0
+    block_host_memory_factor: 0.0
+    dynamic_reusable_memory_ratio: 0.5
+  attn_backend:
+    enable_blocked_multi_token_forwarding_kv: false
+  quantization_config:
+    kv_cache:
+      dtype: auto
+    weight:
+      quant_method: auto
+  profiler:
+    export_interval_millis: 30000
+    export_timeout_millis: 1000
+    attributes:
+      instance: 1.1.1.1
+      container_name: container_name_001
+      version: '1.1'
+  endpoint_type: python
+  tokenization:
+    add_special_tokens: true
+    skip_special_tokens: true
+  multimodal:
+    cache_size_gb: 4.0
+    enable_cache: true
+    encoder_gpu: "0,1,2,3,4,5,6,7"
+    llm_gpu: "0,1,2,3,4,5,6,7"
+    encoder_base_port: 24680
+    encoder_client: native
+    output_transport: shmem
+    encoder_data_para_size: 8
+    encoder_tensor_para_size: 1
+    encoder_context_para_size: 1
+    cpu_workers: 8
+    caller_workers: 8
+    caller_max_requests: 32
+    max_batch_images: 1
+    max_batch_patches: 16384
+model_spec:
+  base_model:
+    model_dir: /path/to/DeepSeek-V4.1-Flash-KLX-INT4
+    is_embedding_model: false
+  plugin_model:
+    enable_tensorrt: false
+    num_threads_per_encoder: 2

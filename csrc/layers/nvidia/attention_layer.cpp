@@ -25,13 +25,13 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
   int max_position_embeddings = std::any_cast<const int>(parameters[parameter_index++]);
   num_heads_ = std::any_cast<const int>(parameters[parameter_index++]);
   num_kv_heads_ = std::any_cast<const int>(parameters[parameter_index++]);
-  head_size_ = std::any_cast<const int>(parameters[parameter_index++]);
+  head_size_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
   stride_size_ = std::any_cast<const int>(parameters[parameter_index++]);
   tensor_para_size_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   kv_cache_dtype_ = std::any_cast<DataType>(parameters[parameter_index++]);
   k_scale_ = std::any_cast<const float>(parameters[parameter_index++]);
   v_scale_ = std::any_cast<const float>(parameters[parameter_index++]);
-  uint32_t rotary_dim = std::any_cast<const int>(parameters[parameter_index++]);
+  uint32_t rotary_dim = std::any_cast<const uint32_t>(parameters[parameter_index++]);
   float base = std::any_cast<const float>(parameters[parameter_index++]);
   qk_rope_head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
   qk_nope_head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
@@ -48,6 +48,11 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
   // attn_temperature_tuning_, attn_scale_, floor_scale_, RoPEScalingFactor,
   // is_multi_token_forward, mrope_section_ptr/xdrope_section_ptr
   enable_qk_pre_norm_before_rotary_pos_ = std::any_cast<const bool>(parameters[parameter_index + 7]);
+
+  // Vanilla attention scale baseline. Every position-encoding convention that does not rescale the
+  // logits (default/linear/dynamic/llama3/plain-yarn/mrope/xdrope/alibi) relies on this value, so it
+  // must be set before the dispatch below rather than inside individual branches.
+  attn_scale_ = 1.0f / std::sqrt(static_cast<float>(head_size_));
 
   // setting scaling factor and mode
   if (position_encoding == PositionEncoding::ROPE) {
@@ -107,7 +112,12 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
           attn_scale_ = qk_head_dim_scale * attn_mscale * attn_mscale;
         }
       } else {
-        mscale = common_yarn_get_mscale(scaling_factor) * attn_factor;
+        // A precomputed attention_factor (set by the EAGLE3 draft to honor mscale/mscale_all_dim the
+        // way HF does) overrides the plain-YaRN 0.1*ln(factor)+1 default; otherwise fall back to it.
+        const float common_mscale = rope_scaling_factor_config.yarn_attention_factor >= 0.0f
+                                        ? rope_scaling_factor_config.yarn_attention_factor
+                                        : common_yarn_get_mscale(scaling_factor);
+        mscale = common_mscale * attn_factor;
       }
       rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::YARN_SCALING;
       original_max_position_embeddings = rope_scaling_factor_config.original_max_position_embeddings;
@@ -134,16 +144,17 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
         xdrope_section_ptr = nullptr;
       }
     } else if (rope_scaling_factor_config.type == "default") {
-      attn_scale_ = 1.0f / std::sqrt(head_size_);
+      // Keeps the vanilla attn_scale_ baseline.
     } else {
       KLLM_THROW(fmt::format("Unsupport rope scaling type: {}.", rope_scaling_factor_config.type));
     }
     rotary_embedding_cuda_.emplace();
     rotary_embedding_cuda_->SetConfig<T>(
-        cos_sin_cache_ptr, rotary_dim, max_position_embeddings, base, head_size_, head_size_, num_heads_,
-        num_kv_heads_, stride_size_, is_neox, context_->device->GetPrimaryComputeStream().Get(), rotary_embedding_type,
-        scaling_factor, low_freq_factor, high_freq_factor, original_max_position_embeddings, scaling_alpha,
-        mrope_section_ptr, xdrope_section_ptr, beta_fast, beta_slow, mscale, mscale_all_dim, use_deepseek_rope);
+        cos_sin_cache_ptr, static_cast<int>(rotary_dim), max_position_embeddings, base, static_cast<int>(head_size_),
+        static_cast<int>(head_size_), num_heads_, num_kv_heads_, stride_size_, is_neox,
+        context_->device->GetPrimaryComputeStream().Get(), rotary_embedding_type, scaling_factor, low_freq_factor,
+        high_freq_factor, original_max_position_embeddings, scaling_alpha, mrope_section_ptr, xdrope_section_ptr,
+        beta_fast, beta_slow, mscale, mscale_all_dim, use_deepseek_rope);
   } else if (position_encoding == PositionEncoding::ALIBI) {
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GetAlibiSlopesCuda(reinterpret_cast<float*>(cos_sin_cache_ptr),
                                                                   num_heads_ * tensor_para_size_,
@@ -158,20 +169,6 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
 
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
   return Status();
-}
-
-float AttentionLayer::deepseek_yarn_get_mscale(const float scale, const float mscale) {
-  if (scale <= 1.0f) {
-    return 1.0f;
-  }
-  return 0.1f * mscale * std::log(scale) + 1.0f;
-}
-
-float AttentionLayer::common_yarn_get_mscale(const float scale) {
-  if (scale <= 1.0f) {
-    return 1.0f;
-  }
-  return 0.1f * std::log(scale) + 1.0f;
 }
 
 template <typename T>
@@ -205,7 +202,10 @@ Status InitYarnRotaryEmbedding(std::optional<llm_kernels::nvidia::RotaryEmbeddin
                  AttentionLayer::deepseek_yarn_get_mscale(scaling_factor, mscale_all_dim) * attn_factor;
       }
     } else {
-      mscale = AttentionLayer::common_yarn_get_mscale(scaling_factor) * attn_factor;
+      const float common_mscale = rope_scaling_factor_config.yarn_attention_factor >= 0.0f
+                                      ? rope_scaling_factor_config.yarn_attention_factor
+                                      : AttentionLayer::common_yarn_get_mscale(scaling_factor);
+      mscale = common_mscale * attn_factor;
     }
     rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::YARN_SCALING;
   } else if (rope_scaling_factor_config.type != "default") {

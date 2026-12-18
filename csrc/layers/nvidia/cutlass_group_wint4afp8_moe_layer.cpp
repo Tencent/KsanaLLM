@@ -6,8 +6,12 @@
 #include "configure/environment.h"
 #include "csrc/kernels/nvidia/moe/cutlass_moe/low_latency_adapter.h"
 #include "csrc/kernels/nvidia/others/tensorrt-llm/dev/thop/utils.h"
+#include "device/device_utils.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 #include "layers/grouped_topk_layer.h"
+#include "models/base/forwarding_context.h"
+#include "modules/ffn/shared_expert_layer.h"
+#include "profiler/profile_event.h"
 #include "profiler/timer.h"
 #include "utils/search_status.h"
 #include "utils/singleton.h"
@@ -62,6 +66,7 @@ Status CutlassGroupWint4Afp8MoeLayer::InitT(const std::vector<std::any>& paramet
                                             int rank) {
   context_ = context;
   rank_ = rank;
+  dp_size_ = runtime_config.parallel_basic_config.attn_data_parallel_size;
 
   params_ = std::any_cast<MoeLayerParameters>(parameters.front());
 
@@ -88,8 +93,8 @@ Status CutlassGroupWint4Afp8MoeLayer::InitT(const std::vector<std::any>& paramet
   // 从 runtime_config 获取 MoE all-to-all 通信模式
   using_deepep_ = (runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_NORMAL ||
                    runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_LOW_LATENCY);
-  use_low_latency_mode_ = (runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_LOW_LATENCY);
-  if (use_low_latency_mode_) {
+  low_latency_mode_ = (runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_LOW_LATENCY);
+  if (low_latency_mode_) {
     low_latency_max_tokens_ = runtime_config.deepep_low_latency_max_tokens;
   }
 
@@ -111,7 +116,7 @@ Status CutlassGroupWint4Afp8MoeLayer::InitT(const std::vector<std::any>& paramet
   // DeepEP LowLatency模式下，启用alltoall：finalizeMoeRouting不需要将无效token填零
   cutlass_moe_wrapper_ = std::make_shared<llm_kernels::nvidia::CutlassMoeWrapper>(
       1, 0, global_expert_para_size_, global_expert_para_rank_, 1, 0, static_cast<int>(params_.expert_topk),
-      /*enable_alltoall=*/use_low_latency_mode_);
+      /*enable_alltoall=*/low_latency_mode_);
   cutlass_moe_wrapper_->Init<T>();
 
   // EPLB data dump is off by default; when enabled, use the path from runtime_config
@@ -149,9 +154,11 @@ size_t CutlassGroupWint4Afp8MoeLayer::GetWorkspaceSize() {
       (params_.swiglu_limit > 0.0f) ? RoundUp(params_.expert_num_per_node * sizeof(float), 256) : 0;
 
   // LowLatency模式需要额外的adapted空间和recv_expert_count空间
-  if (use_low_latency_mode_) {
+  if (low_latency_mode_) {
     // LowLatency模式下，Dispatch后的shape为 [local_num_experts, num_ranks * max_token_num, hidden_size]
     size_t max_dispatch_token_num = params_.expert_num_per_node * global_expert_para_size_ * low_latency_max_tokens_;
+    // LL mode recv row bound = max_dispatch_token_num (packed_recv).
+    dispatch_recv_capacity_rows_ = max_dispatch_token_num;
 
     // kernel workspace 需要按照 LL 模式的 max_dispatch_token_num 和 topk=1 来计算
     // chunk 大小取 min(CHUNK_SIZE, max_dispatch_token_num)
@@ -184,6 +191,9 @@ size_t CutlassGroupWint4Afp8MoeLayer::GetWorkspaceSize() {
                                         params_.expert_topk, params_.expert_num_per_node, params_.expert_hidden_size,
                                         params_.expert_inter_size, std::nullopt, std::nullopt, swiglu_limit_for_ws),
                                     256);
+    // Normal-mode recv writes to the workspace base (topk_weights region, max_token_num rows).
+    size_t recv_row_bytes = params_.expert_hidden_size * GetTypeSize(inter_data_type_);
+    dispatch_recv_capacity_rows_ = recv_row_bytes ? topk_weights_ptr_size / recv_row_bytes : 0;
     max_ws_bytes_ = topk_weights_ptr_size + topk_ids_ptr_size + kernel_workspace_size + swiglu_limit_ptr_size_;
     KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for CutlassGroupWint4Afp8MoeLayer", rank_, max_ws_bytes_);
   }
@@ -191,7 +201,8 @@ size_t CutlassGroupWint4Afp8MoeLayer::GetWorkspaceSize() {
   return max_ws_bytes_;
 }
 
-Status CutlassGroupWint4Afp8MoeLayer::Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
+Status CutlassGroupWint4Afp8MoeLayer::Preprocess(const LayerCreateInfo& layer_info,
+                                                 const RuntimeConfig& runtime_config) {
   const size_t record_iters = GetEnvAsPositiveInt("QUANT_PROFILE", 15);
   if (record_iters == 0) {
     KLLM_LOG_DEBUG << "$QUANT_PROFILE==0, Skipping CutlassGroupWint4Afp8MoeLayer Preprocess";
@@ -277,11 +288,11 @@ inline Status CutlassGroupWint4Afp8MoeLayer::ProcessChunks(const Tensor& input_t
                                                            const KTensor& fc2_expert_weights_ktensor,
                                                            const std::vector<KTensor>& quant_scales_ktensors) {
   // 在 LowLatency 模式下，使用适配后的 topk_ids 和 topk_weights
-  void* topk_weights_to_use = use_low_latency_mode_ ? adapted_topk_weights_ptr_ : topk_weights_ptr_;
-  void* topk_ids_to_use = use_low_latency_mode_ ? adapted_topk_ids_ptr_ : topk_ids_ptr_;
+  void* topk_weights_to_use = low_latency_mode_ ? adapted_topk_weights_ptr_ : topk_weights_ptr_;
+  void* topk_ids_to_use = low_latency_mode_ ? adapted_topk_ids_ptr_ : topk_ids_ptr_;
 
   // LowLatency 模式下 topk=1，Normal 模式下 topk=params_.expert_topk
-  const size_t effective_topk = use_low_latency_mode_ ? 1 : params_.expert_topk;
+  const size_t effective_topk = low_latency_mode_ ? 1 : params_.expert_topk;
   for (size_t chunk_token = 0; chunk_token < total_tokens; chunk_token += TRTLLM_CUTLASS_MOE_CHUNK_SIZE) {
     size_t start_token = chunk_token;
     size_t end_token = std::min(chunk_token + TRTLLM_CUTLASS_MOE_CHUNK_SIZE, total_tokens);
@@ -309,7 +320,7 @@ inline Status CutlassGroupWint4Afp8MoeLayer::ProcessChunks(const Tensor& input_t
 
     // TODO(zezhao): GetBestTactic(solve_token) 用于获取最优tactic，LowLatency模式下由于空桶存在，因此传入的该值过大，
     // 在较低有效 token 数时性能会下降
-    size_t valid_tokens = use_low_latency_mode_ ? low_latency_max_tokens_ : solve_token;
+    size_t valid_tokens = low_latency_mode_ ? low_latency_max_tokens_ : solve_token;
     cutlass_moe_wrapper_->Forward(output_ktensor, input_ktensor, token_selected_experts_ktensor,
                                   token_final_scales_ktensor, fc1_expert_weights_ktensor, fc2_expert_weights_ktensor,
                                   quant_scales_ktensors, std::nullopt, std::nullopt, swiglu_limit_ktensor,
@@ -351,16 +362,24 @@ Status CutlassGroupWint4Afp8MoeLayer::ExecuteGroupedTopk(const Tensor* hidden_st
     KLLM_LOG_DEBUG << fmt::format("ExecuteGroupedTopk: Dispatch shape {} {}", deepep_input_tensors[0].shape[0],
                                   deepep_input_tensors[1].shape[0]);
 
-    if (use_low_latency_mode_) {
+    if (low_latency_mode_) {
       deepep_output_tensors.emplace_back(gating_output->location, TYPE_INT32,
                                          std::vector<size_t>{params_.expert_num_per_node}, recv_expert_count_ptr_);
     }
 
+    KLLM_LOG_DEBUG << fmt::format("CutlassGroupWint4Afp8MoeLayer::Dispatch rank={} n_tokens={}", rank_,
+                                  hidden_states->shape[0]);
     Dispatch(deepep_input_tensors, deepep_output_tensors);
+    if (!deepep_output_tensors[1].shape.empty()) {
+      STATUS_CHECK_RETURN(CheckDispatchRecvRows(deepep_output_tensors[1].shape[0], params_.layer_idx));
+    }
+    KLLM_LOG_DEBUG << fmt::format("CutlassGroupWint4Afp8MoeLayer::Dispatch rank={} done, recv={}", rank_,
+                                  deepep_output_tensors[1].shape.empty() ? 0 : deepep_output_tensors[1].shape[0]);
 
-    if (!use_low_latency_mode_) {
-      topk_ids_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-      topk_weights_tensor.shape[0] = deepep_output_tensors[0].shape[0];
+    if (!low_latency_mode_) {
+      // Dispatch writes received data to output_tensors[1] (workspace), not [0] (output).
+      topk_ids_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+      topk_weights_tensor.shape[0] = deepep_output_tensors[1].shape[0];
     }
     workspace->shape = deepep_output_tensors[1].shape;
     // LCOV_EXCL_STOP
@@ -395,7 +414,8 @@ void CutlassGroupWint4Afp8MoeLayer::AdaptLowLatencyDispatchOutput(const int* rec
   const int num_slots = static_cast<int>(params_.expert_num_per_node) * static_cast<int>(global_expert_para_size_);
 
   KLLM_LOG_DEBUG << fmt::format(
-      "Rank[{}] AdaptLowLatencyDispatchOutput: num_experts={}, max_tokens_per_expert={}, "
+      "Rank[{}] AdaptLowLatencyDispatchOutput: num_experts={}, "
+      "max_tokens_per_expert={}, "
       "total_tokens={}, ep_rank={}, num_slots={}",
       rank_, num_experts_per_node, max_tokens_per_expert, total_tokens, global_expert_para_rank_, num_slots);
 
@@ -411,20 +431,27 @@ Status CutlassGroupWint4Afp8MoeLayer::Forward(const Tensor* hidden_states, const
                                               const Tensor* w1, const Tensor* w2, const Tensor* eplb_map,
                                               Tensor* output, Tensor* workspace, const Tensor* e_score_bias,
                                               const Tensor* input_ids, const LayerExecContext& exec_ctx) {
+  // DP==1 + DeepEP: split tokens across TP ranks so each rank computes fewer tokens.
+  TokenParallelMoeScope split_scope(this, hidden_states, gating_output);
+  KLLM_LOG_DEBUG << "CutlassGroupWint4Afp8MoeLayer::Forward rank=" << rank_ << " n_tokens=" << hidden_states->shape[0]
+                 << " token_parallel=" << split_scope.IsActive() << " dp=" << dp_size_ << " tp=" << params_.tp_size;
+
   if (set_workspace_buffer_info_) {
     set_workspace_buffer_info_ = false;
     topk_weights_ptr_ = workspace_buffer_->GetPtr<void>();
     topk_ids_ptr_ = reinterpret_cast<uint8_t*>(topk_weights_ptr_) + topk_weights_ptr_size;
 
-    if (use_low_latency_mode_) {
+    if (low_latency_mode_) {
       adapted_topk_weights_ptr_ = reinterpret_cast<uint8_t*>(topk_ids_ptr_) + topk_ids_ptr_size;
       adapted_topk_ids_ptr_ = reinterpret_cast<uint8_t*>(adapted_topk_weights_ptr_) + adapted_topk_weights_size_;
       recv_expert_count_ptr_ = reinterpret_cast<uint8_t*>(adapted_topk_ids_ptr_) + adapted_topk_ids_size_;
       kernel_workspace_ptr_ = reinterpret_cast<uint8_t*>(recv_expert_count_ptr_) + recv_expert_count_size_;
 
       KLLM_LOG_DEBUG << fmt::format(
-          "Rank[{}] LowLatency workspace layout: topk_weights@{}, topk_ids@{}, "
-          "adapted_weights@{}, adapted_ids@{}, recv_count@{}, kernel@{}",
+          "Rank[{}] LowLatency workspace layout: topk_weights@{}, "
+          "topk_ids@{}, "
+          "adapted_weights@{}, adapted_ids@{}, recv_count@{}, "
+          "kernel@{}",
           rank_, topk_weights_ptr_, topk_ids_ptr_, adapted_topk_weights_ptr_, adapted_topk_ids_ptr_,
           recv_expert_count_ptr_, kernel_workspace_ptr_);
     } else {
@@ -455,6 +482,20 @@ Status CutlassGroupWint4Afp8MoeLayer::Forward(const Tensor* hidden_states, const
 
   STATUS_CHECK_RETURN(ExecuteGroupedTopk(hidden_states, gating_output, eplb_map, output, workspace, e_score_bias));
 
+  // ─── SBO: Dispatch-Overlap launch point
+  // ───────────────────────────────────── At this point, when
+  // using_deepep_=true, the Dispatch (all-to-all) kernels have
+  // already been enqueued onto comm_stream by ExecuteGroupedTopk.
+  // The primary stream is about to stall on stream_wait(compute,
+  // comm) before AdaptLowLatencyDispatchOutput / ProcessChunks.
+  // Launching SharedExpert on secondary stream NOW lets it run in
+  // parallel with the Dispatch comm window — without ever
+  // contending for SMs against the upcoming GEMMs on primary.
+  if (using_deepep_ && shared_expert_for_overlap_ != nullptr && overlap_forwarding_context_ != nullptr) {
+    PROFILE_EVENT_SCOPE(DS_CommonMlp_SharedExpert, fmt::format("DS_CommonMlp_SharedExpert"), rank_);
+    DispatchOverlapLaunchSharedExpert();
+  }
+
   auto AutoInvoke = [&](auto& input_tensor, auto& output_tensor, int num_tokens) {
     ProcessChunks(input_tensor, output_tensor, num_tokens, fc1_expert_weights_ktensor, fc2_expert_weights_ktensor,
                   {fc1_weight_scales_ktensor, fc2_weight_scales_ktensor, fc1_act_scales_ktensor, fc2_act_scales_ktensor,
@@ -464,14 +505,14 @@ Status CutlassGroupWint4Afp8MoeLayer::Forward(const Tensor* hidden_states, const
   if (using_deepep_) {
     // LCOV_EXCL_START
     size_t dispatch_num_tokens;
-    if (use_low_latency_mode_) {
+    if (low_latency_mode_) {
       dispatch_num_tokens = workspace->shape[1];
     } else {
       dispatch_num_tokens = workspace->shape[0];
     }
 
     if (dispatch_num_tokens > 0) {
-      if (use_low_latency_mode_) {
+      if (low_latency_mode_) {
         const size_t flat_token_num = params_.expert_num_per_node * dispatch_num_tokens;
         KLLM_LOG_DEBUG << fmt::format(
             "Rank[{}] LowLatency mode: dispatch_num_tokens(per_expert)={}, flat_token_num={}, "
@@ -491,17 +532,21 @@ Status CutlassGroupWint4Afp8MoeLayer::Forward(const Tensor* hidden_states, const
       }
     }
 
-    if (use_low_latency_mode_) {
+    if (low_latency_mode_) {
       workspace->shape = {params_.expert_num_per_node, dispatch_num_tokens, params_.expert_hidden_size};
       KLLM_LOG_DEBUG << fmt::format("Rank[{}] CutlassGroupWint4Afp8MoeLayer: LL mode Combine input shape: [{}, {}, {}]",
                                     rank_, params_.expert_num_per_node, dispatch_num_tokens,
                                     params_.expert_hidden_size);
     }
 
+    KLLM_LOG_DEBUG << fmt::format("CutlassGroupWint4Afp8MoeLayer::Combine rank={} ws_shape=[{},{}]", rank_,
+                                    workspace->shape.empty() ? 0 : workspace->shape[0],
+                                    workspace->shape.size() > 1 ? workspace->shape[1] : 0);
     std::vector<Tensor> combine_inputs = {*workspace};
     std::vector<Tensor> combine_outputs = {*output, *workspace};
     Combine(combine_inputs, combine_outputs);
     *output = combine_outputs[0];
+    KLLM_LOG_DEBUG << fmt::format("CutlassGroupWint4Afp8MoeLayer::Combine rank={} done", rank_);
     // LCOV_EXCL_STOP
   } else {
     output->shape = hidden_states->shape;
@@ -511,6 +556,10 @@ Status CutlassGroupWint4Afp8MoeLayer::Forward(const Tensor* hidden_states, const
   }
   output->shape = hidden_states->shape;
   output->dtype = hidden_states->dtype;
+  if (split_scope.IsActive()) {
+    Status s = GatherMoEOutput(output, workspace);
+    return s;
+  }
   return Status();
 }
 

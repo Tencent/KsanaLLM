@@ -8,7 +8,6 @@
 #include <string>
 #include <unordered_map>
 
-#include "configure/model_config.h"
 #include "models/base/common_model_weight_loader.h"
 #include "models/quant/cutlass_utils.h"
 #include "models/quant/marlin_utils.h"

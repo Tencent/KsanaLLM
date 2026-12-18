@@ -6,8 +6,10 @@
 #include <torch/script.h>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "configure/environment.h"
+#include "multimodal/embedding_store.h"
 #include "supervisor/inference_supervisor.h"
 #include "utils/status.h"
 
@@ -17,14 +19,17 @@ namespace ksana_llm {
 class ServingOp : public torch::jit::CustomClassHolder {
  public:
   ServingOp(const std::string &config_file, bool is_engine, int executor_id,
-            const std::string &json_model_override_args = "");
+            const std::string &json_model_override_args = "", const std::string &model_perf_config = "",
+            const std::string &model_perf_output_dir = "");
   ~ServingOp();
 
   // Initialize ipc resources.
   void InitIpc();
+  std::shared_ptr<EmbeddingStore> CreateEmbeddingStore(uint64_t capacity, bool enable_cache = true);
 
   // Initialize the serving server.
-  void InitServing(int think_end_token_id = -1);
+  void InitServing(const std::vector<int> &think_end_token_ids, bool initialize_embedding_store = false,
+                   bool unlink_embedding_store = true);
 
   // Start the serving executor, never return.
   void StartExecutor();
@@ -56,6 +61,9 @@ class ServingOp : public torch::jit::CustomClassHolder {
   // Exposed to Python so the /health endpoint can gate on Prefill reachability.
   bool HasHealthyPrefillPeer() const;
 
+  // Stop the inference service and release its owned runtime resources.
+  Status Close();
+
  private:
   // Set logger name.
   void SetProcessLogger(const std::string &role, int device_id = -1);
@@ -69,6 +77,8 @@ class ServingOp : public torch::jit::CustomClassHolder {
   EndpointConfig endpoint_config_;
 
  private:
+  std::shared_ptr<EmbeddingStore> embedding_store_;
+
   // The inference supervisor.
   std::shared_ptr<InferenceSupervisor> inference_supervisor_ = nullptr;
 };

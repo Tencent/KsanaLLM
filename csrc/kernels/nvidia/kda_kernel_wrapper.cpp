@@ -10,6 +10,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "kernels/nvidia/triton_args.h"
 #include "kernels/nvidia/triton_wrapper.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
@@ -76,30 +77,11 @@ float kAttentionScale = 1.0f / std::sqrt(static_cast<float>(kKdaHeadDim));
 float kSoftplusBeta = 1.0f;
 float kSoftplusThreshold = 20.0f;
 
-// Triton >= 3.x appends two implicit CUdeviceptr params (global_scratch,
-// profile_scratch) to every compiled kernel's .param list. None of the KDA
-// artifacts reference them, so a single shared zero is safe.
-CUdeviceptr kTritonScratchZero = 0;
-
-#define KDA_TRITON_ARGS(...) __VA_ARGS__, &kTritonScratchZero, &kTritonScratchZero
-
-size_t CeilDiv(size_t value, size_t divisor) { return (value + divisor - 1) / divisor; }
-
-int NextPowerOfTwo(int value) {
-  int result = 1;
-  while (result < value) {
-    result <<= 1;
-  }
-  return result;
-}
-
 bool IsVerifyMode(KdaForwardMode mode) {
   return mode == KdaForwardMode::kTargetVerifyChain || mode == KdaForwardMode::kTargetVerifyTree;
 }
 
-size_t AlignWorkspace(size_t bytes) {
-  return (bytes + kWorkspaceAlignment - 1) & ~(kWorkspaceAlignment - 1);
-}
+size_t AlignWorkspace(size_t bytes) { return (bytes + kWorkspaceAlignment - 1) & ~(kWorkspaceAlignment - 1); }
 
 // Carve ``elements`` of type T out of the workspace and advance ``offset`` past
 // the aligned slice. A null base only accumulates the required size.
@@ -112,9 +94,7 @@ T* TakeWorkspaceSlice(void* base, size_t& offset, size_t elements) {
 
 // Artifact token of the recurrent-state dtype; see generate_kda.py's
 // SSM_DTYPE_TOKENS.
-std::string GetSsmDtypeName(DataType dtype) {
-  return dtype == DataType::TYPE_BF16 ? "bf16" : "fp32";
-}
+std::string GetSsmDtypeName(DataType dtype) { return dtype == DataType::TYPE_BF16 ? "bf16" : "fp32"; }
 
 std::string GetModeName(KdaForwardMode mode) {
   if (mode == KdaForwardMode::kTargetVerifyTree) {
@@ -152,8 +132,7 @@ KdaWorkspaceLayout BuildKdaWorkspaceLayout(void* base, size_t num_tokens, int nu
   layout.akk = TakeWorkspaceSlice<__nv_bfloat16>(base, solve_offset, chunk_matrix_elements);
 
   size_t state_offset = shared_offset;
-  layout.h = TakeWorkspaceSlice<__nv_bfloat16>(base, state_offset,
-                                            num_chunks * num_heads * kKdaHeadDim * kKdaHeadDim);
+  layout.h = TakeWorkspaceSlice<__nv_bfloat16>(base, state_offset, num_chunks * num_heads * kKdaHeadDim * kKdaHeadDim);
   layout.v_new = TakeWorkspaceSlice<__nv_bfloat16>(base, state_offset, token_head_elements);
 
   layout.bytes = AlignWorkspace(std::max(solve_offset, state_offset));
@@ -165,44 +144,55 @@ size_t GetKdaWorkspaceSize(size_t num_tokens, int num_heads, size_t num_chunks) 
 }
 
 void InvokeCausalConv1dFn(KdaCausalConv1dParams& params, cudaStream_t stream) {
-  void* args[] = {KDA_TRITON_ARGS(
-      &params.x, &params.weight, &params.conv_state, &params.state_indices, &params.has_initial_state,
-      &params.cu_seqlens, &params.output, &params.seqlen, &params.num_cache_lines, &params.x_strides.seq,
-      &params.x_strides.dim, &params.x_strides.token, &params.weight_strides.dim, &params.weight_strides.width,
-      &params.state_strides.seq, &params.state_strides.dim, &params.state_strides.token,
-      &params.output_strides.seq, &params.output_strides.dim, &params.output_strides.token)};
+  auto args = TritonArgs(&params.x, &params.weight, &params.conv_state, &params.state_indices,
+                         &params.has_initial_state, &params.cu_seqlens, &params.output, &params.seqlen,
+                         &params.num_cache_lines, &params.x_strides.seq, &params.x_strides.dim, &params.x_strides.token,
+                         &params.weight_strides.dim, &params.weight_strides.width, &params.state_strides.seq,
+                         &params.state_strides.dim, &params.state_strides.token, &params.output_strides.seq,
+                         &params.output_strides.dim, &params.output_strides.token);
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-      "causal_conv1d_fwd_kernel", args,
+      "causal_conv1d_fwd_kernel", args.data(),
       {{"D", std::to_string(params.num_channels)}, {"W", std::to_string(kKdaConvWidth)}}, params.num_sequences,
       CeilDiv(params.max_seq_len, kConvBlockM), CeilDiv(params.num_channels, kConvBlockN), stream, kKdaAllowPdl);
 }
 
 void InvokeCausalConv1dUpdate(KdaCausalConv1dUpdateParams& params, cudaStream_t stream) {
   const bool tree = params.mode == KdaForwardMode::kTargetVerifyTree;
+  const bool commit = params.commit_dst_indices != nullptr;
+  KLLM_CHECK_WITH_INFO(!commit || params.mode == KdaForwardMode::kTargetVerifyChain,
+                       "KDA context commits require verify-chain mode.");
 
-  void* args[] = {KDA_TRITON_ARGS(
-      &params.x, &params.weight, &params.conv_state, &params.cache_seqlens, &params.state_indices,
-      &params.intermediate_conv_window, &params.intermediate_state_indices,
-      &params.retrieve_next_token, &params.retrieve_next_sibling, &params.retrieve_parent_token, &params.output,
-      &params.batch_size, &params.seqlen, &params.num_cache_lines, &params.x_strides.seq, &params.x_strides.dim,
-      &params.x_strides.token, &params.weight_strides.dim, &params.weight_strides.width,
-      &params.state_strides.seq, &params.state_strides.dim, &params.state_strides.token,
-      &params.stride_state_indices, &params.intermediate_strides.seq, &params.intermediate_strides.step,
-      &params.intermediate_strides.dim, &params.intermediate_strides.window,
-      &params.stride_intermediate_state_indices, &params.retrieve_next_token_strides.seq,
-      &params.retrieve_next_token_strides.token, &params.retrieve_next_sibling_strides.seq,
-      &params.retrieve_next_sibling_strides.token, &params.retrieve_parent_token_strides.seq,
-      &params.retrieve_parent_token_strides.token, &params.output_strides.seq, &params.output_strides.dim,
-      &params.output_strides.token)};
-  Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-      "causal_conv1d_update_kernel", args,
-      {{"D", std::to_string(params.num_channels)},
-       {"W", std::to_string(kKdaConvWidth)},
-       {"MODE", GetModeName(params.mode)},
-       // Only the tree walk needs a power-of-two token tile; the linear modes
-       // step through tokens one by one.
-       {"NP2", std::to_string(tree ? NextPowerOfTwo(params.seqlen) : 1)}},
-      params.batch_size, CeilDiv(params.num_channels, kConvBlockN), 1, stream, kKdaAllowPdl);
+  // None removes the commit pointer from the AOT ABI; append it only for COMMIT=1.
+  auto launch = [&](auto*... commit_args) {
+    auto args = TritonArgs(
+        &params.x, &params.weight, &params.conv_state, &params.cache_seqlens, &params.state_indices,
+        &params.intermediate_conv_window, &params.intermediate_state_indices, &params.retrieve_next_token,
+        &params.retrieve_next_sibling, &params.retrieve_parent_token, &params.output, &params.batch_size,
+        &params.seqlen, &params.num_cache_lines, &params.x_strides.seq, &params.x_strides.dim, &params.x_strides.token,
+        &params.weight_strides.dim, &params.weight_strides.width, &params.state_strides.seq, &params.state_strides.dim,
+        &params.state_strides.token, &params.stride_state_indices, &params.intermediate_strides.seq,
+        &params.intermediate_strides.step, &params.intermediate_strides.dim, &params.intermediate_strides.window,
+        &params.stride_intermediate_state_indices, &params.retrieve_next_token_strides.seq,
+        &params.retrieve_next_token_strides.token, &params.retrieve_next_sibling_strides.seq,
+        &params.retrieve_next_sibling_strides.token, &params.retrieve_parent_token_strides.seq,
+        &params.retrieve_parent_token_strides.token, &params.output_strides.seq, &params.output_strides.dim,
+        &params.output_strides.token, commit_args...);
+    Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
+        "causal_conv1d_update_kernel", args.data(),
+        {{"D", std::to_string(params.num_channels)},
+         {"W", std::to_string(kKdaConvWidth)},
+         {"MODE", GetModeName(params.mode)},
+         // Only the tree walk needs a power-of-two token tile; the linear modes
+         // step through tokens one by one.
+         {"NP2", std::to_string(tree ? NextPowerOfTwo(params.seqlen) : 1)},
+         {"COMMIT", commit ? "1" : "0"}},
+        params.batch_size, CeilDiv(params.num_channels, kConvBlockN), 1, stream, kKdaAllowPdl);
+  };
+  if (commit) {
+    launch(&params.commit_dst_indices);
+  } else {
+    launch();
+  }
 }
 
 void InvokeChunkKda(KdaChunkParams& params, cudaStream_t stream) {
@@ -210,43 +200,38 @@ void InvokeChunkKda(KdaChunkParams& params, cudaStream_t stream) {
   int token_rows = params.num_tokens * params.num_heads;
 
   {
-    void* args[] = {KDA_TRITON_ARGS(&params.q, &scratch.q_norm, &kL2Eps, &token_rows)};
+    auto args = TritonArgs(&params.q, &scratch.q_norm, &kL2Eps, &token_rows);
     Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-        "l2norm_fwd_kernel", args,
-        {{"D", std::to_string(kKdaHeadDim)}, {"BT", std::to_string(kL2BlockT)}},
+        "l2norm_fwd_kernel", args.data(), {{"D", std::to_string(kKdaHeadDim)}, {"BT", std::to_string(kL2BlockT)}},
         CeilDiv(token_rows, kL2BlockT), 1, 1, stream, kKdaAllowPdl);
   }
   {
-    void* args[] = {KDA_TRITON_ARGS(&params.k, &scratch.k_norm, &kL2Eps, &token_rows)};
+    auto args = TritonArgs(&params.k, &scratch.k_norm, &kL2Eps, &token_rows);
     Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-        "l2norm_fwd_kernel", args,
-        {{"D", std::to_string(kKdaHeadDim)}, {"BT", std::to_string(kL2BlockT)}},
+        "l2norm_fwd_kernel", args.data(), {{"D", std::to_string(kKdaHeadDim)}, {"BT", std::to_string(kL2BlockT)}},
         CeilDiv(token_rows, kL2BlockT), 1, 1, stream, kKdaAllowPdl);
   }
   {
     // LB picks the gate activation. The softplus artifact compiles
     // ``lower_bound=None``, which Triton folds away, so only the safe-gate
     // artifact takes the bound as a runtime argument.
-    const std::unordered_map<std::string, std::string> key = {
-        {"H", std::to_string(params.num_heads)},
-        {"BS", std::to_string(kGateBlockS)},
-        {"LB", params.gate_lower_bound.has_value() ? "1" : "0"}};
+    const std::unordered_map<std::string, std::string> key = {{"H", std::to_string(params.num_heads)},
+                                                              {"BS", std::to_string(kGateBlockS)},
+                                                              {"LB", params.gate_lower_bound.has_value() ? "1" : "0"}};
     const size_t grid_x = CeilDiv(kKdaHeadDim, kGateBlockS);
     if (params.gate_lower_bound.has_value()) {
       float lower_bound = *params.gate_lower_bound;
-      void* args[] = {KDA_TRITON_ARGS(&params.forget_gate, &params.a_log, &params.dt_bias,
-                                            &scratch.gate_cumsum, &kLog2E, &params.cu_seqlens,
-                                            &params.chunk_indices, &lower_bound, &params.num_tokens)};
-      Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-          "kda_gate_chunk_cumsum_vector_kernel", args, key, grid_x, params.num_chunks, params.num_heads, stream,
-          kKdaAllowPdl);
+      auto args = TritonArgs(&params.forget_gate, &params.a_log, &params.dt_bias, &scratch.gate_cumsum, &kLog2E,
+                             &params.cu_seqlens, &params.chunk_indices, &lower_bound, &params.num_tokens);
+      Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("kda_gate_chunk_cumsum_vector_kernel", args.data(),
+                                                                  key, grid_x, params.num_chunks, params.num_heads,
+                                                                  stream, kKdaAllowPdl);
     } else {
-      void* args[] = {KDA_TRITON_ARGS(&params.forget_gate, &params.a_log, &params.dt_bias,
-                                            &scratch.gate_cumsum, &kLog2E, &params.cu_seqlens,
-                                            &params.chunk_indices, &params.num_tokens)};
-      Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-          "kda_gate_chunk_cumsum_vector_kernel", args, key, grid_x, params.num_chunks, params.num_heads, stream,
-          kKdaAllowPdl);
+      auto args = TritonArgs(&params.forget_gate, &params.a_log, &params.dt_bias, &scratch.gate_cumsum, &kLog2E,
+                             &params.cu_seqlens, &params.chunk_indices, &params.num_tokens);
+      Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("kda_gate_chunk_cumsum_vector_kernel", args.data(),
+                                                                  key, grid_x, params.num_chunks, params.num_heads,
+                                                                  stream, kKdaAllowPdl);
     }
   }
 
@@ -259,25 +244,24 @@ void InvokeChunkKda(KdaChunkParams& params, cudaStream_t stream) {
     cudaMemsetAsync(scratch.aqk, 0, chunk_matrix_bytes, stream);
     const bool fuse_recompute = true;
     const bool fuse_diagonal = true;
-    void* args[] = {KDA_TRITON_ARGS(
-        &scratch.q_norm, &scratch.k_norm, &scratch.gate_cumsum, &params.beta, &scratch.aqk, &scratch.akkd,
-        &scratch.akk, &kAttentionScale, &params.v, &scratch.w, &scratch.u, &scratch.kg, &params.cu_seqlens,
-        &params.chunk_indices, &params.num_tokens)};
-    Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-        "chunk_kda_fwd_kernel_inter_solve_fused", args,
-        {{"H", std::to_string(params.num_heads)},
-         {"FR", std::to_string(fuse_recompute)},
-         {"FD", std::to_string(fuse_diagonal)},
-         {"BK", std::to_string(kInterBlockK)},
-         {"BV", std::to_string(kInterBlockV)}},
-        params.num_chunks, params.num_heads, 1, stream, kKdaAllowPdl);
+    auto args = TritonArgs(&scratch.q_norm, &scratch.k_norm, &scratch.gate_cumsum, &params.beta, &scratch.aqk,
+                           &scratch.akkd, &scratch.akk, &kAttentionScale, &params.v, &scratch.w, &scratch.u,
+                           &scratch.kg, &params.cu_seqlens, &params.chunk_indices, &params.num_tokens);
+    Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("chunk_kda_fwd_kernel_inter_solve_fused", args.data(),
+                                                                {{"H", std::to_string(params.num_heads)},
+                                                                 {"FR", std::to_string(fuse_recompute)},
+                                                                 {"FD", std::to_string(fuse_diagonal)},
+                                                                 {"BK", std::to_string(kInterBlockK)},
+                                                                 {"BV", std::to_string(kInterBlockV)}},
+                                                                params.num_chunks, params.num_heads, 1, stream,
+                                                                kKdaAllowPdl);
   } else {
     {
-      void* args[] = {KDA_TRITON_ARGS(&scratch.q_norm, &scratch.k_norm, &scratch.gate_cumsum, &params.beta,
-                                            &scratch.aqk, &scratch.akkd, &kAttentionScale, &params.cu_seqlens,
-                                            &params.num_sequences, &params.num_tokens)};
+      auto args =
+          TritonArgs(&scratch.q_norm, &scratch.k_norm, &scratch.gate_cumsum, &params.beta, &scratch.aqk, &scratch.akkd,
+                     &kAttentionScale, &params.cu_seqlens, &params.num_sequences, &params.num_tokens);
       Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-          "chunk_kda_fwd_kernel_intra_token_parallel", args,
+          "chunk_kda_fwd_kernel_intra_token_parallel", args.data(),
           {{"H", std::to_string(params.num_heads)}, {"BH", std::to_string(kIntraBlockH)}}, params.num_tokens,
           CeilDiv(params.num_heads, kIntraBlockH), 1, stream, kKdaAllowPdl);
     }
@@ -289,44 +273,41 @@ void InvokeChunkKda(KdaChunkParams& params, cudaStream_t stream) {
       // launches, so this configuration only solves the inter-chunk system.
       const bool fuse_recompute = false;
       const bool fuse_diagonal = false;
-      void* args[] = {KDA_TRITON_ARGS(
-          &scratch.q_norm, &scratch.k_norm, &scratch.gate_cumsum, &params.beta, &scratch.aqk, &scratch.akkd,
-          &scratch.akk, &kAttentionScale, &params.v, &scratch.w, &scratch.u, &scratch.kg, &params.cu_seqlens,
-          &params.chunk_indices, &params.num_tokens)};
-      Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-          "chunk_kda_fwd_kernel_inter_solve_fused", args,
-          {{"H", std::to_string(params.num_heads)},
-           {"FR", std::to_string(fuse_recompute)},
-           {"FD", std::to_string(fuse_diagonal)},
-           {"BK", std::to_string(kInterBlockK)},
-           {"BV", std::to_string(kInterBlockV)}},
-          params.num_chunks, params.num_heads, 1, stream, kKdaAllowPdl);
+      auto args = TritonArgs(&scratch.q_norm, &scratch.k_norm, &scratch.gate_cumsum, &params.beta, &scratch.aqk,
+                             &scratch.akkd, &scratch.akk, &kAttentionScale, &params.v, &scratch.w, &scratch.u,
+                             &scratch.kg, &params.cu_seqlens, &params.chunk_indices, &params.num_tokens);
+      Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("chunk_kda_fwd_kernel_inter_solve_fused", args.data(),
+                                                                  {{"H", std::to_string(params.num_heads)},
+                                                                   {"FR", std::to_string(fuse_recompute)},
+                                                                   {"FD", std::to_string(fuse_diagonal)},
+                                                                   {"BK", std::to_string(kInterBlockK)},
+                                                                   {"BV", std::to_string(kInterBlockV)}},
+                                                                  params.num_chunks, params.num_heads, 1, stream,
+                                                                  kKdaAllowPdl);
     }
     {
-      void* args[] = {KDA_TRITON_ARGS(&scratch.k_norm, &scratch.kg, &params.v, &params.beta, &scratch.w,
-                                            &scratch.u, &scratch.akk, &scratch.gate_cumsum, &params.cu_seqlens,
-                                            &params.chunk_indices, &params.num_tokens)};
-      Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-          "recompute_w_u_fwd_kernel", args,
-          {{"H", std::to_string(params.num_heads)},
-           {"BK", std::to_string(kInterBlockK)},
-           {"BV", std::to_string(kInterBlockV)}},
-          params.num_chunks, params.num_heads, 1, stream, kKdaAllowPdl);
+      auto args =
+          TritonArgs(&scratch.k_norm, &scratch.kg, &params.v, &params.beta, &scratch.w, &scratch.u, &scratch.akk,
+                     &scratch.gate_cumsum, &params.cu_seqlens, &params.chunk_indices, &params.num_tokens);
+      Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("recompute_w_u_fwd_kernel", args.data(),
+                                                                  {{"H", std::to_string(params.num_heads)},
+                                                                   {"BK", std::to_string(kInterBlockK)},
+                                                                   {"BV", std::to_string(kInterBlockV)}},
+                                                                  params.num_chunks, params.num_heads, 1, stream,
+                                                                  kKdaAllowPdl);
     }
   }
 
   {
     // Scalars must live in a local so the args array can hold a stable address.
     int state_stride = params.state_stride > 0 ? params.state_stride : params.num_heads * kKdaHeadDim * kKdaHeadDim;
-    const int chunk_bucket = params.num_chunks <= kStateSmallChunkLimit
-                                 ? 0
-                                 : (params.num_chunks <= kStateMediumChunkLimit ? 1 : 2);
-    void* args[] = {KDA_TRITON_ARGS(&scratch.kg, &scratch.u, &scratch.w, &scratch.v_new,
-                                          &scratch.gate_cumsum, &scratch.h, &params.state, &params.state_indices,
-                                          &state_stride, &params.cu_seqlens, &params.chunk_offsets,
-                                          &params.num_tokens)};
+    const int chunk_bucket =
+        params.num_chunks <= kStateSmallChunkLimit ? 0 : (params.num_chunks <= kStateMediumChunkLimit ? 1 : 2);
+    auto args =
+        TritonArgs(&scratch.kg, &scratch.u, &scratch.w, &scratch.v_new, &scratch.gate_cumsum, &scratch.h, &params.state,
+                   &params.state_indices, &state_stride, &params.cu_seqlens, &params.chunk_offsets, &params.num_tokens);
     Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-        "chunk_gated_delta_rule_fwd_kernel_h_blockdim64", args,
+        "chunk_gated_delta_rule_fwd_kernel_h_blockdim64", args.data(),
         {{"H", std::to_string(params.num_heads)},
          {"NTB", std::to_string(chunk_bucket)},
          {"BV", std::to_string(kStateBlockV)},
@@ -334,15 +315,15 @@ void InvokeChunkKda(KdaChunkParams& params, cudaStream_t stream) {
         CeilDiv(kKdaHeadDim, kStateBlockV), params.num_sequences * params.num_heads, 1, stream, kKdaAllowPdl);
   }
   {
-    void* args[] = {KDA_TRITON_ARGS(&scratch.q_norm, &scratch.v_new, &scratch.gate_cumsum, &scratch.h,
-                                          &params.output, &scratch.aqk, &params.cu_seqlens, &params.chunk_indices,
-                                          &kAttentionScale, &params.num_tokens)};
-    Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-        "chunk_gla_fwd_kernel_o", args,
-        {{"H", std::to_string(params.num_heads)},
-         {"BK", std::to_string(kInterBlockK)},
-         {"BV", std::to_string(kInterBlockV)}},
-        CeilDiv(kKdaHeadDim, kInterBlockV), params.num_chunks, params.num_heads, stream, kKdaAllowPdl);
+    auto args =
+        TritonArgs(&scratch.q_norm, &scratch.v_new, &scratch.gate_cumsum, &scratch.h, &params.output, &scratch.aqk,
+                   &params.cu_seqlens, &params.chunk_indices, &kAttentionScale, &params.num_tokens);
+    Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("chunk_gla_fwd_kernel_o", args.data(),
+                                                                {{"H", std::to_string(params.num_heads)},
+                                                                 {"BK", std::to_string(kInterBlockK)},
+                                                                 {"BV", std::to_string(kInterBlockV)}},
+                                                                CeilDiv(kKdaHeadDim, kInterBlockV), params.num_chunks,
+                                                                params.num_heads, stream, kKdaAllowPdl);
   }
 }
 
@@ -360,12 +341,12 @@ void InvokeFusedRecurrentKdaPackedDecode(KdaPackedDecodeParams& params, cudaStre
   // artifact simply ignores it.
   float lower_bound = params.gate_lower_bound.value_or(0.0f);
   // h0 and ht are the same buffer: the decode step updates the state in place.
-  void* args[] = {KDA_TRITON_ARGS(
-      &params.mixed_qkv, &params.forget_gate, &params.beta, &params.a_log, &params.dt_bias, &params.output,
-      &params.state, &params.state, &params.state_indices, &kAttentionScale, &lower_bound, &stride_mixed_qkv,
-      &stride_forget_gate, &stride_beta, &initial_state_stride, &final_state_stride, &params.stride_indices)};
+  auto args =
+      TritonArgs(&params.mixed_qkv, &params.forget_gate, &params.beta, &params.a_log, &params.dt_bias, &params.output,
+                 &params.state, &params.state, &params.state_indices, &kAttentionScale, &lower_bound, &stride_mixed_qkv,
+                 &stride_forget_gate, &stride_beta, &initial_state_stride, &final_state_stride, &params.stride_indices);
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-      "fused_recurrent_kda_packed_decode_kernel", args,
+      "fused_recurrent_kda_packed_decode_kernel", args.data(),
       {{"H", std::to_string(params.num_heads)},
        {"BK", std::to_string(kRecurrentBlockK)},
        {"BV", std::to_string(kRecurrentBlockV)},
@@ -378,12 +359,17 @@ void InvokeFusedRecurrentKdaPackedDecode(KdaPackedDecodeParams& params, cudaStre
 void InvokeFusedSigmoidGatingDeltaRuleUpdate(KdaRecurrentUpdateParams& params, cudaStream_t stream) {
   const bool verify = IsVerifyMode(params.mode);
   const bool tree = params.mode == KdaForwardMode::kTargetVerifyTree;
+  const bool commit = params.commit_dst_indices != nullptr;
+  KLLM_CHECK_WITH_INFO(!commit || params.mode == KdaForwardMode::kTargetVerifyChain,
+                       "KDA context commits require verify-chain mode.");
   const int token_head_dim = params.num_heads * kKdaHeadDim;
   int stride_forget_gate = token_head_dim;
   // Verify reads Q/K/V out of the interleaved [T, 3*H*D] conv output, decode out
   // of a tightly packed [T, H*D] tensor.
   int stride_qkv = params.qkv_token_stride > 0 ? params.qkv_token_stride : token_head_dim;
   int stride_beta = params.num_heads;
+  int state_slot_stride =
+      params.state_slot_stride > 0 ? params.state_slot_stride : params.num_heads * kKdaHeadDim * kKdaHeadDim;
   // The bound stays in the ABI of both gate specializations; the softplus
   // artifact simply ignores it.
   float lower_bound = params.gate_lower_bound.value_or(0.0f);
@@ -397,7 +383,8 @@ void InvokeFusedSigmoidGatingDeltaRuleUpdate(KdaRecurrentUpdateParams& params, c
       {"BV", std::to_string(kRecurrentBlockV)},
       // LB picks the gate activation.
       {"LB", params.gate_lower_bound.has_value() ? "1" : "0"},
-      {"SSM", GetSsmDtypeName(params.ssm_dtype)}};
+      {"SSM", GetSsmDtypeName(params.ssm_dtype)},
+      {"COMMIT", commit ? "1" : "0"}};
   const size_t grid_x = CeilDiv(kKdaHeadDim, kRecurrentBlockK);
   const size_t grid_y = CeilDiv(kKdaHeadDim, kRecurrentBlockV);
   const size_t grid_z = params.num_sequences * params.num_heads;
@@ -406,37 +393,48 @@ void InvokeFusedSigmoidGatingDeltaRuleUpdate(KdaRecurrentUpdateParams& params, c
   // specialization key: decode drops the intermediate-state checkpoints and
   // verify-chain additionally drops the tree parent links.
   if (!verify) {
-    void* args[] = {KDA_TRITON_ARGS(
-        &params.a_log, &params.forget_gate, &params.dt_bias, &kSoftplusBeta, &kSoftplusThreshold, &lower_bound,
-        &params.q, &params.k, &params.v, &params.beta, &params.output, &params.state, &params.state_indices,
-        &params.cu_seqlens, &params.cache_steps, &params.tree_metadata_stride, &params.stride_parent_token,
-        &kAttentionScale, &params.num_tokens, &stride_forget_gate, &stride_qkv, &stride_qkv, &stride_qkv,
-        &stride_beta)};
-    Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-        "fused_sigmoid_gating_delta_rule_update_kernel", args, key, grid_x, grid_y, grid_z, stream, kKdaAllowPdl);
+    // Decode cubin still takes this ABI slot (shared with verify) but the
+    // kernel folds h0 to dense H*D*D and does not read state_slot_stride.
+    auto args =
+        TritonArgs(&params.a_log, &params.forget_gate, &params.dt_bias, &kSoftplusBeta, &kSoftplusThreshold,
+                   &lower_bound, &params.q, &params.k, &params.v, &params.beta, &params.output, &params.state,
+                   &params.state_indices, &params.cu_seqlens, &params.cache_steps, &state_slot_stride,
+                   &params.tree_metadata_stride, &params.stride_parent_token, &kAttentionScale, &params.num_tokens,
+                   &stride_forget_gate, &stride_qkv, &stride_qkv, &stride_qkv, &stride_beta);
+    Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("fused_sigmoid_gating_delta_rule_update_kernel",
+                                                                args.data(), key, grid_x, grid_y, grid_z, stream,
+                                                                kKdaAllowPdl);
     return;
   }
 
   if (!tree) {
-    void* args[] = {KDA_TRITON_ARGS(
-        &params.a_log, &params.forget_gate, &params.dt_bias, &kSoftplusBeta, &kSoftplusThreshold, &lower_bound,
-        &params.q, &params.k, &params.v, &params.beta, &params.output, &params.state, &params.state_indices,
-        &params.cu_seqlens, &params.intermediate_states, &params.intermediate_state_indices, &params.cache_steps,
-        &params.tree_metadata_stride, &params.stride_parent_token, &kAttentionScale, &params.num_tokens,
-        &stride_forget_gate, &stride_qkv, &stride_qkv, &stride_qkv, &stride_beta)};
-    Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-        "fused_sigmoid_gating_delta_rule_update_kernel", args, key, grid_x, grid_y, grid_z, stream, kKdaAllowPdl);
+    auto launch = [&](auto*... commit_args) {
+      auto args = TritonArgs(
+          &params.a_log, &params.forget_gate, &params.dt_bias, &kSoftplusBeta, &kSoftplusThreshold, &lower_bound,
+          &params.q, &params.k, &params.v, &params.beta, &params.output, &params.state, &params.state_indices,
+          &params.cu_seqlens, &params.intermediate_states, &params.intermediate_state_indices, &params.cache_steps,
+          &state_slot_stride, &params.tree_metadata_stride, &params.stride_parent_token, &kAttentionScale,
+          &params.num_tokens, &stride_forget_gate, &stride_qkv, &stride_qkv, &stride_qkv, &stride_beta, commit_args...);
+      Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("fused_sigmoid_gating_delta_rule_update_kernel",
+                                                                  args.data(), key, grid_x, grid_y, grid_z, stream,
+                                                                  kKdaAllowPdl);
+    };
+    if (commit) {
+      launch(&params.commit_dst_indices);
+    } else {
+      launch();
+    }
     return;
   }
 
-  void* args[] = {KDA_TRITON_ARGS(
-      &params.a_log, &params.forget_gate, &params.dt_bias, &kSoftplusBeta, &kSoftplusThreshold, &lower_bound,
-      &params.q, &params.k, &params.v, &params.beta, &params.output, &params.state, &params.state_indices,
-      &params.cu_seqlens, &params.intermediate_states, &params.intermediate_state_indices, &params.cache_steps,
+  auto args = TritonArgs(
+      &params.a_log, &params.forget_gate, &params.dt_bias, &kSoftplusBeta, &kSoftplusThreshold, &lower_bound, &params.q,
+      &params.k, &params.v, &params.beta, &params.output, &params.state, &params.state_indices, &params.cu_seqlens,
+      &params.intermediate_states, &params.intermediate_state_indices, &params.cache_steps, &state_slot_stride,
       &params.retrieve_parent_token, &params.tree_metadata_stride, &params.stride_parent_token, &kAttentionScale,
-      &params.num_tokens, &stride_forget_gate, &stride_qkv, &stride_qkv, &stride_qkv, &stride_beta)};
+      &params.num_tokens, &stride_forget_gate, &stride_qkv, &stride_qkv, &stride_qkv, &stride_beta);
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-      "fused_sigmoid_gating_delta_rule_update_kernel", args, key, grid_x, grid_y, grid_z, stream, kKdaAllowPdl);
+      "fused_sigmoid_gating_delta_rule_update_kernel", args.data(), key, grid_x, grid_y, grid_z, stream, kKdaAllowPdl);
 }
 
 void InvokeKdaGatedRmsNorm(KdaGatedRmsNormParams& params, cudaStream_t stream) {
@@ -444,15 +442,12 @@ void InvokeKdaGatedRmsNorm(KdaGatedRmsNormParams& params, cudaStream_t stream) {
     KLLM_LOG_WARNING << "KDA gated RMSNorm eps is expected to be " << kKdaNormEps << ", got " << params.eps;
   }
   float eps = params.eps;
-  void* args[] = {KDA_TRITON_ARGS(&params.x, &params.gate, &params.output, &params.weight, &params.bias,
-                                        &params.residual, &params.residual_output, &params.mean, &params.rstd, &eps,
-                                        &params.num_rows)};
+  auto args = TritonArgs(&params.x, &params.gate, &params.output, &params.weight, &params.bias, &params.residual,
+                         &params.residual_output, &params.mean, &params.rstd, &eps, &params.num_rows);
   Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-      "layer_norm_gated_fwd_kernel", args,
+      "layer_norm_gated_fwd_kernel", args.data(),
       {{"D", std::to_string(kKdaHeadDim)}, {"BT", std::to_string(kNormBlockT)}, {"ACT", "sigmoid"}},
       CeilDiv(params.num_rows, kNormBlockT), 1, 1, stream, kKdaAllowPdl);
 }
-
-#undef KDA_TRITON_ARGS
 
 }  // namespace ksana_llm

@@ -8,10 +8,10 @@
 #include <vector>
 namespace ksana_llm {
 
-ChatglmModel::ChatglmModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                           std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+ChatglmModel::ChatglmModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                           std::shared_ptr<BaseWeight> base_weight,
                            std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context) {
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
   model_run_config.position_encoding = PositionEncoding::ROPE;
   model_run_config.layernorm_position = LayerNormPosition::PRE_NORM;

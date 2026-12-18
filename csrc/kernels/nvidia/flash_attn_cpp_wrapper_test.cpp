@@ -1732,10 +1732,15 @@ TEST_F(DirectFlashAttnComparisonTest, TestAutoModeSelection) {
     fa3_config.flash_attn_impl_choice = AttnBackendConfig::FlashAttnImplChoice::FA3;
     env->SetAttnBackendConfig(fa3_config);
 
+    // IsUsingFA3 means "FA3 will really be dispatched", architecture check included: even with FA3
+    // forced in the config, it must return false where the FA3 kernel cannot execute (sm100 / sm120).
+    FlashAttentionBackend backend;
+    const bool fa3_arch = FlashAttentionBackend::IsFa3ArchSupported(backend.GetCudaComputeCapability());
     bool using_fa3_forced = IsUsingFA3();
-    EXPECT_TRUE(using_fa3_forced) << "强制 FA3 模式下 IsUsingFA3 应该返回 true";
+    EXPECT_EQ(using_fa3_forced, fa3_arch) << "IsUsingFA3 must return true only on FA3-capable architectures";
     if (isPrint) {
-      std::cout << "强制 FA3 模式下使用 FA3: " << (using_fa3_forced ? "是" : "否") << std::endl;
+      std::cout << "FA3 in use with FA3 forced: " << (using_fa3_forced ? "yes" : "no")
+                << " (FA3-capable architecture: " << (fa3_arch ? "yes" : "no") << ")" << std::endl;
     }
 
     // 测试强制 VLLM_V26 模式下的 IsUsingFA3

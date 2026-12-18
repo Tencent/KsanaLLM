@@ -3,6 +3,9 @@
 
 #include "utils/request_packer.h"
 
+#include <algorithm>
+#include <cctype>
+
 #include "base64.hpp"
 #include "msgpack.hpp"
 #include "nlohmann/json.hpp"
@@ -12,36 +15,50 @@
 
 namespace ksana_llm {
 
+std::string RequestPacker::NormalizeContentType(const std::string& raw) {
+  // Drop parameters (e.g. "; charset=utf-8"), trim whitespace and lowercase, so that variants
+  // like "Application/JSON; charset=utf-8" are treated as "application/json".
+  std::string ct = raw.substr(0, raw.find(';'));
+  ct.erase(0, ct.find_first_not_of(" \t"));
+  ct.erase(ct.find_last_not_of(" \t") + 1);
+  std::transform(ct.begin(), ct.end(), ct.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return ct;
+}
+
 Status RequestPacker::Unpack(const std::string& request_bytes,
                              std::vector<std::shared_ptr<KsanaPythonInput>>& ksana_python_inputs,
                              const std::optional<std::string>& content_type) {
-  if (content_type.has_value()) {
-    if (content_type.value() == "application/json") {
-      return UnpackJson(request_bytes, ksana_python_inputs);
-    } else if (content_type.value() == "application/x-msgpack") {
-      return UnpackMsgpack(request_bytes, ksana_python_inputs);
-    } else {
-      return Status(RET_INVALID_ARGUMENT, "The Unpack content_type is not supported.");
-    }
-  } else {
+  if (!content_type.has_value() || content_type.value().empty()) {
     // default to msgpack.
     return UnpackMsgpack(request_bytes, ksana_python_inputs);
+  }
+  const std::string normalized = NormalizeContentType(content_type.value());
+  if (normalized == "application/json") {
+    return UnpackJson(request_bytes, ksana_python_inputs);
+  } else if (normalized == "application/x-msgpack") {
+    return UnpackMsgpack(request_bytes, ksana_python_inputs);
+  } else {
+    return Status(RET_INVALID_ARGUMENT,
+                  "The Unpack content_type '" + content_type.value() + "' is not supported.");
   }
 }
 
 Status RequestPacker::Pack(const std::vector<std::shared_ptr<KsanaPythonInput>>& ksana_python_inputs,
                            const std::vector<KsanaPythonOutput>& ksana_python_outputs, const Status& response_status,
                            std::string& response_bytes, const std::optional<std::string>& content_type) {
-  if (content_type.has_value()) {
-    if (content_type.value() == "application/json") {
-      return PackJson(ksana_python_inputs, ksana_python_outputs, response_status, response_bytes);
-    } else if (content_type.value() == "application/x-msgpack") {
-      return PackMsgpack(ksana_python_inputs, ksana_python_outputs, response_status, response_bytes);
-    } else {
-      return Status(RET_INVALID_ARGUMENT, "The Pack content_type is not supported.");
-    }
+  if (!content_type.has_value() || content_type.value().empty()) {
+    // default to msgpack, symmetric with Unpack.
+    return PackMsgpack(ksana_python_inputs, ksana_python_outputs, response_status, response_bytes);
+  }
+  const std::string normalized = NormalizeContentType(content_type.value());
+  if (normalized == "application/json") {
+    return PackJson(ksana_python_inputs, ksana_python_outputs, response_status, response_bytes);
+  } else if (normalized == "application/x-msgpack") {
+    return PackMsgpack(ksana_python_inputs, ksana_python_outputs, response_status, response_bytes);
   } else {
-    return Status(RET_INVALID_ARGUMENT, "The Pack content_type is empty.");
+    return Status(RET_INVALID_ARGUMENT,
+                  "The Pack content_type '" + content_type.value() + "' is not supported.");
   }
 }
 

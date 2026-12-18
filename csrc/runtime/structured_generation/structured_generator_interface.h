@@ -38,7 +38,7 @@ struct StructuredGeneratorConfig {
  *
  * std::vector<int32_t> next_token_bitmask;
  * generator->FillNextTokenBitmask(next_token_bitmask.data());
- * 
+ *
  * int generated_token = 56;
  * generated_tokens.push_back(generated_token);
  * generator->AcceptToken(generated_token);
@@ -60,7 +60,8 @@ class StructuredGeneratorInterface {
   /*!
    * \\brief Accept one token and update the generator state.
    * \\param token_id The id of the token to accept.
-   * \\return Whether the token is accepted by the constraint.
+   * \\return Whether the token is accepted by the constraint. Rejection leaves
+   * the state unchanged and does not add a rollback entry.
    */
   virtual bool AcceptToken(int token_id) = 0;
   /*!
@@ -72,7 +73,16 @@ class StructuredGeneratorInterface {
 
   /*!
    * \\brief Rollback the generator state by a certain number of tokens.
-   * \\param rollback_token_num The number of tokens to rollback.
+   * \\param rollback_token_num The number of successfully accepted tokens to undo,
+   * including stop tokens. Zero is a no-op; rejected tokens do not count.
+   * \\throws std::invalid_argument If the count is negative or exceeds the retained
+   * accepted tokens since Reset(), after previous rollbacks.
+   * \\note Invalid counts leave state unchanged. Reset clears rollback history.
+   * Legal rollback restores completion/termination and reasoning boundary state.
+   * Serialize mask generation, temporary accepts, commits and rollback per request.
+   * Call before releasing the generator; output tokens, KV cache, logprobs and
+   * random state must be restored separately by the caller.
+   * Callers using temporary accepts must roll back successful accepts on exceptions.
    */
   virtual void Rollback(int rollback_token_num) = 0;
 

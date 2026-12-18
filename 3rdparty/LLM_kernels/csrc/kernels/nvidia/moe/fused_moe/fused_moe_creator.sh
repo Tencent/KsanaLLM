@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# A failed specialization must not leave an apparently successful partial cache.
+set -eo pipefail
+
 # only use one GPU
 if [[ -v CUDA_VISIBLE_DEVICES ]]; then
     IFS=',' read -ra devices <<< "$CUDA_VISIBLE_DEVICES"

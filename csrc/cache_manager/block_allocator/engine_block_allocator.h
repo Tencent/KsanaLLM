@@ -30,6 +30,9 @@ class EngineBlockAllocator : public BlockAllocatorInterface {
   // Get memory address of blocked memory.
   virtual Status GetBlockPtrs(const std::vector<int>& blocks, std::vector<void*>& addrs) override;
 
+  // Append new memory address of blocked memory (incremental).
+  virtual Status AppendBlockPtrs(const std::vector<int>& blocks, std::vector<void*>& addrs) override;
+
   // Used for ATB mode, all blocks is part of a whole flatten memory space
   virtual void* GetBlocksBasePtr() override;
 

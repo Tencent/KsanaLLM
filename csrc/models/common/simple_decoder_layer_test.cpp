@@ -6,6 +6,7 @@
 #include <filesystem>
 
 #include "cache_manager/prefix_cache_manager.h"
+#include "cache_manager/default_cache_manager.h"
 #include "models/baichuan/baichuan_model.h"
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_model.h"
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_weight.h"
@@ -108,7 +109,7 @@ class FakeTinyWeightTest : public testing::Test {
 
   void SetUp() override {
     context_ = std::make_shared<Context>();
-    // 解析 config.json,初始化 ModelConfig 以及 BlockManager
+    // 解析 config.json,初始化配置以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../../examples/llama7b/ksana_llm.yaml";
@@ -119,8 +120,8 @@ class FakeTinyWeightTest : public testing::Test {
 
     const auto &env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path, model_config_path_relate, model_config_filename_);
-    STATUS_CHECK_FAILURE(env->GetModelConfig(model_config));
-    InitPipelineConfigForTest(env, model_config);
+    model_config = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config);
 
     block_cache_layout_ = GetTestModelCacheLayout(env);
     BlockManagerConfig block_manager_config;
@@ -153,7 +154,7 @@ class FakeTinyWeightTest : public testing::Test {
     BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_,
                                                   block_allocator_creation_fn_);
     block_allocator_group_ = block_allocator_manager.GetBlockAllocatorGroup(1);
-    cache_manager_ = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group_);
+    cache_manager_ = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, block_allocator_group_);
   }
 
   void TearDown() override {}
@@ -169,7 +170,7 @@ class FakeTinyWeightTest : public testing::Test {
   }
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config_;
 
@@ -193,7 +194,8 @@ class FakeTinyWeightTest : public testing::Test {
                                  const TestThresholds &thresholds) {
     SetDevice(rank_);
 #ifdef ENABLE_FP8
-    if (model_config.quant_config.method == QUANT_FP8_E4M3 && !context_->global->IsGemmFp8Supported()) {
+    if (model_config->quant && model_config->quant->method == QUANT_FP8_E4M3 &&
+        !context_->global->IsGemmFp8Supported()) {
       std::cout
           << "model_config.quant_config.method == QUANT_FP8_E4M3 but Cublas is insufficient to support FP8, skip test."
           << std::endl;
@@ -201,8 +203,8 @@ class FakeTinyWeightTest : public testing::Test {
     }
 #endif
     KLLM_LOG_DEBUG << "Start ModelType: " << typeid(ModelType).name()
-                   << ", Type: " << GetTypeString(model_config.weight_data_type) << std::endl;
-    std::string log_prefix = fmt::format("[Test: {} ] ", GetTypeString(model_config.weight_data_type));
+                   << ", Type: " << GetTypeString(model_config->weight_data_type) << std::endl;
+    std::string log_prefix = fmt::format("[Test: {} ] ", GetTypeString(model_config->weight_data_type));
 
     Event start;
     Event stop;
@@ -215,14 +217,14 @@ class FakeTinyWeightTest : public testing::Test {
 
     bool reuse_prefix_config = false;
     std::shared_ptr<FakeModel<weight_data_type>> fake_model = std::make_shared<FakeModel<weight_data_type>>(
-        llama, context_, rank_, model_config, runtime_config, pipeline_config_, llama_weight, reuse_prefix_config,
+        llama, context_, rank_, *model_config, runtime_config, pipeline_config_, llama_weight, reuse_prefix_config,
         block_cache_layout_);
 
     // ContextDecode
-    int hidden_state_len = model_config.head_num * model_config.size_per_head;
+    int hidden_state_len = model_config->head_num * model_config->size_per_head;
     ForwardRequest forward;
     std::vector<int> input_ids = {233, 1681};
-    ForwardRequestBuilderForTest request_builder(model_config, runtime_config, cache_manager_);
+    ForwardRequestBuilderForTest request_builder(*model_config, runtime_config, cache_manager_);
     request_builder.CreateForwardRequest(1, forward, input_ids);
 
     std::vector<ForwardRequest> forward_reqs = {forward};
@@ -259,7 +261,7 @@ class FakeTinyWeightTest : public testing::Test {
     // Only test result is in range [0, vocab_size)
     std::vector<int> sampling_result_tokens = {1};
     EXPECT_LE(0, sampling_result_tokens[0]);
-    EXPECT_GT(model_config.vocab_size, sampling_result_tokens[0]);
+    EXPECT_GT(model_config->vocab_size, sampling_result_tokens[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(sampling_result_tokens[0]);
     sampling_result_tokens.clear();
     for (auto &forward_req : forward_reqs) {
@@ -304,7 +306,7 @@ class FakeTinyWeightTest : public testing::Test {
     EventDestroy(start);
     DeviceSynchronize();
     KLLM_LOG_DEBUG << "Finish ModelType: " << typeid(ModelType).name()
-                   << ", Type: " << GetTypeString(model_config.weight_data_type) << std::endl;
+                   << ", Type: " << GetTypeString(model_config->weight_data_type) << std::endl;
   }
 
   /**
@@ -315,7 +317,7 @@ class FakeTinyWeightTest : public testing::Test {
                    const std::vector<float> &decode_hidden_state_baseline, const TestThresholds &thresholds) {
     DefaultWeightValueInitializer default_weight_initializer;
     std::shared_ptr<BaseWeight> llama_weight = std::make_shared<WeightType>(
-        model_config, runtime_config, rank_, model_test_config.add_qkv_bias, model_test_config.use_shared_moe,
+        *model_config, runtime_config, rank_, model_test_config.add_qkv_bias, model_test_config.use_shared_moe,
         model_test_config.use_qk_norm, &default_weight_initializer);
     TestModelInferfaceForward<ModelType, weight_data_type>(llama_weight, prefill_hidden_state_baseline,
                                                            decode_hidden_state_baseline, thresholds);
@@ -332,28 +334,29 @@ class FakeTinyWeightTest : public testing::Test {
 #ifdef ENABLE_ACL
     GTEST_SKIP_("ACL not support this test temporary.");
 #endif
-    model_config.is_quant = false;
-    model_config.weight_data_type = TYPE_FP16;
-    runtime_config.inter_data_type = model_config.weight_data_type;
-    model_config.quant_config.method = QUANT_NONE;
+    model_config->weight_data_type = TYPE_FP16;
+    runtime_config.inter_data_type = model_config->weight_data_type;
+    if (model_config->quant != nullptr) {
+      const_cast<QuantConfig *>(model_config->quant)->method = QUANT_NONE;
+    }
     KLLM_LOG_INFO << "Test TYPE_FP16 weight_data_type forward.";
     DefaultWeightValueInitializer default_weight_initializer;
     std::shared_ptr<BaseWeight> gpt_weight =
-        std::make_shared<WeightType>(model_config, runtime_config, rank_, model_test_config.add_qkv_bias,
+        std::make_shared<WeightType>(*model_config, runtime_config, rank_, model_test_config.add_qkv_bias,
                                      model_test_config.use_shared_moe, &default_weight_initializer);
     std::shared_ptr<ModelInterface> gpt = std::make_shared<Gpt>();
     std::shared_ptr<FakeModel<float16>> fake_model = std::make_shared<FakeModel<float16>>(
-        gpt, context_, rank_, model_config, runtime_config, pipeline_config_, gpt_weight, false, block_cache_layout_);
+        gpt, context_, rank_, *model_config, runtime_config, pipeline_config_, gpt_weight, false, block_cache_layout_);
     // ContextDecode
     ForwardRequest forward;
     std::vector<int> input_ids = {233, 1681};
-    ForwardRequestBuilderForTest request_builder(model_config, runtime_config, cache_manager_);
+    ForwardRequestBuilderForTest request_builder(*model_config, runtime_config, cache_manager_);
     request_builder.CreateForwardRequest(1, forward, input_ids);
     std::vector<ForwardRequest> forward_reqs = {forward};
     EXPECT_TRUE(fake_model->Forward(forward_reqs).OK());
     std::vector<float> prefill_output_data;
     fake_model->GetOutputToCPU(prefill_output_data);
-    int hidden_state_len = model_config.head_num * model_config.size_per_head;
+    int hidden_state_len = model_config->head_num * model_config->size_per_head;
     EXPECT_EQ(prefill_output_data.size(), input_ids.size() * hidden_state_len);
   }
 
@@ -370,10 +373,11 @@ class FakeTinyWeightTest : public testing::Test {
 #endif
     // fp16 forward
     if (model_test_config.test_fp16) {
-      model_config.is_quant = false;
-      model_config.weight_data_type = TYPE_FP16;
-      runtime_config.inter_data_type = model_config.weight_data_type;
-      model_config.quant_config.method = QUANT_NONE;
+      model_config->weight_data_type = TYPE_FP16;
+      runtime_config.inter_data_type = model_config->weight_data_type;
+      if (model_config->quant != nullptr) {
+        const_cast<QuantConfig *>(model_config->quant)->method = QUANT_NONE;
+      }
       KLLM_LOG_INFO << "Test TYPE_FP16 weight_data_type forward.";
       DoLayerTest<ModelType, float16, WeightType>(model_test_config, prefill_hidden_state_baseline,
                                                   decode_hidden_state_baseline, thresholds);
@@ -381,9 +385,10 @@ class FakeTinyWeightTest : public testing::Test {
 #ifdef ENABLE_FP8
     // fp8 forward
     if (model_test_config.test_fp8) {
-      model_config.is_quant = true;
-      model_config.quant_config.method = QUANT_FP8_E4M3;
-      model_config.quant_config.is_checkpoint_fp8_serialized = false;
+      if (model_config->quant != nullptr) {
+        const_cast<QuantConfig *>(model_config->quant)->method = QUANT_FP8_E4M3;
+        const_cast<QuantConfig *>(model_config->quant)->is_checkpoint_fp8_serialized = false;
+      }
       KLLM_LOG_INFO << "Test TYPE_FP16 weight_data_type with QUANT_FP8_E4M3 forward";
       DoLayerTest<ModelType, float16, WeightType>(model_test_config, prefill_hidden_state_baseline,
                                                   decode_hidden_state_baseline, thresholds);
@@ -392,10 +397,11 @@ class FakeTinyWeightTest : public testing::Test {
 
 #ifdef ENABLE_CUDA
     if (model_test_config.test_bf16) {
-      model_config.is_quant = false;
-      model_config.weight_data_type = TYPE_BF16;
-      runtime_config.inter_data_type = model_config.weight_data_type;
-      model_config.quant_config.method = QUANT_NONE;
+      model_config->weight_data_type = TYPE_BF16;
+      runtime_config.inter_data_type = model_config->weight_data_type;
+      if (model_config->quant != nullptr) {
+        const_cast<QuantConfig *>(model_config->quant)->method = QUANT_NONE;
+      }
       KLLM_LOG_INFO << "Test TYPE_BF16 weight_data_type forward.";
       DoLayerTest<ModelType, bfloat16, WeightType>(model_test_config, prefill_hidden_state_baseline,
                                                    decode_hidden_state_baseline, thresholds);
@@ -403,9 +409,10 @@ class FakeTinyWeightTest : public testing::Test {
 #  ifdef ENABLE_FP8
     // fp8 forward
     if (model_test_config.test_fp8) {
-      model_config.is_quant = true;
-      model_config.quant_config.method = QUANT_FP8_E4M3;
-      model_config.quant_config.is_checkpoint_fp8_serialized = false;
+      if (model_config->quant != nullptr) {
+        const_cast<QuantConfig *>(model_config->quant)->method = QUANT_FP8_E4M3;
+        const_cast<QuantConfig *>(model_config->quant)->is_checkpoint_fp8_serialized = false;
+      }
       KLLM_LOG_INFO << "Test TYPE_BF16 weight_data_type with QUANT_FP8_E4M3 forward";
       DoLayerTest<ModelType, bfloat16, WeightType>(model_test_config, prefill_hidden_state_baseline,
                                                    decode_hidden_state_baseline, thresholds);
@@ -578,31 +585,31 @@ TEST_F(FakeMoeModelTest, ForwardMoeTest) {
   moe_test_config.add_qkv_bias = false;
   moe_test_config.use_shared_moe = true;
   moe_test_config.use_qk_norm = true;
-  model_config.use_cla = true;
-  model_config.cla_share_factor = 2;
+  model_config->cla_share_factor = 2;
   DoForwardTest<HunyuanLarge, FakeMoeWeight>(moe_test_config, model_hidden_stat_baselines[HUNYUAN_LARGE_MODEL_NAME][0],
                                              model_hidden_stat_baselines[HUNYUAN_LARGE_MODEL_NAME][1], thresholds);
   // reset config
-  model_config.use_cla = false;
-  model_config.cla_share_factor = 0;
+  model_config->cla_share_factor = 0;
 
   // Test Llama4
   moe_test_config.add_qkv_bias = false;
   moe_test_config.use_shared_moe = true;
   moe_test_config.use_qk_norm = true;
-  model_config.no_rope_layers = {1, 0};
-  model_config.moe_config.moe_layers = {0};
-  model_config.moe_config.scoring_func = "sigmoid";
-  model_config.moe_config.topk_method = "fast";
-  model_config.moe_config.apply_weight = true;
+  // no_rope_layers is no longer a BaseModelConfig field (moved to LayerCreateInfo).
+  // model_config.no_rope_layers = {1, 0};
+  const_cast<MoeConfig *>(model_config->moe)->moe_layers = {0};
+  const_cast<MoeConfig *>(model_config->moe)->scoring_func = "sigmoid";
+  const_cast<MoeConfig *>(model_config->moe)->topk_method = "fast";
+  const_cast<MoeConfig *>(model_config->moe)->apply_weight = true;
   DoForwardTest<Llama4, FakeMoeWeight>(moe_test_config, model_hidden_stat_baselines[LLAMA4_MODEL_NAME][0],
                                        model_hidden_stat_baselines[LLAMA4_MODEL_NAME][1], thresholds);
   // reset config
-  model_config.no_rope_layers.clear();
-  model_config.moe_config.moe_layers.clear();
-  model_config.moe_config.scoring_func = "softmax";
-  model_config.moe_config.topk_method = "greedy";
-  model_config.moe_config.apply_weight = false;
+  // no_rope_layers is no longer a BaseModelConfig field (moved to LayerCreateInfo).
+  // model_config.no_rope_layers.clear();
+  const_cast<MoeConfig *>(model_config->moe)->moe_layers.clear();
+  const_cast<MoeConfig *>(model_config->moe)->scoring_func = "softmax";
+  const_cast<MoeConfig *>(model_config->moe)->topk_method = "greedy";
+  const_cast<MoeConfig *>(model_config->moe)->apply_weight = false;
 }
 
 TEST_F(FakeInternLmXComposerSimpleModelTest, ForwardTest) {
@@ -720,7 +727,7 @@ TEST_F(FakeBgeRerankerModelTest, ForwardTest) {
 
   KLLM_LOG_INFO << "Testing BGE reranker weight methods for coverage";
   std::shared_ptr<BgeRerankerMinicpmWeight<float16>> real_bge_weight =
-      std::make_shared<BgeRerankerMinicpmWeight<float16>>(model_config, runtime_config, rank_, context_);
+      std::make_shared<BgeRerankerMinicpmWeight<float16>>(*model_config, runtime_config, rank_, context_);
 
   std::shared_ptr<BgeMockSafeTensorsLoader> mock_loader =
       std::make_shared<BgeMockSafeTensorsLoader>("mock_bge.safetensors", false);
@@ -738,20 +745,20 @@ TEST_F(FakeBgeRerankerModelTest, ForwardTest) {
 
   DefaultWeightValueInitializer default_weight_initializer;
   std::shared_ptr<FakeBgeRerankerWeight> fake_bge_weight = std::make_shared<FakeBgeRerankerWeight>(
-      model_config, runtime_config, rank_, false, false, false, &default_weight_initializer);
+      *model_config, runtime_config, rank_, false, false, false, &default_weight_initializer);
 
   fake_bge_weight->ProcessWeights();
   KLLM_LOG_INFO << "Fake BGE weight ProcessWeights method called successfully";
 
   DefaultWeightValueInitializer default_weight_initializer2;
   std::shared_ptr<FakeBgeRerankerWeight> fake_base_weight = std::make_shared<FakeBgeRerankerWeight>(
-      model_config, runtime_config, rank_, false, false, false, &default_weight_initializer2);
-  std::shared_ptr<BgeRerankerMinicpmModel> bge_model = std::make_shared<BgeRerankerMinicpmModel>(
-      model_config, runtime_config, rank_, context_, fake_base_weight, block_cache_layout_);
+      *model_config, runtime_config, rank_, false, false, false, &default_weight_initializer2);
+  std::shared_ptr<BgeRerankerMinicpmModel> bge_model =
+      std::make_shared<BgeRerankerMinicpmModel>(runtime_config, rank_, context_, fake_base_weight, block_cache_layout_);
 
   ModelRunConfig model_run_config;
   BgeRerankerMinicpm bge_interface;
-  bge_interface.GetModelRunConfig(model_run_config, model_config);
+  bge_interface.GetModelRunConfig(model_run_config);
 
   std::vector<ForwardRequest> empty_forward_reqs;
   Tensor dummy_output;

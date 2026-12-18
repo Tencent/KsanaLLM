@@ -120,6 +120,18 @@ void CpuMatmulTransB(const float* A, const float* B, float* C, int m, int n, int
 float CpuSilu(float x) { return x / (1.0f + std::exp(-x)); }
 float CpuSigmoidScalar(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
+// Exact (erf-based) GELU, matching XpuGatedGelu's approximate=false path.
+float CpuGeluScalar(float x) {
+  constexpr float kSqrt2Inv = 0.70710678118f;  // 1/sqrt(2)
+  return 0.5f * x * (1.0f + std::erf(x * kSqrt2Inv));
+}
+
+// Non-gated GELU experts (gpt_moe): input [m, n] -> output [m, n], gelu applied
+// element-wise. Unlike SwiGLU there is no gate half; FC1 emits width n directly.
+void CpuGelu(const float* input, float* output, int m, int n) {
+  for (int i = 0; i < m * n; ++i) output[i] = CpuGeluScalar(input[i]);
+}
+
 // input [m, 2*n] -> output [m, n]: SiLU(first_half) * second_half
 void CpuSwiglu(const float* input, float* output, int m, int n) {
   for (int i = 0; i < m; ++i) {
@@ -360,7 +372,7 @@ TEST_F(KunlunMoeMlpTest, RouterExpertTest) {
   ASSERT_EQ(ret, 0) << "router gate failed";
 
   // Step 2: softmax + topk + normalize
-  ret = infer_ops::moe_softmax_topk_norm_fusion<float, float, int>(
+  ret = infer_ops::moe_softmax_topk_norm_fusion<float, float, int, float>(
       ctx(), d_router_logits, d_topk_scores, d_topk_indices, d_block_statistic, M, E, K, B, nullptr, true);
   ASSERT_EQ(ret, 0) << "moe_softmax_topk_norm_fusion failed";
 
@@ -434,6 +446,175 @@ TEST_F(KunlunMoeMlpTest, RouterExpertTest) {
   }
   printf("RouterExpertTest: max_abs_diff = %e\n", max_diff);
   EXPECT_LT(max_diff, 5e-2) << "Router expert output mismatch";
+
+  xpu_free(d_input);
+  xpu_free(d_router_weight);
+  xpu_free(d_w1);
+  xpu_free(d_w2);
+  xpu_free(d_router_logits);
+  xpu_free(d_topk_scores);
+  xpu_free(d_topk_indices);
+  xpu_free(d_block_statistic);
+  xpu_free(d_sorted_x);
+  xpu_free(d_moe_index);
+  xpu_free(d_expert_m);
+  xpu_free(d_sorted_tokens_num_lod);
+  xpu_free(d_fc1_out);
+  xpu_free(d_act_out);
+  xpu_free(d_fc2_out);
+  xpu_free(d_router_output);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// TEST: Router Expert Path with non-gated GELU experts (gpt_moe)
+// ═══════════════════════════════════════════════════════════════════════════════
+// gpt_moe uses non-gated GELU experts: FC1 is a single up-projection (width I,
+// not 2*I), activation is plain gelu (via XpuGatedGelu with gated_weight=nullptr),
+// then FC2 down-projects. This mirrors kunlun_moe_layer.cpp's Gelu branch, which
+// the SwiGLU-based RouterExpertTest does not exercise.
+
+TEST_F(KunlunMoeMlpTest, RouterExpertGeluTest) {
+  printf("\n=== RouterExpertGeluTest (non-gated GELU) ===\n");
+  const int M = kNumTokens;
+  const int H = kHiddenSize;
+  const int I = kInterSize;
+  const int E = kNumExperts;
+  const int K = kTopk;
+  const int B = getBlockNum();
+
+  std::mt19937 rng(2024);
+  std::uniform_real_distribution<float> dist(-0.1f, 0.1f);
+
+  std::vector<float> h_input(M * H);
+  std::vector<float> h_router_weight(E * H);
+  std::vector<float> h_w1(E * I * H);  // non-gated: FC1 width = I (not 2*I)
+  std::vector<float> h_w2(E * H * I);
+
+  for (auto& v : h_input) v = dist(rng);
+  for (auto& v : h_router_weight) v = dist(rng);
+  for (auto& v : h_w1) v = dist(rng);
+  for (auto& v : h_w2) v = dist(rng);
+
+  // CPU reference
+  std::vector<float> cpu_router_logits(M * E);
+  CpuMatmulTransB(h_input.data(), h_router_weight.data(), cpu_router_logits.data(), M, E, H);
+  std::vector<float> cpu_softmax(M * E);
+  CpuSoftmax(cpu_router_logits.data(), cpu_softmax.data(), M, E);
+  std::vector<float> cpu_topk_scores(M * K);
+  std::vector<int> cpu_topk_indices(M * K);
+  CpuTopk(cpu_softmax.data(), cpu_topk_scores.data(), cpu_topk_indices.data(), M, E, K);
+
+  std::vector<float> cpu_router_output(M * H, 0.0f);
+  for (int i = 0; i < M; ++i) {
+    for (int j = 0; j < K; ++j) {
+      int expert_id = cpu_topk_indices[i * K + j];
+      float weight = cpu_topk_scores[i * K + j];
+      std::vector<float> up(I);
+      CpuMatmulTransB(h_input.data() + i * H, h_w1.data() + expert_id * I * H, up.data(), 1, I, H);
+      std::vector<float> act(I);
+      CpuGelu(up.data(), act.data(), 1, I);
+      std::vector<float> down(H);
+      CpuMatmulTransB(act.data(), h_w2.data() + expert_id * H * I, down.data(), 1, H, I);
+      for (int k_idx = 0; k_idx < H; ++k_idx) {
+        cpu_router_output[i * H + k_idx] += weight * down[k_idx];
+      }
+    }
+  }
+
+  // XPU execution
+  int ret;
+  float* d_input = AllocAndCopy(h_input);
+  float* d_router_weight = AllocAndCopy(h_router_weight);
+  float* d_w1 = AllocAndCopy(h_w1);
+  float* d_w2 = AllocAndCopy(h_w2);
+  float* d_router_logits = AllocDevice<float>(M * E);
+  float* d_topk_scores = AllocDevice<float>(M * K);
+  int* d_topk_indices = AllocDevice<int>(M * K);
+  int32_t* d_block_statistic = AllocDevice<int32_t>(B * E);
+  float* d_sorted_x = AllocDevice<float>(M * K * H);
+  int* d_moe_index = AllocDevice<int>(M * K);
+  int* d_expert_m = AllocDevice<int>(E);
+  int* d_sorted_tokens_num_lod = AllocDevice<int>(E + 1);
+  float* d_fc1_out = AllocDevice<float>(M * K * I);  // non-gated: width I
+  float* d_act_out = AllocDevice<float>(M * K * I);
+  float* d_fc2_out = AllocDevice<float>(M * K * H);
+  float* d_router_output = AllocDevice<float>(M * H);
+
+  // Step 1: Router gate
+  ret = XpuFc<float, float, float, int16_t>(xpuctx(), d_input, d_router_weight, d_router_logits, M, E, H, false, true,
+                                            nullptr, nullptr, nullptr);
+  ASSERT_EQ(ret, 0) << "router gate failed";
+
+  // Step 2: softmax + topk + normalize
+  ret = infer_ops::moe_softmax_topk_norm_fusion<float, float, int, float>(
+      ctx(), d_router_logits, d_topk_scores, d_topk_indices, d_block_statistic, M, E, K, B, nullptr, true);
+  ASSERT_EQ(ret, 0) << "moe_softmax_topk_norm_fusion failed";
+
+  // Step 3: Pre-sorted
+  ret = infer_ops::moe_ffn_pre_sorted<float, int>(ctx(), d_input, d_topk_indices, d_block_statistic, d_sorted_x,
+                                                  d_moe_index, d_expert_m, d_sorted_tokens_num_lod, M, H, E, K, B);
+  ASSERT_EQ(ret, 0) << "moe_ffn_pre_sorted failed";
+
+  // Step 4: MoE FC1 (up-proj, width I) — per-expert xdnn::fc loop (Plan C fallback for fp32)
+  {
+    std::vector<int> h_lod(E + 1);
+    CopyToHost(h_lod, d_sorted_tokens_num_lod);
+    ASSERT_EQ(xpu_wait(stream()), 0);
+
+    for (int e = 0; e < E; ++e) {
+      int start = h_lod[e];
+      int expert_tokens = h_lod[e + 1] - h_lod[e];
+      if (expert_tokens == 0) continue;
+      float* expert_in = d_sorted_x + start * H;
+      float* expert_out = d_fc1_out + start * I;
+      const float* expert_w = d_w1 + e * (I * H);
+      ret = XpuFc<float, float, float, int16_t>(xpuctx(), expert_in, expert_w, expert_out, expert_tokens, I, H, false,
+                                                true, nullptr, nullptr, nullptr);
+      ASSERT_EQ(ret, 0) << "fc1 expert " << e << " failed";
+    }
+  }
+
+  // Step 5: non-gated GELU (XpuGatedGelu with gated_weight=nullptr) — the gpt_moe path
+  ret = XpuGatedGelu<float>(xpuctx(), d_fc1_out, /*gated_weight=*/nullptr, d_act_out, M * K, I);
+  ASSERT_EQ(ret, 0) << "non-gated gelu failed";
+
+  // Step 6: MoE FC2 (down) — per-expert xdnn::fc loop
+  {
+    std::vector<int> h_lod(E + 1);
+    CopyToHost(h_lod, d_sorted_tokens_num_lod);
+    ASSERT_EQ(xpu_wait(stream()), 0);
+
+    for (int e = 0; e < E; ++e) {
+      int start = h_lod[e];
+      int expert_tokens = h_lod[e + 1] - h_lod[e];
+      if (expert_tokens == 0) continue;
+      float* expert_in = d_act_out + start * I;
+      float* expert_out = d_fc2_out + start * H;
+      const float* expert_w = d_w2 + e * (H * I);
+      ret = XpuFc<float, float, float, int16_t>(xpuctx(), expert_in, expert_w, expert_out, expert_tokens, H, I, false,
+                                                true, nullptr, nullptr, nullptr);
+      ASSERT_EQ(ret, 0) << "fc2 expert " << e << " failed";
+    }
+  }
+
+  // Step 7: Post fusion
+  ret = infer_ops::moe_ffn_post_fusion<float, int, float>(ctx(), d_fc2_out, d_moe_index, d_topk_scores,
+                                                          (const float*)nullptr, d_router_output, M, H, K);
+  ASSERT_EQ(ret, 0) << "moe_ffn_post_fusion failed";
+
+  ASSERT_EQ(xpu_wait(stream()), 0);
+
+  // Verify
+  std::vector<float> h_router_output(M * H);
+  CopyToHost(h_router_output, d_router_output);
+
+  float max_diff = 0.0f;
+  for (int i = 0; i < M * H; ++i) {
+    float diff = std::fabs(h_router_output[i] - cpu_router_output[i]);
+    if (diff > max_diff) max_diff = diff;
+  }
+  printf("RouterExpertGeluTest: max_abs_diff = %e\n", max_diff);
+  EXPECT_LT(max_diff, 5e-2) << "Non-gated GELU router expert output mismatch";
 
   xpu_free(d_input);
   xpu_free(d_router_weight);
@@ -561,8 +742,8 @@ TEST_F(KunlunMoeMlpTest, FullMoeMlpTest) {
   ret = XpuFc<float, float, float, int16_t>(xpuctx(), d_input, d_router_weight, d_rl, M, E, H, false, true, nullptr,
                                             nullptr, nullptr);
   ASSERT_EQ(ret, 0);
-  ret = infer_ops::moe_softmax_topk_norm_fusion<float, float, int>(ctx(), d_rl, d_ts, d_ti, d_bs, M, E, K, B, nullptr,
-                                                                   true);
+  ret = infer_ops::moe_softmax_topk_norm_fusion<float, float, int, float>(ctx(), d_rl, d_ts, d_ti, d_bs, M, E, K, B,
+                                                                          nullptr, true);
   ASSERT_EQ(ret, 0);
   ret = infer_ops::moe_ffn_pre_sorted<float, int>(ctx(), d_input, d_ti, d_bs, d_sx, d_mi, d_em, d_lod, M, H, E, K, B);
   ASSERT_EQ(ret, 0);

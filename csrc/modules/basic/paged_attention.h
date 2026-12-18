@@ -6,6 +6,7 @@
 #include <memory>
 
 #include "layers/paged_attention_layer.h"
+#include "models/base/attention_forward_context.h"
 #include "models/base/layer_creation_context.h"
 
 namespace ksana_llm {
@@ -28,5 +29,11 @@ class PagedAttention {
   std::shared_ptr<PagedAttentionLayer> paged_attention_layer_;
   bool is_cudagraph_enabled_;
   int rank_;
+  size_t output_hidden_units_ = 0;
+  bool use_draft_kv_pool_ = false;
+#ifdef ENABLE_DCU
+  bool use_qwen_paged_fa_ = false;
+  bool use_dflash_paged_fa_ = false;
+#endif
 };
 }  // namespace ksana_llm

@@ -3,9 +3,11 @@
 ==============================================================================*/
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <vector>
 
+#include "device/device_types.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -17,6 +19,8 @@ class BaseWeight;
 struct ForwardRequest;
 class HiddenUnitDeviceBuffer;
 
+enum class HiddenStateSaveStage { kBeforeHeadFold, kBeforeHeadNorm, kAfterHeadNorm };
+
 // Narrow delegation interface for speculative decoders (e.g., MtpDecoder)
 // to invoke model operations without depending on the concrete CommonModel type.
 //
@@ -27,6 +31,15 @@ class HiddenUnitDeviceBuffer;
 class ModelDelegate {
  public:
   virtual ~ModelDelegate() = default;
+
+  virtual DataType GetLogitsDtype() const { return TYPE_FP32; }
+
+  // Additional backend serialization requirement; pipeline serialization is handled by the caller.
+  virtual bool RequiresSerializedMtpForward() const { return false; }
+
+  // Stop on failed MTP computation when its output is required by the backend.
+  // Other models retain the upstream behavior for an unsuccessful draft step.
+  virtual bool RequiresSuccessfulMtpForward() const { return false; }
 
   // Expose the forwarding context for MTP buffer and metadata access.
   virtual ForwardingContext* GetForwardingContext() { return nullptr; }
@@ -40,16 +53,16 @@ class ModelDelegate {
     return empty;
   }
 
-  // GPU embedding lookup for draft tokens.
-  virtual Status EmbedTokensUseGpu(Tensor&, ForwardingContext&) { return Status(); }
+  // GPU embedding lookup for draft tokens. emb_output is the embedding output tensor, owned by
+  // the caller (residual_buffer or a staging scratch buffer).
+  virtual Status EmbedTokensUseGpu(Tensor&, ForwardingContext&, Tensor& emb_output) { return Status(); }
 
-  // Save hidden states for speculative decoding (next step input).
-  // Called BEFORE MHC squeeze for models that save unnormed hidden.
-  virtual void SaveNextStepHiddenBuffer(ForwardingContext& forwarding_context) {}
+  virtual Status ExecuteMtpDraftLayer(ForwardingContext&, const std::function<Status()>& execute_eager) {
+    return execute_eager();
+  }
 
-  // Save hidden states for speculative decoding, called AFTER MHC squeeze + norm.
-  // Used by models with return_hidden_states_before_norm=false.
-  virtual void SaveNextStepNormedHiddenBuffer(ForwardingContext& forwarding_context) {}
+  // Save hidden only when the model's configured save stage matches this point in the pipeline.
+  virtual Status SaveHiddenState(ForwardingContext& forwarding_context, HiddenStateSaveStage stage) { return Status(); }
 
   // Post-LmHead: assemble -> lm_head -> reduce_sum -> all_gather -> cast -> logits.
   virtual Status LmHeadPost(ForwardingContext& forwarding_context, std::shared_ptr<BaseWeight>& base_weight,
@@ -57,6 +70,13 @@ class ModelDelegate {
                             std::vector<Tensor>& hidden_buffer_tensors_0) {
     return Status();
   }
+
+  // EAGLE3: mark whether the next draft sub-forward consumes the target's freshly-captured aux hidden (the
+  // first draft step of a scheduling step) versus chaining from the previous draft step's own output. Set
+  // once per draft sequence by the decoder so both the kContext and kDecode sub-forwards of step 0 agree;
+  // moving this out of the per-sub-forward runtime is what keeps the KUNLUN stage split from flipping it
+  // mid-step. Default no-op; overridden by DeepSeekV3Model when an EAGLE3 draft runtime is present.
+  virtual void SetDraftConsumesAux(bool /*consumes_aux*/) {}
 };
 
 }  // namespace ksana_llm

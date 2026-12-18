@@ -1,0 +1,9 @@
+--no-build-isolation
+-r requirements.txt
+flash-attn==2.8.3.post1
+# MoonViT uses sgl_kernel's FlashAttention 3 build when available (or the
+# flash_attn_3 package built from flash-attention/hopper); otherwise it falls
+# back to flash-attn 2. Set KLLM_DISABLE_SGL_ATTN=1 to force FA2.
+# sgl-kernel wheels are ABI-bound to a torch release: 0.2.8 matches torch 2.7.1
+# (0.3.x targets torch 2.8). Bump it together with torch.
+sgl-kernel==0.2.8

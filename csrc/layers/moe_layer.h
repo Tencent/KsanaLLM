@@ -1,7 +1,12 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 ==============================================================================*/
 #pragma once
-#include "csrc/utils/nvidia/workspace.h"
+#include <memory>
+#include <type_traits>
+
+#ifndef ENABLE_DCU
+#  include "csrc/utils/nvidia/workspace.h"
+#endif
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/cutlass_extensions/gemm_configs.h"
 #  include "csrc/kernels/nvidia/moe/expert_map/expert_map.h"
@@ -11,7 +16,6 @@
 #include "layers/grouped_topk_layer.h"
 #include "layers/topk_softplus_sqrt_layer.h"
 #include "models/base/base_weight.h"
-#include "models/common_moe/moe_config.h"
 
 namespace ksana_llm {
 
@@ -38,7 +42,7 @@ class MoeLayer : public BaseMoeLayer {
 
   virtual Status SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspace_buffer) override;
 
-  virtual Status Preprocess(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) override;
+  virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
 
   // eplb_map/e_score_bias/input_ids are nullptr when unused.
   virtual Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
@@ -46,10 +50,31 @@ class MoeLayer : public BaseMoeLayer {
                          const Tensor* e_score_bias = nullptr, const Tensor* input_ids = nullptr,
                          const LayerExecContext& exec_ctx = {}) override;
 
-  // Test-only observability: true iff Init picked the sqrt+softplus gate.
-  bool IsUsingTopkSoftplusSqrt() const { return use_topk_softplus_sqrt_; }
-
  private:
+  // Whether the hpc-ops fused MoE is the branch this layer actually runs, for a bf16 activation
+  // type. Shared by three places that must agree: the Init log, the GetWorkspaceSizeT trimming, and
+  // ForwardT's dispatch. The trimming is the reason it has to be one predicate — it zeroes the
+  // Triton fused-MoE buffers, so if dispatch ever falls back to InvokeFusedMoe for a configuration
+  // this returns true for, that path writes into buffers of size zero.
+  //
+  // `hidden_states_ptr` mirrors the dispatch condition: ForwardT passes nullptr under DeepEP with
+  // blockwise FP8, where the activations arrive pre-quantized and hpc is not used. Callers that have
+  // no pointer yet (Init, GetWorkspaceSizeT) pass the widest case — see the comment at the call.
+  template <typename T>
+  bool IsHpcFusedMoeActive(const void* hidden_states_ptr) const {
+    return std::is_same_v<T, __nv_bfloat16> && use_hpc_moe_ && hidden_states_ptr != nullptr &&
+           (weight_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3 || weight_dtype_ == DataType::TYPE_FP8_E4M3) &&
+           compute_dtype_ == weight_dtype_;
+  }
+
+  // The hidden_states_ptr ForwardT will pass for this layer's configuration, without having the
+  // tensor in hand: nullptr exactly when the DeepEP blockwise path would null it out. Lets Init and
+  // GetWorkspaceSizeT ask IsHpcFusedMoeActive the same question ForwardT asks.
+  const void* HpcFusedMoeDispatchProbe() const {
+    static constexpr int kNonNull = 0;
+    return (using_deepep_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) ? nullptr : &kNonNull;
+  }
+
   // 执行 GroupedTopk 计算与 Dispatch 分发
   template <typename T>
   Status ExecuteGroupedTopk(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* eplb_map,
@@ -76,7 +101,7 @@ class MoeLayer : public BaseMoeLayer {
   size_t GetWorkspaceSizeT();
 
   template <typename T>
-  Status PreprocessT(const ModelConfig& model_config_, const RuntimeConfig& runtime_config);
+  Status PreprocessT(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config);
 
   template <typename T>
   Status ForwardT(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
@@ -84,6 +109,8 @@ class MoeLayer : public BaseMoeLayer {
                   const Tensor* input_ids);
 
  protected:
+  bool SupportsTokenParallelMoe() const override { return true; }
+
   bool set_workspace_buffer_info_ = true;
   bool run_topk_ = true;
 
@@ -98,6 +125,11 @@ class MoeLayer : public BaseMoeLayer {
   size_t moe_workspace_size_;
 
   W4AFP8_MOE_BACKEND w4afp8_moe_backend_;
+
+  // Normal-mode DeepEP recv hidden states. Placed at workspace offset 0 so the
+  // capacity check bounds the buffer Dispatch actually writes.
+  void* dispatch_recv_ = nullptr;
+  size_t dispatch_recv_size = 0;
 
   void* topk_weights_ptr_;
   size_t topk_weights_ptr_size;
@@ -169,8 +201,6 @@ class MoeLayer : public BaseMoeLayer {
 
   std::vector<llm_kernels::nvidia::cutlass_extensions::CutlassGemmConfig> tactics_;
 
-  bool using_deepep_;
-  bool low_latency_mode_ = false;
   size_t low_latency_max_tokens_ = 0;
 
   // Cached at Init from the moe_impl=hpc switch; hot path (AutoInvoke) reads this instead of
@@ -186,6 +216,34 @@ class MoeLayer : public BaseMoeLayer {
   std::shared_ptr<llm_kernels::nvidia::moe::ExpertMap> expert_map_;
 
   std::shared_ptr<ExpertParallelManager> expert_parallel_manager_;
+};
+#endif
+
+#ifdef ENABLE_DCU
+// DCU keeps the same public MoeLayer contract as CUDA, while the private
+// implementation is AITER-specific and intentionally contains no NVIDIA
+// types. The DCU implementation supports the fp16, softmax/top-k, GELU expert
+// layout used by gpt_moe.
+class MoeLayer : public BaseMoeLayer {
+ public:
+  Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
+              std::shared_ptr<Context> context, int rank) override;
+  void SetExpertParallelManager(std::shared_ptr<ExpertParallelManager> expert_parallel_manager) override;
+  size_t GetWorkspaceSize() override;
+  Status SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspace_buffer) override;
+  Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
+  Status PreprocessWeights(Tensor* w1, Tensor* w2) override;
+  Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
+                 const Tensor* eplb_map, Tensor* output, Tensor* workspace, const Tensor* e_score_bias = nullptr,
+                 const Tensor* input_ids = nullptr, const LayerExecContext& exec_ctx = {}) override;
+
+  Status ForwardFusedSharedExpert(const Tensor* hidden_states, const Tensor* gating_output,
+                                  const Tensor* shared_expert_gate, const Tensor* w1, const Tensor* w2, Tensor* output,
+                                  Tensor* workspace, const LayerExecContext& exec_ctx = {}) override;
+
+ private:
+  std::shared_ptr<ExpertParallelManager> expert_parallel_manager_;
+  bool weights_shuffled_{false};
 };
 #endif
 }  // namespace ksana_llm

@@ -18,6 +18,7 @@ import triton.language as tl
         "softplus_threshold",
         "lower_bound",
         "cache_steps",
+        "state_slot_stride",
         "stride_retrieve_parent_token_seq",
         "stride_retrieve_parent_token_token",
         "scale",
@@ -48,6 +49,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     intermediate_states_buffer,
     intermediate_state_indices,
     cache_steps,
+    state_slot_stride,
     retrieve_parent_token_ptr,
     stride_retrieve_parent_token_seq,
     stride_retrieve_parent_token_token,
@@ -86,6 +88,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     stride_beta_slot: tl.constexpr = 0,
     MAX_CACHE_LEN: tl.constexpr = 0,
     CACHE_RING: tl.constexpr = False,
+    commit_dst_indices=None,
+    COMMIT_CONTEXT_STATE: tl.constexpr = False,
 ):
     """
     Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
@@ -131,9 +135,12 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     if USE_INITIAL_STATE:
         idx = tl.load(h0_indices + i_n)
         if idx >= 0:
+            state_stride = (
+                state_slot_stride if CACHE_INTERMEDIATE_STATES else HV * K * V
+            )
             p_h0 = (
                 h0_source
-                + idx * HV * K * V
+                + idx * state_stride
                 + i_hv * K * V
                 + o_v[None, :] * K
                 + o_k[:, None]
@@ -167,11 +174,10 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 parent_step_idx = tl.sum(
                     tl.where(token_indices == step_idx, parent_idx_tokens, 0)
                 )
-                step_offset = parent_step_idx * HV * K * V
                 cache_ptr = (
                     intermediate_states_buffer
-                    + cache_idx * cache_steps * HV * K * V
-                    + step_offset
+                    + (cache_idx * cache_steps + parent_step_idx)
+                    * state_slot_stride
                     + i_hv * K * V
                     + o_v[None, :] * K
                     + o_k[:, None]
@@ -282,16 +288,29 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         # Cache intermediate states if enabled
         if CACHE_INTERMEDIATE_STATES:
             if cache_idx >= 0:
-                step_offset = step_idx * HV * K * V
                 cache_ptr = (
                     intermediate_states_buffer
-                    + cache_idx * cache_steps * HV * K * V
-                    + step_offset
+                    + (cache_idx * cache_steps + step_idx) * state_slot_stride
                     + i_hv * K * V
                     + o_v[None, :] * K
                     + o_k[:, None]
                 )
                 tl.store(cache_ptr, b_h.to(cache_ptr.dtype.element_ty), mask=mask_h)
+
+        # Commit this tile after its last checkpoint. Keep the store in the
+        # loop: moving it to the epilogue changes BF16 lowering on Triton 3.3.1.
+        if COMMIT_CONTEXT_STATE:
+            if step_idx == T - 1:
+                commit_dst = tl.load(commit_dst_indices + i_n).to(tl.int64)
+                if commit_dst >= 0:
+                    p_commit = (
+                        h0_source
+                        + commit_dst * state_slot_stride
+                        + i_hv * K * V
+                        + o_v[None, :] * K
+                        + o_k[:, None]
+                    )
+                    tl.store(p_commit, b_h.to(p_commit.dtype.element_ty), mask=mask_h)
 
         step_idx += 1
 
@@ -308,9 +327,12 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         if USE_INITIAL_STATE:
             idx = tl.load(h0_indices + i_n)
             if idx >= 0:
+                state_stride = (
+                    state_slot_stride if CACHE_INTERMEDIATE_STATES else HV * K * V
+                )
                 p_h0 = (
                     h0_source
-                    + idx * HV * K * V
+                    + idx * state_stride
                     + i_hv * K * V
                     + o_v[None, :] * K
                     + o_k[:, None]
@@ -404,6 +426,11 @@ def fused_sigmoid_gating_delta_rule_update(
         if intermediate_states_buffer is not None
         else 0
     )
+    state_slot_stride = (
+        initial_state_source.stride(0)
+        if intermediate_states_buffer is not None
+        else 0
+    )
 
     if cache_ring:
         assert not is_kda, "cache_ring supports GDN only (scalar gate layout)"
@@ -442,6 +469,7 @@ def fused_sigmoid_gating_delta_rule_update(
         intermediate_states_buffer=intermediate_states_buffer,
         intermediate_state_indices=intermediate_state_indices,
         cache_steps=cache_stride_steps,
+        state_slot_stride=state_slot_stride,
         retrieve_parent_token_ptr=retrieve_parent_token,
         stride_retrieve_parent_token_seq=stride_retrieve_parent_token_seq,
         stride_retrieve_parent_token_token=stride_retrieve_parent_token_token,

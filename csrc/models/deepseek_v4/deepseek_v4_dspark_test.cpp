@@ -22,12 +22,11 @@ class DeepSeekV4DSparkTest : public DeepSeekV4TestBase {
   void RunForward() {
     CheckModelPathOrSkip();
     if (HasFatalFailure() || IsSkipped()) return;
-    ASSERT_FALSE(model_config.dspark_config.dspark_target_layer_ids.empty())
+    ASSERT_FALSE(model_config->dspark_config.dspark_target_layer_ids.empty())
         << "DSpark model must declare dspark_target_layer_ids";
 
     std::shared_ptr<BaseWeight> weight;
-    std::unique_ptr<WeightInstance> weight_inst;
-    auto model = CreateModel(&weight, &weight_inst);
+    auto model = CreateModel(&weight);
 
     std::vector<FlexibleCachedCopyTask> flex_tasks;
     EmbeddingSlice embedding_slice;
@@ -42,7 +41,7 @@ class DeepSeekV4DSparkTest : public DeepSeekV4TestBase {
     // Phase 2: kDSpark forward + per-step ForwardHead + sampling.
     std::vector<std::vector<int>> draft_tokens;
     RunDSparkPhase(model, weight, forward_reqs, sampler, &draft_tokens);
-    const size_t block_size = model_config.dspark_config.dspark_block_size;
+    const size_t block_size = model_config->dspark_config.dspark_block_size;
     for (size_t r = 0; r < forward_reqs.size(); ++r) {
       EXPECT_EQ(draft_tokens[r].size(), block_size);
       std::cout << fmt::format("V4 DSpark req{} draft tokens: [{}]", r, fmt::join(draft_tokens[r], ", ")) << std::endl;

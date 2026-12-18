@@ -22,3 +22,16 @@ file(GLOB_RECURSE engine_test_SRCS
 
 message(STATUS "runtime_test_SRCS: ${runtime_test_SRCS}")
 cpp_test(engine_test SRCS ${engine_test_SRCS} DEPS engine executor)
+
+if(WITH_CUDA AND WITH_TESTING)
+  add_executable(router_cache_event_reporting_test
+    ${PROJECT_SOURCE_DIR}/tests/router_cache_event_reporting_test.cpp)
+  target_link_libraries(router_cache_event_reporting_test PRIVATE gtest_main)
+  target_compile_definitions(router_cache_event_reporting_test PRIVATE
+    KSANA_TEST_PYTHON_EXECUTABLE="${PYTHON_EXECUTABLE}"
+    KSANA_TEST_REPO_ROOT="${PROJECT_SOURCE_DIR}"
+    KSANA_TEST_BUILD_DIR="${PROJECT_BINARY_DIR}")
+  add_test(NAME router_cache_event_reporting_test COMMAND router_cache_event_reporting_test)
+  set_tests_properties(router_cache_event_reporting_test PROPERTIES
+    LABELS "cuda;integration;router" RUN_SERIAL TRUE TIMEOUT 240)
+endif()

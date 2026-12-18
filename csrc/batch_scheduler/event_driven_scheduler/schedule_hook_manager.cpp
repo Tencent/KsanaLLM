@@ -132,18 +132,18 @@ ReqIdToNextStep ScheduleHookManager::UpdateAsyncResult(const std::vector<AsyncTa
   auto find_preprocessing_req = [&context](int64_t req_id) -> InferRequestPtr {
     InferRequestPtr req = context.GetReqById(req_id);
     if (req == nullptr) {
-      KLLM_LOG_INFO << "ScheduleHookManager::find_preprocessing_req req_id=" << req_id
+      KLLM_LOG_DEBUG << "ScheduleHookManager::find_preprocessing_req req_id=" << req_id
                     << " GetReqById returned nullptr";
       return nullptr;
     }
     const size_t dp_idx = static_cast<size_t>(req->attn_dp_group_id);
-    size_t multi_batch_id = context.GetReqBatchIdx(req_id);
-    const DpScheduleState& dp_state = context.GetDpScheduleState(multi_batch_id, dp_idx);
+    const size_t schedule_state_row_index = context.GetScheduleStateRowIndexForRequest(req_id);
+    const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
     auto req_it = dp_state.preprocessing_reqs.find(req_id);
     if (req_it != dp_state.preprocessing_reqs.end()) {
       return req_it->second;
     }
-    KLLM_LOG_INFO << "ScheduleHookManager::find_preprocessing_req req_id=" << req_id << " dp_idx=" << dp_idx
+    KLLM_LOG_DEBUG << "ScheduleHookManager::find_preprocessing_req req_id=" << req_id << " dp_idx=" << dp_idx
                   << " not in preprocessing_reqs (size=" << dp_state.preprocessing_reqs.size() << ")"
                   << " prefilling=" << dp_state.prefilling_reqs.size() << " decoding=" << dp_state.decoding_reqs.size();
     return nullptr;
@@ -162,10 +162,10 @@ ReqIdToNextStep ScheduleHookManager::UpdateAsyncResult(const std::vector<AsyncTa
     }
 
     ReqIdToNextStep next_steps = hooks_[hook_idx]->UpdateAsyncResult(tasks_for_hook, context);
-    KLLM_LOG_INFO << "ScheduleHookManager::UpdateAsyncResult hook_idx=" << hook_idx
+    KLLM_LOG_DEBUG << "ScheduleHookManager::UpdateAsyncResult hook_idx=" << hook_idx
                   << " next_steps.size=" << next_steps.size();
     for (auto& kv : next_steps) {
-      KLLM_LOG_INFO << "ScheduleHookManager::UpdateAsyncResult req_id=" << kv.first
+      KLLM_LOG_DEBUG << "ScheduleHookManager::UpdateAsyncResult req_id=" << kv.first
                     << " action=" << static_cast<int>(kv.second.action);
       InferRequestPtr req = find_preprocessing_req(kv.first);
       if (req == nullptr) {

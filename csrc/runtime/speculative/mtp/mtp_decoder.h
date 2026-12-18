@@ -6,9 +6,11 @@
 #include <memory>
 #include <mutex>
 
+#include "device/device_utils.h"
 #include "runtime/speculative/common/draft_generator_interface.h"
 #include "runtime/speculative/common/spec_scheduling_info.h"
 #include "utils/status.h"
+#include "utils/tensor.h"
 
 namespace ksana_llm {
 
@@ -69,14 +71,21 @@ class MtpDecoder : public DraftGeneratorInterface {
                         std::shared_ptr<ScheduleOutput> schedule_output, ModelExecutor* model_executor,
                         ModelSampler* model_sampler, ModelBuilder* model_builder);
 
+  // One NextN forward fills a middle prefill chunk without sampling.
+  Status FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                          HiddenUnitDeviceBuffer* hidden_unit, std::shared_ptr<ScheduleOutput> schedule_output,
+                          ModelExecutor* model_executor, ModelBuilder* model_builder);
+
   // Shutdown: wake up any thread waiting on prev_mtp_done_.
   void Shutdown();
 
   // Get the Waiter shared with ExecutorRuntime::Forward() for main/MTP serialization.
   std::shared_ptr<Waiter> GetPrevMtpDoneWaiter() const { return prev_mtp_done_; }
 
-  // Whether main-MTP serialization is required (TP > 1). Used by MtpDecoderAdapter::PreMainForward.
+  // Whether this model/runtime configuration requires main-MTP serialization.
   bool IsSerializationRequired() const { return serialize_main_mtp_; }
+
+  bool RequiresSuccessfulForward() const;
 
  public:
   // Setup gather index builder override on the forwarding context before
@@ -104,6 +113,37 @@ class MtpDecoder : public DraftGeneratorInterface {
   // Non-owning: must be ExecutorRuntime::infer_req_mutex_, the same instance UpdateCachedRequests
   // locks, otherwise the two threads do not actually mutually exclude each other.
   std::mutex* infer_req_mutex_;
+
+  // One target hidden per physical block, saved at the last token of that block.
+  // A later hit recomputes NextN row hit_len-1 from this row plus its own next token.
+  void EnsureBoundaryStore();
+  void CaptureNextnBoundaryHiddens(const std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs);
+  Status ReplayNextnBoundaries(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                               HiddenUnitDeviceBuffer* hidden_unit, std::shared_ptr<ScheduleOutput> schedule_output,
+                               ModelExecutor* model_executor, ModelBuilder* model_builder);
+
+  static constexpr int kBoundarySlots = 16384;
+  Tensor boundary_hidden_;
+  std::vector<uint8_t> boundary_valid_;
+  // Token position the hidden row in that slot was captured at. boundary_valid_ alone is keyed by physical FA
+  // block id, so a block freed and handed to another request keeps its bit; comparing this position against the
+  // replayer's prefix rejects those stale rows instead of feeding another request's hidden into the draft.
+  std::vector<uint64_t> boundary_pos_;
+  std::vector<Tensor> replay_hidden_;
+  bool boundary_store_ready_ = false;
+  // EnsureBoundaryStore 只判一次（含配置读取），避免每步重复取 RuntimeConfig。
+  bool boundary_store_checked_ = false;
+  size_t hidden_units_ = 0;
+
+  // Fence for the per-slot gather tensor and attention metas: each draft step rewrites what the
+  // previous step (or the split-fuse NextN cache fill) may still be reading, and an H2D upload is not
+  // ordered against kernel launches.
+  Event h2d_fence_{};
+  // Created on first use in FenceH2DUploads, never in the constructor (see the comment there).
+  bool h2d_fence_created_{false};
+
+  // Record h2d_fence_ on the primary compute stream and make the H2D stream wait for it.
+  void FenceH2DUploads();
 };
 
 }  // namespace ksana_llm

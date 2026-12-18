@@ -11,3 +11,7 @@ endif()
 if(WITH_TOPS)
   add_subdirectory(zixiao)
 endif()
+
+if(WITH_DCU)
+  add_subdirectory(hygon)
+endif()

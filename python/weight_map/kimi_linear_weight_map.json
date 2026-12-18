@@ -1,0 +1,7 @@
+{
+  "^model\\.layers\\.(\\d+)\\.block_sparse_moe\\.experts\\.(\\d+)\\.w1\\.(.+)$": "model.layers.$1.mlp.experts.$2.gate_proj.$3",
+  "^model\\.layers\\.(\\d+)\\.block_sparse_moe\\.experts\\.(\\d+)\\.w2\\.(.+)$": "model.layers.$1.mlp.experts.$2.down_proj.$3",
+  "^model\\.layers\\.(\\d+)\\.block_sparse_moe\\.experts\\.(\\d+)\\.w3\\.(.+)$": "model.layers.$1.mlp.experts.$2.up_proj.$3",
+  "^model\\.layers\\.(\\d+)\\.block_sparse_moe\\.shared_experts\\.(.+)$": "model.layers.$1.mlp.shared_expert.$2",
+  "^model\\.layers\\.(\\d+)\\.block_sparse_moe\\.gate\\.(.+)$": "model.layers.$1.mlp.gate.$2"
+}

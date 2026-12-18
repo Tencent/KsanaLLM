@@ -312,6 +312,9 @@ void MooncakeEngineConnector::BroadcastSnapshot() {
     snap_template.snapshot.pending_prefill_tokens = local.pending_prefill_tokens;
     snap_template.snapshot.step_token_num = local.step_token_num;
     snap_template.snapshot.step_latency_us = local.step_latency_us;
+    snap_template.snapshot.pp_world_size = local.pp_world_size;
+    snap_template.snapshot.pp_stage_idx = local.pp_stage_idx;
+    snap_template.snapshot.pp_group_id = local.pp_group_id;
   }
 
   // §3.3 source-of-truth selection:

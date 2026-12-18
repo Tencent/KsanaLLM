@@ -8,7 +8,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include "runtime/grammar_output.h"
 #include "runtime/infer_request.h"
 #include "runtime/schedule_output.h"
 #include "runtime/structured_generation/structured_generator_factory.h"

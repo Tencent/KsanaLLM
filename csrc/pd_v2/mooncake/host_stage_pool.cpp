@@ -3,9 +3,11 @@
 ==============================================================================*/
 #include "pd_v2/mooncake/host_stage_pool.h"
 
+#include <numaif.h>  // mbind, MPOL_BIND, MPOL_MF_MOVE
 #include <sys/mman.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 
 #include "fmt/core.h"
@@ -48,6 +50,19 @@ Status HostStagePool::Init(size_t total_bytes, size_t max_peers) {
                       /*fd=*/-1, /*offset=*/0);
   if (base == MAP_FAILED) {
     return Status(RET_RUNTIME_FAILED, fmt::format("HostStagePool mmap({} bytes) failed errno={}", total_bytes, errno));
+  }
+
+  // Keep stage pages local to NUMA0; MAP_POPULATE may first-touch them on the caller's node.
+  // MPOL_MF_MOVE is best-effort: failure only costs cross-NUMA performance.
+  {
+    using MbindWord = unsigned long;  // NOLINT(runtime/int) — required by mbind(2) ABI
+    std::uint64_t nodemask = 1ULL;
+    static_assert(sizeof(nodemask) == sizeof(MbindWord), "mbind nodemask word size must match std::uint64_t");
+    if (::mbind(base, total_bytes, MPOL_BIND, reinterpret_cast<const MbindWord*>(&nodemask), sizeof(nodemask) * 8,
+                MPOL_MF_MOVE) != 0) {
+      KLLM_LOG_WARNING << "HostStagePool mbind(node0) failed errno=" << errno
+                       << " — stage pages may span NUMA nodes (cross-NUMA perf only)";
+    }
   }
 
   // Pin so the kernel can't swap pages out from under ibv_reg_mr's MR.

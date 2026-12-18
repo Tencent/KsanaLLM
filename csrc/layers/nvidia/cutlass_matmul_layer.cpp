@@ -3,6 +3,7 @@
 ==============================================================================*/
 #include "layers/cutlass_matmul_layer.h"
 #include "kernels/nvidia/kernel_wrapper.h"
+#include "models/base/layer_creation_context.h"
 #include "utils/search_status.h"
 #include "utils/singleton.h"
 #include "utils/utils.h"
@@ -17,8 +18,8 @@ Status CutlassMatMulLayer::Init(const std::vector<std::any>& parameters, const R
 
 size_t CutlassMatMulLayer::GetWorkspaceSize() { DISPATCH_BY_3_DTYPE(inter_data_type_, GetWorkspaceSizeT); }
 
-Status CutlassMatMulLayer::Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
-  DISPATCH_BY_3_DTYPE(inter_data_type_, PreprocessT, model_config, runtime_config);
+Status CutlassMatMulLayer::Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
+  DISPATCH_BY_3_DTYPE(inter_data_type_, PreprocessT, layer_info, runtime_config);
 }
 
 template <typename T>
@@ -72,7 +73,7 @@ size_t CutlassMatMulLayer::GetWorkspaceSizeT() {
 }
 
 template <typename T>
-Status CutlassMatMulLayer::PreprocessT(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
+Status CutlassMatMulLayer::PreprocessT(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
   const size_t record_iters = GetEnvAsPositiveInt("QUANT_PROFILE", 5);
   if (record_iters == 0) {
     KLLM_LOG_DEBUG << "$QUANT_PROFILE==0, Skipping CutlassMatMulLayer Preprocess";
@@ -104,7 +105,7 @@ Status CutlassMatMulLayer::PreprocessT(const ModelConfig& model_config, const Ru
                               {posible_k / groupsize_, posible_n});
     Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {max_posible_m, posible_n});
     void* zeros_ptr = buffer_input_zeros.GetPtr<void>();
-    if (model_config.quant_config.method == QUANT_GPTQ) {
+    if (layer_info.quant_method == QUANT_GPTQ) {
       zeros_ptr = nullptr;
     }
 

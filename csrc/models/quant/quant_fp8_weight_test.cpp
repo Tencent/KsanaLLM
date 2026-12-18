@@ -19,7 +19,7 @@ class QuantWeightTest : public testing::Test {
  protected:
   void SetUp() override {
     context_ = std::make_shared<Context>();
-    // 解析 config.json,初始化 ModelConfig 以及 BlockManager
+    // 解析 config.json,初始化配置以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../../examples/llama7b/ksana_llm.yaml";
@@ -27,8 +27,8 @@ class QuantWeightTest : public testing::Test {
 
     const auto& env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path, "/model/hunyuan_large");
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config);
+    model_config = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config);
 
     auto block_cache_layout = GetTestModelCacheLayout(env);
     BlockManagerConfig block_manager_config;
@@ -113,7 +113,7 @@ class QuantWeightTest : public testing::Test {
   void TearDown() override {}
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   std::shared_ptr<Context> context_{nullptr};
   int32_t device_rank = 0;
@@ -124,7 +124,7 @@ class QuantWeightTest : public testing::Test {
 
 #  ifdef ENABLE_FP8
 TEST_F(QuantWeightTest, BindFp8E4m3ScaleOfMoeWeight) {
-  int num_layers = model_config.num_layer;
+  int num_layers = model_config->num_layer;
   // model_config.moe_config.num_experts;
   size_t num_experts = 4;
   // model_config.hidden_units;
@@ -140,7 +140,7 @@ TEST_F(QuantWeightTest, BindFp8E4m3ScaleOfMoeWeight) {
   std::vector<size_t> up_gate_shape = {num_experts, 2 * inter_size, hidden_units};
   for (int layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
     std::string prefix = "model.layers." + std::to_string(layer_idx);
-    if (layer_idx % model_config.cla_share_factor == 0) {
+    if (layer_idx % model_config->cla_share_factor == 0) {
       AddFp8WeightTensor(prefix + ".self_attn.q_proj.weight", q_shape, 1.0f);
     }
     AddFp8WeightTensor(prefix + ".mlp.shared_expert.gate_proj.weight", shared_gate_shape, 1.0f);
@@ -155,7 +155,7 @@ TEST_F(QuantWeightTest, BindFp8E4m3ScaleOfMoeWeight) {
   for (int layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
     std::string prefix = "model.layers." + std::to_string(layer_idx);
     for (std::string scale_name : scale_names) {
-      if (layer_idx % model_config.cla_share_factor == 0) {
+      if (layer_idx % model_config->cla_share_factor == 0) {
         AddFp8ScaleTensor(prefix + ".self_attn.q_proj." + scale_name, 1.0f);
       }
       AddFp8ScaleTensor(prefix + ".mlp.shared_expert.gate_proj." + scale_name, 1.0f);
@@ -179,14 +179,14 @@ TEST_F(QuantWeightTest, BindFp8E4m3ScaleOfMoeWeight) {
   StreamSynchronize(context_->device->GetMemoryManageStream());
 
   QuantWeight<half> quant_weight =
-      QuantWeight<half>(model_config, runtime_config, device_rank, context_, weights_map, weights_data_type_map);
+      QuantWeight<half>(*model_config, runtime_config, device_rank, context_, weights_map, weights_data_type_map);
   EXPECT_TRUE(quant_weight.BindFp8E4m3ScaleOfMoeWeight().OK());
 
   // check scales
   for (int layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
     std::string prefix = "model.layers." + std::to_string(layer_idx);
 
-    if (layer_idx % model_config.cla_share_factor == 0) {
+    if (layer_idx % model_config->cla_share_factor == 0) {
       EXPECT_EQ(CopyFp8InputScales(prefix + ".self_attn.q_proj.weight")[0], 1.0f);
       EXPECT_EQ(CopyFp8WeightScales(prefix + ".self_attn.q_proj.weight")[0], 1.0f);
     }

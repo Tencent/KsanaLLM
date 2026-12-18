@@ -2,6 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
 #include "csrc/kernels/nvidia/paged_attention/cache_copy.h"
 #include "csrc/kernels/nvidia/paged_attention/cache_copy_flash_attn_layout.h"
 #include "csrc/kernels/nvidia/paged_attention/paged_attention.h"
@@ -382,6 +386,48 @@ INSTANTIATE_TEST_SUITE_P(MultipleConfigurations, ConvertToCacheTypeTest,
                                            ConvertTestParams{1024, 575, 16, llm_kernels::utils::KVCacheType::kFp8E4M3},
                                            ConvertTestParams{1024, 575, 128, llm_kernels::utils::KVCacheType::kAuto},
                                            ConvertTestParams{1024, 576, 128, llm_kernels::utils::KVCacheType::kAuto}));
+
+TEST(ConvertToCacheTypeStrideTest, ReadsStridedRowsAndWritesCompactRows) {
+  constexpr int total_len = 3;
+  constexpr int num_heads = 2;
+  constexpr int head_size = 8;
+  constexpr int elems_per_token = num_heads * head_size;
+  constexpr int src_stride = 24;
+  constexpr int dst_stride = elems_per_token;
+  constexpr uint16_t bf16_value = 16224;
+  constexpr uint8_t expected_e4m3_value = 54;
+
+  std::vector<uint16_t> host_src(total_len * src_stride, 0);
+  for (int token_idx = 0; token_idx < total_len; ++token_idx) {
+    std::fill_n(host_src.begin() + token_idx * src_stride, elems_per_token, bf16_value);
+  }
+
+  __nv_bfloat16* device_src = nullptr;
+  uint8_t* device_dst = nullptr;
+  cudaStream_t stream;
+  ASSERT_EQ(cudaMalloc(&device_src, host_src.size() * sizeof(uint16_t)), cudaSuccess);
+  // Allocate to the wider stride so a regression that advances dst with src_stride remains observable without OOB.
+  ASSERT_EQ(cudaMalloc(&device_dst, total_len * src_stride * sizeof(uint8_t)), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(device_src, host_src.data(), host_src.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemset(device_dst, 0, total_len * src_stride * sizeof(uint8_t)), cudaSuccess);
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+
+  ConvertToCacheType<__nv_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3>(
+      device_src, device_dst, total_len, num_heads, head_size, src_stride, dst_stride, 1.0f, stream);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+  std::vector<uint8_t> host_dst(total_len * dst_stride);
+  ASSERT_EQ(cudaMemcpy(host_dst.data(), device_dst, host_dst.size() * sizeof(uint8_t), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  for (uint8_t value : host_dst) {
+    EXPECT_EQ(value, expected_e4m3_value);
+  }
+
+  cudaStreamDestroy(stream);
+  cudaFree(device_src);
+  cudaFree(device_dst);
+}
 
 TEST(FP8WithPrefixReverseCacheCopyTest, FP8WithPrefixReverseCacheCopyTest) {
   std::vector<size_t> h_input_offsets = {0};

@@ -185,7 +185,6 @@ __device__ __forceinline__ void quant_fp8(const int thread_id, const int64_t blo
   scale_element_t* scale_output;
   if constexpr (IS_COLUMN_MAJOR) {
     static_assert(sizeof(scale_packed_t) == sizeof(scale_element_t));
-    static_assert(!SCALE_UE8M0);
 
     constexpr int scale_token_stride = 1;
     scale_output = reinterpret_cast<scale_element_t*>(output_s) +
@@ -316,8 +315,7 @@ void per_token_group_quant_fp8(const void* input, void* output_q, void* output_s
 #  define DISPATCH_UE8M0(T, DST_DTYPE, GROUP_SIZE, IS_COLUMN_MAJOR, FUSE_SILU_MUL, HAS_SWIGLU_LIMIT)               \
     do {                                                                                                           \
       if (scale_ue8m0) {                                                                                           \
-        KLLM_KERNEL_CHECK_WITH_INFO(!IS_COLUMN_MAJOR, "is_column_major must be false when scale_ue8m0");           \
-        per_token_group_quant_fp8_kernel_launcher<T, DST_DTYPE, GROUP_SIZE, false, FUSE_SILU_MUL, true,            \
+        per_token_group_quant_fp8_kernel_launcher<T, DST_DTYPE, GROUP_SIZE, IS_COLUMN_MAJOR, FUSE_SILU_MUL, true,  \
                                                   HAS_SWIGLU_LIMIT>(input, output_q, output_s, m, n, swiglu_limit, \
                                                                     stream);                                       \
       } else {                                                                                                     \

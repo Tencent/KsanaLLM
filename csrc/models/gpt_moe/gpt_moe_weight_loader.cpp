@@ -7,6 +7,14 @@
 #include "model_loader/model_loader_utils.h"
 #include "models/gpt_moe/gpt_moe_config.h"
 
+#include "models/quant/kunlun_int8_weight_quant.h"  // QuantizeWeightToInt8（载入期 W8A8 的 W 侧）
+
+#ifdef ENABLE_KUNLUN
+#  include <cstdlib>
+
+#  include "kernels/kunlun/moe_kernel_wrapper.h"
+#endif
+
 namespace ksana_llm {
 
 GptMoeWeightLoader::GptMoeWeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
@@ -73,13 +81,14 @@ Status GptMoeWeightLoader::load_attn_fused_qkv_proj(std::unordered_map<std::stri
     const size_t q_para_offset = dev_rank * q_size;
     const size_t kv_para_offset = dev_rank * qkv_pitch;
 
-    MemcpyAsync(qkv_proj_tensor.GetPtr<void>(), weight_tensor.GetPtr<void>() + q_para_offset, q_size,
+    MemcpyAsync(qkv_proj_tensor.GetPtr<void>(), static_cast<char*>(weight_tensor.GetPtr<void>()) + q_para_offset,
+                q_size, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    MemcpyAsync(static_cast<char*>(qkv_proj_tensor.GetPtr<void>()) + q_size,
+                static_cast<char*>(weight_tensor.GetPtr<void>()) + q_size * tp_ + kv_para_offset, qkv_pitch,
                 MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-    MemcpyAsync(qkv_proj_tensor.GetPtr<void>() + q_size, weight_tensor.GetPtr<void>() + q_size * tp_ + kv_para_offset,
+    MemcpyAsync(static_cast<char*>(qkv_proj_tensor.GetPtr<void>()) + q_size + qkv_pitch,
+                static_cast<char*>(weight_tensor.GetPtr<void>()) + kv_para_offset + (q_size + qkv_pitch) * tp_,
                 qkv_pitch, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-    MemcpyAsync(qkv_proj_tensor.GetPtr<void>() + q_size + qkv_pitch,
-                weight_tensor.GetPtr<void>() + kv_para_offset + (q_size + qkv_pitch) * tp_, qkv_pitch,
-                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
     device_model_weights[weight_name] = qkv_proj_tensor;
   }
@@ -236,7 +245,8 @@ Status GptMoeWeightLoader::PostProcessModelWeights(std::unordered_map<std::strin
   for (auto& [weight_name, dev_tensor] : dev_weights_map) {
     if (!CheckWeightNameMatched(weight_name, {".weight_scale", ".input_scale"}, MatchMode::PartialMatch) &&
         dev_tensor.dtype == TYPE_FP32) {
-      common_weight_loader_->CastDeviceTensorType(dev_tensor, gpt_moe_config->weight_data_type, dev_rank);
+      STATUS_CHECK_RETURN(
+          common_weight_loader_->CastDeviceTensorType(dev_tensor, gpt_moe_config->weight_data_type, dev_rank));
     }
   }
 
@@ -248,12 +258,22 @@ Status GptMoeWeightLoader::PostProcessModelWeights(std::unordered_map<std::strin
     const std::string o_proj_name = fmt::format("model.layers.{}.self_attn.o_proj.", layer_idx);
     registry["attn_o_proj"].Run<Status>(dev_weights_map, o_proj_name, dev_rank);
 
+
     // 2. expert weights
     const std::string gate_name = fmt::format("model.layers.{}.mlp.gate.", layer_idx);
     registry["mlp_down_proj"].Run<Status>(dev_weights_map, gate_name, dev_rank);
 
     const std::string experts_proj_name = fmt::format("model.layers.{}.mlp.experts.", layer_idx);
     registry["experts_proj"].Run<Status>(dev_weights_map, experts_proj_name, dev_rank);
+
+#ifdef ENABLE_KUNLUN
+    // INT8 (W8A8) experts: convert the merged expert weights to int8 here, once, so the forward path
+    // only has to read int8. Same switch the forward uses (yaml setting.global.enable_moe_int8).
+    if (runtime_config_.enable_moe_int8) {
+      STATUS_CHECK_RETURN(QuantizeWeightToInt8(context_, dev_weights_map, experts_proj_name + "gate_proj.weight"));
+      STATUS_CHECK_RETURN(QuantizeWeightToInt8(context_, dev_weights_map, experts_proj_name + "down_proj.weight"));
+    }
+#endif
   }
 
   // 3. lm_head weight

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -120,9 +121,14 @@ def _write_seq_state(
     d0, offs_k, mask_dim,
     stride_x_dim, stride_x_token, stride_istate_seq, stride_istate_dim,
     stride_istate_token, start_s, end_s, slot_s,
+    has_init,
     SL: tl.constexpr,
 ):
     """seq 起点 tile 的 pool 写回：pool[slot_s, d0+offs_k, 0..SL-1] = seq 末 SL 个 pre-conv token。
+
+    本段不足 SL 列（短续块，len_s < SL）时，缺的列取自老池的 idx_c + len_s 列（续块的真实
+    历史；本段取不到）。老池读在 store 之前，读写列重叠无害。has_init=0（全新请求）时缺列
+    按 0（没有更早的历史）。
 
     NP2=4 行 tile（同生产 NP2_STATELEN），store 只写 idx < SL 行；越界行写 0（同生产
     load mask 语义）。"""
@@ -133,6 +139,13 @@ def _write_seq_state(
     m_load = (rel_last[:, None] >= 0) & (rel_last[:, None] < len_s) & mask_dim[None, :]
     x_last = tl.load(x_ptr + (d0 + offs_k)[None, :] * stride_x_dim
                      + abs_last[:, None] * stride_x_token, mask=m_load, other=0.0)
+    m_old = (rel_last[:, None] < 0) & (idx_c[:, None] < SL) & mask_dim[None, :]
+    if has_init:
+        old_last = tl.load(conv_states_ptr + slot_s * stride_istate_seq
+                           + (d0 + offs_k)[None, :] * stride_istate_dim
+                           + (idx_c[:, None] + len_s) * stride_istate_token,
+                           mask=m_old, other=0.0)
+        x_last = tl.where(m_old, old_last, x_last)
     tl.store(conv_states_ptr + slot_s * stride_istate_seq
              + (d0 + offs_k)[None, :] * stride_istate_dim
              + idx_c[:, None] * stride_istate_token, x_last,
@@ -225,7 +238,7 @@ def fused_conv_post_c1_boundary_kernel(
                      y.to(tl.bfloat16), mask=mask_2d)
         _write_seq_state(x_ptr, conv_states_ptr, d0, offs_k, mask_dim,
                          stride_x_dim, stride_x_token, stride_istate_seq, stride_istate_dim,
-                         stride_istate_token, start_s, end_s, slot_s, SL)
+                         stride_istate_token, start_s, end_s, slot_s, has_init, SL)
     else:
         # ---- V 段 ----
         i_hv = i_prog - 2 * H
@@ -273,7 +286,7 @@ def fused_conv_post_c1_boundary_kernel(
                  yv, mask=mask_2d)
         _write_seq_state(x_ptr, conv_states_ptr, d0, offs_v, mask_v,
                          stride_x_dim, stride_x_token, stride_istate_seq, stride_istate_dim,
-                         stride_istate_token, start_s, end_s, slot_s, SL)
+                         stride_istate_token, start_s, end_s, slot_s, has_init, SL)
 
 
 @triton.jit
@@ -381,10 +394,11 @@ def fused_conv_post_c1_kernel(
                 end_s = tl.sum(tl.where(idx16 == s + 1, qsl16, 0))
                 if (start_s >= tile_start) & (start_s < tile_start + BLOCK_T):
                     slot_s = tl.load(cache_indices_ptr + s * stride_cache_indices).to(tl.int64)
+                    has_init = tl.load(has_initial_states_ptr + s).to(tl.int1)
                     _write_seq_state(x_ptr, conv_states_ptr, d0, offs_k, mask_dim,
                                      stride_x_dim, stride_x_token, stride_istate_seq,
                                      stride_istate_dim, stride_istate_token,
-                                     start_s, end_s, slot_s, SL)
+                                     start_s, end_s, slot_s, has_init, SL)
     else:
         # ================= V head + gating =================
         i_hv = i_prog - 2 * H
@@ -428,10 +442,11 @@ def fused_conv_post_c1_kernel(
                 end_s = tl.sum(tl.where(idx16 == s + 1, qsl16, 0))
                 if (start_s >= tile_start) & (start_s < tile_start + BLOCK_T):
                     slot_s = tl.load(cache_indices_ptr + s * stride_cache_indices).to(tl.int64)
+                    has_init = tl.load(has_initial_states_ptr + s).to(tl.int1)
                     _write_seq_state(x_ptr, conv_states_ptr, V_OFFSET + i_hv * V, offs_v, mask_v,
                                      stride_x_dim, stride_x_token, stride_istate_seq,
                                      stride_istate_dim, stride_istate_token,
-                                     start_s, end_s, slot_s, SL)
+                                     start_s, end_s, slot_s, has_init, SL)
 
 
 def parse_args() -> argparse.Namespace:
@@ -546,19 +561,20 @@ def main() -> int:
             f"_compute_type_{args.compute_type}"
         )
 
-    # 生成期实参数量自检：编译产物 signature 中非 constexpr 条目数即 C++
-    # 调用侧必须传的槽位数（文件头 25/15 契约的可执行版本）。
-    def _runtime_param_count(kernel):
+    # 生成期实参自检：PTX .param 即 C++ 槽位（特化剔除不进 signature，尾部是 triton scratch 指针）
+    def _runtime_param_types(kernel):
         try:
-            sig = kernel.src.signature
-        except AttributeError:
-            sig = kernel["src"].signature
-        return sum(1 for t in sig.values() if t != "constexpr")
+            ptx, name = kernel.asm["ptx"], kernel.name
+        except (AttributeError, KeyError):
+            ptx, name = kernel["asm"]["ptx"], kernel["name"]
+        return ["ptr" if ".ptr" in m.group(0) else "u" + m.group(1) for m in
+                re.finditer(r"\.param\s+\.u(32|64)\s*(?:\.ptr)?[^,]*%s_param_\d+" % name, ptx)]
 
-    expected = 15 if args.boundary else 25
-    assert _runtime_param_count(kernel) == expected, \
-        f"runtime param count mismatch: expected {expected}, " \
-        f"got {_runtime_param_count(kernel)}"
+    expected = {False: ["ptr"] * 15 + ["u32"] * 10,
+                True: ["ptr"] * 9 + ["u32"] * 6}[args.boundary]
+    sig = _runtime_param_types(kernel)
+    assert sig[:len(expected)] == expected and all(t == "ptr" for t in sig[len(expected):]), \
+        f"runtime param mismatch: expected {expected}, got {sig}"
 
     os.makedirs(args.output_dir, exist_ok=True)
     config = {

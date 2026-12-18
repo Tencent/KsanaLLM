@@ -18,6 +18,9 @@ option(WITH_TOPS "Enable Tops" OFF)
 # Stage 6 自研 .xpu kernel 时再考虑在 csrc/kernels 下加 kunlun 子目录。
 option(WITH_KUNLUN "Enable Kunlun XPU" OFF)
 
+# support Hygon DCU
+option(WITH_DCU "Enable Hygon DCU" OFF)
+
 option(WITH_TESTING "Enable testing" OFF)
 option(CUDA_PTX_VERBOSE_INFO "build nvidia kernels with detailed ptx info" OFF)
 
@@ -67,8 +70,21 @@ elseif(WITH_KUNLUN)
   # Stage 0: 仅声明 CXX 工程, 不引入任何昆仑 kernel 源.
   # XPU_ARCH 由顶层 KsanaLLM/CMakeLists.txt 设置 (kl3), 这里不重复 set.
   project(LLMKernels LANGUAGES CXX)
+elseif(WITH_DCU)
+  # SDK paths, architecture and toolchain are initialized by the parent project.
+  project(LLMKernels LANGUAGES CXX HIP)
+
+  # Keep kernel options local: the parent includes hygon.cmake after this subproject.
+  if(NOT " ${CMAKE_HIP_FLAGS} " MATCHES " -O3 ")
+    string(APPEND CMAKE_HIP_FLAGS " -O3")
+  endif()
+  if(NOT CMAKE_HIP_FLAGS_DEBUG MATCHES "-O0")
+    string(APPEND CMAKE_HIP_FLAGS_DEBUG " -O0 -g")
+  endif()
+  add_definitions("-DENABLE_DCU")
+  add_definitions("-D__HIP_PLATFORM_AMD__")
 else()
-  message(FATAL_ERROR "Support platform is not selected. Select NVIDIA GPU with -DWITH_CUDA=ON, Huawei NPU with -DWITH_ACL=ON, Tencent ZiXiao with -DWITH_TOPS=ON or Baidu Kunlun XPU with -DWITH_KUNLUN=ON")
+  message(FATAL_ERROR "No supported platform selected; enable CUDA, ACL, TOPS, Kunlun, or DCU")
 endif()
 
 find_package(Git QUIET)
@@ -77,13 +93,22 @@ execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD OUTPUT_VARIABLE COMMI
 link_directories(/usr/lib64)
 
 set(CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake ${CMAKE_SOURCE_DIR}/cmake)
-set(THIRD_PARTY_PATH ${CMAKE_BINARY_DIR}/third_party)
+# Inherit the parent project's THIRD_PARTY_PATH when built via add_subdirectory,
+# so one hoisted dependency tree serves both trees. Falls back to a build-local
+# directory when this file is configured standalone.
+if(NOT THIRD_PARTY_PATH)
+  set(THIRD_PARTY_PATH ${CMAKE_BINARY_DIR}/third_party)
+endif()
 
 # set compiler flags
 set(CXX_STD "17" CACHE STRING "C++ standard")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -g")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17 -g")
+# 曾写作 "-std=c++17 -g"，但那个 -std 从未生效：CMake 会把全局 CXX_STD 对应的
+# -std=gnu++1x 追加在它之后，而对重复的 -std= 取最后一个（nvcc/gcc 均如此）。
+# 留着它只会让人误以为本子工程按 C++17 编译（实际标准取决于 CXX_STD 以及各目标
+# 自己的 CXX_STANDARD / CUDA_STANDARD）。故只保留 -g。
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}    -DWMMA")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}  -DWMMA -gdwarf-4 -gstrict-dwarf")
@@ -172,6 +197,20 @@ if(WITH_CUDA OR WITH_ACL OR WITH_TOPS)
   set(_SAVED_CUDA_FLAGS "${CMAKE_CUDA_FLAGS}")
   set(_SAVED_CUDA_FLAGS_RELEASE "${CMAKE_CUDA_FLAGS_RELEASE}")
   set(_SAVED_CUDA_FLAGS_DEBUG "${CMAKE_CUDA_FLAGS_DEBUG}")
+
+  # CUDA 12.9 toolkit splits NVTX cmake targets out of the default install
+  # (nvtx3 headers live in a separate package); Torch's Caffe2Config still
+  # references CUDA::nvToolsExt unconditionally. Pre-create the imported
+  # target so find_package(Torch) succeeds on 12.9 (headers/lib symlinked
+  # from the 12.8 toolkit install on this host).
+  if((HAS_SM120 OR HAS_SM120A) AND NOT TARGET CUDA::nvToolsExt)
+    add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
+    set_property(TARGET CUDA::nvToolsExt PROPERTY INTERFACE_LINK_LIBRARIES ${CUDA_LIBRARIES})
+    find_library(NVTOOLSEXT_LIB nvToolsExt PATHS ${CUDA_TOOLKIT_ROOT_DIR}/lib64 NO_DEFAULT_PATH)
+    if(NVTOOLSEXT_LIB)
+      set_property(TARGET CUDA::nvToolsExt PROPERTY INTERFACE_LINK_LIBRARIES ${NVTOOLSEXT_LIB})
+    endif()
+  endif()
 
   find_package(Torch REQUIRED)
 

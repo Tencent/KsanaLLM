@@ -12,6 +12,8 @@
 #include "configure/json_config_utils.h"
 #include "kernels/trans_layout.h"
 #include "model_loader/model_loader_utils.h"
+#include "models/eagle3/eagle3_draft_config.h"
+#include "models/eagle3/eagle3_draft_weight_loader.h"
 #include "models/weight_method/w4a8_klx_method.h"
 #include "utils/indexer_skip_config.h"
 #include "utils/logger.h"
@@ -129,13 +131,19 @@ std::unordered_set<std::string> DeepSeekV3WeightLoader::CreateW4A8KlxScales(
   // Returns the set of weight names already in [k, n] layout (permuted during ProcessModelWeights).
   std::unordered_set<std::string> already_permuted_weights;
 
-  size_t num_layers = deepseek_v3_config->num_layer;
+  // NextN INT8 projections need the same fused/split scale synthesis as the backbone. Without nextn layers this
+  // is a no-op: num_nextn_predict_layers is 0, and when MTP is off the loader never puts nextn weights in the
+  // map, so every lookup below misses and nothing is synthesized.
+  size_t num_layers = deepseek_v3_config->num_layer + deepseek_v3_config->num_nextn_predict_layers;
   size_t q_lora_rank = deepseek_v3_config->mla_config.q_lora_rank;
   size_t kv_lora_rank = deepseek_v3_config->mla_config.kv_lora_rank;
   size_t qk_rope_head_dim = deepseek_v3_config->mla_config.qk_rope_head_dim;
   size_t qk_nope_head_dim = deepseek_v3_config->mla_config.qk_nope_head_dim;
   size_t head_num = deepseek_v3_config->head_num;
-  size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
+  // Attention weight shard width: tp/cp under CP, tp/dp otherwise (see
+  // GlobalContext::GetAttentionWeightShardSize) -- NOT the plain tp/dp GetAttentionTensorParallelSize(),
+  // which would leave o_proj/kv_b_proj/q_b_proj sharded wider than the CP topology's ATTN_TP groups.
+  size_t attn_tp_size = context_->global->GetAttentionWeightShardSize();
   size_t attn_dev_rank = dev_rank % attn_tp_size;
 
   for (size_t layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
@@ -163,6 +171,10 @@ std::unordered_set<std::string> DeepSeekV3WeightLoader::CreateW4A8KlxScales(
         dev_weights_map[fused_scale_name] = fused_scale_tensor;
         KLLM_LOG_DEBUG << fmt::format("W4A8_KLX: created fused scale {} shape=[{}, 1]", fused_scale_name,
                                       fused_scale_elements);
+        // Sources fully consumed into the fused scale and never referenced again (their weights were
+        // fused at load, so no INT8 weight binds them). Erase to free device memory.
+        dev_weights_map.erase(q_a_scale_name);
+        dev_weights_map.erase(kv_a_scale_name);
       }
     }
 
@@ -187,6 +199,9 @@ std::unordered_set<std::string> DeepSeekV3WeightLoader::CreateW4A8KlxScales(
                     MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
         dev_weights_map[q_b_nope_rope_scale_name] = split_scale_tensor;
         already_permuted_weights.insert(q_b_nope_rope_weight_name);
+        // Source consumed into the split scale; its weight was renamed at load, so it is unbound. Erase
+        // to free device memory (FreeAsync stream-ordered after the split copy above).
+        dev_weights_map.erase(q_b_scale_name);
       }
     }
 
@@ -269,6 +284,10 @@ std::unordered_set<std::string> DeepSeekV3WeightLoader::CreateW4A8KlxScales(
       dev_weights_map[gate_up_scale_name] = combined_scale;
       KLLM_LOG_DEBUG << fmt::format("W4A8_KLX: created gate_up scale {} shape=[{}, 1]", gate_up_scale_name,
                                     combined_dim);
+      // Sources consumed into the merged gate_up scale; their weights were merged at load, so they are
+      // unbound. Erase to free device memory (FreeAsync stream-ordered after the merge copies above).
+      dev_weights_map.erase(gate_scale_name);
+      dev_weights_map.erase(up_scale_name);
     }
   }
 
@@ -530,6 +549,20 @@ Status DeepSeekV3WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
       continue;
     }
 
+    // Raw float* kernel inputs. DeepSeek checkpoints do not contain these names;
+    // Kimi-Linear (conv / A_log / dt_bias) and GLM kpool APE reuse this post-process.
+    if (weight_name.find(".self_attn.qkv_conv1d.weight") != std::string::npos ||
+        weight_name.find(".self_attn.A_log") != std::string::npos ||
+        weight_name.find(".self_attn.dt_bias") != std::string::npos ||
+        weight_name.find(".self_attn.indexer.index_kpool_compress_ape") != std::string::npos) {
+      if (weight_tensor.dtype != TYPE_FP32) {
+        KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] cast {} from {} to {}", dev_rank, weight_name,
+                                      weight_tensor.dtype, TYPE_FP32);
+        CastDeviceTensorType(weight_tensor, TYPE_FP32, dev_rank);
+      }
+      continue;
+    }
+
     // NOTE: `e_score_correction_bias` need to cast into fp32 for better performance
     if (weight_name.find("gate.e_score_correction_bias") != std::string::npos) {
       KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] cast {} from {} to {}", dev_rank, weight_name,
@@ -537,6 +570,20 @@ Status DeepSeekV3WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
       CastDeviceTensorType(weight_tensor, TYPE_FP32, dev_rank);
       continue;
     }
+
+    // Hyper-connection weights: the mhc consumers (Tf32HcPreNormGemm and the
+    // tilelang mhc kernels) require fp32 storage. Keep them fp32 instead of
+    // casting to the model weight dtype (bf16).
+    if (weight_name.find(".hc_attn_") != std::string::npos || weight_name.find(".hc_ffn_") != std::string::npos ||
+        weight_name.find(".hc_head_") != std::string::npos) {
+      if (weight_tensor.dtype != TYPE_FP32) {
+        KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] cast hc weight {} from {} to {}", dev_rank,
+                                      weight_name, weight_tensor.dtype, TYPE_FP32);
+        CastDeviceTensorType(weight_tensor, TYPE_FP32, dev_rank);
+      }
+      continue;
+    }
+
     if (weight_tensor.dtype != deepseek_v3_config->weight_data_type) {
       KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] cast {} from {} to {}", dev_rank, weight_name,
                                     weight_tensor.dtype, deepseek_v3_config->weight_data_type);
@@ -548,6 +595,12 @@ Status DeepSeekV3WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
     KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] start gptq post process", dev_rank);
     weight_impl_->PostProcessInt4QuantWeights(dev_weights_map, dev_rank, deepseek_v3_config);
     KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] gptq post process done", dev_rank);
+  }
+
+  if (IsEagle3Active(deepseek_v3_config->eagle3, runtime_config_.eagle3_step_num)) {
+    Eagle3DraftWeightLoader draft_loader(*deepseek_v3_config->eagle3, deepseek_v3_config->model_format,
+                                         deepseek_v3_config->weight_data_type, model_config_, env_, context_);
+    STATUS_CHECK_RETURN(draft_loader.Load(dev_weights_map, dev_rank));
   }
 
   KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] complete, total weights: {}", dev_rank,
@@ -570,7 +623,8 @@ void DeepSeekV3WeightLoader::LoadW4A8KlxWeightScale(const std::string& file_weig
     size_t tp_head_offset = attn_dev_rank * head_num_tp;     // starting head for this rank
     size_t total_elements = host_weight_tensor.GetTotalBytes() / elem_size;
 
-    // 1. Cast full kv_b_proj.weight_scale to fp32 on host, then H2D
+    // 1. Cast full kv_b_proj.weight_scale to fp32 on host. This host buffer is the source for the
+    //    nope / v_head / combined gathers below; the full scale is NOT stored on device.
     std::vector<float> full_fp32_buf(total_elements);
     const void* raw_src = host_weight_tensor.GetPtr<void>();
     if (host_weight_tensor.dtype == DataType::TYPE_BF16) {
@@ -582,11 +636,10 @@ void DeepSeekV3WeightLoader::LoadW4A8KlxWeightScale(const std::string& file_weig
     } else {
       std::memcpy(full_fp32_buf.data(), raw_src, total_elements * sizeof(float));
     }
-    Tensor dev_full = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, host_weight_tensor.shape, nullptr,
-                             &(context_->device->GetMemoryManageStream()));
-    MemcpyAsync(dev_full.GetPtr<void>(), full_fp32_buf.data(), total_elements * sizeof(float), MEMCPY_HOST_TO_DEVICE,
-                context_->device->GetMemoryManageStream());
-    device_model_weights[file_weight_name] = dev_full;
+    // NOTE: kv_b_proj.weight_scale itself is intentionally not written to device_model_weights. Its
+    // weight is split into kv_b_nope_proj / v_head_proj / kv_b_combined_proj at load (no INT8 weight
+    // binds the source name), so a stored device copy would be a dead, unbound tensor that PostProcess
+    // would later downcast to weight_data_type. The derived scales below are gathered from full_fp32_buf.
 
     // 2. Host-side gather from fp32 buffer: extract nope and v_head scale for this TP rank
     size_t nope_out_dim = head_num_tp * qk_nope_head_dim;
@@ -640,30 +693,16 @@ void DeepSeekV3WeightLoader::LoadW4A8KlxWeightScale(const std::string& file_weig
     return;
   }
 
-  // Host-side cast scale bf16/fp16 → fp32 before H2D (Kunlun has no device cast kernel)
-  size_t scale_num_elements = host_weight_tensor.GetTotalBytes() / GetTypeSize(host_weight_tensor.dtype);
-  if (host_weight_tensor.dtype != DataType::TYPE_FP32) {
-    std::vector<float> fp32_buf(scale_num_elements);
-    const void* src = host_weight_tensor.GetPtr<void>();
-    if (host_weight_tensor.dtype == DataType::TYPE_BF16) {
-      const c10::BFloat16* bf16_src = reinterpret_cast<const c10::BFloat16*>(src);
-      for (size_t i = 0; i < scale_num_elements; ++i) fp32_buf[i] = static_cast<float>(bf16_src[i]);
-    } else if (host_weight_tensor.dtype == DataType::TYPE_FP16) {
-      const c10::Half* fp16_src = reinterpret_cast<const c10::Half*>(src);
-      for (size_t i = 0; i < scale_num_elements; ++i) fp32_buf[i] = static_cast<float>(fp16_src[i]);
-    }
-    Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, host_weight_tensor.shape, nullptr,
-                               &(context_->device->GetMemoryManageStream()));
-    MemcpyAsync(dev_tensor.GetPtr<void>(), fp32_buf.data(), scale_num_elements * sizeof(float), MEMCPY_HOST_TO_DEVICE,
-                context_->device->GetMemoryManageStream());
-    device_model_weights[file_weight_name] = dev_tensor;
-  } else {
-    Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, host_weight_tensor.shape, nullptr,
-                               &(context_->device->GetMemoryManageStream()));
-    MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>(), host_weight_tensor.GetTotalBytes(),
-                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-    device_model_weights[file_weight_name] = dev_tensor;
-  }
+  // Load scale raw to device. The bf16/fp16->fp32 cast is deferred to
+  // PostProcessModelWeights (the INT8 post-process loop casts each bound scale
+  // to FP32 via CastDeviceTensorType), per the load/post-process split:
+  // ProcessModelWeights does not cast. The kv_b_proj branch above stays
+  // host-side because its cast is fused with head-interleaved gather/split.
+  Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, host_weight_tensor.shape,
+                             nullptr, &(context_->device->GetMemoryManageStream()));
+  MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>(), host_weight_tensor.GetTotalBytes(),
+              MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+  device_model_weights[file_weight_name] = dev_tensor;
 }
 #endif  // ENABLE_KUNLUN
 
@@ -680,7 +719,9 @@ void DeepSeekV3WeightLoader::LoadMlaKvBProj(const std::string& file_weight_name,
                     file_weight_name, kv_lora_rank, qk_rope_head_dim));
   }
 
-  if (!deepseek_v3_config->quant_config.is_fp8_blockwise) {
+  if (const bool is_kv_b_quantized =
+          deepseek_v3_config->quant_config.is_fp8_blockwise && host_weight_tensor.dtype == DataType::TYPE_FP8_E4M3;
+      !is_kv_b_quantized) {
     // For kv_b_nope_proj weight load
     std::string kv_b_nope_name =
         file_weight_name.substr(0, file_weight_name.find_first_of('_')) + "_attn.kv_b_nope_proj.weight";
@@ -697,7 +738,7 @@ void DeepSeekV3WeightLoader::LoadMlaKvBProj(const std::string& file_weight_name,
     size_t src_pitch =
         (qk_nope_head_dim + v_head_dim) * host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
     Memcpy2DAsync(kv_b_nope_tensor.GetPtr<void>(), nope_dst_pitch,
-                  host_weight_tensor.GetPtr<void>() + tensor_para_offset, src_pitch, nope_dst_pitch,
+                  host_weight_tensor.GetPtr<uint8_t>() + tensor_para_offset, src_pitch, nope_dst_pitch,
                   DivRoundUp(head_num, attn_tp_size), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
     Tensor kv_b_nope_permute = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, kv_b_nope_shape,
@@ -723,8 +764,9 @@ void DeepSeekV3WeightLoader::LoadMlaKvBProj(const std::string& file_weight_name,
                                   &(context_->device->GetMemoryManageStream()));
     size_t v_head_dst_pitch = v_head_dim * host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
     Memcpy2DAsync(v_head_tensor.GetPtr<void>(), v_head_dst_pitch,
-                  host_weight_tensor.GetPtr<void>() + nope_dst_pitch + tensor_para_offset, src_pitch, v_head_dst_pitch,
-                  DivRoundUp(head_num, attn_tp_size), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+                  host_weight_tensor.GetPtr<uint8_t>() + nope_dst_pitch + tensor_para_offset, src_pitch,
+                  v_head_dst_pitch, DivRoundUp(head_num, attn_tp_size), MEMCPY_HOST_TO_DEVICE,
+                  context_->device->GetMemoryManageStream());
 
     Tensor v_head_permute = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, v_head_shape, nullptr,
                                    &(context_->device->GetMemoryManageStream()));
@@ -811,7 +853,7 @@ void DeepSeekV3WeightLoader::LoadMlaKvBProj(const std::string& file_weight_name,
     size_t para_pitch = DivRoundUp(head_num, attn_tp_size) * (qk_nope_head_dim + v_head_dim) *
                         host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
     size_t tensor_para_offset = attn_dev_rank * para_pitch;
-    MemcpyAsync(kv_b_proj_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>() + tensor_para_offset, para_pitch,
+    MemcpyAsync(kv_b_proj_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<uint8_t>() + tensor_para_offset, para_pitch,
                 MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
     device_model_weights[file_weight_name] = kv_b_proj_tensor;
@@ -864,7 +906,8 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
                                                /* up & gate*/ moe_inter_size_per_rank * 2, hidden_units};
   std::vector<size_t> down_experts_shape = {num_experts_per_rank, hidden_units, moe_inter_size_per_rank};
 
-  size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
+  // See the analogous comment at this function's other attn_tp_size declaration above.
+  size_t attn_tp_size = context_->global->GetAttentionWeightShardSize();
   size_t attn_dev_rank = dev_rank % attn_tp_size;
   size_t kv_lora_rank = deepseek_v3_config->mla_config.kv_lora_rank;
   size_t qk_rope_head_dim = deepseek_v3_config->mla_config.qk_rope_head_dim;
@@ -910,6 +953,10 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, processing weight: {}, shape: {}, dtype: {}", dev_rank,
                                   file_weight_name, Vector2Str(std::vector<size_t>(host_weight_tensor.shape)),
                                   host_weight_tensor.dtype);
+
+    if (TryProcessCustomWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights)) {
+      continue;
+    }
 
     // W4A8 KLX: non-expert weight_scale tensors are loaded directly to device here.
     // Skip further processing to avoid mismatching with weight logic (since "weight_scale"
@@ -969,14 +1016,14 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
 
         Tensor& up_gate_experts_tensor = device_model_weights.at(up_gate_experts_name);
         if (file_weight_name.find(".up_proj.") != std::string::npos) {
-          MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * double_expert_pitch +
-                          (use_vllm_moe ? expert_pitch : 0),
-                      host_weight_tensor.GetPtr<void>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+          MemcpyAsync(up_gate_experts_tensor.GetPtr<uint8_t>() +
+                          static_cast<size_t>(expert_idx_) * double_expert_pitch + (use_vllm_moe ? expert_pitch : 0),
+                      host_weight_tensor.GetPtr<uint8_t>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
                       context_->device->GetMemoryManageStream());
         } else if (file_weight_name.find(".gate_proj.") != std::string::npos) {
-          MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * double_expert_pitch +
-                          (use_vllm_moe ? 0 : expert_pitch),
-                      host_weight_tensor.GetPtr<void>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+          MemcpyAsync(up_gate_experts_tensor.GetPtr<uint8_t>() +
+                          static_cast<size_t>(expert_idx_) * double_expert_pitch + (use_vllm_moe ? 0 : expert_pitch),
+                      host_weight_tensor.GetPtr<uint8_t>() + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
                       context_->device->GetMemoryManageStream());
         }
         KLLM_LOG_DEBUG << fmt::format(
@@ -1001,8 +1048,8 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
                                      ? (dev_rank / expert_parallel_config.expert_para_size) * dst_pitch
                                      : 0;
         Tensor& down_expert_tensor = device_model_weights.at(down_experts_name);
-        Memcpy2DAsync(down_expert_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx_) * expert_pitch, dst_pitch,
-                      host_weight_tensor.GetPtr<void>() + src_down_offset, src_pitch, dst_pitch, hidden_units,
+        Memcpy2DAsync(down_expert_tensor.GetPtr<uint8_t>() + static_cast<size_t>(expert_idx_) * expert_pitch, dst_pitch,
+                      host_weight_tensor.GetPtr<uint8_t>() + src_down_offset, src_pitch, dst_pitch, hidden_units,
                       MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
         KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [MoE down] stored: {}, shape: {}, dtype: {}", dev_rank,
                                       down_experts_name, Vector2Str(std::vector<size_t>(down_expert_tensor.shape)),
@@ -1034,7 +1081,9 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
               file_weight_name, host_weight_tensor.shape[0], qk_nope_head_dim, qk_rope_head_dim));
         }
 
-        if (!deepseek_v3_config->quant_config.is_fp8_blockwise) {
+        if (const bool is_q_b_quantized = deepseek_v3_config->quant_config.is_fp8_blockwise &&
+                                          host_weight_tensor.dtype == DataType::TYPE_FP8_E4M3;
+            !is_q_b_quantized) {
           std::vector<size_t> q_b_nope_rope_shape = {
               static_cast<size_t>(DivRoundUp(head_num * (qk_nope_head_dim + qk_rope_head_dim), attn_tp_size)),
               host_weight_tensor.shape[1]};
@@ -1044,7 +1093,7 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
           size_t para_pitch = DivRoundUp(head_num, attn_tp_size) * (qk_nope_head_dim + qk_rope_head_dim) *
                               host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
           size_t tensor_para_offset = attn_dev_rank * para_pitch;
-          MemcpyAsync(q_b_nope_rope_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>() + tensor_para_offset,
+          MemcpyAsync(q_b_nope_rope_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<uint8_t>() + tensor_para_offset,
                       para_pitch, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
           if (!fc_use_transb_layout_) {
@@ -1069,7 +1118,7 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
           size_t para_pitch = DivRoundUp(head_num, attn_tp_size) * (qk_nope_head_dim + qk_rope_head_dim) *
                               host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
           size_t tensor_para_offset = attn_dev_rank * para_pitch;
-          MemcpyAsync(q_b_proj_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>() + tensor_para_offset,
+          MemcpyAsync(q_b_proj_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<uint8_t>() + tensor_para_offset,
                       para_pitch, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
           device_model_weights[q_b_proj_name] = q_b_proj_tensor;
@@ -1124,7 +1173,7 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
                                 &(context_->device->GetMemoryManageStream()));
         }
         const int offset = q_lora_rank * host_weight_tensor.shape[1] * host_weight_tensor.GetDTypeSize();
-        MemcpyAsync(fused_tensor.GetPtr<void>() + offset, host_weight_tensor.GetPtr<void>(),
+        MemcpyAsync(fused_tensor.GetPtr<uint8_t>() + offset, host_weight_tensor.GetPtr<void>(),
                     host_weight_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
                     context_->device->GetMemoryManageStream());
         if (device_model_weights.find(fused_tensor_name) == device_model_weights.end()) {
@@ -1151,9 +1200,11 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
         size_t split_size =
             runtime_config_.enable_o_proj_out_of_dp ? deepseek_v3_config->tensor_para_size : attn_tp_size;
         Tensor dev_tensor;
-        bool is_this_weight_quant = deepseek_v3_config->is_quant && !deepseek_v3_config->is_compressed_tensors;
+        const bool is_o_proj_quantized =
+            !(host_weight_tensor.dtype == DataType::TYPE_FP32 || host_weight_tensor.dtype == DataType::TYPE_FP16 ||
+              host_weight_tensor.dtype == DataType::TYPE_BF16);
         weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, split_size,
-                                         is_this_weight_quant || fc_use_transb_layout_);
+                                         is_o_proj_quantized || fc_use_transb_layout_);
 
         device_model_weights[file_weight_name] = dev_tensor;
         KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [MLA o_proj] stored: {}, shape: {}, dtype: {}", dev_rank,
@@ -1176,10 +1227,10 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
           runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetTensorParallelSize();
       // For compressed-tensors (moe-int4), dense/shared_expert weights are NOT quantized (bf16/fp16).
       // Use actual weight dtype to determine if transpose is needed, not global is_quant.
-      bool is_this_weight_quant = deepseek_v3_config->is_quant && !deepseek_v3_config->is_compressed_tensors;
+      bool is_this_weight_quant = deepseek_v3_config->quant != nullptr && !deepseek_v3_config->is_compressed_tensors;
       weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size,
                                   !is_this_weight_quant && !fc_use_transb_layout_);
-      if (deepseek_v3_config->use_mla && deepseek_v3_config->type != "deepseek_v2") {
+      if (deepseek_v3_config->mla != nullptr && deepseek_v3_config->type != "deepseek_v2") {
         // deepseek v3 need to combine gate & up proj
         weight_impl_->ProcessGateUpProjWeight(file_weight_name, dev_tensor, device_model_weights, dev_rank,
                                               is_this_weight_quant);
@@ -1206,7 +1257,7 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
       Tensor dev_tensor;
       size_t mlp_tensor_para_size =
           runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetTensorParallelSize();
-      bool is_this_weight_quant = deepseek_v3_config->is_quant && !deepseek_v3_config->is_compressed_tensors;
+      bool is_this_weight_quant = deepseek_v3_config->quant != nullptr && !deepseek_v3_config->is_compressed_tensors;
       weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, mlp_tensor_para_size,
                                        is_this_weight_quant || fc_use_transb_layout_);
       device_model_weights[file_weight_name] = dev_tensor;
@@ -1222,37 +1273,23 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
         file_weight_name.find("gate.e_score_correction_bias") != std::string::npos ||
         file_weight_name.find("self_attn.indexer.wk") != std::string::npos ||
         file_weight_name.find("self_attn.indexer.wq_b") != std::string::npos) {
-#ifdef ENABLE_KUNLUN
-      // Kunlun moe_sigmoid_topk_norm_fusion requires e_score_correction_bias to be FP32.
-      if (file_weight_name.find("gate.e_score_correction_bias") != std::string::npos &&
-          host_weight_tensor.dtype != DataType::TYPE_FP32) {
-        size_t num_elements = host_weight_tensor.GetTotalBytes() / GetTypeSize(host_weight_tensor.dtype);
-        Tensor fp32_tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {num_elements});
-        const void* src = host_weight_tensor.GetPtr<void>();
-        float* dst = fp32_tensor.GetPtr<float>();
-        if (host_weight_tensor.dtype == DataType::TYPE_BF16) {
-          const c10::BFloat16* bf16_src = reinterpret_cast<const c10::BFloat16*>(src);
-          for (size_t i = 0; i < num_elements; ++i) {
-            dst[i] = static_cast<float>(bf16_src[i]);
-          }
-        } else if (host_weight_tensor.dtype == DataType::TYPE_FP16) {
-          const c10::Half* fp16_src = reinterpret_cast<const c10::Half*>(src);
-          for (size_t i = 0; i < num_elements; ++i) {
-            dst[i] = static_cast<float>(fp16_src[i]);
-          }
-        }
-        Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, host_weight_tensor.shape,
-                                   nullptr, &(context_->device->GetMemoryManageStream()));
-        MemcpyAsync(dev_tensor.GetPtr<void>(), fp32_tensor.GetPtr<void>(), num_elements * sizeof(float),
-                    MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-        device_model_weights[file_weight_name] = dev_tensor;
-        continue;
-      }
-#endif
+      // Load raw to device. Any dtype conversion (e.g. Kunlun's
+      // moe_sigmoid_topk_norm_fusion requiring e_score_correction_bias in FP32)
+      // is deferred to PostProcessModelWeights per the load/post-process split:
+      // ProcessModelWeights does not cast; PostProcessModelWeights does.
       Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, host_weight_tensor.shape,
                                  nullptr, &(context_->device->GetMemoryManageStream()));
       MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>(), host_weight_tensor.GetTotalBytes(),
                   MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+
+      const bool is_indexer_proj_weight = file_weight_name.find("self_attn.indexer.wk") != std::string::npos ||
+                                          file_weight_name.find("self_attn.indexer.wq_b") != std::string::npos;
+      const bool is_indexer_proj_quantized =
+          !(host_weight_tensor.dtype == DataType::TYPE_FP32 || host_weight_tensor.dtype == DataType::TYPE_FP16 ||
+            host_weight_tensor.dtype == DataType::TYPE_BF16);
+      if (is_indexer_proj_weight && !is_indexer_proj_quantized && !fc_use_transb_layout_) {
+        weight_impl_->PermuteWeight(dev_tensor, {1, 0}, dev_rank);
+      }
 
       device_model_weights[file_weight_name] = dev_tensor;
       KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [norm/bias/indexer] stored: {}, shape: {}, dtype: {}", dev_rank,

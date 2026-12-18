@@ -11,8 +11,8 @@ namespace ksana_llm {
 AttnRes::AttnRes(const std::string& weight_name, const LayerCreationContext& creation_context,
                  const std::string& output_norm_weight_name) {
   attn_res_layer_ = std::make_unique<AttnResLayer>();
-  attn_res_layer_->Init({creation_context.model_config.layernorm_eps, creation_context.model_config.layernorm_eps,
-                         creation_context.model_config.hidden_units},
+  attn_res_layer_->Init({creation_context.base_cfg->layernorm_eps, creation_context.base_cfg->layernorm_eps,
+                         creation_context.base_cfg->hidden_units},
                         creation_context.runtime_config, creation_context.context, creation_context.rank);
   norm_weight_ = creation_context.base_weight->GetModelWeights(weight_name + "_norm.weight");
   proj_weight_ = creation_context.base_weight->GetModelWeights(weight_name + "_proj.weight");

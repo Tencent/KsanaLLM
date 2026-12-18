@@ -6,18 +6,20 @@
 #include <fstream>
 
 #include "cache_manager/prefix_cache_manager.h"
+#include "cache_manager/default_cache_manager.h"
 #include "configure/json_config_utils.h"
 #include "configure/schedule_config_parser.h"
+#include "helpers/block_cache_layout_helper.h"
+#include "helpers/model_test_helper.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
+#include "models/bge_reranker_minicpm/bge_reranker_minicpm_config.h"
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_model.h"
 #include "runtime/hidden_unit_buffer.h"
-#include "runtime/weight_instance.h"
+#include "test.h"
+#include "tests/test_weight_loader_helper.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
 #include "utils/singleton.h"
-
-#include "helpers/block_cache_layout_helper.h"
-#include "helpers/model_test_helper.h"
-#include "test.h"
 
 using namespace ksana_llm;
 
@@ -50,8 +52,8 @@ class BgeRerankerMinicpmTest : public testing::Test {
 
     env->ParseConfig(config_path, model_path);
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config);
+    model_config = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config);
 
     block_cache_layout_ = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout_);
@@ -87,7 +89,7 @@ class BgeRerankerMinicpmTest : public testing::Test {
     cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
     cache_manager_config.tensor_para_size = 1;
     cache_manager_config.enable_prefix_caching = false;
-    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, engine_block_group);
+    cache_manager = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, engine_block_group);
 
     hidden_unit_buffer_helper = std::make_shared<HiddenUnitBufferHelper>(env);
     hidden_unit = hidden_unit_buffer_helper->CreateDeviceBuffer();
@@ -96,7 +98,7 @@ class BgeRerankerMinicpmTest : public testing::Test {
   void TearDown() override {}
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -116,18 +118,16 @@ class BgeRerankerMinicpmTest : public testing::Test {
   void TestBgeRerankerMinicpmForward() {
     int device_id = 0;
     SetDevice(device_id);
-    std::filesystem::path model_path(model_config.path);
+    std::filesystem::path model_path(model_config->path);
     if (!std::filesystem::exists(model_path)) {
-      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config.path);
+      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config->path);
       EXPECT_TRUE(std::filesystem::exists(model_path));
     }
 
-    auto weight_instance = std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    auto bge_reranker_minicpm_weight = weight_instance->GetWeight();
+    auto bge_reranker_minicpm_weight = LoadTestWeights(*model_config, runtime_config, context);
 
     auto bge_reranker_minicpm = std::make_shared<BgeRerankerMinicpmModel>(
-        model_config, runtime_config, device_id, context, bge_reranker_minicpm_weight, block_cache_layout_);
+        runtime_config, device_id, context, bge_reranker_minicpm_weight, block_cache_layout_);
 
     // Context forward
     auto forward = std::make_unique<ForwardRequest>();
@@ -155,8 +155,8 @@ class BgeRerankerMinicpmTest : public testing::Test {
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs);
 
-    forward->atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), block_ids,
+    forward->atb_kv_cache_base_blk_ids.clear();
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                              forward->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     // AppendFlatKVCacheBlkIds(model_config.num_layer, {block_ids}, forward->atb_kv_cache_base_blk_ids, cache_manager);
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
@@ -180,7 +180,7 @@ class BgeRerankerMinicpmTest : public testing::Test {
     EXPECT_TRUE(ret_tensor.dtype == "bfloat16");
     EXPECT_TRUE(ret_tensor.data.size() == 4);
     const weight_data_type *logits = reinterpret_cast<const weight_data_type *>(ret_tensor.data.data());
-    if (model_config.quant_config.method == QUANT_FP8_E4M3) {
+    if (model_config->quant != nullptr && model_config->quant->method == QUANT_FP8_E4M3) {
       EXPECT_NEAR(static_cast<float>(logits[0]), -9.0625, 1e-3);
       EXPECT_NEAR(static_cast<float>(logits[1]), -11.8125, 1e-3);
     } else {
@@ -196,7 +196,6 @@ class BgeRerankerMinicpmTest : public testing::Test {
 TEST_F(BgeRerankerMinicpmTest, BF16ForwardTest) {
 #ifdef ENABLE_CUDA
   runtime_config.inter_data_type = TYPE_BF16;
-  model_config.quant_config.method = QUANT_NONE;
   std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
   TestBgeRerankerMinicpmForward<bfloat16>();
 #endif
@@ -205,7 +204,9 @@ TEST_F(BgeRerankerMinicpmTest, BF16ForwardTest) {
 TEST_F(BgeRerankerMinicpmTest, FP8ForwardTest) {
 #ifdef ENABLE_CUDA
   runtime_config.inter_data_type = TYPE_BF16;
-  model_config.quant_config.method = QUANT_FP8_E4M3;
+  auto bge_cfg = std::static_pointer_cast<BgeRerankerMinicpmConfig>(model_config);
+  bge_cfg->quant_config.method = QUANT_FP8_E4M3;
+  bge_cfg->quant = &bge_cfg->quant_config;
   Singleton<Environment>::GetInstance()->yaml_weight_quant_method_ = "fp8_e4m3";
   std::cout << "Test TYPE_BF16 weight_data_type forward with quant fp8_e4m3." << std::endl;
   TestBgeRerankerMinicpmForward<bfloat16>();

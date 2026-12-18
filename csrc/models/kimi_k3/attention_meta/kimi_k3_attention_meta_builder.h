@@ -18,8 +18,9 @@ class KimiK3FlashAttentionMetaBuilder : public DeepSeekV3FlashAttentionMetaBuild
 
  private:
   void PrepareStateIndices(KimiK3FlashAttentionMeta& meta, KimiK3SharedAttentionMeta& kimi_shared);
-  void PrepareConv1D(KimiK3FlashAttentionMeta& meta);
-  void PrepareChunkKDA(KimiK3FlashAttentionMeta& meta);
+  void PrepareConv1D(KimiK3FlashAttentionMeta& meta, KimiK3SharedAttentionMeta& kimi_shared);
+  void ResetFreshStateSlots(const KimiK3FlashAttentionMeta& meta, KimiK3SharedAttentionMeta& kimi_shared);
+  void PrepareChunkKDA(KimiK3FlashAttentionMeta& meta, KimiK3SharedAttentionMeta& kimi_shared);
 };
 
 // KimiK3 paged builder extends DeepSeekV3's paged builder.

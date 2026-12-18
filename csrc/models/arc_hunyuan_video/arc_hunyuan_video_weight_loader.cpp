@@ -19,7 +19,7 @@ ArcHunyuanVideoWeightLoader::ArcHunyuanVideoWeightLoader(std::shared_ptr<BaseMod
   KLLM_CHECK_WITH_INFO(arc_hunyuan_video_config_->num_key_value_heads % tp_ == 0,
                        "num_key_value_heads must be divisible by tensor_parallel_size");
 
-  if (arc_hunyuan_video_config_->is_quant) {
+  if (arc_hunyuan_video_config_->quant != nullptr) {
     weight_method_ =
         std::make_shared<WeightMethod>(common_weight_loader_, tp_, arc_hunyuan_video_config_->quant_config);
   } else {

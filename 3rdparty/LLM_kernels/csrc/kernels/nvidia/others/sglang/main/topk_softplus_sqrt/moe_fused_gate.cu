@@ -58,10 +58,10 @@ __device__ __forceinline__ float compute_score(float x) {
   }
 }
 
-template <typename TIn, uint32_t kWarpsPerToken, ScoringFunc kScoringFunc>
+template <typename TIn, uint32_t kWarpsPerToken, ScoringFunc kScoringFunc, bool kUsePDL>
 __global__ void moe_fused_gate_kernel_small_token(const MoEFusedGateParams<TIn> __grid_constant__ params) {
-  const auto& [input, bias, output, indices, num_rows, num_experts, topk, num_fused_shared_experts, renormalize, routed_scaling_factor, apply_routed_scaling_factor_on_output] =
-      params;
+  const auto& [input, bias, output, indices, num_rows, num_experts, topk, num_fused_shared_experts, renormalize,
+               routed_scaling_factor, apply_routed_scaling_factor_on_output] = params;
 
   uint32_t row_idx = blockIdx.x;
   if (row_idx >= num_rows) return;
@@ -82,6 +82,8 @@ __global__ void moe_fused_gate_kernel_small_token(const MoEFusedGateParams<TIn> 
   __shared__ int warp_experts[kWarpsPerToken];
   __shared__ int selected_experts[kMaxTopK];
 
+  PDLWaitPrimary<kUsePDL>();
+
   for (uint32_t e = tid; e < num_experts; e += blockDim.x) {
     float input_val = load_as_float<TIn>(input, row_idx * num_experts + e);
     float bias_val = bias[e];
@@ -92,6 +94,8 @@ __global__ void moe_fused_gate_kernel_small_token(const MoEFusedGateParams<TIn> 
   }
 
   __syncthreads();
+
+  PDLTriggerSecondary<kUsePDL>();
 
   // only select topk_routed experts (excluding shared experts)
   for (uint32_t k = 0; k < topk_routed; k++) {
@@ -180,10 +184,10 @@ __global__ void moe_fused_gate_kernel_small_token(const MoEFusedGateParams<TIn> 
   }
 }
 
-template <typename TIn, ScoringFunc kScoringFunc>
+template <typename TIn, ScoringFunc kScoringFunc, bool kUsePDL>
 __global__ void moe_fused_gate_kernel(const MoEFusedGateParams<TIn> __grid_constant__ params) {
-  const auto& [input, bias, output, indices, num_rows, num_experts, topk, num_fused_shared_experts, renormalize, routed_scaling_factor, apply_routed_scaling_factor_on_output] =
-      params;
+  const auto& [input, bias, output, indices, num_rows, num_experts, topk, num_fused_shared_experts, renormalize,
+               routed_scaling_factor, apply_routed_scaling_factor_on_output] = params;
 
   uint32_t row_idx = blockIdx.x * kWarpsPerCTA + threadIdx.y;
   if (row_idx >= num_rows) return;
@@ -200,6 +204,8 @@ __global__ void moe_fused_gate_kernel(const MoEFusedGateParams<TIn> __grid_const
   __shared__ int selected_experts[kWarpsPerCTA][kMaxTopK];
   int* warp_selected_experts = selected_experts[warp_id];
 
+  PDLWaitPrimary<kUsePDL>();
+
   for (uint32_t e = lane_id; e < num_experts; e += kWarpSize) {
     float input_val = load_as_float<TIn>(input, row_idx * num_experts + e);
     float bias_val = bias[e];
@@ -210,6 +216,8 @@ __global__ void moe_fused_gate_kernel(const MoEFusedGateParams<TIn> __grid_const
   }
 
   __syncwarp();
+
+  PDLTriggerSecondary<kUsePDL>();
 
   // only select topk_routed experts
   for (uint32_t k = 0; k < topk_routed; k++) {
@@ -269,13 +277,12 @@ __global__ void moe_fused_gate_kernel(const MoEFusedGateParams<TIn> __grid_const
 
 template <typename TIn, uint32_t kNumExperts, uint32_t kTopK, bool kUsePDL>
 void launch_score_topk(const MoEFusedGateParams<TIn>& params, cudaStream_t stream) {
-  constexpr uint32_t kWarpsPerToken =
-      (kNumExperts <= 256) ? 8u : (kNumExperts <= 384 ? 12u : 16u);
+  constexpr uint32_t kWarpsPerToken = (kNumExperts <= 256) ? 8u : (kNumExperts <= 384 ? 12u : 16u);
   if (params.num_rows <= kSmallTokenThreshold) {
     const uint32_t block_threads = kWarpsPerToken * kWarpSize;
     const size_t smem = 2 * kNumExperts * sizeof(float);
-    auto kernel = moe_fused_gate_kernel_small_token<TIn, kWarpsPerToken, ScoringFunc::kSqrtSoftplus>;
-    if (kUsePDL) {
+    constexpr auto kernel = moe_fused_gate_kernel_small_token<TIn, kWarpsPerToken, ScoringFunc::kSqrtSoftplus, kUsePDL>;
+    if constexpr (kUsePDL) {
       cudaLaunchAttribute attr{};
       attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
       attr.val.programmaticStreamSerializationAllowed = 1;
@@ -294,8 +301,8 @@ void launch_score_topk(const MoEFusedGateParams<TIn>& params, cudaStream_t strea
     const dim3 block_dim(kWarpSize, kWarpsPerCTA);
     const uint32_t grid = (params.num_rows + kWarpsPerCTA - 1) / kWarpsPerCTA;
     const size_t smem = 2 * kNumExperts * sizeof(float) * kWarpsPerCTA;
-    auto kernel = moe_fused_gate_kernel<TIn, ScoringFunc::kSqrtSoftplus>;
-    if (kUsePDL) {
+    constexpr auto kernel = moe_fused_gate_kernel<TIn, ScoringFunc::kSqrtSoftplus, kUsePDL>;
+    if constexpr (kUsePDL) {
       cudaLaunchAttribute attr{};
       attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
       attr.val.programmaticStreamSerializationAllowed = 1;
@@ -330,11 +337,13 @@ bool InvokeScoreTopKImpl(const TIn* gating_output, const float* correction_bias,
       .routed_scaling_factor = routed_scaling_factor,
       .apply_routed_scaling_factor_on_output = true,
   };
-#define DISPATCH(E, K)                                                          \
-  if (num_experts == (E) && topk == (K)) {                                      \
-    if (use_pdl) launch_score_topk<TIn, (E), (K), true>(params, stream);        \
-    else         launch_score_topk<TIn, (E), (K), false>(params, stream);       \
-    return true;                                                                \
+#define DISPATCH(E, K)                                         \
+  if (num_experts == (E) && topk == (K)) {                     \
+    if (use_pdl)                                               \
+      launch_score_topk<TIn, (E), (K), true>(params, stream);  \
+    else                                                       \
+      launch_score_topk<TIn, (E), (K), false>(params, stream); \
+    return true;                                               \
   }
   DISPATCH(256, 6)
   DISPATCH(256, 8)

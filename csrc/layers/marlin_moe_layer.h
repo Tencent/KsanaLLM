@@ -4,7 +4,6 @@
 #include "csrc/utils/nvidia/workspace.h"
 #include "layers/base_moe_layer.h"
 #include "models/base/base_weight.h"
-#include "models/common_moe/moe_config.h"
 
 namespace ksana_llm {
 
@@ -16,13 +15,15 @@ class MarlinMoeLayer : public BaseMoeLayer {
 
   virtual size_t GetWorkspaceSize() override;
 
-  virtual Status Preprocess(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) override;
+  virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
 
   // BaseMoeLayer typed Forward override; eplb_map/workspace/e_score_bias/input_ids unused in Marlin path.
   virtual Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
                          const Tensor* eplb_map, Tensor* output, Tensor* workspace,
                          const Tensor* e_score_bias = nullptr, const Tensor* input_ids = nullptr,
                          const LayerExecContext& exec_ctx = {}) override;
+
+  // TODO(zezhao): Override SupportsTokenParallelMoe() once DeepEP and token-parallel MoE are supported.
 
  private:
   template <typename T>

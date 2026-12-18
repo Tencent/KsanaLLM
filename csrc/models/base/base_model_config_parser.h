@@ -11,6 +11,12 @@
 
 namespace ksana_llm {
 
+// Parse the generic rope_scaling section from config.json (matching the legacy
+// ParseModelMaxLength logic). Applies to every model architecture and must run
+// after the model-specific parser so the mla/dsv4_attn sub-config pointers are
+// already bound.
+void ParseRopeScaling(const nlohmann::json &config_json, BaseModelConfig &cfg);
+
 // Parse model config from pytorch or gguf format.
 class BaseModelConfigParser {
  public:

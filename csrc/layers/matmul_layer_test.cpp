@@ -11,6 +11,11 @@
 #include "layers/marlin_matmul_layer.h"
 #include "layers/matmul_layer.h"
 #include "layers/matmul_layer_factory.h"
+#ifdef ENABLE_KUNLUN
+#  include "layers/kunlun_int8_matmul_layer.h"
+#endif
+#include "models/base/layer_creation_context.h"
+#include "tests/scoped_env.h"
 #include "utils/search_status.h"
 
 namespace ksana_llm {
@@ -35,6 +40,92 @@ torch::Tensor GetRefGptq(torch::Tensor a, torch::Tensor pack_b, torch::Tensor b_
   torch::Tensor b = b_scale * (w_unpacked - 8);
 
   return torch::matmul(a, b);
+}
+#endif
+
+#ifdef ENABLE_KUNLUN
+class KunlunInt8FactoryTest : public LayerTest {
+ protected:
+  class TestWeight : public BaseWeight {
+   public:
+    Tensor GetModelWeights(const std::string&) override { return weight; }
+    Tensor weight;
+  };
+
+  void SetUp() override {
+    LayerTest::SetUp();
+    auto env = Singleton<Environment>::GetInstance();
+    saved_config_ = env->GetBaseModelConfig();
+    config_ = std::make_shared<BaseModelConfig>();
+    env->SetBaseModelConfig(config_);
+    runtime_config.max_step_token_num = 8;
+  }
+
+  void TearDown() override {
+    Singleton<Environment>::GetInstance()->SetBaseModelConfig(saved_config_);
+    LayerTest::TearDown();
+  }
+
+  std::shared_ptr<BaseModelConfig> saved_config_;
+  std::shared_ptr<BaseModelConfig> config_;
+  QuantConfig quant_config_;
+};
+
+TEST_F(KunlunInt8FactoryTest, KeepsW4A8W8A8AndLoadTimeDispatchKeys) {
+  struct DispatchCase {
+    QuantMode model_mode;
+    QuantMode weight_mode;
+    bool bind_scales;
+    QuantMode expected_mode;
+  };
+  const std::vector<DispatchCase> cases{
+      {QUANT_W8A8_KLX, QUANT_NONE, false, QUANT_W8A8_KLX},     {QUANT_W4A8_KLX, QUANT_NONE, false, QUANT_W4A8_KLX},
+      {QUANT_NONE, QUANT_W8A8_KLX, false, QUANT_W8A8_KLX},     {QUANT_NONE, QUANT_W4A8_KLX, false, QUANT_W4A8_KLX},
+      {QUANT_W8A8_KLX, QUANT_W4A8_KLX, false, QUANT_W4A8_KLX}, {QUANT_W4A8_KLX, QUANT_W8A8_KLX, false, QUANT_W8A8_KLX},
+      {QUANT_NONE, QUANT_NONE, true, QUANT_W4A8_KLX}};
+  auto weights = std::make_shared<TestWeight>();
+  weights->weight = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT8, {32, 64});
+  Tensor scales(MemoryLocation::LOCATION_HOST, TYPE_FP32, {32});
+  for (DataType dtype : {TYPE_BF16, TYPE_FP16}) {
+    runtime_config.inter_data_type = dtype;
+    for (const auto& test_case : cases) {
+      SCOPED_TRACE(GetTypeString(dtype) + ":" + GetQuantModeString(test_case.model_mode) + ":" +
+                   GetQuantModeString(test_case.weight_mode));
+      quant_config_.method = test_case.model_mode;
+      config_->quant = test_case.model_mode == QUANT_NONE ? nullptr : &quant_config_;
+      context_->device->GetWeightStatus("factory_int8.weight").quant_mode = test_case.weight_mode;
+      weights->weight.weight_scales = test_case.bind_scales ? &scales : nullptr;
+      MatMulLayerFactory factory(runtime_config, 0, context_);
+      const QuantMode other_mode = test_case.expected_mode == QUANT_W8A8_KLX ? QUANT_W4A8_KLX : QUANT_W8A8_KLX;
+      factory.builder_map_.erase({TYPE_INT8, dtype, dtype, other_mode, DEFAULT_LINEAR_BACKEND});
+      std::shared_ptr<MatMulBaseLayer> layer;
+      ASSERT_NO_THROW(layer = factory.AutoCreateLayer(weights, "factory_int8.weight", TYPE_INT8, dtype, dtype,
+                                                      DEFAULT_LINEAR_BACKEND, {false, 0.f}));
+      ASSERT_NE(std::dynamic_pointer_cast<KunlunInt8MatMulLayer>(layer), nullptr);
+      EXPECT_EQ(layer->GetWorkspaceSize(), 8u * 64u + 8u * sizeof(float));
+    }
+  }
+}
+
+TEST_F(KunlunInt8FactoryTest, ExplicitModesAndFloatingPointFallback) {
+  config_->quant = &quant_config_;
+  auto weights = std::make_shared<TestWeight>();
+  for (DataType dtype : {TYPE_BF16, TYPE_FP16}) {
+    runtime_config.inter_data_type = dtype;
+    MatMulLayerFactory factory(runtime_config, 0, context_);
+    for (QuantMode mode : {QUANT_W8A8_KLX, QUANT_W4A8_KLX}) {
+      auto layer = factory.CreateLayer(TYPE_INT8, dtype, dtype, {size_t{64}}, mode, DEFAULT_LINEAR_BACKEND);
+      EXPECT_NE(std::dynamic_pointer_cast<KunlunInt8MatMulLayer>(layer), nullptr);
+      weights->weight = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT8, {32, 64});
+      layer =
+          factory.CreateLayer(weights, "factory_int8.weight", dtype, dtype, {size_t{64}}, mode, DEFAULT_LINEAR_BACKEND);
+      EXPECT_NE(std::dynamic_pointer_cast<KunlunInt8MatMulLayer>(layer), nullptr);
+      quant_config_.method = mode;
+      weights->weight = Tensor(MemoryLocation::LOCATION_HOST, dtype, {32, 64});
+      layer = factory.AutoCreateLayer(weights, "factory_float.weight", dtype, dtype, dtype, DEFAULT_LINEAR_BACKEND, {});
+      EXPECT_NE(std::dynamic_pointer_cast<MatMulLayer>(layer), nullptr);
+    }
+  }
 }
 #endif
 
@@ -138,8 +229,9 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
     default_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
   }
 
-  machete_matmul_layer.Preprocess(model_config, runtime_config);
-  machete_matmul_layer.Preprocess(model_config, runtime_config);
+  auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  machete_matmul_layer.Preprocess(layer_info, runtime_config);
+  machete_matmul_layer.Preprocess(layer_info, runtime_config);
 
   // 执行最优矩阵计算
   Tensor output1 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n});
@@ -245,8 +337,9 @@ TEST_F(LayerTest, CutlassMatMulLayerTest) {
     default_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
   }
 
-  cutlass_matmul_layer.Preprocess(model_config, runtime_config);
-  cutlass_matmul_layer.Preprocess(model_config, runtime_config);
+  auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  cutlass_matmul_layer.Preprocess(layer_info, runtime_config);
+  cutlass_matmul_layer.Preprocess(layer_info, runtime_config);
 
   // 执行最优矩阵计算
   int64_t best_duration = 0;
@@ -513,10 +606,11 @@ TEST_F(LayerTest, MacheteSearchStatusTest) {
   const bool cutlass_use_gemv_cuda_core = false;
 
   std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
+  auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
   auto t1 = std::chrono::high_resolution_clock::now();
   {
     std::shared_ptr<MatMulLayerFactory> matmul_layer_factory =
-        std::make_shared<MatMulLayerFactory>(model_config, runtime_config, kDeviceRank, context_);
+        std::make_shared<MatMulLayerFactory>(runtime_config, kDeviceRank, context_);
     for (const auto& nk : n_k_pairs) {
       std::shared_ptr<BaseLayer> layer =
           matmul_layer_factory->CreateLayer(TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16,
@@ -524,7 +618,7 @@ TEST_F(LayerTest, MacheteSearchStatusTest) {
                                              cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
                                             QUANT_GPTQ, MACHETE_LINEAR_BACKEND);
       layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
-      layer->Preprocess(model_config, runtime_config);
+      layer->Preprocess(layer_info, runtime_config);
     }
   }
 
@@ -534,7 +628,7 @@ TEST_F(LayerTest, MacheteSearchStatusTest) {
   auto t2 = std::chrono::high_resolution_clock::now();
   {
     std::shared_ptr<MatMulLayerFactory> matmul_layer_factory =
-        std::make_shared<MatMulLayerFactory>(model_config, runtime_config, kDeviceRank, context_);
+        std::make_shared<MatMulLayerFactory>(runtime_config, kDeviceRank, context_);
 
     auto func = [&]() {
       for (size_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
@@ -545,7 +639,7 @@ TEST_F(LayerTest, MacheteSearchStatusTest) {
                                                  cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
                                                 QUANT_GPTQ, MACHETE_LINEAR_BACKEND);
           layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
-          layer->Preprocess(model_config, runtime_config);
+          layer->Preprocess(layer_info, runtime_config);
         }
       }
     };
@@ -584,10 +678,11 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
   const bool is_k_full = false;
   const bool cutlass_use_gemv_cuda_core = true;
   std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
+  auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
   auto t1 = std::chrono::high_resolution_clock::now();
   {
     std::shared_ptr<MatMulLayerFactory> matmul_layer_factory =
-        std::make_shared<MatMulLayerFactory>(model_config, runtime_config, kDeviceRank, context_);
+        std::make_shared<MatMulLayerFactory>(runtime_config, kDeviceRank, context_);
     for (const auto& nk : n_k_pairs) {
       std::shared_ptr<BaseLayer> layer =
           matmul_layer_factory->CreateLayer(TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16,
@@ -595,7 +690,7 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
                                              cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
                                             QUANT_GPTQ, CUTLASS_LINEAR_BACKEND);
       layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
-      layer->Preprocess(model_config, runtime_config);
+      layer->Preprocess(layer_info, runtime_config);
     }
   }
 
@@ -605,7 +700,7 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
   auto t2 = std::chrono::high_resolution_clock::now();
   {
     std::shared_ptr<MatMulLayerFactory> matmul_layer_factory =
-        std::make_shared<MatMulLayerFactory>(model_config, runtime_config, kDeviceRank, context_);
+        std::make_shared<MatMulLayerFactory>(runtime_config, kDeviceRank, context_);
 
     auto func = [&]() {
       for (size_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
@@ -616,7 +711,7 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
                                                  cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
                                                 QUANT_GPTQ, CUTLASS_LINEAR_BACKEND);
           layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
-          layer->Preprocess(model_config, runtime_config);
+          layer->Preprocess(layer_info, runtime_config);
         }
       }
     };
@@ -701,9 +796,12 @@ TEST_F(LayerTest, FinegrainedMixedDtypeGemmLayerTest) {
   // ============================================================================
 
   // 设置环境变量跳过算子搜索，使用默认 tactic
-  setenv("QUANT_PROFILE", "0", 1);
-  finegrained_gemm_layer.Preprocess(model_config, runtime_config);
-  unsetenv("QUANT_PROFILE");
+  auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  {
+    ScopedEnv quant_profile("QUANT_PROFILE");
+    setenv("QUANT_PROFILE", "0", 1);
+    finegrained_gemm_layer.Preprocess(layer_info, runtime_config);
+  }
 
   // 测试 decode 分支：m=16 < max_batch_size=128
   const size_t m_decode = 16;
@@ -721,9 +819,9 @@ TEST_F(LayerTest, FinegrainedMixedDtypeGemmLayerTest) {
   // ============================================================================
 
   // 执行算子搜索
-  finegrained_gemm_layer.Preprocess(model_config, runtime_config);
+  finegrained_gemm_layer.Preprocess(layer_info, runtime_config);
   // 再次调用验证缓存复用
-  finegrained_gemm_layer.Preprocess(model_config, runtime_config);
+  finegrained_gemm_layer.Preprocess(layer_info, runtime_config);
 
   // 使用最优 tactic 执行 Forward
   Tensor output_optimized = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_decode, n});
@@ -778,6 +876,7 @@ TEST_F(LayerTest, BlockwiseMatMulLayerBackendSweepTest) {
   constexpr int kDeviceRank = 0;
   constexpr size_t block_size = 128;
   runtime_config.inter_data_type = TYPE_BF16;
+  ScopedEnv quant_profile("QUANT_PROFILE");
   setenv("QUANT_PROFILE", "0", 1);
 
   // All 4 backends
@@ -832,7 +931,8 @@ TEST_F(LayerTest, BlockwiseMatMulLayerBackendSweepTest) {
     layer.Init({max_m, n, k, block_size, weight}, runtime_config, context_, kDeviceRank);
     std::shared_ptr<LayerWorkspaceManager> wm = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
     layer.SetWorkspaceBuffer(wm->GetWorkspace(layer.GetWorkspaceSize()));
-    layer.Preprocess(model_config, runtime_config);
+    auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+    layer.Preprocess(layer_info, runtime_config);
 
     cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
     constexpr int kWarmup = 10;
@@ -902,8 +1002,276 @@ TEST_F(LayerTest, BlockwiseMatMulLayerBackendSweepTest) {
   test_one_nk("gate_up_proj", moe_inter * 2 / tp, hidden);
   test_one_nk("down_proj  ", hidden, moe_inter / tp);
   test_one_nk("wqkv_a     ", q_lora_rank + head_dim, hidden);
+#endif
+}
 
-  unsetenv("QUANT_PROFILE");
+// The SM90 sweep test above drives the full backend search, so on SM90 the Init
+// fallback (deepgemm_enabled_ = false when built without DeepGEMM) is already
+// exercised there. On SM120, block-128 keeps the Cutlass FP8 path while
+// block-32 uses the independent DeepSeek bridge.
+TEST_F(LayerTest, BlockwiseMatMulLayerInitFallbackTest) {
+#ifdef ENABLE_CUDA
+  if (context_->device->ext->GetComputeCapacity() == 90) {
+    GTEST_SKIP() << "covered by BlockwiseMatMulLayerBackendSweepTest on SM90";
+  }
+
+  constexpr int kDeviceRank = 0;
+  constexpr size_t block_size = 128;
+  constexpr size_t max_m = 2048;  // multiple of the 256 alignment Init requires
+  constexpr size_t n = 2048;
+  constexpr size_t k = 4096;
+  runtime_config.inter_data_type = TYPE_BF16;
+
+  // FP8 blockwise weight (+ per-block scales) with shapes only, nothing read in Init.
+  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {n, k});
+  Tensor weight_scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {n / block_size, k / block_size});
+  weight.weight_scales = &weight_scales;
+
+  BlockwiseMatMulLayer layer;
+  Status st = layer.Init({max_m, n, k, block_size, weight}, runtime_config, context_, kDeviceRank);
+  EXPECT_TRUE(st.OK()) << st.GetMessage();
+#else
+  GTEST_SKIP() << "requires CUDA support";
+#endif
+}
+
+// 32x32-block FP8: block-32 blockwise matmul is forced onto the patched
+// official DeepGEMM bridge (sm90_fp8_gemm_1d2d SF_GRAN=32). Verifies forced
+// routing (no search, every m picks BridgeDeepGemm) and bridge correctness
+// across decode/prefill m buckets (including K not divisible by 128).
+TEST_F(LayerTest, BlockwiseMatMulLayerW32A32Test) {
+#ifdef ENABLE_CUDA
+  const int compute_capacity = context_->device->ext->GetComputeCapacity();
+  if (compute_capacity != 90 && compute_capacity != 120) {
+    GTEST_SKIP() << "Block-32 requires the SM90 or SM120 DeepSeek bridge";
+  }
+
+  constexpr int kDeviceRank = 0;
+  constexpr size_t block_size = 32;
+  constexpr size_t n = 512;
+  constexpr size_t k = 768;
+  constexpr size_t max_m = 1024;
+  runtime_config.inter_data_type = TYPE_BF16;
+
+  auto run_block32_case = [&](size_t n_case, size_t k_case, size_t max_m_case) {
+    // Seed 0 exercises FP8 rounding boundaries, including the TP8 K=288 case.
+    torch::manual_seed(0);
+    const size_t n_g = (n_case + block_size - 1) / block_size;
+    const size_t k_g = (k_case + block_size - 1) / block_size;
+    Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {n_case, k_case});
+    Tensor weight_scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {n_g, k_g});
+    weight.weight_scales = &weight_scales;
+    auto dev = torch::Device(torch::kCUDA, kDeviceRank);
+    auto w = torch::randint(-100, 100, {static_cast<int64_t>(n_case), static_cast<int64_t>(k_case)},
+                            torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    auto w_fp8 = w.to(torch::kFloat8_e4m3fn);
+    MemcpyAsync(weight.GetPtr<void>(), w_fp8.data_ptr(), weight.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    auto ws = torch::rand({static_cast<int64_t>(n_g), static_cast<int64_t>(k_g)},
+                          torch::TensorOptions().dtype(torch::kFloat32).device(dev)) *
+              0.1f;
+    if (compute_capacity == 120) ws = torch::exp2(torch::ceil(torch::log2(ws)));
+    MemcpyAsync(weight_scales.GetPtr<void>(), ws.data_ptr(), weight_scales.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    BlockwiseMatMulLayer layer;
+    layer.Init({max_m_case, n_case, k_case, block_size, weight}, runtime_config, context_, kDeviceRank);
+    std::shared_ptr<LayerWorkspaceManager> wm = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
+    layer.SetWorkspaceBuffer(wm->GetWorkspace(layer.GetWorkspaceSize()));
+    auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+    // Forced routing: Preprocess only warms the bridge JIT (no search) and every m must
+    // pick the bridge backend.
+    layer.Preprocess(layer_info, runtime_config);
+    for (size_t m : {size_t(1), size_t(4), size_t(64), size_t(512), size_t(max_m_case)}) {
+      auto picked = layer.PickGemmType(m);
+      EXPECT_EQ(picked, BlockwiseMatMulLayer::Fp8GemmType::BridgeDeepGemm)
+          << "n=" << n_case << " k=" << k_case << " m=" << m << " picked=" << static_cast<int>(picked);
+    }
+
+    Tensor input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {max_m_case, k_case});
+    Tensor output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {max_m_case, n_case});
+    for (size_t m : {size_t(1), size_t(4), size_t(37), size_t(128), size_t(1000)}) {
+      if (m > max_m_case) continue;
+      auto act = torch::randn({static_cast<int64_t>(m), static_cast<int64_t>(k_case)},
+                              torch::TensorOptions().dtype(torch::kBFloat16).device(dev));
+      MemcpyAsync(input.GetPtr<void>(), act.data_ptr(), m * k_case * GetTypeSize(TYPE_BF16), MEMCPY_DEVICE_TO_DEVICE,
+                  context_->device->GetMemoryManageStream());
+      StreamSynchronize(context_->device->GetMemoryManageStream());
+      input.shape = {m, k_case};
+      output.shape = {m, n_case};
+
+      EXPECT_TRUE(layer.Forward(&input, &weight, &output).OK());
+      StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+      // Reference: emulate the layer's per-token-group fp8 activation quant,
+      // then dequantized block matmul in fp32.
+      auto act_f = act.to(torch::kFloat32);
+      auto act_g = act_f.view({static_cast<int64_t>(m), static_cast<int64_t>(k_g), static_cast<int64_t>(block_size)});
+      auto absmax = std::get<0>(act_g.abs().max(/*dim=*/-1));
+      // Tensor/scalar division multiplies by a rounded reciprocal in PyTorch.
+      // Use tensor/tensor division to match the CUDA quantizer's amax / 448;
+      // a one-ULP scale difference can change rounding at FP8 midpoints.
+      auto a_scale = absmax.clamp_min(1e-10f) / torch::full_like(absmax, 448.0f);
+      if (compute_capacity == 120) a_scale = torch::exp2(torch::ceil(torch::log2(a_scale)));
+      auto a_q = ((act_g / a_scale.unsqueeze(-1)).clamp(-448.0f, 448.0f)).to(torch::kFloat8_e4m3fn).to(torch::kFloat32);
+      auto a_deq = a_q * a_scale.unsqueeze(-1);
+      auto w_deq = w_fp8.to(torch::kFloat32) * ws.repeat_interleave(static_cast<int64_t>(block_size), /*dim=*/0)
+                                                   .repeat_interleave(static_cast<int64_t>(block_size), /*dim=*/1);
+      auto ref = torch::zeros({static_cast<int64_t>(m), static_cast<int64_t>(n_case)},
+                              torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+      for (int64_t g = 0; g < static_cast<int64_t>(k_g); ++g) {
+        ref += a_deq.select(1, g).matmul(
+            w_deq.narrow(1, g * static_cast<int64_t>(block_size), static_cast<int64_t>(block_size)).transpose(0, 1));
+      }
+
+      auto out = torch::from_blob(output.GetPtr<void>(), {static_cast<int64_t>(m), static_cast<int64_t>(n_case)},
+                                  torch::TensorOptions().dtype(torch::kBFloat16).device(dev))
+                     .to(torch::kFloat32);
+      const float ref_max = ref.abs().max().item<float>();
+      auto within_tol = (out - ref).abs() <= (0.02f * ref.abs() + 0.01f * ref_max);
+      EXPECT_TRUE(within_tol.all().item<bool>()) << "bridge n=" << n_case << " k=" << k_case << " m=" << m;
+    }
+  };
+
+  // Regular shape (K % 128 == 0) and a K that only satisfies K % 32 == 0
+  // (800 = 32 * 25), which only the patched bridge kernel supports.
+  run_block32_case(n, k, max_m);
+  run_block32_case(n, 800, 512);
+  run_block32_case(5120, 288, 128);  // V4.1 shared expert down projection under TP8
+#endif
+}
+
+// Regression test for the KLLM_FC_TRANS_B weight layout (KSAN-203): the same logical weight must
+// produce the same GEMM whether it is consumed as [k, n] with (CUBLAS_OP_N, N) or kept as the
+// checkpoint's [n, k] and read with (CUBLAS_OP_T, N). Covers a non-square (qkv-like) n and the
+// fp32-output variant, which shares the same leading-dimension / op selection.
+TEST_F(LayerTest, MatMulLayerUntransposedWeightTest) {
+#ifdef ENABLE_CUDA
+  constexpr int kDeviceRank = 0;
+  constexpr size_t k = 256;
+  constexpr size_t n = 384;  // non-square N != K, as in a fused qkv projection
+  runtime_config.inter_data_type = TYPE_FP16;
+
+  auto dev = torch::Device(torch::kCUDA, kDeviceRank);
+  auto fp16_opts = torch::TensorOptions().dtype(torch::kFloat16).device(dev);
+  // The checkpoint layout is [n, k]; the historical path consumes the Permute2D output [k, n].
+  auto weight_nk = torch::randn({static_cast<int64_t>(n), static_cast<int64_t>(k)}, fp16_opts);
+  auto weight_kn = weight_nk.transpose(0, 1).contiguous();
+
+  Tensor weight_transposed = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {k, n});
+  Tensor weight_untransposed = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {n, k});
+  MemcpyAsync(weight_transposed.GetPtr<void>(), weight_kn.data_ptr(), weight_transposed.GetTotalBytes(),
+              MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
+  MemcpyAsync(weight_untransposed.GetPtr<void>(), weight_nk.data_ptr(), weight_untransposed.GetTotalBytes(),
+              MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  auto create_layer = [&](bool untransposed) {
+    auto layer = std::make_shared<MatMulLayer>();
+    std::vector<std::any> params;
+    if (untransposed) {
+      // MatMulLayer reads the layout flag at index 2, behind (skip_quant, swiglu_limit).
+      params = {std::any(), std::any(), true};
+    }
+    EXPECT_TRUE(layer->Init(params, runtime_config, context_, kDeviceRank).OK());
+    auto workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
+    layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
+    return layer;
+  };
+  auto transposed_layer = create_layer(false);
+  auto untransposed_layer = create_layer(true);
+  EXPECT_FALSE(transposed_layer->ConsumesUntransposedWeight());
+  EXPECT_TRUE(untransposed_layer->ConsumesUntransposedWeight());
+
+  // m=1 exercises the GEMV-shaped decode GEMM, m=7 a prefill-shaped one.
+  for (const size_t m : {size_t(1), size_t(7)}) {
+    auto a = torch::randn({static_cast<int64_t>(m), static_cast<int64_t>(k)}, fp16_opts);
+    auto ref = torch::matmul(a.to(torch::kFloat32), weight_nk.to(torch::kFloat32).transpose(0, 1));
+
+    Tensor input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, k});
+    MemcpyAsync(input.GetPtr<void>(), a.data_ptr(), input.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    Tensor output_transposed = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, n});
+    Tensor output_untransposed = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, n});
+    output_transposed.shape = {m, n};
+    output_untransposed.shape = {m, n};
+    EXPECT_TRUE(transposed_layer->Forward(&input, &weight_transposed, &output_transposed).OK());
+    EXPECT_TRUE(untransposed_layer->Forward(&input, &weight_untransposed, &output_untransposed).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+    const float ref_max = ref.abs().max().item<float>();
+    for (const Tensor* output : {&output_transposed, &output_untransposed}) {
+      auto out = torch::from_blob(output->GetPtr<void>(), {static_cast<int64_t>(m), static_cast<int64_t>(n)}, fp16_opts)
+                     .to(torch::kFloat32);
+      auto within_tol = (out - ref).abs() <= (0.02f * ref.abs() + 0.01f * ref_max);
+      EXPECT_TRUE(within_tol.all().item<bool>()) << "m=" << m << " k=" << k << " n=" << n;
+      EXPECT_EQ(output->shape[0], m);
+      EXPECT_EQ(output->shape[1], n);
+    }
+
+    // The fp32-output variant uses the same untransposed flag and leading dimension.
+    Tensor output_fp32 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {m, n});
+    output_fp32.shape = {m, n};
+    EXPECT_TRUE(untransposed_layer->Forward(&input, &weight_untransposed, &output_fp32).OK());
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    auto out_fp32 = torch::from_blob(output_fp32.GetPtr<void>(), {static_cast<int64_t>(m), static_cast<int64_t>(n)},
+                                     torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    auto fp32_ok = (out_fp32 - ref).abs() <= (0.01f * ref.abs() + 0.005f * ref_max);
+    EXPECT_TRUE(fp32_ok.all().item<bool>()) << "fp32 out m=" << m;
+  }
+#endif
+}
+
+TEST_F(LayerTest, MatMulLayerTinyBf16FallbackAndFp32Output) {
+#ifdef ENABLE_CUDA
+  runtime_config.inter_data_type = TYPE_BF16;
+  const auto opts = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA, 0);
+  const auto weight = torch::randn({384, 5120}, opts) * 0.1f;
+  Tensor w(LOCATION_DEVICE, TYPE_BF16, {384, 5120}, weight.data_ptr());
+  auto tiny = std::make_shared<MatMulLayer>();
+  auto fallback = std::make_shared<MatMulLayer>();
+  ASSERT_TRUE(tiny->Init({std::any(), std::any(), true, std::pair{384, 5120}}, runtime_config, context_, 0).OK());
+  ASSERT_TRUE(fallback->Init({std::any(), std::any(), true}, runtime_config, context_, 0).OK());
+  if (context_->device->ext->GetComputeCapacity() == 90) {
+    // An unusable matched cuBLASLt algorithm must be bypassed by tiny GEMM.
+    llm_kernels::nvidia::GemmAlgoInfo algo{};
+    algo.gemm_op_type = llm_kernels::nvidia::CUBLASLT_GEMM_ALGO;
+    for (const auto output_type : {CUDA_R_16BF, CUDA_R_32F}) {
+      context_->device->ext->GetGPUGemmAlgoHelper().AddGemmAlgo(
+          90, context_->device->ext->GetCudaVersion(),
+          {1, 1, 384, 5120, CUBLAS_OP_T, CUBLAS_OP_N, CUDA_R_16BF, CUDA_R_16BF, output_type, CUDA_R_32F}, algo);
+    }
+  }
+  for (auto layer : {tiny, fallback}) {
+    auto manager = std::make_shared<LayerWorkspaceManager>(0);
+    layer->SetWorkspaceBuffer(manager->GetWorkspace(layer->GetWorkspaceSize()));
+  }
+  for (const int64_t m : {1, 17, 32, 48, 49, 56, 57, 64, 65, 128}) {
+    const auto input = torch::randn({m, 5120}, opts) * 0.1f;
+    Tensor x(LOCATION_DEVICE, TYPE_BF16, {static_cast<size_t>(m), 5120}, input.data_ptr());
+    const auto ref = torch::matmul(input.to(torch::kFloat64), weight.to(torch::kFloat64).t());
+    for (const bool fp32 : {false, true}) {
+      auto out = torch::empty({m, 384}, opts.dtype(fp32 ? torch::kFloat32 : torch::kBFloat16));
+      auto baseline = torch::empty_like(out);
+      Tensor y(LOCATION_DEVICE, fp32 ? TYPE_FP32 : TYPE_BF16, {static_cast<size_t>(m), 384}, out.data_ptr());
+      Tensor b(LOCATION_DEVICE, y.dtype, y.shape, baseline.data_ptr());
+      ASSERT_TRUE(tiny->Forward(&x, &w, &y).OK());
+      // The M=1 tuning entry is intentionally unusable; compare fallback on the other shapes.
+      if (m != 1) {
+        ASSERT_TRUE(fallback->Forward(&x, &w, &b).OK());
+      }
+      StreamSynchronize(context_->device->GetPrimaryComputeStream());
+      EXPECT_EQ(y.dtype, fp32 ? TYPE_FP32 : TYPE_BF16);
+      EXPECT_EQ(y.shape, b.shape);
+      const double max_ref = ref.abs().max().item<double>();
+      EXPECT_LE((out.to(torch::kFloat64) - ref).abs().max().item<double>(),
+                fp32 ? 2e-6 + 2e-5 * max_ref : 0.01 * max_ref);
+      if (m > 64) EXPECT_TRUE(torch::equal(out, baseline));
+    }
+  }
 #endif
 }
 

@@ -4,7 +4,14 @@
 
 #include "modules/attention/c4_indexer.h"
 
+#ifdef ENABLE_CUDA
+#  include <cuda_bf16.h>
+#endif
 #include <fmt/core.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 
 #include "layers/flash_sparse_mla_indexer_layer.h"
 #include "layers/paged_sparse_mla_indexer_layer.h"
@@ -15,6 +22,7 @@
 #include "models/base/attention_meta/c4_indexer_shared_attention_meta.h"
 #include "profiler/profile_event.h"
 #include "utils/logger.h"
+#include "utils/memory_utils.h"
 
 namespace ksana_llm {
 
@@ -22,26 +30,25 @@ C4Indexer::C4Indexer(int layer_idx, const LayerCreationContext& creation_context
                      const ModelCreationConfig& model_creation_config)
     : layer_idx_(layer_idx) {
   const auto& attn_config = model_creation_config.attn_config;
-  const auto& model_config = attn_config.model_config;
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
   const auto& runtime_config = creation_context.runtime_config;
 
-  KLLM_CHECK_WITH_INFO(
-      layer_idx >= 0 && layer_idx < static_cast<int>(model_config.dsv4_attn_config.compress_ratios.size()),
-      "layer_idx out of bounds for compress_ratios array");
-  const uint32_t compress_ratio = model_config.dsv4_attn_config.compress_ratios[layer_idx];
+  KLLM_CHECK_WITH_INFO(layer_idx >= 0 && layer_idx < static_cast<int>(base_cfg->dsv4_attn->compress_ratios.size()),
+                       "layer_idx out of bounds for compress_ratios array");
+  const uint32_t compress_ratio = base_cfg->dsv4_attn->compress_ratios[layer_idx];
   KLLM_CHECK_WITH_INFO(compress_ratio == 4, "C4Indexer requires compress_ratio == 4");
 
   // Initialize dimensions from model config
-  KLLM_CHECK_WITH_INFO(model_config.use_dsa, "C4Indexer requires use_dsa == true");
-  n_heads_ = model_config.dsa_config.index_n_heads;
-  head_dim_ = model_config.dsa_config.index_head_dim;
-  index_topk_ = model_config.dsa_config.index_topk;
+  KLLM_CHECK_WITH_INFO(base_cfg->dsa != nullptr, "C4Indexer requires dsa != nullptr");
+  n_heads_ = base_cfg->dsa->index_n_heads;
+  head_dim_ = base_cfg->dsa->index_head_dim;
+  index_topk_ = base_cfg->dsa->index_topk;
 
   // block_size refers to the number of tokens in one block
   block_size_ = runtime_config.attn_backend_config.block_token_num;
 
   const std::string layer_prefix = fmt::format("model.layers.{}.self_attn.indexer", layer_idx);
-  const auto& linear_compute_backend = model_config.quant_config.backend;
+  const auto& linear_compute_backend = model_creation_config.attn_config.layer_info.quant_backend;
 
   // Initialize linear layers
   wq_b_ = std::make_unique<Linear>(layer_prefix + ".wq_b.weight", creation_context, linear_compute_backend);
@@ -58,30 +65,33 @@ C4Indexer::C4Indexer(int layer_idx, const LayerCreationContext& creation_context
   paged_sparse_mla_indexer_layer_ = std::make_unique<PagedSparseMlaIndexerLayer>();
 
   std::vector<std::any> indexer_param;
-  indexer_param.push_back(static_cast<int>(n_heads_));   // n_heads
-  indexer_param.push_back(static_cast<int>(head_dim_));  // head_dim
-  indexer_param.push_back(
-      static_cast<int>(attn_config.model_config.dsv4_attn_config.qk_rope_head_dim));  // rope_head_dim
-  indexer_param.push_back(static_cast<int>(index_topk_));                             // index_topk
-  indexer_param.push_back(static_cast<int>(block_size_));                             // block_size (kv block size)
-  indexer_param.push_back(128);                                     // quant_block_size (quantization block size)
-  indexer_param.push_back(attn_config.position_encoding);           // rotary_embedding type
-  indexer_param.push_back(attn_config.compress_rope_theta);         // rope_theta
-  indexer_param.push_back(attn_config.compress_cos_sin_cache_ptr);  // cos/sin cache
-  indexer_param.push_back(attn_config.model_config.rope_scaling_factor_config);  // rope scaling
-  indexer_param.push_back(static_cast<int>(attn_config.max_batch_size));         // max_batch_size
-  indexer_param.push_back(attn_config.max_position_embeddings);                  // max_seq_len
-  indexer_param.push_back(attn_config.idx);                                      // local_layer_idx
-  indexer_param.push_back(static_cast<int>(attn_config.layer_num_on_node));      // layer_num_on_node
-  indexer_param.push_back(model_config.dsa_config.indexer_rope_interleave);      // rope_interleave
-  indexer_param.push_back(model_config.quant_config.scale_fmt);                  // scale_fmt
-  indexer_param.push_back(compress_ratio);                                       // compress_ratio
+  indexer_param.push_back(static_cast<int>(n_heads_));                                            // n_heads
+  indexer_param.push_back(static_cast<int>(head_dim_));                                           // head_dim
+  indexer_param.push_back(static_cast<int>(attn_config.layer_info.dsv4_attn->qk_rope_head_dim));  // rope_head_dim
+  indexer_param.push_back(static_cast<int>(index_topk_));                                         // index_topk
+  indexer_param.push_back(static_cast<int>(block_size_));             // block_size (kv block size)
+  indexer_param.push_back(128);                                       // quant_block_size (quantization block size)
+  indexer_param.push_back(attn_config.layer_info.position_encoding);  // rotary_embedding type
+  indexer_param.push_back(attn_config.compress_rope_theta);           // rope_theta
+  indexer_param.push_back(attn_config.layer_info.compress_cos_sin_cache_ptr);                   // cos/sin cache
+  indexer_param.push_back(attn_config.layer_info.base_cfg->rope_scaling_factor_config);         // rope scaling
+  indexer_param.push_back(static_cast<int>(attn_config.layer_info.max_batch_size));             // max_batch_size
+  indexer_param.push_back(base_cfg->max_position_embeddings);                                   // max_seq_len
+  indexer_param.push_back(attn_config.idx);                                                     // local_layer_idx
+  indexer_param.push_back(static_cast<int>(attn_config.layer_info.layer_num_on_node));          // layer_num_on_node
+  indexer_param.push_back(base_cfg->dsa->indexer_rope_interleave);                              // rope_interleave
+  indexer_param.push_back(base_cfg->quant ? base_cfg->quant->scale_fmt : std::string("none"));  // scale_fmt
+  indexer_param.push_back(compress_ratio);                                                      // compress_ratio
+  indexer_param.push_back(0);                                                                   // hierarchical_mode
+  indexer_param.push_back(0u);  // hierarchical_topk_blocks
+  indexer_param.push_back(0u);  // hierarchical_block_size
   flash_sparse_mla_indexer_layer_->Init(indexer_param, creation_context.runtime_config, creation_context.context,
                                         creation_context.rank);
   flash_sparse_mla_indexer_layer_->SetWorkspaceBuffer(
       creation_context.workspace_mgr->GetWorkspace(flash_sparse_mla_indexer_layer_->GetWorkspaceSize()));
 
-  indexer_param.push_back(static_cast<int>(attn_config.max_decode_tokens_per_req));  // max_decode_tokens_per_req
+  indexer_param.push_back(
+      static_cast<int>(attn_config.layer_info.max_decode_tokens_per_req));  // max_decode_tokens_per_req
   paged_sparse_mla_indexer_layer_->Init(indexer_param, creation_context.runtime_config, creation_context.context,
                                         creation_context.rank);
   paged_sparse_mla_indexer_layer_->SetWorkspaceBuffer(
@@ -94,12 +104,15 @@ C4Indexer::C4Indexer(int layer_idx, const LayerCreationContext& creation_context
 
 Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace,
                           std::vector<Tensor>& q_indexer_tensors, Tensor& topk_indices,
-                          ForwardingContext& forwarding_context) {
+                          ForwardingContext& forwarding_context, const Tensor* cp_local_x,
+                          const Tensor* cp_local_qr) {
   const int rank = forwarding_context.GetCurrentRank();
   PROFILE_EVENT_SCOPE(c4_indexer_forward, "c4_indexer_forward", rank);
 
-  // x.shape = [total_tokens, hidden_dim]
+  // x.shape = [total_tokens, hidden_dim] -- the FULL-sequence K-side width (compressor's input).
+  // cp_local_x (when non-null) carries THIS rank's zigzag-local Q-side width instead.
   const size_t total_tokens = x.shape[0];
+  const size_t local_tokens = (cp_local_x != nullptr) ? cp_local_x->shape[0] : total_tokens;
   // Used to locate unused workspace buffers
   // Assume the given workspace is sufficient since n_heads and head_dim in indexer is small
   size_t workspace_offset = 0;
@@ -110,23 +123,30 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
   STATUS_CHECK_RETURN(compressor_->Forward(x, workspace, kv_compressed_output, forwarding_context));
 
   // Step 2: Compute weights = weights_proj(x)
-  // Input: x [total_tokens, hidden_dim], Output: weight [total_tokens, n_heads] FP32
-  std::vector<Tensor> weights_tensors{workspace.GetView({total_tokens, n_heads_}, workspace_offset)};
+  // Input: x [local_tokens, hidden_dim], Output: weight [local_tokens, n_heads] FP32
+  const Tensor& weights_input = (cp_local_x != nullptr) ? *cp_local_x : x;
+  std::vector<Tensor> weights_tensors{workspace.GetView({local_tokens, n_heads_}, workspace_offset)};
   weights_tensors[0].dtype = DataType::TYPE_FP32;  // output as fp32
   workspace_offset += weights_tensors[0].GetElementNumber() * /*for fp32*/ 2;
-  STATUS_CHECK_RETURN(weights_proj_->Forward(x, weights_tensors));
+  STATUS_CHECK_RETURN(weights_proj_->Forward(weights_input, weights_tensors));
 
   // Step 3: Query projection q = wq_b(qr)
-  // Input: qr [total_tokens, q_lora_rank], Output: q [total_tokens, n_heads * head_dim]
-  STATUS_CHECK_RETURN(wq_b_->Forward(qr, q_indexer_tensors));
+  // Input: qr [local_tokens, q_lora_rank], Output: q [local_tokens, n_heads * head_dim]
+  const Tensor& qr_input = (cp_local_qr != nullptr) ? *cp_local_qr : qr;
+  STATUS_CHECK_RETURN(wq_b_->Forward(qr_input, q_indexer_tensors));
 
   // Step 4: Process flash and paged attention separately for top-k token selection
-  // Use large enough workspace for quantization and TopK V2 scratch.
-  const size_t topkv2_workspace_bytes = kWrokspaceIntsPerBatch * sizeof(int32_t);
-  const size_t topkv2_workspace_elements =
-      (topkv2_workspace_bytes + workspace.GetDTypeSize() - 1) / workspace.GetDTypeSize();
-  size_t quant_workspace_size = std::max(n_heads_ * head_dim_, topkv2_workspace_elements);
-  Tensor quant_workspace = workspace.GetView({total_tokens * quant_workspace_size}, workspace_offset);
+  // Workspace for FP8 quantization of Q: the fp8 payload followed immediately by its per-token
+  // fp32 dequant scales. Both regions are carved out of ONE view here because the indexer layers
+  // derive q_scale_ptr as `q_fp8_ptr + q_fp8_bytes` rather than receiving a separate pointer, so a
+  // view covering only the fp8 payload leaves the scale writes landing on whatever the workspace
+  // holds next.
+  const size_t quant_fp8_bytes = local_tokens * n_heads_ * head_dim_;
+  const size_t quant_scale_bytes = local_tokens * n_heads_ * sizeof(float);
+  const size_t workspace_elem_bytes = workspace.GetDTypeSize();
+  const size_t quant_workspace_elems =
+      (quant_fp8_bytes + workspace_elem_bytes - 1) / workspace_elem_bytes + quant_scale_bytes / workspace_elem_bytes;
+  Tensor quant_workspace = workspace.GetView({quant_workspace_elems}, workspace_offset);
   auto& attn_ctx = forwarding_context.GetAttentionForwardContext();
   const auto& model_input = forwarding_context.GetModelInput();
 
@@ -156,11 +176,11 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
         .weights = &context_weights,
         .quant_workspace = &quant_workspace,
         .rotary_embedding_pos = &model_input->flash_meta->rotary_embedding_pos,
-        .store_out_loc = &c4_shared_indexer.gathered_c4_out_loc_tensor,
-        .seq_len_offset = &model_input->dp_input_offset_uint64_tensor,
+        .seq_len_offset = &flash_c4_indexer.compressed_seq_len_offset_tensor,
         .block_table = &model_input->flash_meta->block_table,
-        .cu_seq_len_start = &flash_c4_indexer.cu_seq_len_start_tensor,
         .cu_seq_len_end = &flash_c4_indexer.cu_seq_len_end_tensor,
+        .cu_seq_len_k_start = &flash_c4_indexer.cu_seq_len_k_start_tensor,
+        .cu_seq_len_k_end = &flash_c4_indexer.cu_seq_len_k_end_tensor,
         .batch_indices = &flash_c4_indexer.batch_indices_tensor,
         .layer_kv_cache_ptr = &model_input->shared_attention_meta->GetDSA()->layer_indexer_kv_cache_ptr,
         .chunk_token_starts_host = &c4_shared_indexer.chunk_token_starts_host,
@@ -199,17 +219,14 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
           .weights = &current_weights,
           .quant_workspace = &quant_workspace,
           .rotary_embedding_pos = &model_input->page_metas[i]->rotary_embedding_pos,
-          .store_out_loc = &c4_shared_indexer.gathered_c4_out_loc_tensor,
-          .input_length = &page_c4_indexer.c4_seq_lens_tensor,
-          .expanded_input_length = &page_c4_indexer.expanded_c4_seq_lens_tensor,
           .block_table = &model_input->page_metas[i]->block_table,
           .expanded_block_table = &page_dsa.expanded_block_table,
-          .cu_seq_len_start = &page_c4_indexer.cu_seq_len_start_tensor,
           .cu_seq_len_end = &page_c4_indexer.cu_seq_len_end_tensor,
           .layer_kv_cache_ptr = &model_input->shared_attention_meta->GetDSA()->layer_indexer_kv_cache_ptr,
           .schedule_meta = &page_dsa.paged_schedule_meta,
           .max_compressed_seq_len = static_cast<int64_t>(page_c4_indexer.max_compressed_seq_len),
-          .sched_meta_initialized = (page_dsa.paged_schedule_meta.shape[2] != 0),
+          .sched_meta_initialized =
+              (page_dsa.paged_schedule_meta.shape.size() > 2 && page_dsa.paged_schedule_meta.shape[2] != 0),
       };
       Tensor current_output = topk_indices.GetView({current_tokens, index_topk_}, skip_tokens * index_topk_);
       auto* paged_typed = static_cast<PagedSparseMlaIndexerLayer*>(paged_sparse_mla_indexer_layer_.get());
@@ -222,7 +239,7 @@ Status C4Indexer::Forward(const Tensor& x, const Tensor& qr, const Tensor& works
   }
 
   // Correctly set the output shape
-  topk_indices.shape = {total_tokens, index_topk_};
+  topk_indices.shape = {local_tokens, index_topk_};
 
   KLLM_LOG_DEBUG << fmt::format("C4Indexer Forward completed: layer={}", layer_idx_);
 

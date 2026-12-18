@@ -3,7 +3,9 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
 #include "configure/environment.h"
@@ -13,7 +15,11 @@
 #include "executor/executor_runtime.h"
 #include "ipc/core/ipc_func_proxy.h"
 #include "ipc/core/ipc_func_types.h"
+#include "ipc/functions/get_kv_pool_base_va.h"
+#include "ipc/functions/global_cache_put_done.h"
 #include "ipc/functions/report_layer_progress.h"
+#include "multimodal/embedding_store.h"
+#include "runtime/cost_table.h"
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
 #include "utils/status.h"
@@ -23,6 +29,7 @@ namespace ksana_llm {
 class GlobalCacheFetcher;
 class GlobalCacheConnectorInterface;
 class GlobalCachePutTracker;
+class GlobalCacheQueryCollector;
 
 enum {
   IPC_FUNC_ADD_EXECUTOR = 0,
@@ -69,6 +76,12 @@ enum {
   // submitTransfer batches for a request have drained (sender-side
   // barrier). Engine then sends PrefillRequestComplete back to peer.
   IPC_FUNC_PD_V2_BARRIER_DONE,
+
+  // pd_v2 (DeepSeek-V4): engine → executor sync reserve/release of a
+  // compressor slot (M1), so the Decode-side c128_state slot id is known at
+  // SubmitPrefillRequest time (before the request reaches the decode step).
+  IPC_FUNC_PD_V2_COMPRESSOR_SLOT,
+  IPC_FUNC_SYNC_COST_TABLE,
 };
 
 // Used to call some pre-defined functions in different process.
@@ -76,13 +89,20 @@ class IpcFuncWrapper {
  public:
   // 收包线程是否 SetDevice；fork 后无 GPU 的路径应传 false。
   // long_task_thread_num: heavy IPC 出队并行度，默认 4（应由 yaml 对齐后的值传入）。
+  // ipc_write_timeout_ms: 写通道等待超时（ms，setting.ipc.write_timeout_ms），<= 0 表示无限等待。
   IpcFuncWrapper(size_t executor_num, bool is_engine, int executor_id, bool initialize_device = true,
-                 size_t long_task_thread_num = 4);
+                 size_t long_task_thread_num = 4, bool initialize_ipc = true,
+                 int64_t ipc_write_timeout_ms = kDefaultIpcWriteTimeoutMs);
   ~IpcFuncWrapper();
 
   // Engine to executors.
   Status SetDeviceCommunicationContext(std::shared_ptr<Context> context);
-  Status InitDeviceCommunication();
+  // attn_tp_size/cp_size: only consumed on the Kunlun path, to size the per-color BKCL uid
+  // lists generated before the broadcast (see InitDeviceCommunication's .cpp comment for why -- BKCL
+  // has no ncclCommSplit equivalent). Ignored on CUDA, where every sub-communicator is instead derived
+  // from a single nccl_uid via ncclCommSplit inside InitNcclParam. Default to 1 (CP disabled) so
+  // existing callers keep compiling unchanged.
+  Status InitDeviceCommunication(int attn_tp_size = 1, int cp_size = 1);
 
   // Exchange between executor and engine: broadcast IPC pointers for custom communication
   Status SetCustomCommunicationContext(std::shared_ptr<Context> context);
@@ -96,6 +116,7 @@ class IpcFuncWrapper {
 
   // Engine to executors.
   Status ResetPipelineConfig(const PipelineConfig& pipeline_config);
+  Status SyncCostTable(const CostTable& cost_table);
 
   // Engine to executors.
   void SetTcpDistributedDataCoordinator(std::shared_ptr<DistributedDataCoordinator> distributed_data_coordinator);
@@ -120,11 +141,12 @@ class IpcFuncWrapper {
   void SetBlockCacheLayout(std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
   // Engine to executor, blocking.
-  Status SetWeightInstance(std::shared_ptr<WeightInstanceInterface> model_weight);
+  Status SetWeightLoader(std::function<void()> load_fn);
   Status LoadWeight();
 
   // Engine to executor, blocking.
   Status SetModelInstance(std::shared_ptr<ModelInstance> model_instance);
+  void SetEmbeddingStore(const EmbeddingReference& embedding_store);
   Status LoadModel();
 
   // Engine to executor, blocking.
@@ -133,10 +155,12 @@ class IpcFuncWrapper {
   // Engine to executor, blocking.
   Status SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager,
                                   int dp_group_id);
+  Status SetDraftBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> draft_block_allocator_manager);
   // Register the executor-side SWA block allocator manager so the callable can initialize it.
   Status SetSwaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager);
   Status SetMambaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> mamba_block_allocator_manager);
   Status CreateBlockAllocatorManager(const BlockAllocatorManagerConfig& block_allocator_manager_config,
+                                     const BlockAllocatorManagerConfig& draft_block_allocator_manager_config = {},
                                      const BlockAllocatorManagerConfig& swa_block_allocator_manager_config = {},
                                      const BlockAllocatorManagerConfig& mamba_block_allocator_manager_config = {});
 
@@ -147,7 +171,8 @@ class IpcFuncWrapper {
 
   // Engine to executor.
   Status SetScheduleOutputRecvQueue(
-      std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue);
+      std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue,
+      std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> token_handoff_queue);
   Status DispatchScheduleOutput(std::shared_ptr<ScheduleOutput> schedule_output);
   Status DispatchScheduleOutput(Packet* serialized_packet);
 
@@ -183,33 +208,63 @@ class IpcFuncWrapper {
       std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager, int dp_group_id,
       std::shared_ptr<Environment> env, int device_id, const std::string& role = "", int timeout_ms = 5000,
       std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager = nullptr);
+  // 单独更新 global cache 查询 callable 的 SWA allocator。
+  // SWA 布局在模型加载期才注册，manager 晚于 connector/callable 创建；创建期那份依赖里
+  // 它是 nullptr，必须能在建好之后补进来，否则查询侧永远走不到 SWA 对齐。
+  void SetGlobalCacheQuerySwaBlockAllocatorManager(
+      int device_id, std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager);
   void SetGlobalCacheQueryDoneCallableFetcher(std::shared_ptr<GlobalCacheFetcher> fetcher);
+  // worker engine：查询完成不进 Fetcher，只进 collector。
+  void SetGlobalCacheQueryDoneCallableCollector(std::shared_ptr<GlobalCacheQueryCollector> collector);
 
   // Executor → Engine: 报告单个请求的 KV cache put 完成（异步，不阻塞）
   Status ReportGlobalCachePutDone(int device_id, int64_t req_id, int fa_put_blocks = 0, int swa_put_blocks = 0);
 
   // 设置 GlobalCachePutDone callable 的 tracker 依赖
   void SetGlobalCachePutDoneCallableTracker(std::shared_ptr<GlobalCachePutTracker> tracker);
+  // worker 没有 tracker 时转到 master。
+  void SetGlobalCachePutDoneForwarder(GlobalCachePutDoneForwarder forwarder);
 
-  // pd_v2: engine queries executor[rank] for its Mooncake-registered KV
-  // pool base VA + shape. Wired by MooncakeEngineConnector::GetKvBufferVa.
-  Status PdV2GetKvPoolBaseVa(int rank, uint64_t* kv_pool_base_va, uint64_t* total_bytes, uint64_t* block_size,
-                             uint64_t* num_blocks, uint64_t* num_layers);
+  // pd_v2: engine queries executor[rank] for its Mooncake-registered pool
+  // base VA + shape. pool_type: 0 = main KV, 1 = SWA, 2 = c128 state.
+  // Wired by MooncakeEngineConnector::GetKvBufferVa / GetSwaBufferVa /
+  // GetC128StateBufferVa.
+  Status PdV2GetKvPoolBaseVa(int rank, uint32_t pool_type, uint64_t* kv_pool_base_va, uint64_t* total_bytes,
+                             uint64_t* block_size, uint64_t* num_blocks, uint64_t* num_layers);
+  // Same, plus the main-KV per-layer prefix-sum offset table (pool_type 0 only;
+  // left empty for every other pool and for models whose cache layout publishes
+  // no table — an empty table is NOT an error, the caller falls back to the
+  // uniform block_size / num_layers stride).
+  Status PdV2GetKvPoolBaseVa(int rank, uint32_t pool_type, uint64_t* kv_pool_base_va, uint64_t* total_bytes,
+                             uint64_t* block_size, uint64_t* num_blocks, uint64_t* num_layers,
+                             std::vector<uint64_t>* layer_offsets);
   // Bind the executor-side answerer (called by the pd_v2 executor
-  // connector during its SetIpcFuncWrapper override). Engine-side
+  // connector during its SetIpcFuncWrapper override). The fn takes a
+  // pool_type and dispatches to the matching GetLocal*Shape. Engine-side
   // process must NOT call this.
-  void SetPdV2KvPoolQueryFn(std::function<bool(uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t*)> fn);
+  void SetPdV2KvPoolQueryFn(GetKvPoolBaseVaQueryFn fn);
+
+  // pd_v2 (DeepSeek-V4) M1: engine reserves/releases a compressor slot on
+  // executor[rank]. Reserve returns the executor-local slot id via
+  // *out_slot_id. Wired by MooncakeEngineConnector::Reserve/ReleaseCompressorSlot.
+  Status PdV2ReserveCompressorSlot(int rank, uint64_t req_id, int64_t* out_slot_id);
+  Status PdV2ReleaseCompressorSlot(int rank, uint64_t req_id);
+  // Bind the executor-side answerer (reserve→Alloc+Get / release→Free on the
+  // CompressorSlotResource). Called by ksana_executor boot. Engine-side process
+  // must NOT call this.
+  void SetPdV2CompressorSlotFn(std::function<bool(uint32_t, uint64_t, int64_t*)> fn);
 
   // pd_v2: executor → engine async barrier-done report. Status: 0 = kOk,
   // 1 = kFailed (any in-flight batch terminated FAILED/TIMEOUT/CANCELED).
   // Called by PdV2KvBarrier post-forward when all batches have drained.
   // Fire-and-forget (is_async=true, is_oneway=true).
-  Status ReportPdV2BarrierDone(int64_t req_id, uint8_t status);
+  Status ReportPdV2BarrierDone(int64_t req_id, uint8_t status, uint32_t expected_local_barrier_reports = 1);
 
   // Engine-side: register the callback that PdV2BarrierDoneCallable
   // invokes when an executor reports barrier-done. Wired in
   // inference_engine.cpp from PdV2PrefillIntakeWrapper.
-  void SetPdV2BarrierDoneCallback(std::function<void(int64_t /*req_id*/, uint8_t /*status*/)> cb);
+  void SetPdV2BarrierDoneCallback(
+      std::function<void(int64_t /*req_id*/, uint8_t /*status*/, uint32_t /*expected_local_barrier_reports*/)> cb);
 
 #ifdef ENABLE_CUDA
   // Connector NCCL operations through IPC - Engine to executor
@@ -258,6 +313,7 @@ class IpcFuncWrapper {
  private:
   int executor_id_ = -1;
   size_t executor_num_ = 0;
+  EmbeddingReference embedding_store_;
 
   // The func proxy.
   std::shared_ptr<IpcFuncProxy> ipc_func_proxy_ = nullptr;

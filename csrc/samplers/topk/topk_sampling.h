@@ -17,10 +17,14 @@ class TopkSampling : public BaseSampling {
 
   ~TopkSampling();
 
+#ifdef ENABLE_DCU
+  Status RunGreedyBf16(const void* logits, uint32_t* output_token, SamplingDeviceParameter sampling_device_parameter,
+                       Stream& stream);
+#endif
+
  private:
   Status RunSampling(float* logits, uint32_t* output_token, const SamplingConfig* sampling_config,
-                     SamplingDeviceParameter sampling_device_parameter, const ModelConfig* model_config,
-                     Stream& stream) override;
+                     SamplingDeviceParameter sampling_device_parameter, Stream& stream) override;
 
   void* workspace_ = nullptr;
   size_t workspace_size_{0ul};
@@ -30,7 +34,9 @@ class TopkSampling : public BaseSampling {
   void* atb_executors_ptr_ = nullptr;
 #endif  // ENABLE_ACL
 #ifdef ENABLE_KUNLUN
-  void* argmax_int64_buffer_ = nullptr;  // pre-allocated: sizeof(int64_t) * max_batch_size
+  uint64_t philox_seed_ = 0;
+  // Advance across sampling calls; do not reset per request to avoid reusing random numbers.
+  uint64_t philox_offset_ = 0;
 #endif
 };
 

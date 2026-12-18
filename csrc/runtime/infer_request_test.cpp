@@ -4,11 +4,17 @@
 
 #include <gtest/gtest.h>
 #include <memory>
+#include <numeric>
 #include <vector>
 
+#include "batch_scheduler/request_finish_checker.h"
+#include "cache_manager/cache_manager_interface.h"
+#include "configure/environment.h"
+#include "runtime/forward_request.h"
 #include "runtime/infer_request.h"
 #include "runtime/infer_stage.h"
 #include "utils/request.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -45,6 +51,23 @@ class InferRequestTest : public testing::Test {
     req->LaunchPlanningTask();
   }
 
+  // Emulate the scheduler's bounded-replay split-fuse stamping: a middle chunk carries
+  // is_last_prefill_step=false and a zero-sampling workload, while the last chunk restores
+  // the output sampling count.
+  void SetupInflightReplayPrefillTask(std::shared_ptr<InferRequest>& req, size_t prefill_token_num,
+                                      size_t prefill_start_offset, bool is_last_prefill_step) {
+    ScheduleTaskWorkload workload;
+    workload.prefill_token_num = prefill_token_num;
+    workload.prefill_start_offset = prefill_start_offset;
+    workload.sampling_token_num =
+        is_last_prefill_step ? (req->logits_custom_length > 0 ? req->logits_custom_length : 1) : 0;
+    req->sampling_token_num = workload.sampling_token_num;
+    req->is_last_prefill_step = is_last_prefill_step;
+    req->SetPlanningWorkload(workload);
+    req->SetPlanningTask();
+    req->LaunchPlanningTask();
+  }
+
   // Set up an inflight decode task.
   void SetupInflightDecodeTask(std::shared_ptr<InferRequest>& req, size_t generated_token_num = 1,
                                size_t draft_token_num = 0) {
@@ -60,6 +83,15 @@ class InferRequestTest : public testing::Test {
   std::shared_ptr<KsanaPythonInput> python_input_;
   std::shared_ptr<Request> request_;
 };
+
+TEST_F(InferRequestTest, InternalWarmupTypeIsIndependentOfTheGeneratedId) {
+  auto request = std::make_shared<Request>(123, std::vector<int>{1, 2, 3}, SamplingConfig{});
+  request->internal_warmup = InternalWarmupType::GRAPH_CAPTURE;
+  InferRequest infer(request, 0);
+  EXPECT_EQ(infer.req_id, request->req_ids[0]);
+  EXPECT_EQ(infer.internal_warmup, InternalWarmupType::GRAPH_CAPTURE);
+  EXPECT_EQ(infer.input_tokens, request->input_tokens);
+}
 
 // Test: Intermediate prefill step keeps infer_stage as kContext and clears generated_tokens/draft_tokens.
 TEST_F(InferRequestTest, IntermediatePrefillKeepsContextStage) {
@@ -112,6 +144,22 @@ TEST_F(InferRequestTest, LastPrefillStepTransitionsToDecode) {
   EXPECT_EQ(req->output_tokens.back(), 100);
 }
 
+// Request-target workloads (for example, 29 prompt logprobs from 30 input
+// tokens) need more LM-head rows than normal one-token generation. The final
+// prefill launch must preserve the row count prepared by ResetPrefillingTokens.
+TEST_F(InferRequestTest, LastPrefillPreservesRequestTargetSamplingTokenNum) {
+  std::vector<int> input_tokens(30, 1);
+  auto req = CreateInferRequest(input_tokens);
+  req->output_tokens = input_tokens;
+  req->logits_custom_length = 29;
+  req->ResetPrefillingTokens();
+
+  ASSERT_EQ(req->sampling_token_num, 29u);
+  req->SetPlanningTask();
+  req->LaunchPlanningTask();
+
+  EXPECT_EQ(req->sampling_token_num, 29u);
+}
 // Test: Decode step with draft tokens accepted updates forwarding_tokens and output_tokens correctly.
 TEST_F(InferRequestTest, DecodeStepWithDraftTokensAccepted) {
   auto req = CreateInferRequest({1, 2, 3}, /*stop_token_ids=*/{});
@@ -263,6 +311,30 @@ TEST_F(InferRequestTest, FastPath_FirstDecodeLaunchNoPlaceholder) {
   EXPECT_NE(req->forwarding_tokens.back(), InferRequest::kFastPathPlaceholderTokenId);
 }
 
+TEST_F(InferRequestTest, FastPath_InflightLaunchIgnoresUnappliedHostToken) {
+  auto req = EnterDecodeSteadyState(this, /*first_decoded_token=*/10);
+  SetupInflightDecodeTask(req, /*generated_token_num=*/1, /*draft_token_num=*/0);
+
+  // A host callback can stage the old step before its EDS event is consumed.
+  // The dependent launch must still reserve the device-filled placeholder.
+  req->generated_tokens = {88};
+  ScheduleTaskWorkload workload;
+  workload.generated_token_num = 1;
+  workload.sampling_token_num = 1;
+  req->SetPlanningWorkload(workload);
+  req->SetPlanningTask();
+  req->LaunchPlanningTask(/*use_placeholder_for_last_token=*/true);
+
+  EXPECT_EQ(req->forwarding_tokens.back(), InferRequest::kFastPathPlaceholderTokenId);
+  EXPECT_EQ(req->generated_tokens, std::vector<int>({88}));
+  EXPECT_TRUE(req->StageGenerationResult());
+  EXPECT_FALSE(req->StageGenerationResult());
+  EXPECT_TRUE(req->HasPendingGenerationResult());
+  req->FinishGenerationResult();
+  req->FinishGenerationResult();
+  EXPECT_FALSE(req->HasPendingGenerationResult());
+}
+
 // placeholder 回填后 generated_tokens 必须清空，避免下次 launch 重复 append。
 TEST_F(InferRequestTest, FastPath_PlaceholderBackfillClearsGeneratedTokens) {
   auto req = EnterDecodeSteadyState(this, /*first_decoded_token=*/10);
@@ -361,6 +433,7 @@ TEST_F(InferRequestTest, FastPath_LaunchPlaceholderThenReplaceOnRetire) {
 
   // placeholder 已经被替换为 55
   EXPECT_EQ(req->forwarding_tokens[placeholder_pos], 55);
+  EXPECT_EQ(req->kv_cached_token_num, placeholder_pos);
 
   // retire oldest, inflight 滑动: 2 → 1
   req->ResetInflightTask();
@@ -382,6 +455,20 @@ TEST_F(InferRequestTest, LaunchPlanningTaskPreservesLogitsCustomLength_Prefill) 
 
   EXPECT_EQ(req->sampling_token_num, 3u);
   EXPECT_EQ(req->GetInflightTask().workload.sampling_token_num, 3u);
+}
+
+TEST_F(InferRequestTest, FirstMiddleChunkHasNoSamplingAndLastShortChunkRestoresSampling) {
+  auto req = CreateInferRequest({1, 2, 3, 4, 5});
+  req->output_tokens = {1, 2, 3, 4, 5};
+  req->ResetPrefillingTokens();
+  SetupInflightReplayPrefillTask(req, 4, 0, /*is_last_prefill_step=*/false);
+  EXPECT_EQ(req->sampling_token_num, 0u);
+  EXPECT_EQ(req->GetInflightTask().workload.draft_token_num, 0u);
+  req->RetireChunkedReqs();
+  SetupInflightReplayPrefillTask(req, 1, 4, /*is_last_prefill_step=*/true);
+  EXPECT_EQ(req->sampling_token_num, 1u);
+  EXPECT_FALSE(req->IsSplitPrefillStep());
+  EXPECT_EQ(req->forwarding_tokens.size(), 5u);
 }
 
 // RetireChunkedReqs：清空 oldest inflight，remaining prefill 迁到 planning_workload_，
@@ -419,7 +506,7 @@ TEST_F(InferRequestTest, RetireChunkedReqs_ResetsInflightAndUpdatesWorkload) {
   EXPECT_EQ(req->GetRemainingWorkload().draft_token_num, 0u);
 }
 
-// RetireChunkedReqs 之后：下一次 UpdateAfterInflightTaskFinished 必须返回 false，
+// RetireChunkedReqs 之后：每次 UpdateAfterInflightTaskFinished 消耗一个 skip credit，
 // 清掉本次 sample 回流的 generated/accepted/draft，且不推 output_tokens。
 TEST_F(InferRequestTest, RetireChunkedReqs_NextUpdateSkipsSampleFlush) {
   auto req = CreateInferRequest({1, 2, 3, 4, 5, 6});
@@ -429,8 +516,12 @@ TEST_F(InferRequestTest, RetireChunkedReqs_NextUpdateSkipsSampleFlush) {
   SetupInflightPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/0);
   req->RetireChunkedReqs();
 
-  // 模拟：sample 回流带来 stale 结果
+  // 旧 chunk 结果已写入 live mailbox，但 EDS event 尚未消费时，
+  // 新 middle chunk 仍可按已有 skip credit 退休。
+  SetupInflightPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/2);
   req->generated_tokens = {77};
+  req->RetireChunkedReqs();
+
   req->accepted_tokens = {88};
   req->draft_tokens.mtp = {99};
   const size_t output_before = req->output_tokens.size();
@@ -441,6 +532,11 @@ TEST_F(InferRequestTest, RetireChunkedReqs_NextUpdateSkipsSampleFlush) {
   EXPECT_TRUE(req->generated_tokens.empty());
   EXPECT_TRUE(req->accepted_tokens.empty());
   EXPECT_EQ(req->draft_tokens.size(), 0u);
+  EXPECT_EQ(req->output_tokens.size(), output_before);
+
+  req->generated_tokens = {78};
+  EXPECT_FALSE(req->UpdateAfterInflightTaskFinished());
+  EXPECT_TRUE(req->generated_tokens.empty());
   EXPECT_EQ(req->output_tokens.size(), output_before);
 }
 
@@ -467,6 +563,8 @@ TEST_F(InferRequestTest, RetireChunkedReqs_NextChunkPreservesTokenContinuity) {
   // ----- 第二块：prefill 2 token（offset 2）-----
   SetupInflightPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/2);
   ASSERT_EQ(req->GetInflightCount(), 1u);
+  EXPECT_FALSE(req->UpdateAfterInflightTaskFinished());
+  EXPECT_EQ(req->GetInflightCount(), 1u);
   // forwarding_tokens 拼接了第一块 + 第二块，完整连续
   EXPECT_EQ(req->forwarding_tokens, std::vector<int>({1, 2, 3, 4}));
   // kv_cached 在 Launch 时再次被设为 forwarding_tokens 旧 size（=2），
@@ -541,6 +639,239 @@ TEST_F(InferRequestTest, FastPath_EosDropsExtraStep) {
   // EOS 多算一步: output_tokens 不变, forwarding_tokens 不再被推进
   EXPECT_EQ(req->output_tokens.size(), output_before2);
   EXPECT_EQ(req->forwarding_tokens.size(), fwd_before2);
+}
+
+TEST(ComputeSkipTokenNumTest, ClampsWhenSkipExceedsTokenLen) {
+  EXPECT_EQ(ComputeSkipTokenNum(80, 0, 64), 64u);
+  EXPECT_EQ(ComputeSkipTokenNum(80, 32, 64), 64u);
+  EXPECT_EQ(ComputeSkipTokenNum(80, 79, 0), 79u);
+  EXPECT_EQ(ComputeSkipTokenNum(16, 0, 64), 16u) << "prefix_cache_len > token_len must not wrap size_t";
+  EXPECT_EQ(ComputeSkipTokenNum(16, 100, 0), 16u);
+  EXPECT_EQ(ComputeSkipTokenNum(0, 0, 64), 0u);
+  EXPECT_EQ(ComputeSkipTokenNum(8, 0, -1), 0u) << "negative prefix_cache_len must not become SIZE_MAX";
+}
+
+TEST(SaturatingSubTest, DoesNotWrapSizeT) {
+  EXPECT_EQ(SaturatingSub(80, 64), 16u);
+  EXPECT_EQ(SaturatingSub(16, 64), 0u) << "prefix_len > token_len must not wrap";
+  EXPECT_EQ(SaturatingSub(0, 1), 0u);
+  EXPECT_EQ(SaturatingSub(0, 0), 0u);
+}
+
+TEST(ForwardRequestSkipTest, GetInputIdsLengthDoesNotUnderflow) {
+  InitLoguru();
+  ForwardRequest req;
+  req.req_id = 1;
+  req.forwarding_tokens = std::make_shared<std::vector<int>>(16, 7);
+  req.prefix_cache_len = 64;
+  req.kv_cached_token_num = 0;
+  EXPECT_EQ(req.GetSkipTokenNum(), 16u);
+  EXPECT_EQ(req.GetInputIdsLength(), 0u);
+}
+
+TEST(ForwardRequestSkipTest, FaCachedDoesNotChangeInputIdsLength) {
+  InitLoguru();
+  ForwardRequest req;
+  req.forwarding_tokens = std::make_shared<std::vector<int>>(512, 1);
+  req.kv_cached_token_num = 256;
+  req.prefix_cache_len = 256;
+  req.fa_cached_token_num = 512;
+  EXPECT_EQ(req.GetInputIdsLength(), 256u);
+}
+
+class PersistStubCacheManager : public CacheManagerInterface {
+ public:
+  std::vector<uint8_t> persist;
+  void InitializeCachedBlocks() override {}
+  std::shared_ptr<BlockAllocatorGroupInterface> GetBlockAllocatorGroup() const override { return nullptr; }
+  size_t GetUsableBlockNumber() override { return 0; }
+  size_t GetHostFreeBlockNumber() override { return 0; }
+  size_t GetUsedBlockNumber() override { return 0; }
+  size_t GetRequestStepBlockNumber(int64_t, size_t, size_t) override { return 0; }
+  size_t GetRequestStepBlockNumberForOneNextToken(int64_t) override { return 0; }
+  size_t GetRequestUsableBlockNumber(int64_t) override { return 0; }
+  Status GetRequestPrefixBlockNumber(int64_t, const std::vector<int>&, size_t, size_t&, size_t&, size_t&) override {
+    return Status();
+  }
+  Status GetRequestPrefixBlockNumberBeforeRemoteCacheLoading(int64_t, const std::vector<int>&, size_t, size_t&, size_t&,
+                                                             size_t&, size_t&, size_t&, size_t&) override {
+    return Status();
+  }
+  Status AllocateBlocksForRemoteCache(int64_t, std::vector<int>&, size_t, size_t, std::vector<int>&,
+                                      std::vector<int>&) override {
+    return Status();
+  }
+  Status ConfirmRemoteCacheLoadingResult(int64_t, const std::vector<int>&, size_t,
+                                         const std::vector<size_t>&) override {
+    return Status();
+  }
+  Status AllocateRequestBlocks(int64_t, size_t, std::vector<int>&, std::vector<int>&, std::vector<size_t>&,
+                               int&) override {
+    return Status();
+  }
+  void UpdateFlexibleCache(int64_t, const std::vector<int>&, int, std::vector<FlexibleCachedCopyTask>&,
+                           size_t&) override {}
+  Status UpdateRequestTokens(int64_t, const std::vector<int>&, size_t, std::vector<int>&, bool&, std::vector<int>&,
+                             std::vector<size_t>&, bool) override {
+    return Status();
+  }
+  Status DropUnbackedSwaBlocks(int64_t, size_t, std::vector<int>&, std::vector<size_t>&) override { return Status(); }
+  void SetSwaBlockPersist(int64_t, const std::vector<uint8_t>& p) override { persist = p; }
+  void BeginSwaPutHold(int64_t) override {}
+  void EndSwaPutHold(int64_t) override {}
+  void DestroyFinishedRequest(int64_t) override {}
+  bool IsPrefixCachingEnabled() override { return false; }
+  void AddBatchShared(int64_t, const std::vector<int>&, const size_t, const size_t, const size_t,
+                      std::vector<int64_t>&) override {}
+  void ClearBatchShared() override {}
+};
+
+TEST_F(InferRequestTest, ApplySwaEncoderReplayKeepsFaCachedAcrossPrefillSteps) {
+  auto req = CreateInferRequest({1, 2, 3});
+  req->block_token_num = 256;
+  req->swa_kv_cache_blocks = {10, 20, 30};
+  auto cache = std::make_shared<PersistStubCacheManager>();
+  auto env = Singleton<Environment>::GetInstance();
+  CacheManagerConfig old_cfg;
+  env->GetCacheManagerConfig(old_cfg);
+  CacheManagerConfig cfg = old_cfg;
+  cfg.enable_swa_encoder_replay = true;
+  env->SetCacheManagerConfig(cfg);
+
+  req->ApplySwaEncoderReplayAfterAllocate(cache, /*shared_block_num=*/2, /*is_first_prefill_step=*/true);
+  EXPECT_EQ(req->fa_cached_token_num, 512u);
+  EXPECT_EQ(req->swa_block_persist, (std::vector<uint8_t>{0, 0, 0}));
+  EXPECT_EQ(cache->persist, (std::vector<uint8_t>{0, 0, 0}));
+
+  // A later prefill chunk may still cover positions inside the FA prefix (chunked prefill with a first
+  // chunk smaller than the SWA window), so the boundary is kept for the whole prefill stage rather than
+  // being recomputed (shared_block_num is 0 for those steps) or zeroed per step.
+  req->ApplySwaEncoderReplayAfterAllocate(cache, /*shared_block_num=*/0, /*is_first_prefill_step=*/false);
+  EXPECT_EQ(req->fa_cached_token_num, 512u);
+
+  // decode/draft steps carry no boundary: their positions are past the cached prefix.
+  req->infer_stage = InferStage::kDecode;
+  req->ApplySwaEncoderReplayAfterAllocate(cache, /*shared_block_num=*/0, /*is_first_prefill_step=*/false);
+  EXPECT_EQ(req->fa_cached_token_num, 0u);
+  env->SetCacheManagerConfig(old_cfg);
+}
+
+TEST_F(InferRequestTest, ResetPrefillingTokensClearsFaCached) {
+  auto req = CreateInferRequest({1, 2, 3, 4});
+  req->output_tokens = {1, 2, 3, 4};
+  req->fa_cached_token_num = 256;
+  req->ResetPrefillingTokens();
+  EXPECT_EQ(req->fa_cached_token_num, 0u);
+}
+
+TEST_F(InferRequestTest, SubsequentPrefillLaunchPreservesFaCached) {
+  auto req = CreateInferRequest({1, 2, 3, 4, 5, 6});
+  req->output_tokens = {1, 2, 3, 4, 5, 6};
+  req->ResetPrefillingTokens();
+  req->fa_cached_token_num = 256;
+  SetupInflightReplayPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/0,
+                                 /*is_last_prefill_step=*/false);
+  EXPECT_EQ(req->fa_cached_token_num, 256u);
+  req->RetireChunkedReqs();
+  SetupInflightReplayPrefillTask(req, /*prefill_token_num=*/2, /*prefill_start_offset=*/2,
+                                 /*is_last_prefill_step=*/false);
+  EXPECT_EQ(req->fa_cached_token_num, 256u);
+  EXPECT_EQ(req->sampling_token_num, 0u);
+  EXPECT_EQ(req->GetInflightTask().workload.sampling_token_num, 0u);
+}
+
+TEST_F(InferRequestTest, FinishReasonFollowsSchedulerLimitsAndEosPrecedence) {
+  auto req = CreateInferRequest({10, 11}, {1});
+  BatchSchedulerConfig config;
+  config.max_token_len = 4;
+  req->sampling_config.max_new_tokens = 2;
+  req->ResetPrefillingTokens();
+  // 未完成 prefill 时，输入恰好达到上限也不能结束。
+  config.max_token_len = 2;
+  EXPECT_FALSE(IsRequestFinished(req, config));
+  EXPECT_TRUE(req->finish_reason.empty());
+  config.max_token_len = 4;
+  SetupInflightPrefillTask(req, 2, 0);
+  req->generated_tokens = {4};
+  req->UpdateAfterInflightTaskFinished();
+  req->ResetInflightTask();
+  EXPECT_FALSE(IsRequestFinished(req, config));
+  SetupInflightDecodeTask(req);
+  req->generated_tokens = {1};
+  req->UpdateAfterInflightTaskFinished();
+  EXPECT_TRUE(IsRequestFinished(req, config));
+  EXPECT_EQ(req->finish_reason, "stop");
+}
+
+TEST_F(InferRequestTest, FinishReasonRecordsGeneratedAndTotalCaps) {
+  for (int cap : {0, -1, 2}) {
+    auto req = CreateInferRequest({10, 11});
+    req->sampling_config.max_new_tokens = cap;
+    req->ResetPrefillingTokens();
+    SetupInflightPrefillTask(req, 2, 0);
+    req->generated_tokens = {4, 5};
+    req->UpdateAfterInflightTaskFinished();
+    BatchSchedulerConfig config;
+    config.max_token_len = cap > 0 ? 20 : 4;
+    EXPECT_TRUE(IsRequestFinished(req, config));
+    EXPECT_EQ(req->finish_reason, "length");
+  }
+}
+
+TEST_F(InferRequestTest, LaunchPlanningTaskSetsCacheLengthsOnPrefixHit) {
+  std::vector<int> tokens(80);
+  std::iota(tokens.begin(), tokens.end(), 1);
+  auto req = CreateInferRequest(tokens);
+  req->output_tokens = tokens;
+  req->ResetPrefillingTokens();
+  req->prefix_cache_hit_tokens = 64;
+
+  SetupInflightPrefillTask(req, /*prefill_token_num=*/16, /*prefill_start_offset=*/64);
+  EXPECT_EQ(req->prefix_cache_len, 64);
+  EXPECT_EQ(req->kv_cached_token_num, 64);
+  EXPECT_EQ(req->forwarding_tokens.size(), 80u);
+  EXPECT_EQ(req->prefix_cache_hit_tokens, 64);
+}
+
+// Remote-KV overrides precede local force-flash and the short-query rule.
+TEST(ForwardRequestGetTypeTest, ClassificationPriorityMatrix) {
+  const ForwardRequestType prefix_hit_context_expected = ForwardRequestType::kPage;
+
+  struct TestCase {
+    const char* name;
+    int prefix_cache_len;
+    bool kv_from_remote;
+    bool kv_to_remote;
+    bool force_flash_attention;
+    InferStage infer_stage;
+    ForwardRequestType expected;
+  };
+
+  const std::vector<TestCase> cases = {
+      {"prefix-hit context", 4, false, false, false, InferStage::kContext, prefix_hit_context_expected},
+      {"context without prefix", 0, false, false, false, InferStage::kContext, ForwardRequestType::kPage},
+      {"kv_from_remote beats every flash override", 4, true, true, true, InferStage::kContext,
+       ForwardRequestType::kPage},
+      {"kv_to_remote beats the short-query rule", 0, false, true, false, InferStage::kContext,
+       ForwardRequestType::kFlash},
+      {"force_flash beats the short-query rule", 0, false, false, true, InferStage::kContext,
+       ForwardRequestType::kFlash},
+  };
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    ForwardRequest req;
+    req.forwarding_tokens = std::make_shared<std::vector<int>>(5, 1);
+    req.prefix_cache_len = test_case.prefix_cache_len;
+    req.kv_cached_token_num = 4;
+    req.kv_from_remote = test_case.kv_from_remote;
+    req.kv_to_remote = test_case.kv_to_remote;
+    req.force_flash_attention = test_case.force_flash_attention;
+    req.infer_stage = test_case.infer_stage;
+
+    EXPECT_EQ(req.GetInputIdsLength(), 1u);
+    EXPECT_EQ(req.GetType(), test_case.expected);
+  }
 }
 
 }  // namespace ksana_llm

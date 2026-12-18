@@ -3,11 +3,16 @@
 ==============================================================================*/
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "ipc/core/ipc_func_types.h"
 #include "ipc/core/ipc_process_channel_manager.h"
@@ -21,8 +26,10 @@ namespace ksana_llm {
 class IpcFuncProxy {
  public:
   // long_task_thread_num: heavy IPC（如 GlobalCacheQuery）出队并行度，默认 4。
+  // ipc_write_timeout_ms: 写通道等待超时（ms，setting.ipc.write_timeout_ms），<= 0 表示无限等待。
   IpcFuncProxy(size_t executor_num, bool is_engine, int executor_id, bool initialize_device = true,
-               size_t long_task_thread_num = 4);
+               size_t long_task_thread_num = 4, bool initialize_ipc = true,
+               int64_t ipc_write_timeout_ms = kDefaultIpcWriteTimeoutMs);
   ~IpcFuncProxy();
 
   // Unlink shared memory after all executors attached.
@@ -35,29 +42,38 @@ class IpcFuncProxy {
   void SetProcessRole(IpcRole ipc_role, size_t executor_num, int executor_id = -1);
 
   // Set function info of a ipc function.
+  // 收包线程在 Initialize() 里就已启动，可能早于注册完成（executor 晚 attach 时环里已有包），
+  // 因此注册必须与 GetIpcFuncInfo 的查表互斥，并在注册后唤醒等注册的收包线程。
   template <typename CallableType, typename RequestType, typename ResponseType, typename CallbackType>
   void SetFuncInfo(int func_id) {
-    if (ipc_shared_func_infos_.find(func_id) != ipc_shared_func_infos_.end()) {
-      KLLM_THROW(fmt::format("SetFuncInfo failed, the func id {} is already existed.", func_id));
-    }
-
-    ipc_func_infos_[func_id].resize(ipc_executor_num_);
-    for (int executor_id = -1; executor_id < ipc_executor_num_; ++executor_id) {
-      IpcFuncInfo ipc_func_info;
-      ipc_func_info.callable = std::make_shared<CallableType>();
-      ipc_func_info.request = std::make_shared<RequestType>();
-      ipc_func_info.response = std::make_shared<ResponseType>();
-      ipc_func_info.callback = std::make_shared<CallbackType>();
-      ipc_func_info.mutex = std::make_shared<std::mutex>();
-      ipc_func_info.create_request = []() { return std::shared_ptr<IpcRequest>(std::make_shared<RequestType>()); };
-      ipc_func_info.create_response = []() { return std::shared_ptr<IpcResponse>(std::make_shared<ResponseType>()); };
-
-      if (executor_id == -1) {
-        ipc_shared_func_infos_[func_id] = ipc_func_info;
-      } else {
-        ipc_func_infos_[func_id][executor_id] = ipc_func_info;
+    {
+      std::lock_guard<std::mutex> lock(func_infos_mutex_);
+      if (ipc_shared_func_infos_.find(func_id) != ipc_shared_func_infos_.end()) {
+        KLLM_THROW(fmt::format("SetFuncInfo failed, the func id {} is already existed.", func_id));
       }
+
+      std::vector<IpcFuncInfo> ipc_func_info_list(ipc_executor_num_);
+      for (int executor_id = -1; executor_id < ipc_executor_num_; ++executor_id) {
+        IpcFuncInfo ipc_func_info;
+        ipc_func_info.callable = std::make_shared<CallableType>();
+        ipc_func_info.request = std::make_shared<RequestType>();
+        ipc_func_info.response = std::make_shared<ResponseType>();
+        ipc_func_info.callback = std::make_shared<CallbackType>();
+        ipc_func_info.mutex = std::make_shared<std::mutex>();
+        ipc_func_info.create_request = []() { return std::shared_ptr<IpcRequest>(std::make_shared<RequestType>()); };
+        ipc_func_info.create_response = []() { return std::shared_ptr<IpcResponse>(std::make_shared<ResponseType>()); };
+
+        if (executor_id == -1) {
+          ipc_shared_func_infos_[func_id] = ipc_func_info;
+        } else {
+          ipc_func_info_list[executor_id] = ipc_func_info;
+        }
+      }
+
+      // 整表就绪后再挂进 map，避免读侧看到 key 已存在但 vector 还是空的中间态。
+      ipc_func_infos_[func_id] = std::move(ipc_func_info_list);
     }
+    func_infos_cv_.notify_all();
   }
 
   // Initialize or destroy the function proxy.
@@ -103,7 +119,13 @@ class IpcFuncProxy {
  private:
   // 失败返回 false（如 channel 已 Stop）；sync 调用方须据此唤醒 notifier。
   bool SendIpcRequest(const IpcRequest* request, IpcContext* context);
+  void FailPendingInvocations();
+  // response 为 nullptr 时发错误包（仅 context，is_error=true），用于 callee 执行抛异常时唤醒调用方。
   void SendIpcResponse(const IpcResponse* response, IpcContext* context);
+
+  // 收包线程捕获到异常后调用：对需要回包的请求（非 response、非 oneway）回错误包，
+  // 否则对端 sync Invoke 会在 WaitingUntilIpcFuncFinished 永久挂起。
+  void ReplyErrorResponse(IpcContext* context_ptr);
 
   // Execute all packets, including received and callback, executor_id with -1 for broadcast.
   Status ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProcessChannel> ipc_channel);
@@ -148,10 +170,13 @@ class IpcFuncProxy {
   IdGenerator id_generator_;
 
   // Whether the ipc function should be stopped.
-  bool stopped_ = false;
+  std::atomic<bool> stopped_{false};
+  std::mutex destroy_mutex_;
 
   // Whether Destroy() has been called (for idempotent shutdown).
   bool destroyed_ = false;
+
+  bool initialized_ = false;
 
   // For test only, whether initialize device context.
   bool initialize_device_ = true;
@@ -159,6 +184,10 @@ class IpcFuncProxy {
   // The parser objects of all ipc functions.
   std::unordered_map<int, std::vector<IpcFuncInfo>> ipc_func_infos_;
   std::unordered_map<int, IpcFuncInfo> ipc_shared_func_infos_;
+
+  // 保护上面两张表：SetFuncInfo 与收包线程的查表并发。
+  std::mutex func_infos_mutex_;
+  std::condition_variable func_infos_cv_;
 
   // The channel manager.
   std::shared_ptr<IpcProcessChannelManager> ipc_channel_manager_ = nullptr;

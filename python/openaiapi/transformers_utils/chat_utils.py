@@ -2,174 +2,33 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted From vLLM
 # Ref:
-# https://github.com/vllm-project/vllm/blob/v0.9.1/vllm/entrypoints/chat_utils.py 
-from collections import  deque
-from collections.abc import Awaitable, Iterable
-from functools import lru_cache, partial
+# https://github.com/vllm-project/vllm/blob/v0.9.1/vllm/entrypoints/chat_utils.py
+from collections import deque
+from collections.abc import Awaitable
+from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, TypeVar, Union, cast
-import json
+
 import jinja2.nodes
+import orjson
 import transformers.utils.chat_template_utils as hf_chat_utils
-from pydantic import TypeAdapter
-from utilize.utils import random_uuid
-from utilize.logger import get_logger
-
-from transformers import (PreTrainedTokenizer,
-                          PreTrainedTokenizerFast)
-
-from openai.types.chat import (ChatCompletionAssistantMessageParam,
-                               ChatCompletionContentPartTextParam,
-                               ChatCompletionContentPartRefusalParam,
-                               ChatCompletionContentPartImageParam,
-                               ChatCompletionContentPartInputAudioParam,
-                               ChatCompletionMessageToolCallParam,
-                               ChatCompletionToolMessageParam)
-
-from openai.types.chat import (
-    ChatCompletionMessageParam as OpenAIChatCompletionMessageParam,
-    ChatCompletionContentPartParam as OpenAIChatCompletionContentPartParam)
-
-from typing_extensions import Required, TypeAlias, TypedDict
-from transformers import (PreTrainedTokenizer, PreTrainedTokenizerFast,
-                          ProcessorMixin)
-
+from openaiapi.transformers_utils.processor import cached_get_processor
 from openaiapi.transformers_utils.tokenizer_base import TokenizerBase
 from openaiapi.transformers_utils.tokenizers import MistralTokenizer
-from openaiapi.transformers_utils.processor import cached_get_processor
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast, ProcessorMixin
+from typing_extensions import TypeAlias
+from utilize.logger import get_logger
+from utilize.utils import random_uuid
 
 logger = get_logger(__name__)
 
 AnyTokenizer = Union[PreTrainedTokenizer, PreTrainedTokenizerFast,
                      TokenizerBase]
 
-
-class AudioURL(TypedDict, total=False):
-    url: Required[str]
-    """
-    Either a URL of the audio or a data URL with base64 encoded audio data.
-    """
-
-
-class ChatCompletionContentPartAudioParam(TypedDict, total=False):
-    audio_url: Required[AudioURL]
-
-    type: Required[Literal["audio_url"]]
-    """The type of the content part."""
-
-
-class ChatCompletionContentPartImageEmbedsParam(TypedDict, total=False):
-    image_embeds: Required[Union[str, dict[str, str]]]
-    """
-    The image embeddings. It can be either:
-    - A single base64 string.
-    - A dictionary where each value is a base64 string.
-    """
-    type: Required[Literal["image_embeds"]]
-    """The type of the content part."""
-
-
-class VideoURL(TypedDict, total=False):
-    url: Required[str]
-    """
-    Either a URL of the video or a data URL with base64 encoded video data.
-    """
-
-
-class ChatCompletionContentPartVideoParam(TypedDict, total=False):
-    video_url: Required[VideoURL]
-
-    type: Required[Literal["video_url"]]
-    """The type of the content part."""
-
-
-class CustomChatCompletionContentSimpleImageParam(TypedDict, total=False):
-    """A simpler version of the param that only accepts a plain image_url.
-    This is supported by OpenAI API, although it is not documented.
-
-    Example:
-    {
-        "image_url": "https://example.com/image.jpg"
-    }
-    """
-    image_url: Required[str]
-
-
-class CustomChatCompletionContentSimpleAudioParam(TypedDict, total=False):
-    """A simpler version of the param that only accepts a plain audio_url.
-
-    Example:
-    {
-        "audio_url": "https://example.com/audio.mp3"
-    }
-    """
-    audio_url: Required[str]
-
-
-class CustomChatCompletionContentSimpleVideoParam(TypedDict, total=False):
-    """A simpler version of the param that only accepts a plain audio_url.
-
-    Example:
-    {
-        "video_url": "https://example.com/video.mp4"
-    }
-    """
-    video_url: Required[str]
-
-
-ChatCompletionContentPartParam: TypeAlias = Union[
-    OpenAIChatCompletionContentPartParam, ChatCompletionContentPartAudioParam,
-    ChatCompletionContentPartInputAudioParam,
-    ChatCompletionContentPartVideoParam, ChatCompletionContentPartRefusalParam,
-    CustomChatCompletionContentSimpleImageParam,
-    ChatCompletionContentPartImageEmbedsParam,
-    CustomChatCompletionContentSimpleAudioParam,
-    CustomChatCompletionContentSimpleVideoParam, str]
-
-
-class CustomChatCompletionMessageParam(TypedDict, total=False):
-    """Enables custom roles in the Chat Completion API."""
-    role: Required[str]
-    """The role of the message's author."""
-
-    content: Union[str, list[ChatCompletionContentPartParam]]
-    """The contents of the message."""
-
-    name: str
-    """An optional name for the participant.
-
-    Provides the model information to differentiate between participants of the
-    same role.
-    """
-
-    tool_call_id: Optional[str]
-    """Tool call that this message is responding to."""
-
-    tool_calls: Optional[Iterable[ChatCompletionMessageToolCallParam]]
-    """The tool calls generated by the model, such as function calls."""
-
-
-ChatCompletionMessageParam = Union[OpenAIChatCompletionMessageParam,
-                                   CustomChatCompletionMessageParam]
-
-# TODO: Make fields ReadOnly once mypy supports it
-
-
-class ConversationMessage(TypedDict, total=False):
-    role: Required[str]
-    """The role of the message's author."""
-
-    content: Union[Optional[str], list[dict[str, str]]]
-    """The contents of the message"""
-
-    tool_call_id: Optional[str]
-    """Tool call that this message is responding to."""
-
-    name: Optional[str]
-    """The name of the function to call"""
-
-    tool_calls: Optional[Iterable[ChatCompletionMessageToolCallParam]]
-    """The tool calls generated by the model, such as function calls."""
+ChatCompletionContentPartParam: TypeAlias = Union[dict[str, Any], str]
+ChatCompletionMessageParam: TypeAlias = dict[str, Any]
+ConversationMessage: TypeAlias = dict[str, Any]
 
 
 ChatTemplateContentFormatOption = Literal["auto", "string", "openai"]
@@ -337,6 +196,7 @@ def _load_chat_template(
         # ensure we decode so our escape are interpreted correctly
         return _load_chat_template(chat_template, is_literal=True)
 
+
 _cached_load_chat_template = lru_cache(_load_chat_template)
 
 
@@ -386,20 +246,28 @@ def resolve_hf_chat_template(
                                ProcessorMixin),
                 trust_remote_code=trust_remote_code,
             )
-            if isinstance(processor, ProcessorMixin) and \
-                hasattr(processor, 'chat_template') and \
-                processor.chat_template is not None:
+            if (
+                isinstance(processor, ProcessorMixin)
+                and hasattr(processor, 'chat_template')
+                and processor.chat_template is not None
+            ):
                 return processor.chat_template
         except (ImportError, AttributeError, ValueError):
-            logger.warning("Failed to load AutoProcessor chat template for %s",
-                        tokenizer.name_or_path, exc_info=True)
+            logger.warning(
+                "Failed to load AutoProcessor chat template for %s",
+                tokenizer.name_or_path,
+                exc_info=True,
+            )
 
     # 3rd priority: AutoTokenizer chat template
     try:
         return tokenizer.get_chat_template(chat_template, tools=tools)
     except (AttributeError, ValueError, TypeError):
-        logger.warning("Failed to load AutoTokenizer chat template for %s",
-                     tokenizer.name_or_path, exc_info=True)
+        logger.warning(
+            "Failed to load AutoTokenizer chat template for %s",
+            tokenizer.name_or_path,
+            exc_info=True,
+        )
 
     return None
 
@@ -456,39 +324,21 @@ ModalityStr = Literal["image", "audio", "video", "image_embeds"]
 _T = TypeVar("_T")
 
 
-
-# No need to validate using Pydantic again
-_TextParser = partial(cast, ChatCompletionContentPartTextParam)
-_ImageEmbedsParser = partial(cast, ChatCompletionContentPartImageEmbedsParam)
-_InputAudioParser = partial(cast, ChatCompletionContentPartInputAudioParam)
-_RefusalParser = partial(cast, ChatCompletionContentPartRefusalParam)
-# Need to validate url objects
-_ImageParser = TypeAdapter(ChatCompletionContentPartImageParam).validate_python
-_AudioParser = TypeAdapter(ChatCompletionContentPartAudioParam).validate_python
-_VideoParser = TypeAdapter(ChatCompletionContentPartVideoParam).validate_python
-
 _ContentPart: TypeAlias = Union[str, dict[str, str]]
 
 
 # Define a mapping from part types to their corresponding parsing functions.
 MM_PARSER_MAP: dict[
     str,
-    Callable[[ChatCompletionContentPartParam], _ContentPart],
+    Callable[[dict[str, Any]], Any],
 ] = {
-    "text":
-    lambda part: _TextParser(part).get("text", None),
-    "image_url":
-    lambda part: _ImageParser(part).get("image_url", {}).get("url", None),
-    "image_embeds":
-    lambda part: _ImageEmbedsParser(part).get("image_embeds", None),
-    "audio_url":
-    lambda part: _AudioParser(part).get("audio_url", {}).get("url", None),
-    "input_audio":
-    lambda part: _InputAudioParser(part).get("input_audio", None),
-    "refusal":
-    lambda part: _RefusalParser(part).get("refusal", None),
-    "video_url":
-    lambda part: _VideoParser(part).get("video_url", {}).get("url", None),
+    "text": lambda part: part.get("text"),
+    "image_url": lambda part: (part.get("image_url") or {}).get("url"),
+    "image_embeds": lambda part: part.get("image_embeds"),
+    "audio_url": lambda part: (part.get("audio_url") or {}).get("url"),
+    "input_audio": lambda part: part.get("input_audio"),
+    "refusal": lambda part: part.get("refusal"),
+    "video_url": lambda part: (part.get("video_url") or {}).get("url"),
 }
 
 
@@ -527,20 +377,13 @@ def _parse_chat_message_content_mm_part(
     # 'type' is required field by pydantic
     if part_type is None:
         if part.get("image_url") is not None:
-            image_params = cast(CustomChatCompletionContentSimpleImageParam,
-                                part)
-            return "image_url", image_params.get("image_url", "")
+            return "image_url", part.get("image_url", "")
         if part.get("audio_url") is not None:
-            audio_params = cast(CustomChatCompletionContentSimpleAudioParam,
-                                part)
-            return "audio_url", audio_params.get("audio_url", "")
+            return "audio_url", part.get("audio_url", "")
         if part.get("input_audio") is not None:
-            input_audio_params = cast(dict[str, str], part)
-            return "input_audio", input_audio_params
+            return "input_audio", part
         if part.get("video_url") is not None:
-            video_params = cast(CustomChatCompletionContentSimpleVideoParam,
-                                part)
-            return "video_url", video_params.get("video_url", "")
+            return "video_url", part.get("video_url", "")
         # Raise an error if no 'type' or direct URL is found.
         raise ValueError("Missing 'type' field in multimodal part.")
 
@@ -572,7 +415,6 @@ def _parse_chat_message_content_part(
     # Handle structured dictionary parts
     part_type, content = _parse_chat_message_content_mm_part(part)
 
-
     if part_type in ("text", "refusal"):
         str_content = cast(str, content)
         if wrap_dicts:
@@ -585,12 +427,11 @@ def _parse_chat_message_content_part(
 
 def _parse_chat_message_content_parts(
     role: str,
-    parts: Iterable[ChatCompletionContentPartParam],
+    parts: list[ChatCompletionContentPartParam],
     *,
     wrap_dicts: bool,
 ) -> list[ConversationMessage]:
     content = list[_ContentPart]()
-
 
     for part in parts:
         parse_res = _parse_chat_message_content_part(
@@ -610,11 +451,6 @@ def _parse_chat_message_content_parts(
     return [ConversationMessage(role=role, content=text_prompt)]
 
 
-# No need to validate using Pydantic again
-_AssistantParser = partial(cast, ChatCompletionAssistantMessageParam)
-_ToolParser = partial(cast, ChatCompletionToolMessageParam)
-
-
 def _parse_chat_message_content(
     message: ChatCompletionMessageParam,
     content_format: _ChatTemplateContentFormat,
@@ -625,30 +461,26 @@ def _parse_chat_message_content(
     if content is None:
         content = []
     elif isinstance(content, str):
-        content = [
-            ChatCompletionContentPartTextParam(type="text", text=content)
-        ]
+        content = [{"type": "text", "text": content}]
     result = _parse_chat_message_content_parts(
         role,
         content,  # type: ignore
-        # mm_tracker,
         wrap_dicts=(content_format == "openai"),
     )
 
     for result_msg in result:
         if role == 'assistant':
-            parsed_msg = _AssistantParser(message)
-
             # The 'tool_calls' is not None check ensures compatibility.
             # It's needed only if downstream code doesn't strictly
             # follow the OpenAI spec.
-            if ("tool_calls" in parsed_msg
-                    and parsed_msg["tool_calls"] is not None):
-                result_msg["tool_calls"] = list(parsed_msg["tool_calls"])
+            if message.get("tool_calls") is not None:
+                result_msg["tool_calls"] = deepcopy(list(message["tool_calls"]))
+            reasoning_content = message.get("reasoning_content")
+            if reasoning_content:
+                result_msg["reasoning_content"] = reasoning_content
         elif role == "tool":
-            parsed_msg = _ToolParser(message)
-            if "tool_call_id" in parsed_msg:
-                result_msg["tool_call_id"] = parsed_msg["tool_call_id"]
+            if "tool_call_id" in message:
+                result_msg["tool_call_id"] = message["tool_call_id"]
 
         if "name" in message and isinstance(message["name"], str):
             result_msg["name"] = message["name"]
@@ -677,7 +509,7 @@ def _postprocess_messages(messages: list[ConversationMessage]) -> None:
                 # if arguments is None or empty string, set to {}
                 if content := item["function"].get("arguments"):
                     if not isinstance(content, (dict, list)):
-                        item["function"]["arguments"] = json.loads(content)
+                        item["function"]["arguments"] = orjson.loads(content)
                 else:
                     item["function"]["arguments"] = {}
 
@@ -717,7 +549,7 @@ def apply_hf_chat_template(
     # Check if conversation is empty
     if not conversation:
         raise ValueError("Conversation cannot be empty. At least one message is required.")
-    
+
     hf_chat_template = resolve_hf_chat_template(
         tokenizer,
         chat_template=chat_template,
@@ -793,18 +625,25 @@ def apply_mistral_chat_template(
         raise ValueError from e
 
 
-def get_history_tool_calls_cnt(conversation: list[ConversationMessage]):
+def get_history_tool_calls_cnt(conversation: Optional[list[Any]]):
     idx = 0
-    for msg in conversation:
-        if msg['role'] == 'assistant':
-            tool_calls = msg.get('tool_calls')
+    for msg in conversation or ():
+        role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+        if role == "assistant":
+            tool_calls = (
+                msg.get("tool_calls")
+                if isinstance(msg, dict)
+                else getattr(msg, "tool_calls", None)
+            )
             idx += len(list(tool_calls)) if tool_calls is not None else 0
     return idx
 
 
-def make_tool_call_id(id_type: str='random', func_name=None, idx=None):
+def make_tool_call_id(id_type: str = 'random', func_name=None, idx=None):
     if id_type == 'kimi_k2':
         return f'functions.{func_name}:{idx}'
+    elif id_type == 'kimi_k3':
+        return f'{func_name}:{idx}'
     else:
         # default return random
         return f"chatcmpl-tool-{random_uuid()}"

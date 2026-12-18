@@ -1,0 +1,165 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "xpu/kernel/xtdk.h"
+#include "xpu/kernel/xtdk_simd.h"
+
+// Separate from top-k: one block-table lookup computes the final attention row,
+// avoiding the intermediate physical-slot representation and its second conversion.
+__global__ void transform_indexer_indices_kernel(const int32_t* indices, int32_t* output, const int32_t* lengths,
+                                                 const int32_t* block_table, const int32_t* batch_indices,
+                                                 int64_t request_count, int64_t rows, int64_t extend_len, int64_t topk,
+                                                 int64_t pages, int64_t block_token_num, int32_t block_shift,
+                                                 int64_t rows_per_block) {
+  // Two tiles and 32 lane masks use 4224 bytes of private LM per core.
+  constexpr int kTile = 512;
+  __simd__ int32_t local[kTile];
+  __simd__ int32_t local_table[kTile];
+  __simd__ int32_t pending[kTile / 16];
+  const int64_t tid = core_id() * cluster_num() + cluster_id();
+  const int64_t threads = core_num() * cluster_num();
+  const int64_t tiles_per_row = (topk + kTile - 1) / kTile;
+  // Keep a request's visible table resident across tiles/rows assigned to this
+  // core. Causal growth only needs the newly visible suffix; shorter rows reuse it.
+  int64_t cached_request = -1;
+  int64_t cached_pages = 0;
+  const int32x16_t lanes = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  const int32x16_t zero(0);
+  const int32x16_t padding(-1);
+  for (int64_t tile = tid; tile < rows * tiles_per_row; tile += threads) {
+    const int64_t row = tile / tiles_per_row;
+    const int64_t col_start = (tile % tiles_per_row) * kTile;
+    const int count = topk - col_start < kTile ? topk - col_start : kTile;
+    const int64_t length = lengths[row] > 0 ? lengths[row] : 0;
+    const int64_t request = batch_indices != nullptr ? batch_indices[row] : row / extend_len;
+    const int64_t visible_pages = (length + block_token_num - 1) / block_token_num;
+    const int64_t table_count = visible_pages < pages ? visible_pages : pages;
+    const bool cache_table = table_count <= kTile;
+    if (request >= 0 && request < request_count && table_count > 0 && cache_table) {
+      if (cached_request != request) {
+        cached_request = request;
+        cached_pages = 0;
+      }
+      if (table_count > cached_pages) {
+        mfence_lm();
+        GM2LM(block_table + request * pages + cached_pages, local_table + cached_pages,
+              (table_count - cached_pages) * sizeof(int32_t));
+        cached_pages = table_count;
+      }
+    }
+    // For length <= topk, every token is selected; do not read the SDK's
+    // unwritten padding or zero-length output. This also preserves the fused path's ordering.
+    if (length > topk) {
+      mfence_lm();
+      GM2LM(indices + row * topk + col_start, local, count * sizeof(int32_t));
+    }
+    if (length == 0 || request < 0 || request >= request_count || table_count == 0) {
+      for (int i = 0; i < count; i += 16) vstore_lm_int32x16(local + i, padding);
+    } else if (cache_table) {
+      // Like xflashinfer's independent transform: 16 simultaneous LM gathers.
+      // Work remains output-partitioned, so no SM staging or group barriers are needed.
+      for (int i = 0; i < count; i += 16) {
+        const int tail = count - i < 16 ? count - i : 16;
+        const int lane_mask = (1 << tail) - 1;
+        const auto col = svadd_int32x16(static_cast<int32_t>(col_start + i), lanes);
+        const auto token = length <= topk ? col : vload_lm_int32x16_mz(local + i, lane_mask);
+        const auto page = svsra_int32x16(block_shift, token);
+        int valid = lane_mask & svlt_int32x16(-1, token) &
+                    ~svlt_int32x16(static_cast<int32_t>(length - 1), token) &
+                    ~svlt_int32x16(static_cast<int32_t>(table_count - 1), page);
+        const auto safe_page = vvadd_int32x16_mh(page, zero, zero, valid);
+        const auto block = vgather_lm_int32x16_mz(local_table, svsll_int32x16(2, safe_page), valid);
+        valid &= svlt_int32x16(-1, block);
+        const auto offset = svand_int32x16(static_cast<int32_t>(block_token_num - 1), token);
+        const auto mapped = vvadd_int32x16(svmul_int32x16(static_cast<int32_t>(rows_per_block), block), offset);
+        vstore_lm_int32x16(local + i, vvadd_int32x16_mh(mapped, zero, padding, valid));
+      }
+    } else {
+      // A long table is scanned in 512-page LM windows. Keep logical indices
+      // in local until their window is loaded, then overwrite only those lanes
+      // with final rows. Pending masks prevent mapped rows from being remapped
+      // by later windows, so in-place output needs no third full tile buffer.
+      cached_request = -1;
+      cached_pages = 0;
+      for (int i = 0; i < count; i += 16) {
+        const int tail = count - i < 16 ? count - i : 16;
+        const int lane_mask = (1 << tail) - 1;
+        const auto col = svadd_int32x16(static_cast<int32_t>(col_start + i), lanes);
+        const auto token = length <= topk ? col : vload_lm_int32x16_mz(local + i, lane_mask);
+        const auto page = svsra_int32x16(block_shift, token);
+        const int valid = lane_mask & svlt_int32x16(-1, token) &
+                          ~svlt_int32x16(static_cast<int32_t>(length - 1), token) &
+                          ~svlt_int32x16(static_cast<int32_t>(table_count - 1), page);
+        pending[i / 16] = valid;
+        vstore_lm_int32x16(local + i, vvadd_int32x16_mh(token, zero, padding, valid));
+      }
+      for (int64_t window_start = 0; window_start < table_count; window_start += kTile) {
+        const int window_count = table_count - window_start < kTile ? table_count - window_start : kTile;
+        const int32x16_t window_base(static_cast<int32_t>(window_start));
+        mfence_lm();
+        GM2LM(block_table + request * pages + window_start, local_table, window_count * sizeof(int32_t));
+        int remaining = 0;
+        for (int i = 0; i < count; i += 16) {
+          const int todo = pending[i / 16];
+          if (todo == 0) continue;
+          const auto token = vload_lm_int32x16_mz(local + i, todo);
+          const auto page = svsra_int32x16(block_shift, token);
+          const int hit = todo & svlt_int32x16(static_cast<int32_t>(window_start - 1), page) &
+                          ~svlt_int32x16(static_cast<int32_t>(window_start + window_count - 1), page);
+          if (hit != 0) {
+            // P800 checks gather addresses even for masked-out lanes.
+            const auto relative_page = vvadd_int32x16_mh(vvsub_int32x16(page, window_base), zero, zero, hit);
+            const auto block = vgather_lm_int32x16_mz(
+                local_table, svsll_int32x16(2, relative_page), hit);
+            const int valid = hit & svlt_int32x16(-1, block);
+            const auto offset = svand_int32x16(static_cast<int32_t>(block_token_num - 1), token);
+            const auto mapped = vvadd_int32x16(svmul_int32x16(static_cast<int32_t>(rows_per_block), block), offset);
+            vstore_lm_int32x16_mh(local + i, vvadd_int32x16_mh(mapped, zero, padding, valid), hit);
+          }
+          pending[i / 16] = todo & ~hit;
+          remaining |= todo & ~hit;
+        }
+        if (remaining == 0) break;
+      }
+    }
+    mfence();
+    LM2GM(local, output + row * topk + col_start, count * sizeof(int32_t));
+  }
+}
+
+// SWA write-slot flattening: slot_mapping[t] = (raw_out_loc[t] / block_token_num) * rows_per_block
+// + (raw_out_loc[t] % block_token_num) -- Dsv4SwaPoolFlatRow on device, for the two-phase
+// ForwardWriteOnly path whose only slot input is the device raw_out_loc tensor (the host copy the
+// single-phase path uses is not wired through the CP/DSpark callers).
+__global__ void build_flat_slot_mapping_kernel(const int32_t* raw_out_loc, int64_t* slot_mapping, int64_t rows,
+                                               int64_t block_token_num, int64_t rows_per_block) {
+  const int64_t tid = core_id() * cluster_num() + cluster_id();
+  const int64_t threads = core_num() * cluster_num();
+  for (int64_t t = tid; t < rows; t += threads) {
+    const int64_t pos = raw_out_loc[t];
+    slot_mapping[t] = (pos / block_token_num) * rows_per_block + (pos % block_token_num);
+  }
+}
+
+// Pitched row copy over 2-byte elements (BF16/XB): dst[t * dst_pitch + i] = src[t * src_pitch + i]
+// for i < row_elems. Backs the two-phase Q handoff in both directions -- the local-head-width fused
+// kernel output expanded into the shared caller's kMinNumHeads-pitch buffer (WriteOnly), and the
+// scatter-selected rows compacted back down to the width XpuHybridAttention expects (AttendOnly).
+__global__ void copy_pitched_rows_u16_kernel(const uint16_t* src, uint16_t* dst, int64_t rows, int64_t src_pitch,
+                                             int64_t dst_pitch, int64_t row_elems) {
+  constexpr int kTile = 512;  // 1KB LM
+  __simd__ uint16_t local[kTile];
+  const int64_t tid = core_id() * cluster_num() + cluster_id();
+  const int64_t threads = core_num() * cluster_num();
+  const int64_t tiles_per_row = (row_elems + kTile - 1) / kTile;
+  for (int64_t tile = tid; tile < rows * tiles_per_row; tile += threads) {
+    const int64_t row = tile / tiles_per_row;
+    const int64_t col = (tile % tiles_per_row) * kTile;
+    const int count = static_cast<int>(row_elems - col < kTile ? row_elems - col : kTile);
+    mfence_lm();
+    GM2LM(src + row * src_pitch + col, local, count * sizeof(uint16_t));
+    mfence();
+    LM2GM(local, dst + row * dst_pitch + col, count * sizeof(uint16_t));
+  }
+}

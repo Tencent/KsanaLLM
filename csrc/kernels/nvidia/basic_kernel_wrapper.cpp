@@ -18,6 +18,7 @@
 #include "csrc/kernels/nvidia/activation/activation.h"
 #include "csrc/kernels/nvidia/add/add.h"
 #include "csrc/kernels/nvidia/add_mul/add_mul.h"
+#include "csrc/kernels/nvidia/all_gather/custom_all_gather.h"
 #include "csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
 #include "csrc/kernels/nvidia/assemble_tokens_hidden/assemble_tokens_hidden.h"
 #include "csrc/kernels/nvidia/blockwise_gemm/blockwise_gemm.h"
@@ -45,11 +46,22 @@
 
 #include "kernels/argmax.h"
 #include "kernels/cast.h"
+#include "kernels/prompt_score.h"
 
 #include "device/nvidia/cuda_utils.h"
 #include "utils/search_status.h"
 
 namespace ksana_llm {
+
+const PromptScoreKernels* GetPromptScoreKernels() { return nullptr; }
+
+Status PromptScoreProbabilities(const void*, DataType, const int32_t*, int32_t, int32_t, int32_t, float*, Stream&) {
+  return Status(RET_NOT_IMPLEMENTED, "Compact prompt-score kernels are not supported by this backend.");
+}
+
+Status PromptScoreExpand(const float*, const int32_t*, int32_t, float*, Stream&) {
+  return Status(RET_NOT_IMPLEMENTED, "Compact prompt-score expansion is not supported by this backend.");
+}
 
 #define GET_MACHETE_DATA_TYPE(T, MACHETE_TYPE)                          \
   template <>                                                           \
@@ -201,7 +213,7 @@ void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_
   gemm.GetWorkspaceSize(m, n, k, ws_bytes);
 }
 #define GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(T, WT) \
-  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t & ws_bytes)
+  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t& ws_bytes)
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT4);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT8);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(half, llm_kernels::nvidia::WeightType::INT4);
@@ -359,9 +371,11 @@ INVOKE_RMS_NORM(__nv_bfloat16);
   template <>                                                                                                        \
   void InvokeMatMul<T>(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,          \
                        const void* a_ptr, const void* b_ptr, void* c_ptr, cudaStream_t& stream, void* workspace_ptr, \
-                       cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size) {                                 \
+                       cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size, bool untransposed_weight) {       \
+    const cublasOperation_t weight_op = untransposed_weight ? CUBLAS_OP_T : CUBLAS_OP_N;                             \
+    const int lda = untransposed_weight ? k : n;                                                                     \
     CUDA_CHECK(llm_kernels::nvidia::InvokeCublasGemm(                                                                \
-        cublas_handle, cublaslt_handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, b_ptr, n, CUDA_TYPE, a_ptr, k, CUDA_TYPE, \
+        cublas_handle, cublaslt_handle, weight_op, CUBLAS_OP_N, n, m, k, b_ptr, lda, CUDA_TYPE, a_ptr, k, CUDA_TYPE, \
         c_ptr, n, CUDA_TYPE, CUDA_R_32F, stream, workspace_ptr, workspace_size, cublaslt_algo));                     \
   }
 INVOKE_MATMUL(float, CUDA_R_32F);
@@ -374,9 +388,12 @@ INVOKE_MATMUL(__nv_bfloat16, CUDA_R_16BF);
   template <>                                                                                                        \
   void InvokeMatMulFp32Out<T>(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,   \
                               const void* a_ptr, const void* b_ptr, void* c_ptr, cudaStream_t& stream,               \
-                              void* workspace_ptr, cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size) {     \
+                              void* workspace_ptr, cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size,       \
+                              bool untransposed_weight) {                                                            \
+    const cublasOperation_t weight_op = untransposed_weight ? CUBLAS_OP_T : CUBLAS_OP_N;                             \
+    const int lda = untransposed_weight ? k : n;                                                                     \
     CUDA_CHECK(llm_kernels::nvidia::InvokeCublasGemm(                                                                \
-        cublas_handle, cublaslt_handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, b_ptr, n, CUDA_TYPE, a_ptr, k, CUDA_TYPE, \
+        cublas_handle, cublaslt_handle, weight_op, CUBLAS_OP_N, n, m, k, b_ptr, lda, CUDA_TYPE, a_ptr, k, CUDA_TYPE, \
         c_ptr, n, CUDA_R_32F, CUDA_R_32F, stream, workspace_ptr, workspace_size, cublaslt_algo));                    \
   }
 INVOKE_MATMUL_FP32_OUT(float, CUDA_R_32F);
@@ -605,9 +622,9 @@ CONCAT_MLA_K(__nv_bfloat16);
 // signals: 所有GPU共享的中间结果的指针数组
 // rank_data & rank_data_sz: 当前GPU的中间结果数据
 void CustomAllReduceInit(void** ptr, void* rank_data, size_t rank_data_sz, int cur_rank, int total_ranks,
-                         bool is_full_nvlink, uint32_t root_rank) {
+                         bool is_full_nvlink, uint32_t root_rank, size_t max_push_message_bytes) {
   *ptr = new llm_kernels::nvidia::CustomAllreduce(rank_data, rank_data_sz, cur_rank, total_ranks, is_full_nvlink,
-                                                  root_rank);
+                                                  root_rank, max_push_message_bytes);
 }
 
 void CustomAllReduceRegisterBuffer(void* ptr, void** input_handles, cudaStream_t& stream) {
@@ -630,6 +647,35 @@ template void CustomAllReduceRun<float>(void* ptr, void* input, void* result, in
 template void CustomAllReduceRun<half>(void* ptr, void* input, void* result, int data_size, cudaStream_t& stream);
 template void CustomAllReduceRun<__nv_bfloat16>(void* ptr, void* input, void* result, int data_size,
                                                 cudaStream_t& stream);
+
+void CustomAllGatherRun(void* ptr, DataType dtype, const void* input, void* output, size_t bytes, int blocks,
+                        cudaStream_t stream, size_t row_bytes) {
+  KLLM_CHECK_WITH_INFO(ptr != nullptr && input != nullptr && output != nullptr && bytes > 0 && blocks > 0,
+                       "Invalid Custom AllGather arguments");
+  KLLM_CHECK_WITH_INFO(
+      bytes % 16 == 0 && reinterpret_cast<uintptr_t>(input) % 16 == 0 && reinterpret_cast<uintptr_t>(output) % 16 == 0,
+      "Custom AllGather requires 16-byte packed input and aligned buffers");
+  KLLM_CHECK_WITH_INFO(row_bytes == 0 || (row_bytes % 16 == 0 && bytes % row_bytes == 0),
+                       "Invalid Custom AllGather row layout");
+  const auto* reduce_op = static_cast<const llm_kernels::nvidia::CustomAllreduce*>(ptr);
+  KLLM_CHECK_WITH_INFO(reduce_op->self_sg_ != nullptr, "Custom AllGather signals are not initialized");
+  switch (dtype) {
+    case TYPE_FP16:
+      CUDA_CHECK(llm_kernels::nvidia::InvokeCustomAllGather<half>(input, output, bytes, *reduce_op, blocks, stream,
+                                                                  row_bytes));
+      break;
+    case TYPE_BF16:
+      CUDA_CHECK(llm_kernels::nvidia::InvokeCustomAllGather<nv_bfloat16>(input, output, bytes, *reduce_op, blocks,
+                                                                         stream, row_bytes));
+      break;
+    case TYPE_FP32:
+      CUDA_CHECK(llm_kernels::nvidia::InvokeCustomAllGather<float>(input, output, bytes, *reduce_op, blocks, stream,
+                                                                   row_bytes));
+      break;
+    default:
+      KLLM_THROW(fmt::format("Custom AllGather unsupported dtype: {}", GetTypeString(dtype)));
+  }
+}
 
 // Allocate three workspaces required for trt allreduce
 // three buffers: data buffer: [nranks * max_buffer_size]
@@ -828,8 +874,7 @@ void DataToFloat<__nv_bfloat16>(const void* input, const int data_size, const si
                                                              vocab_size));
 }
 
-Status CastInplace(Tensor& tensor, const DataType target_dtype, Stream& stream, void* device_ctx,
-                   void* workspace_ptr) {
+Status CastInplace(Tensor& tensor, const DataType target_dtype, Stream& stream, void* device_ctx, void* workspace_ptr) {
   if (tensor.dtype == DataType::TYPE_BF16 && target_dtype == DataType::TYPE_FP16) {
     CUDA_CHECK_LAST_ERROR(
         llm_kernels::nvidia::BFloat16ToHalf(tensor.GetPtr<void>(), tensor.GetElementNumber(), stream.Get()));
@@ -1253,6 +1298,22 @@ INVOKE_FUSED_ADD_RMS_NORM(float);
 INVOKE_FUSED_ADD_RMS_NORM(half);
 INVOKE_FUSED_ADD_RMS_NORM(__nv_bfloat16);
 #undef INVOKE_FUSED_ADD_RMS_NORM
+
+// Fused add + layernorm (mean-subtracting), in-place:
+//   residual[i] += input[i]; input[i] = layernorm(input + residual) * weight[i]
+template <typename T>
+void InvokeFusedAddLayerNorm(void* input, void* residual, void* weight, float layernorm_eps, int m, int n,
+                             cudaStream_t stream) {
+  CUDA_CHECK_LAST_ERROR(
+      llm_kernels::nvidia::InvokeFusedAddLayerNorm<T>(input, residual, weight, layernorm_eps, m, n, stream));
+}
+#define INVOKE_FUSED_ADD_LAYER_NORM(T)                                                                            \
+  template void InvokeFusedAddLayerNorm<T>(void* input, void* residual, void* weight, float layernorm_eps, int m, \
+                                           int n, cudaStream_t stream)
+INVOKE_FUSED_ADD_LAYER_NORM(float);
+INVOKE_FUSED_ADD_LAYER_NORM(half);
+INVOKE_FUSED_ADD_LAYER_NORM(__nv_bfloat16);
+#undef INVOKE_FUSED_ADD_LAYER_NORM
 
 template <typename T>
 void InvokeSplit(const T* __restrict__ input, const std::vector<T*>& output_ptrs,

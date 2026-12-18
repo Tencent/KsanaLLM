@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -37,10 +38,17 @@ constexpr int kNumTokens = 128;  // prefill length: 2 chunks
 constexpr int kNumChunks = 2;    // cdiv(kNumTokens, kChunkSize)
 constexpr int kNumSeqs = 1;
 constexpr int kNumSlots = 2;  // slot 0 (NULL) + 1 live request
+
+// Triton >= 3.x 的隐式 scratch 对：传「指向 0 的指针」，不能传 nullptr（驱动会解引用）。
+static CUdeviceptr kScratchZero = 0;
 constexpr int kStateLen = kConvKernelWidth - 1;
 // Conv state row span in bf16 elems (slot-major pool layout).
 constexpr int kSlotStrideElems = kConvDim * kStateLen;
-constexpr int kGdnNumCacheLines = 2048 + 1;  // live slots + slot 0
+// 池容量与 DecodeBuffers/PrefillBuffers 的 kNumSlots 行一致（kernel 的
+// num_cache_lines 参与 slot 寻址/NULL 判断，声明大于实际分配会越界）。
+// 池容量 = buffer 分配行数（KDA 测试同款约束：num_cache_lines 必须等于
+// conv pool 的实际 leading dimension，声明大于分配会让 kernel 越界）。
+constexpr int kGdnNumCacheLines = kNumSlots;
 constexpr size_t kBf16Bytes = 2;
 constexpr size_t kInt32Bytes = 4;
 constexpr size_t kFp32Bytes = 4;
@@ -98,8 +106,8 @@ struct PrefillBuffers {
   DeviceBuffer a_mat;           // [NT, HV, 64, 64] fp32 (KKT A)
   DeviceBuffer a_inv;           // [NT, HV, 64, 64] bf16 (solve_tril result)
   DeviceBuffer h;               // [NT, HV, V, K] bf16 (chunk states; model dtype per vendored contract)
-  DeviceBuffer h0;              // [N, HV, V, K] fp32 (initial state)
-  DeviceBuffer ht;              // [N, HV, V, K] fp32 (final state)
+  DeviceBuffer h0;              // [N, HV, V, K] bf16 (initial state)
+  DeviceBuffer ht;              // [N, HV, V, K] bf16 (final state)
   DeviceBuffer o_delta;         // [L, HV, V] bf16 (chunk_o output)
   DeviceBuffer z;               // [L*HV, V] fp32 (gate, row-major [M, N]; layer_norm_fwd_kernel reads full rows)
   DeviceBuffer rstd;            // [L, HV] fp32
@@ -128,8 +136,8 @@ struct PrefillBuffers {
         a_mat(static_cast<size_t>(kNumChunks) * kNumValueHeads * 64 * 64 * kFp32Bytes),
         a_inv(static_cast<size_t>(kNumChunks) * kNumValueHeads * 64 * 64 * kBf16Bytes),
         h(static_cast<size_t>(kNumChunks) * kNumValueHeads * kHeadV * kHeadK * kBf16Bytes),
-        h0(static_cast<size_t>(kNumSeqs) * kNumValueHeads * kHeadV * kHeadK * kFp32Bytes),
-        ht(static_cast<size_t>(kNumSeqs) * kNumValueHeads * kHeadV * kHeadK * kFp32Bytes),
+        h0(static_cast<size_t>(kNumSeqs) * kNumValueHeads * kHeadV * kHeadK * kBf16Bytes),
+        ht(static_cast<size_t>(kNumSeqs) * kNumValueHeads * kHeadV * kHeadK * kBf16Bytes),
         o_delta(static_cast<size_t>(kNumTokens) * kNumValueHeads * kHeadV * kBf16Bytes),
         z(static_cast<size_t>(kNumTokens) * kNumValueHeads * kHeadV * kFp32Bytes),
         rstd(static_cast<size_t>(kNumTokens) * kNumValueHeads * kFp32Bytes),
@@ -142,7 +150,7 @@ struct DecodeBuffers {
   DeviceBuffer conv_w;        // conv1d weight [D, KW] bf16
   DeviceBuffer state;         // conv state pool [slots, D, state_len] bf16
   DeviceBuffer slot_indices;  // [1] int32 (live slot = 1)
-  DeviceBuffer rec_state;     // recurrent state pool [slots, HV, V, K] fp32
+  DeviceBuffer rec_state;     // recurrent state pool [slots, HV, V, K] bf16
   DeviceBuffer a;             // [1, HV] fp32
   DeviceBuffer b;             // [1, HV] fp32
   DeviceBuffer a_log;         // [HV] fp32
@@ -157,8 +165,8 @@ struct DecodeBuffers {
         conv_w(static_cast<size_t>(kConvDim) * kConvKernelWidth * kBf16Bytes),
         state(static_cast<size_t>(kNumSlots) * kConvDim * kStateLen * kBf16Bytes),
         slot_indices(1 * kInt32Bytes),
-        // rec pool [slots, HV, V, K] fp32; 2*kNumSlots rows (MTP1 headroom).
-        rec_state(static_cast<size_t>(2 * kNumSlots) * kNumValueHeads * kHeadV * kHeadK * kFp32Bytes),
+        // rec pool [slots, HV, V, K] bf16; 2*kNumSlots rows (MTP1 headroom).
+        rec_state(static_cast<size_t>(2 * kNumSlots) * kNumValueHeads * kHeadV * kHeadK * kBf16Bytes),
         a(static_cast<size_t>(kNumValueHeads) * kFp32Bytes),
         b(static_cast<size_t>(kNumValueHeads) * kFp32Bytes),
         a_log(static_cast<size_t>(kNumValueHeads) * kFp32Bytes),
@@ -181,19 +189,28 @@ class GdnKernelLaunchTest : public testing::Test {
  protected:
   void SetUp() override {
     CUDA_CHECK(cudaStreamCreate(&stream_));
-    // No SM gate: GDN cubins are generated per-SM on demand
-    // (tools/gen_gdn_cubins.py ensure); the canary below is the only gate.
+    // No SM gate: GDN cubins are generated at cmake build time for every SM
+    // (3rdparty/.../vllm/main/gdn/CMakeLists.txt); the canary below is the only gate.
     // L40 is compute capability 8.9 (major=8), which a naive `major < 9` skip
     // would wrongly reject. Canary: any conv-update cubin for D=5120 proves
     // the generated artifact set exists.
+    // 与生产 TritonWrapper::ResolveKernelArtifact 同口径：cubin 在 kernels_dir 的
+    // job 子目录（gdn/）下，canary 扫一层子目录而非顶层。
     const std::string dir = Singleton<TritonWrapper>::GetInstance()->GetKernelsDir();
     bool found = false;
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-      if (entry.path().extension() == ".cubin" &&
-          entry.path().filename().string().find("gdn_causal_conv1d_update_kernel_D_5120_") == 0) {
-        found = true;
-        break;
+      std::error_code ec;
+      if (!entry.is_directory(ec) || ec) continue;
+      const std::string dir_name = entry.path().filename().string();
+      if (dir_name == "md5_sum" || (!dir_name.empty() && dir_name.front() == '.')) continue;
+      for (const auto& f : std::filesystem::directory_iterator(entry.path())) {
+        if (f.path().extension() == ".cubin" &&
+            f.path().filename().string().find("gdn_causal_conv1d_update_kernel_D_5120_") == 0) {
+          found = true;
+          break;
+        }
       }
+      if (found) break;
     }
     if (!found) {
       GTEST_SKIP() << "GDN AOT artifacts (D=5120) not found under " << dir;
@@ -214,13 +231,20 @@ class GdnKernelLaunchTest : public testing::Test {
     const std::string sisq_tag = fmt::format("_SISQ_{}_", 1 + mtp);
     bool found = false;
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-      const std::string name = entry.path().filename().string();
-      if (entry.path().extension() == ".cubin" &&
-          name.find("fused_recurrent_gated_delta_rule_fwd_kernel_H_8_HV_24_K_128_V_128_") == 0 &&
-          name.find(sisq_tag) != std::string::npos) {
-        found = true;
-        break;
+      std::error_code ec;
+      if (!entry.is_directory(ec) || ec) continue;
+      const std::string dir_name = entry.path().filename().string();
+      if (dir_name == "md5_sum" || (!dir_name.empty() && dir_name.front() == '.')) continue;
+      for (const auto& f : std::filesystem::directory_iterator(entry.path())) {
+        const std::string name = f.path().filename().string();
+        if (f.path().extension() == ".cubin" &&
+            name.find("fused_recurrent_gated_delta_rule_fwd_kernel_H_8_HV_24_K_128_V_128_") == 0 &&
+            name.find(sisq_tag) != std::string::npos) {
+          found = true;
+          break;
+        }
       }
+      if (found) break;
     }
     if (!found) {
       GTEST_SKIP() << "fused_recurrent_fwd cubin (H=8/HV=24, SISQ=" << (1 + mtp) << ") not found under " << dir;
@@ -237,8 +261,7 @@ class GdnKernelLaunchTest : public testing::Test {
     DeviceBuffer cu(2 * kInt32Bytes);
     DeviceBuffer ssm_indices(static_cast<size_t>(1 + mtp) * (1 + mtp) * kInt32Bytes);  // [1, 1+mtp]
     DeviceBuffer num_accepted(1 * kInt32Bytes);
-    DeviceBuffer rec_pool(static_cast<size_t>(1 + mtp) * kNumSlots * kNumValueHeads * kHeadV * kHeadK *
-                          kFp32Bytes);
+    DeviceBuffer rec_pool(static_cast<size_t>(1 + mtp) * kNumSlots * kNumValueHeads * kHeadV * kHeadK * kBf16Bytes);
 
     std::vector<int32_t> cu_host = {0, static_cast<int32_t>(num_tokens)};
     std::vector<int32_t> indices_host(1 + mtp);
@@ -262,31 +285,31 @@ class GdnKernelLaunchTest : public testing::Test {
     void* num_acc_ptr = num_accepted.data();
     float scale_val = 1.0f / std::sqrt(static_cast<float>(kHeadK));
     int64_t num_seqs = 1;
-    int32_t rec_row_stride = static_cast<int32_t>(kNumValueHeads) * kHeadV * kHeadK;  // fp32 elems
-    void* fwd_args[16] = {&q_ptr, &k_ptr, &v_ptr, &g_ptr, &beta_ptr, &o_ptr, &h0_ptr, &ht_ptr,
-                          &cu_ptr, &ssm_ptr, &num_acc_ptr, &scale_val,
-                          &num_seqs, &num_tokens, &rec_row_stride, &rec_row_stride};
+    int32_t rec_row_stride = static_cast<int32_t>(kNumValueHeads) * kHeadV * kHeadK;  // bf16 elems
+    void* fwd_args[18] = {&q_ptr,    &k_ptr,      &v_ptr,          &g_ptr,          &beta_ptr,     &o_ptr,
+                          &h0_ptr,   &ht_ptr,     &cu_ptr,         &ssm_ptr,        &num_acc_ptr,  &scale_val,
+                          &num_seqs, &num_tokens, &rec_row_stride, &rec_row_stride, &kScratchZero, &kScratchZero};
 
-    std::unordered_map<std::string, std::string> fwd_map = {
-        {"H", std::to_string(kNumKeyHeads)},
-        {"HV", std::to_string(kNumValueHeads)},
-        {"K", std::to_string(kHeadK)},
-        {"V", std::to_string(kHeadV)},
-        {"BK", "128"},
-        {"BV", "32"},
-        {"SISQ", std::to_string(1 + mtp)},
-        {"SIT", "1"},
-        {"UIS", "1"},
-        {"INP", "1"},
-        {"IBH", "0"},
-        {"L2N", "0"},
-        {"VAR", "1"},
-        {"CB", "1"},
-        {"SPEC", "1"},
-        {"KDA", "0"},
-        {"W", "1"},
-        {"S", "3"},
-        {"compute_type", "BF16"}};
+    std::unordered_map<std::string, std::string> fwd_map = {{"H", std::to_string(kNumKeyHeads)},
+                                                            {"HV", std::to_string(kNumValueHeads)},
+                                                            {"K", std::to_string(kHeadK)},
+                                                            {"V", std::to_string(kHeadV)},
+                                                            {"BK", "128"},
+                                                            {"BV", "32"},
+                                                            {"SISQ", std::to_string(1 + mtp)},
+                                                            {"SIT", "1"},
+                                                            {"UIS", "1"},
+                                                            {"INP", "1"},
+                                                            {"IBH", "0"},
+                                                            {"L2N", "0"},
+                                                            {"VAR", "1"},
+                                                            {"CB", "1"},
+                                                            {"SPEC", "1"},
+                                                            {"KDA", "0"},
+                                                            {"W", "1"},
+                                                            {"S", "3"},
+                                                            {"compute_type", "BF16"},
+                                                            {"SSM", "bf16"}};  // 池恒 bf16（同 STATE_DTYPE_TOKEN）
 
     const size_t fwd_nv = (static_cast<size_t>(kHeadV) + 31) / 32;
     ExpectLaunchOk(
@@ -325,9 +348,10 @@ TEST_F(GdnKernelLaunchTest, FusedPostConvLaunches) {
   void* beta_ptr = b.beta.data();
   int num_tokens = kNumTokens;
 
-  void* fps_args[17] = {&mx_ptr,       &a_ptr,        &b_ptr,        &Alog_ptr,     &dt_ptr,       &q_ptr,
-                        &k_ptr,        &v_ptr,        &g_ptr,        &beta_ptr,     &stride_x_tok, &stride_a_tok,
-                        &stride_b_tok, &stride_q_tok, &stride_k_tok, &stride_v_tok, &num_tokens};
+  void* fps_args[19] = {&mx_ptr,       &a_ptr,        &b_ptr,        &Alog_ptr,     &dt_ptr,
+                        &q_ptr,        &k_ptr,        &v_ptr,        &g_ptr,        &beta_ptr,
+                        &stride_x_tok, &stride_a_tok, &stride_b_tok, &stride_q_tok, &stride_k_tok,
+                        &stride_v_tok, &num_tokens,   &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> fps_map = {{"H", std::to_string(kNumKeyHeads)},
                                                           {"HV", std::to_string(kNumValueHeads)},
@@ -383,11 +407,11 @@ TEST_F(GdnKernelLaunchTest, FusedConvPostC1Launches) {
   int32_t dim = kConvDim;
   int32_t seqlen = kNumTokens;
   int32_t num_cache_lines = kGdnNumCacheLines;
-  void* c1_args[25] = {&x_ptr,       &w_ptr,       &pool_ptr,     &cidx_ptr,    &hin_ptr,
-                       &qsl_ptr,     &a_ptr,       &b_ptr,        &alog_ptr,    &dtb_ptr,
-                       &q_ptr,       &k_ptr,       &v_ptr,        &g_ptr,       &beta_ptr,
-                       &stride_x_token, &stride_w_dim, &stride_pool_seq, &stride_pool_dim, &stride_cidx,
-                       &stride_a_tok, &stride_b_tok, &dim, &seqlen, &num_cache_lines};
+  void* c1_args[27] = {&x_ptr,           &w_ptr,        &pool_ptr,     &cidx_ptr,       &hin_ptr,      &qsl_ptr,
+                       &a_ptr,           &b_ptr,        &alog_ptr,     &dtb_ptr,        &q_ptr,        &k_ptr,
+                       &v_ptr,           &g_ptr,        &beta_ptr,     &stride_x_token, &stride_w_dim, &stride_pool_seq,
+                       &stride_pool_dim, &stride_cidx,  &stride_a_tok, &stride_b_tok,   &dim,          &seqlen,
+                       &num_cache_lines, &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> c1_map = {{"H", std::to_string(kNumKeyHeads)},
                                                          {"HV", std::to_string(kNumValueHeads)},
@@ -433,9 +457,9 @@ TEST_F(GdnKernelLaunchTest, FusedConvPostC1BoundaryLaunches) {
   int32_t stride_pool_dim = kStateLen;
   int32_t stride_cidx = 8;
   int32_t seqlen = kNumTokens;
-  void* c1b_args[15] = {&x_ptr,       &w_ptr,       &pool_ptr, &cidx_ptr,    &hin_ptr,
-                        &qsl_ptr,     &q_ptr,       &k_ptr,    &v_ptr,       &stride_x_token,
-                        &stride_w_dim, &stride_pool_seq, &stride_pool_dim, &stride_cidx, &seqlen};
+  void* c1b_args[17] = {&x_ptr,           &w_ptr,       &pool_ptr, &cidx_ptr,       &hin_ptr,      &qsl_ptr,
+                        &q_ptr,           &k_ptr,       &v_ptr,    &stride_x_token, &stride_w_dim, &stride_pool_seq,
+                        &stride_pool_dim, &stride_cidx, &seqlen,   &kScratchZero,   &kScratchZero};
 
   std::unordered_map<std::string, std::string> c1b_map = {{"H", std::to_string(kNumKeyHeads)},
                                                           {"HV", std::to_string(kNumValueHeads)},
@@ -467,7 +491,7 @@ TEST_F(GdnKernelLaunchTest, ChunkLocalCumsumScalarLaunches) {
   void* cu_seqlens_ptr = b.cu_seqlens.data();
   void* conv_batch_ptr = b.conv_batch.data();
   int num_tokens = kNumTokens;
-  void* clc_args[5] = {&s_ptr, &o_ptr, &cu_seqlens_ptr, &conv_batch_ptr, &num_tokens};
+  void* clc_args[7] = {&s_ptr, &o_ptr, &cu_seqlens_ptr, &conv_batch_ptr, &num_tokens, &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> clc_map = {{"B", "1"},
                                                           {"H", std::to_string(kNumValueHeads)},
@@ -481,10 +505,10 @@ TEST_F(GdnKernelLaunchTest, ChunkLocalCumsumScalarLaunches) {
 
   ExpectLaunchOk(
       [&] {
-        Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-            "chunk_local_cumsum_scalar_kernel", clc_args, clc_map, kNumChunks, kNumValueHeads, 1, stream_,
-            /*allow_pdl=*/false,
-            /*block_x=*/-1, /*block_y=*/-1, /*block_z=*/-1);
+        Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("chunk_local_cumsum_scalar_kernel", clc_args,
+                                                                    clc_map, kNumChunks, kNumValueHeads, 1, stream_,
+                                                                    /*allow_pdl=*/false,
+                                                                    /*block_x=*/-1, /*block_y=*/-1, /*block_z=*/-1);
       },
       stream_);
 }
@@ -501,7 +525,8 @@ TEST_F(GdnKernelLaunchTest, ChunkScaledDotKktLaunches) {
   void* cu_seqlens_ptr = b.cu_seqlens.data();
   void* conv_batch_ptr = b.conv_batch.data();
   int num_tokens = kNumTokens;
-  void* csd_args[7] = {&k_ptr, &beta_ptr, &g_ptr, &A_ptr, &cu_seqlens_ptr, &conv_batch_ptr, &num_tokens};
+  void* csd_args[9] = {&k_ptr,          &beta_ptr,   &g_ptr,        &A_ptr,       &cu_seqlens_ptr,
+                       &conv_batch_ptr, &num_tokens, &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> csd_map = {{"H", std::to_string(kNumValueHeads)},
                                                           {"Hg", std::to_string(kNumKeyHeads)},
@@ -516,10 +541,10 @@ TEST_F(GdnKernelLaunchTest, ChunkScaledDotKktLaunches) {
 
   ExpectLaunchOk(
       [&] {
-        Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-            "chunk_scaled_dot_kkt_fwd_kernel", csd_args, csd_map, kNumChunks, kNumValueHeads, 1, stream_,
-            /*allow_pdl=*/false,
-            /*block_x=*/-1, /*block_y=*/-1, /*block_z=*/-1);
+        Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("chunk_scaled_dot_kkt_fwd_kernel", csd_args,
+                                                                    csd_map, kNumChunks, kNumValueHeads, 1, stream_,
+                                                                    /*allow_pdl=*/false,
+                                                                    /*block_x=*/-1, /*block_y=*/-1, /*block_z=*/-1);
       },
       stream_);
 }
@@ -534,7 +559,7 @@ TEST_F(GdnKernelLaunchTest, SolveTrilLaunches) {
   void* cu_seqlens_ptr = b.cu_seqlens.data();
   void* conv_batch_ptr = b.conv_batch.data();
   int num_tokens = kNumTokens;
-  void* str_args[5] = {&A_ptr, &Ai_ptr, &cu_seqlens_ptr, &conv_batch_ptr, &num_tokens};
+  void* str_args[7] = {&A_ptr, &Ai_ptr, &cu_seqlens_ptr, &conv_batch_ptr, &num_tokens, &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> str_map = {{"H", std::to_string(kNumValueHeads)},
                                                           {"BT", "64"},
@@ -547,10 +572,10 @@ TEST_F(GdnKernelLaunchTest, SolveTrilLaunches) {
 
   ExpectLaunchOk(
       [&] {
-        Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-            "merge_16x16_to_64x64_inverse_kernel", str_args, str_map, kNumChunks, kNumValueHeads, 1, stream_,
-            /*allow_pdl=*/false,
-            /*block_x=*/-1, /*block_y=*/-1, /*block_z=*/-1);
+        Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("merge_16x16_to_64x64_inverse_kernel", str_args,
+                                                                    str_map, kNumChunks, kNumValueHeads, 1, stream_,
+                                                                    /*allow_pdl=*/false,
+                                                                    /*block_x=*/-1, /*block_y=*/-1, /*block_z=*/-1);
       },
       stream_);
 }
@@ -570,8 +595,8 @@ TEST_F(GdnKernelLaunchTest, WyFastRecomputeLaunches) {
   void* cu_seqlens_ptr = b.cu_seqlens.data();
   void* conv_batch_ptr = b.conv_batch.data();
   int num_tokens = kNumTokens;
-  void* wyr_args[10] = {&k_ptr, &v_ptr, &beta_ptr,       &w_ptr,          &u_ptr,
-                        &A_ptr, &g_ptr, &cu_seqlens_ptr, &conv_batch_ptr, &num_tokens};
+  void* wyr_args[12] = {&k_ptr, &v_ptr,          &beta_ptr,       &w_ptr,      &u_ptr,        &A_ptr,
+                        &g_ptr, &cu_seqlens_ptr, &conv_batch_ptr, &num_tokens, &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> wyr_map = {{"H", std::to_string(kNumValueHeads)},
                                                           {"Hg", std::to_string(kNumKeyHeads)},
@@ -587,10 +612,10 @@ TEST_F(GdnKernelLaunchTest, WyFastRecomputeLaunches) {
 
   ExpectLaunchOk(
       [&] {
-        Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-            "gdn_recompute_w_u_fwd_kernel", wyr_args, wyr_map, kNumChunks, kNumValueHeads, 1, stream_,
-            /*allow_pdl=*/false,
-            /*block_x=*/-1, /*block_y=*/-1, /*block_z=*/-1);
+        Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("gdn_recompute_w_u_fwd_kernel", wyr_args, wyr_map,
+                                                                    kNumChunks, kNumValueHeads, 1, stream_,
+                                                                    /*allow_pdl=*/false,
+                                                                    /*block_x=*/-1, /*block_y=*/-1, /*block_z=*/-1);
       },
       stream_);
 }
@@ -601,9 +626,9 @@ TEST_F(GdnKernelLaunchTest, ChunkHLaunches) {
   b.cu_seqlens.Upload<int32_t>({0, kNumTokens});
   b.conv_chunk_off.Upload<int32_t>({0, kNumChunks});
   // H0OFF=1: h0/ht point at the rec-state pool base; per-seq h0_offsets
-  // (int64, float elems) pick the pool row — positive = read initial + write
+  // (int64, bf16 elems) pick the pool row — positive = read initial + write
   // final. Row 0 is the NULL_BLOCK_ID reserve, so aim at row 1 of a 2-row pool.
-  DeviceBuffer pool(static_cast<size_t>(2) * kNumValueHeads * kHeadV * kHeadK * kFp32Bytes);
+  DeviceBuffer pool(static_cast<size_t>(2) * kNumValueHeads * kHeadV * kHeadK * kBf16Bytes);
   DeviceBuffer h0o(static_cast<size_t>(kNumSeqs) * sizeof(int64_t));
   h0o.Upload<int64_t>({static_cast<int64_t>(kNumValueHeads) * kHeadV * kHeadK});
   void* k_ptr = b.k_tmp.data();
@@ -618,10 +643,20 @@ TEST_F(GdnKernelLaunchTest, ChunkHLaunches) {
   void* cu_seqlens_ptr = b.cu_seqlens.data();
   void* conv_chunk_off_ptr = b.conv_chunk_off.data();
   int num_tokens = kNumTokens;
-  void* ch_args[12] = {&k_ptr,     &v_ptr,  &w_ptr, &vn_ptr,         &g_ptr,
-                       &h_ptr,     &h0_ptr, &ht_ptr, &h0o_ptr,        &cu_seqlens_ptr,
+  void* ch_args[14] = {&k_ptr,
+                       &v_ptr,
+                       &w_ptr,
+                       &vn_ptr,
+                       &g_ptr,
+                       &h_ptr,
+                       &h0_ptr,
+                       &ht_ptr,
+                       &h0o_ptr,
+                       &cu_seqlens_ptr,
                        &conv_chunk_off_ptr,
-                       &num_tokens};
+                       &num_tokens,
+                       &kScratchZero,
+                       &kScratchZero};
 
   std::unordered_map<std::string, std::string> ch_map = {{"H", std::to_string(kNumValueHeads)},
                                                          {"Hg", std::to_string(kNumKeyHeads)},
@@ -638,7 +673,8 @@ TEST_F(GdnKernelLaunchTest, ChunkHLaunches) {
                                                          {"W", "4"},
                                                          {"S", "3"},
                                                          {"H0OFF", "1"},
-                                                         {"compute_type", "BF16"}};
+                                                         {"compute_type", "BF16"},
+                                                         {"SSM", "bf16"}};
 
   ExpectLaunchOk(
       [&] {
@@ -666,8 +702,8 @@ TEST_F(GdnKernelLaunchTest, ChunkOLaunches) {
   void* conv_batch_ptr = b.conv_batch.data();
   float scale = 1.0f / std::sqrt(static_cast<float>(kHeadK));
   int num_tokens = kNumTokens;
-  void* co_args[10] = {&q_ptr, &k_ptr,          &v_ptr,          &h_ptr, &g_ptr,
-                       &o_ptr, &cu_seqlens_ptr, &conv_batch_ptr, &scale, &num_tokens};
+  void* co_args[12] = {&q_ptr,          &k_ptr,          &v_ptr, &h_ptr,      &g_ptr,        &o_ptr,
+                       &cu_seqlens_ptr, &conv_batch_ptr, &scale, &num_tokens, &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> co_map = {{"H", std::to_string(kNumValueHeads)},
                                                          {"Hg", std::to_string(kNumKeyHeads)},
@@ -707,8 +743,8 @@ TEST_F(GdnKernelLaunchTest, RmsNormGatedLaunches) {
   // generator keeps them in the signature (dummy placeholders), so the slots must
   // carry a valid address — never nullptr, which cuLaunchKernelEx rejects.
   int dead_zero = 0;
-  void* rng_args[12] = {&x_ptr,    &y_ptr,    &w_ptr,     &dead_zero, &z_ptr, &dead_zero,
-                        &rstd_ptr, &stride_v, &stride_v,  &stride_v,  &m,     &eps};
+  void* rng_args[14] = {&x_ptr,    &y_ptr,    &w_ptr,    &dead_zero, &z_ptr, &dead_zero,    &rstd_ptr,
+                        &stride_v, &stride_v, &stride_v, &m,         &eps,   &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> rng_map = {{"N", std::to_string(kHeadV)},
                                                           {"BN", "128"},
@@ -725,42 +761,57 @@ TEST_F(GdnKernelLaunchTest, RmsNormGatedLaunches) {
   const size_t rng_grid_x = (static_cast<size_t>(m) + 3) / 4;
   ExpectLaunchOk(
       [&] {
-        Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel(
-            "rmsnorm_gated_kernel", rng_args, rng_map, rng_grid_x, 1, 1, stream_, /*allow_pdl=*/false,
-            /*block_x=*/-1, /*block_y=*/-1, /*block_z=*/-1);
+        Singleton<TritonWrapper>::GetInstance()->InvokeTritonKernel("rmsnorm_gated_kernel", rng_args, rng_map,
+                                                                    rng_grid_x, 1, 1, stream_, /*allow_pdl=*/false,
+                                                                    /*block_x=*/-1, /*block_y=*/-1, /*block_z=*/-1);
       },
       stream_);
 }
 
 // ===== Decode (ForwardTDecode) kernels =====
 
-// conv1d_update: 12 runtime params (constexpr/None/dead params stripped by the
-// compiler — caller must pass exactly 12, not 14; a mismatch shifts every
-// following slot and OOBs conv_state).
+// conv1d_update: 17-slot ABI（槽表事实源 = cubin json["arg_names"]，与生产
+// InvokeGdnCausalConv1dUpdate 相同）：dead 槽（bias/num_accepted/qsl/block_idx/
+// init_state）不被 kernel 读，占位给有效指针。
 TEST_F(GdnKernelLaunchTest, CausalConv1dUpdateLaunches) {
   DecodeBuffers b;
   b.slot_indices.Upload<int32_t>({1});
   auto* x_ptr = b.x.As<__nv_bfloat16>();
   void* w_ptr = b.conv_w.data();
+  void* bias_ptr = w_ptr;  // dead (HAS_BIAS=0)
   void* state_ptr = b.state.data();
   void* indices_ptr = b.slot_indices.data();
+  void* num_acc_ptr = indices_ptr;     // dead (SPEC=0)
+  void* qsl_ptr = indices_ptr;         // dead (SPEC=0)
+  void* block_idx_ptr = indices_ptr;   // dead
+  void* init_state_ptr = indices_ptr;  // dead
   auto* o_ptr = b.x.As<__nv_bfloat16>();
   int32_t batch = 1;
+  int64_t stride_x_token = kConvDim;
   int32_t slot_stride_elems = kSlotStrideElems;
   int32_t state_dim_stride = kStateLen;
   int32_t state_tok_stride = 1;
-  void* c1d_args[12] = {&x_ptr,
-                        &w_ptr,
-                        &state_ptr,
-                        &indices_ptr,
-                        &indices_ptr,
-                        &indices_ptr,
-                        &o_ptr,
-                        &batch,
-                        const_cast<int*>(&kGdnNumCacheLines),
-                        &slot_stride_elems,
-                        &state_dim_stride,
-                        &state_tok_stride};
+  int64_t stride_o_token = kConvDim;
+  void* c1d_args[] = {&x_ptr,
+                      &w_ptr,
+                      &bias_ptr,
+                      &state_ptr,
+                      &indices_ptr,
+                      &num_acc_ptr,
+                      &qsl_ptr,
+                      &block_idx_ptr,
+                      &init_state_ptr,
+                      &o_ptr,
+                      &batch,
+                      const_cast<int*>(&kGdnNumCacheLines),
+                      &stride_x_token,
+                      &slot_stride_elems,
+                      &state_dim_stride,
+                      &state_tok_stride,
+                      &stride_o_token,
+                      &kScratchZero,
+                      &kScratchZero};
+  static_assert(sizeof(c1d_args) / sizeof(void*) == 19, "conv1d_update ABI = 19 slots");
 
   std::unordered_map<std::string, std::string> c1d_map = {{"D", std::to_string(kConvDim)},
                                                           {"KW", std::to_string(kConvKernelWidth)},
@@ -788,20 +839,25 @@ TEST_F(GdnKernelLaunchTest, CausalConv1dUpdateLaunches) {
       stream_);
 }
 
-// Spec conv1d_update (MTP, SPEC1/VL1/SL4): 16 runtime params (source-order:
-// x, w, state, indices, num_accepted, query_start_loc, APC placeholders, o,
-// batch, NCL, stride_x_token, state strides, stride_o_token). The cubin is
-// generated only when the SL4 SPEC1 variant exists (MTP configs); skip otherwise.
+// Spec conv1d_update (MTP, SPEC1/VL1/SL4): 17-slot ABI（含 bias dead 槽，
+// 见生产 InvokeGdnCausalConv1dUpdate）。The cubin is generated only when the
+// SL4 SPEC1 variant exists (MTP configs); skip otherwise.
 TEST_F(GdnKernelLaunchTest, SpecCausalConv1dUpdateLaunches) {
   const std::string dir = Singleton<TritonWrapper>::GetInstance()->GetKernelsDir();
   bool found_sl4 = false;
   for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-    if (entry.path().extension() == ".cubin" &&
-        entry.path().filename().string().find(
-            "gdn_causal_conv1d_update_kernel_D_5120_KW_4_BN_256_NP2_4_SL_4_") == 0) {
-      found_sl4 = true;
-      break;
+    std::error_code ec;
+    if (!entry.is_directory(ec) || ec) continue;
+    const std::string dir_name = entry.path().filename().string();
+    if (dir_name == "md5_sum" || (!dir_name.empty() && dir_name.front() == '.')) continue;
+    for (const auto& f : std::filesystem::directory_iterator(entry.path())) {
+      if (f.path().extension() == ".cubin" &&
+          f.path().filename().string().find("gdn_causal_conv1d_update_kernel_D_5120_KW_4_BN_256_NP2_4_SL_4_") == 0) {
+        found_sl4 = true;
+        break;
+      }
     }
+    if (found_sl4) break;
   }
   if (!found_sl4) {
     GTEST_SKIP() << "SL4 SPEC1 conv-update cubin (D=5120) not found under " << dir;
@@ -818,12 +874,13 @@ TEST_F(GdnKernelLaunchTest, SpecCausalConv1dUpdateLaunches) {
 
   auto* x_ptr = b.x.As<__nv_bfloat16>();
   void* w_ptr = b.conv_w.data();
+  void* bias_ptr = w_ptr;  // dead (HAS_BIAS=0)
   void* state_ptr = spec_state.data();
   void* indices_ptr = b.slot_indices.data();
   void* num_acc_ptr = num_accepted.data();
   void* qsl_ptr = query_start_loc.data();
-  void* apc1_ptr = indices_ptr;  // dead (APC=0)
-  void* apc2_ptr = indices_ptr;  // dead (APC=0)
+  void* block_idx_ptr = indices_ptr;   // dead
+  void* init_state_ptr = indices_ptr;  // dead
   auto* o_ptr = b.x.As<__nv_bfloat16>();
   int32_t batch = 1;
   int64_t stride_x_token = kConvDim;
@@ -831,22 +888,26 @@ TEST_F(GdnKernelLaunchTest, SpecCausalConv1dUpdateLaunches) {
   int32_t state_dim_stride = 4;                                                // SL4
   int32_t state_tok_stride = 1;
   int64_t stride_o_token = kConvDim;
-  void* c1d_args[16] = {&x_ptr,
-                        &w_ptr,
-                        &state_ptr,
-                        &indices_ptr,
-                        &num_acc_ptr,
-                        &qsl_ptr,
-                        &apc1_ptr,
-                        &apc2_ptr,
-                        &o_ptr,
-                        &batch,
-                        const_cast<int*>(&kGdnNumCacheLines),
-                        &stride_x_token,
-                        &slot_stride_elems,
-                        &state_dim_stride,
-                        &state_tok_stride,
-                        &stride_o_token};
+  void* c1d_args[] = {&x_ptr,
+                      &w_ptr,
+                      &bias_ptr,
+                      &state_ptr,
+                      &indices_ptr,
+                      &num_acc_ptr,
+                      &qsl_ptr,
+                      &block_idx_ptr,
+                      &init_state_ptr,
+                      &o_ptr,
+                      &batch,
+                      const_cast<int*>(&kGdnNumCacheLines),
+                      &stride_x_token,
+                      &slot_stride_elems,
+                      &state_dim_stride,
+                      &state_tok_stride,
+                      &stride_o_token,
+                      &kScratchZero,
+                      &kScratchZero};
+  static_assert(sizeof(c1d_args) / sizeof(void*) == 19, "conv1d_update ABI = 19 slots");
 
   std::unordered_map<std::string, std::string> c1d_map = {{"D", std::to_string(kConvDim)},
                                                           {"KW", std::to_string(kConvKernelWidth)},
@@ -881,7 +942,8 @@ TEST_F(GdnKernelLaunchTest, FusedRecurrentFwdLaunches) { RunFusedRecurrentFwd(1)
 
 TEST_F(GdnKernelLaunchTest, FusedRecurrentFwdLaunchesMtp2) { RunFusedRecurrentFwd(2); }
 
-// packed_decode: fused recurrent update (12 params; verified ABI).
+// packed_decode: 12 params + Triton 3.x 隐式 scratch 尾参（与生产
+// TritonArgs 同款 = 14 槽；cubin 12 参，多余槽被 driver 忽略）。
 TEST_F(GdnKernelLaunchTest, PackedDecodeLaunches) {
   DecodeBuffers b;
   b.slot_indices.Upload<int32_t>({1});
@@ -896,8 +958,10 @@ TEST_F(GdnKernelLaunchTest, PackedDecodeLaunches) {
   void* ssm = b.slot_indices.data();
   float scale_packed = 1.0f / std::sqrt(static_cast<float>(kHeadK));
   int32_t pd_slot_stride = static_cast<int32_t>(kNumValueHeads) * kHeadV * kHeadK;
-  void* pd_args[12] = {&mixed, &a_p, &b_p, &alog,         &dtbias,         &o,
-                       &h0,    &ht,  &ssm, &scale_packed, &pd_slot_stride, &pd_slot_stride};
+  // Triton 3.x 尾部隐式 scratch 参数（生产 TritonArgs 同款补零）。
+  void* pd_args[] = {&mixed,        &a_p,         &b_p, &alog,         &dtbias,         &o,
+                     &h0,           &ht,          &ssm, &scale_packed, &pd_slot_stride, &pd_slot_stride,
+                     &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> pd_map = {{"SMQ", std::to_string(kConvDim)},
                                                          {"SA", std::to_string(2 * kNumValueHeads)},
@@ -909,11 +973,12 @@ TEST_F(GdnKernelLaunchTest, PackedDecodeLaunches) {
                                                          {"V", std::to_string(kHeadV)},
                                                          {"BK", "128"},
                                                          {"BV", "32"},
-                                                         {"SPT", "20.0"},
+                                                         {"SPT", "20"},
                                                          {"L2N", "1"},
                                                          {"W", "1"},
                                                          {"S", "3"},
-                                                         {"compute_type", "BF16"}};
+                                                         {"compute_type", "BF16"},
+                                                         {"SSM", "bf16"}};
 
   const size_t pd_nv = (static_cast<size_t>(kHeadV) + 31) / 32;
   ExpectLaunchOk(

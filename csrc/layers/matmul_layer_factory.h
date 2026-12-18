@@ -13,8 +13,7 @@ namespace ksana_llm {
 class MatMulLayerFactory {
  public:
   typedef std::shared_ptr<MatMulBaseLayer> (MatMulLayerFactory::*BuildLayerFunc)();
-  MatMulLayerFactory(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                     std::shared_ptr<Context> context);
+  MatMulLayerFactory(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context);
 
   ~MatMulLayerFactory() {}
 
@@ -39,7 +38,7 @@ class MatMulLayerFactory {
  private:
   std::shared_ptr<Context> context_;
   int rank_;
-  ModelConfig model_config_;
+  const BaseModelConfig* base_cfg_ = nullptr;
   RuntimeConfig runtime_config_;
 
   std::map<std::tuple<DataType, DataType, DataType, QuantMode, LinearComputeBackend>, BuildLayerFunc> builder_map_;

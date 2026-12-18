@@ -47,8 +47,8 @@ struct DirectCachedRequest {
   // window slides past a block in UpdateRequestTokens.
   std::vector<size_t> swa_window_fa_block_ids;
 
-  // Per-block FA global index: swa_window_block_idxs[i] is the FA block global
-  // index corresponding to swa_window_fa_block_ids[i].
+  // Per-block virtual SWA index: swa_window_block_idxs[i] is the FA block global index
+  // corresponding to swa_window_fa_block_ids[i].
   // Must always have the same length as swa_window_fa_block_ids.
   // Replaces the old scalar swa_window_start_block_idx to support non-contiguous windows.
   std::vector<size_t> swa_window_block_idxs;
@@ -62,6 +62,7 @@ class DirectCacheManager : public CacheManagerInterface,
                               std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group = nullptr,
                               std::shared_ptr<BlockAllocatorGroupInterface> swa_block_allocator_group = nullptr,
                               std::shared_ptr<BlockAllocatorGroupInterface> mamba_block_allocator_group = nullptr);
+  virtual ~DirectCacheManager();
 
   // Initialize all the memory blocks.
   void InitializeCachedBlocks() override;
@@ -79,7 +80,7 @@ class DirectCacheManager : public CacheManagerInterface,
 
   // Calculate the actual number of unallocated blocks by passing the input length and obtaining the required block
   // number for the specific request.
-  size_t GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens, size_t mtp_step_num = 0) override;
+  size_t GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens, size_t draft_token_num = 0) override;
 
   // Get the needed block num for specific request if only one next token.
   size_t GetRequestStepBlockNumberForOneNextToken(int64_t req_id) override;
@@ -126,7 +127,8 @@ class DirectCacheManager : public CacheManagerInterface,
   // Update the token ids of this request.
   Status UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
                              size_t shareable_kvcache_token_num, std::vector<int>& req_block_ids, bool& block_merged,
-                             std::vector<int>& swa_req_block_ids, std::vector<size_t>& swa_block_idx_offsets) override;
+                             std::vector<int>& swa_req_block_ids, std::vector<size_t>& swa_block_idx_offsets,
+                             bool defer_merged_block_recycle = false) override;
 
   // Release SWA blocks bound to FA block indices below keep_start_block_idx.
   // See CacheManagerInterface::DropUnbackedSwaBlocks for the full contract.
@@ -145,6 +147,22 @@ class DirectCacheManager : public CacheManagerInterface,
   void DestroyFinishedRequest(int64_t req_id) override;
 
   bool IsPrefixCachingEnabled() override;
+
+  // Retrieve batch shared prefix among the current batch of scheduled requests based on input token IDs.
+  void AddBatchShared(int64_t req_id, const std::vector<int>& input_token_ids, const size_t shared_token_num,
+                      const size_t seq_token_num, const size_t logits_slice_begin,
+                      std::vector<int64_t>& shared_req_ids) override;
+
+  // Clear information about the batch shared prefix from the last batch of scheduled requests.
+  void ClearBatchShared() override;
+
+  // 作为 xfa dummy 扣下的物理页数。非昆仑派生类为 0。
+  size_t GetDummyReservedBlockNumber() const override { return 0; }
+
+ protected:
+  // KunlunDirectCacheManager 预留物理 [0, n) 作为 xfa dummy page。
+  virtual bool TryReserveDummyPage(DirectCachedBlock* cached_block, int memory_block_id);
+  virtual void CheckDummyReservation();
 
  private:
   // SWA cache manager; null when SWA is not configured.

@@ -53,6 +53,8 @@ TEST_F(QueryDoneCallableTest, CallWithFetcherForwardsResult) {
   GlobalCacheFetcher::PendingRequest pending;
   pending.req = infer_req;
   pending.total_devices = 2;
+  pending.devices_completed = 0;
+  pending.device_done_us.assign(2, -1);
   fetcher_->pending_requests_[42] = std::move(pending);
 
   // 通过 callable 模拟设备 0 完成
@@ -118,13 +120,16 @@ class MockCacheManagerForDone : public CacheManagerInterface {
               (int64_t, const std::vector<int>&, int, std::vector<FlexibleCachedCopyTask>&, size_t&), (override));
   MOCK_METHOD(Status, UpdateRequestTokens,
               (int64_t, const std::vector<int>&, size_t, std::vector<int>&, bool&, std::vector<int>&,
-               std::vector<size_t>&),
+               std::vector<size_t>&, bool),
               (override));
   MOCK_METHOD(Status, DropUnbackedSwaBlocks, (int64_t, size_t, std::vector<int>&, std::vector<size_t>&), (override));
   MOCK_METHOD(void, BeginSwaPutHold, (int64_t), (override));
   MOCK_METHOD(void, EndSwaPutHold, (int64_t), (override));
   MOCK_METHOD(void, DestroyFinishedRequest, (int64_t), (override));
   MOCK_METHOD(bool, IsPrefixCachingEnabled, (), (override));
+  MOCK_METHOD(void, AddBatchShared, (int64_t, const std::vector<int>&, size_t, size_t, size_t, std::vector<int64_t>&),
+              (override));
+  MOCK_METHOD(void, ClearBatchShared, (), (override));
 };
 
 class PutDoneCallableTest : public ::testing::Test {

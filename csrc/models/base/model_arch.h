@@ -17,6 +17,10 @@ enum class ModelArchitecture {
   ARCH_QWEN2_MOE,
   // qwen3_moe,
   ARCH_QWEN3_MOE,
+  // qwen3_5 / Qwen3.6
+  ARCH_QWEN3_5,
+  // qwen3_5_moe / Qwen3.6-MoE
+  ARCH_QWEN3_5_MOE,
   // qwen2_vl
   ARCH_QWEN2_VL,
   // qwen
@@ -45,8 +49,16 @@ enum class ModelArchitecture {
   ARCH_HY_V3,
   // DeepSeek V4
   ARCH_DEEPSEEK_V4,
+  // DeepSeek V4.1 (V4 backbone + Engram n-gram memory)
+  ARCH_DEEPSEEK_V41,
   // Kimi K3
   ARCH_KIMI_K3,
+  // Kimi Linear
+  ARCH_KIMI_LINEAR,
+  // GLM-5-next
+  ARCH_GLM5_NEXT,
+  // Qwen4-Exp (Qwen3.8-Flash-Next)
+  ARCH_QWEN4_EXP,
   // unknown
   ARCH_UNKNOWN,
 };

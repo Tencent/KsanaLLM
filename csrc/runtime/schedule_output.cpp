@@ -8,6 +8,7 @@
 #include "batch_scheduler/schedule_processor_interface.h"
 #include "distributed/packet_util.h"
 #include "ipc/core/ipc_func_serialization.h"
+#include "multimodal/embedding_store.h"
 #include "profiler/profile_event.h"
 #include "runtime/executor_infer_request.h"
 #include "utils/status.h"
@@ -18,7 +19,15 @@ namespace ksana_llm {
 // The global schedule processor, used to make mutex of serialization and schedule.
 std::shared_ptr<ScheduleProcessorInterface> ScheduleOutputParser::schedule_processor_ = nullptr;
 
-void SerializeTensor(const Tensor& tensor, void* ptr, size_t& offset) {
+bool CanShareLocalEmbeddingMemory() {
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+  return true;
+#else
+  return false;
+#endif
+}
+
+void SerializeTensor(const Tensor& tensor, void* ptr, size_t& offset, bool local_shared_memory = true) {
   KLLM_CHECK_WITH_INFO(tensor.location == MemoryLocation::LOCATION_HOST, "Only supports serializing host tensor.");
 
   SerializeVector<size_t>(tensor.shape, ptr, offset);
@@ -28,6 +37,20 @@ void SerializeTensor(const Tensor& tensor, void* ptr, size_t& offset) {
 
   size_t data_size = tensor.GetTotalBytes();
   SerializePod<size_t>(data_size, ptr, offset);
+
+  const auto region =
+      (local_shared_memory && CanShareLocalEmbeddingMemory()) ? tensor.GetEmbeddingReference() : nullptr;
+  SerializePod<bool>(region != nullptr, ptr, offset);
+  if (region) {
+    KLLM_CHECK_WITH_INFO(region->bytes == data_size, "Shared embedding tensor byte size mismatch");
+    SerializeString(region->embedding_store_id, ptr, offset);
+    SerializeString(region->name, ptr, offset);
+    SerializePod<uint64_t>(region->capacity, ptr, offset);
+    SerializePod<uint64_t>(region->generation, ptr, offset);
+    SerializePod<uint64_t>(region->offset, ptr, offset);
+    SerializePod<uint64_t>(region->bytes, ptr, offset);
+    return;
+  }
 
   uint8_t* dst = reinterpret_cast<uint8_t*>(ptr);
   std::memcpy(dst + offset, tensor.GetPtr<void>(), data_size);
@@ -43,6 +66,21 @@ void DeserializeTensor(Tensor& tensor, const void* ptr, size_t& offset) {
 
   size_t data_size = DeserializePod<size_t>(ptr, offset);
 
+  if (DeserializePod<bool>(ptr, offset)) {
+    EmbeddingReference region;
+    region.embedding_store_id = DeserializeString(ptr, offset);
+    region.name = DeserializeString(ptr, offset);
+    region.capacity = DeserializePod<uint64_t>(ptr, offset);
+    region.generation = DeserializePod<uint64_t>(ptr, offset);
+    region.offset = DeserializePod<uint64_t>(ptr, offset);
+    region.bytes = DeserializePod<uint64_t>(ptr, offset);
+    KLLM_CHECK_WITH_INFO(region.bytes == data_size, "Shared embedding tensor byte size mismatch");
+    auto mapped = EmbeddingStore::MapForTensor(region);
+    tensor = Tensor::FromExternalMemory(MemoryLocation::LOCATION_HOST, dtype, shape, mapped.get(), mapped,
+                                        std::make_shared<EmbeddingReference>(std::move(region)));
+    return;
+  }
+
   const uint8_t* src = reinterpret_cast<const uint8_t*>(ptr);
 
   tensor = Tensor(MemoryLocation::LOCATION_HOST, dtype, shape);
@@ -50,10 +88,10 @@ void DeserializeTensor(Tensor& tensor, const void* ptr, size_t& offset) {
   offset += data_size;
 }
 
-void SerializeVectorOfTensor(const std::vector<Tensor>& tensors, void* ptr, size_t& offset) {
+void SerializeVectorOfTensor(const std::vector<Tensor>& tensors, void* ptr, size_t& offset, bool local_shared_memory) {
   SerializePod<size_t>(tensors.size(), ptr, offset);
   for (size_t i = 0; i < tensors.size(); i++) {
-    SerializeTensor(tensors[i], ptr, offset);
+    SerializeTensor(tensors[i], ptr, offset, local_shared_memory);
   }
 }
 
@@ -65,7 +103,8 @@ void DeserializeVectorOfTensor(std::vector<Tensor>& tensors, const void* ptr, si
   }
 }
 
-static Status SerializeEmbeddingSlice(const EmbeddingSlice& embedding_slice, void* ptr, size_t& offset) {
+static Status SerializeEmbeddingSlice(const EmbeddingSlice& embedding_slice, void* ptr, size_t& offset,
+                                      bool local_shared_memory) {
   // pos
   SerializeVector<int>(embedding_slice.pos, ptr, offset);
 
@@ -73,10 +112,10 @@ static Status SerializeEmbeddingSlice(const EmbeddingSlice& embedding_slice, voi
   SerializeVectorOfVector<float>(embedding_slice.embeddings, ptr, offset);
 
   // embedding_tensors
-  SerializeVectorOfTensor(embedding_slice.embedding_tensors, ptr, offset);
+  SerializeVectorOfTensor(embedding_slice.embedding_tensors, ptr, offset, local_shared_memory);
 
   // additional_tensors
-  SerializeVectorOfTensor(embedding_slice.additional_tensors, ptr, offset);
+  SerializeVectorOfTensor(embedding_slice.additional_tensors, ptr, offset, local_shared_memory);
 
   return Status();
 }
@@ -254,9 +293,8 @@ static Status DeserializeStructuredGeneratorConfig(StructuredGeneratorConfig& co
   // constraint_spec
   config.constraint_spec = DeserializeString(ptr, offset);
 
-  KLLM_LOG_DEBUG << "Deserialized StructuredGeneratorConfig: "
-                 << "constraint_type=" << static_cast<int>(config.constraint_type)
-                 << ", constraint_spec=" << config.constraint_spec;
+  KLLM_LOG_DEBUG << "Deserialized StructuredGeneratorConfig: " << "constraint_type="
+                 << static_cast<int>(config.constraint_type) << ", constraint_spec=" << config.constraint_spec;
 
   return Status();
 }
@@ -277,7 +315,8 @@ static const InferRequestSerializationSnapshot* FindReqSnapshot(
 
 static Status SerializeInferRequests(
     const std::vector<std::shared_ptr<InferRequest>>& infer_reqs,
-    const std::unordered_map<int64_t, InferRequestSerializationSnapshot>* req_snapshots, void* ptr, size_t& offset) {
+    const std::unordered_map<int64_t, InferRequestSerializationSnapshot>* req_snapshots, void* ptr, size_t& offset,
+    bool local_shared_memory) {
   // vec size
   SerializePod<size_t>(infer_reqs.size(), ptr, offset);
 
@@ -285,6 +324,7 @@ static Status SerializeInferRequests(
     const InferRequestSerializationSnapshot* snap = FindReqSnapshot(req_snapshots, req->req_id);
     // req_id
     SerializePod<int64_t>(req->req_id, ptr, offset);
+    SerializePod<uint8_t>(static_cast<uint8_t>(req->internal_warmup), ptr, offset);
 
     // logits_custom_length
     SerializePod<size_t>(req->logits_custom_length, ptr, offset);
@@ -361,13 +401,14 @@ static Status SerializeInferRequests(
     SerializeVector<int>(req->sampling_result_tokens, ptr, offset);
 
     // infer_stage
-    SerializeEnum<InferStage>(req->infer_stage, ptr, offset);
+    SerializeEnum<InferStage>(snap ? snap->infer_stage : req->infer_stage, ptr, offset);
 
     // step
     SerializePod<int>(snap ? snap->step : req->step, ptr, offset);
 
     // kv_cached_token_num
     SerializePod<int>(snap ? snap->kv_cached_token_num : req->kv_cached_token_num, ptr, offset);
+    SerializePod<size_t>(snap ? snap->fa_cached_token_num : req->fa_cached_token_num, ptr, offset);
     // kv_from_remote (pd_v2). Mirrors the patch path; see SerializeInferRequestPatches.
     // Without this, the FIRST-time send of a PD request lands on the
     // Executor with kv_from_remote=false, which routes ForwardRequest::GetType
@@ -412,6 +453,10 @@ static Status SerializeInferRequests(
 
     // prefix_cache_len
     SerializePod<int>(snap ? snap->prefix_cache_len : req->prefix_cache_len, ptr, offset);
+    SerializePod<int>(snap ? snap->nextn_boundary_src_block : req->nextn_boundary_src_block, ptr, offset);
+
+    // shared_req_ids (intra-batch prefix sharing)
+    SerializeVector<int64_t>(req->shared_req_ids, ptr, offset);
 
     // flexible_cached_copy_tasks, not supported
 
@@ -427,8 +472,8 @@ static Status SerializeInferRequests(
     // input_refit_embedding
     // NOTE(jinxcwu) 只在context需要多模态数据，需要放在infer_stage后面
     // TODO(jinxcwu) 这里好像只调用一次，可以不用做判断
-    if (req->infer_stage == InferStage::kContext) {
-      SerializeEmbeddingSlice(req->input_refit_embedding, ptr, offset);
+    if ((snap ? snap->infer_stage : req->infer_stage) == InferStage::kContext) {
+      SerializeEmbeddingSlice(req->input_refit_embedding, ptr, offset, local_shared_memory);
     }
 
     // need_recreate_generator (serialize first to decide whether to serialize config)
@@ -439,18 +484,56 @@ static Status SerializeInferRequests(
       SerializeStructuredGeneratorConfig(req->structured_generator_config, ptr, offset);
     }
 
-    // pd_v2: Decode-side KV pool routing. Travels with the **first**
-    // (full) ExecutorInferRequest only — same convention as
-    // structured_generator_config above. Subsequent patches don't
-    // re-transmit. Empty vector = non-pd_v2, no overhead.
-    SerializePod<size_t>(req->pd_v2.decode_targets.size(), ptr, offset);
-    for (const auto& t : req->pd_v2.decode_targets) {
-      SerializePod<uint32_t>(t.decode_attn_tp_rank_in_group, ptr, offset);
-      SerializePod<uint64_t>(t.kv_pool_base_va, ptr, offset);
-      SerializeVector<int>(t.kv_block_ids, ptr, offset);
+    // pd_v2 DecodeTopology: Decode-side KV pool routing (folds DeepSeek-V4
+    // SWA/compressor-state targets into the PP stages model). Travels with
+    // the **first** (full) ExecutorInferRequest only — same convention as
+    // structured_generator_config above. Empty stages = non-pd_v2, no overhead.
+    const auto& topo = req->pd_v2.decode_topology;
+    SerializePod<uint32_t>(topo.attn_tp_decode, ptr, offset);
+    SerializePod<uint32_t>(topo.attn_dp_group_id, ptr, offset);
+    SerializePod<uint64_t>(topo.element_size, ptr, offset);
+    SerializePod<uint32_t>(topo.cached_block_count, ptr, offset);
+    SerializePod<uint32_t>(topo.decode_prefix_cache_offset, ptr, offset);
+    SerializeVector<int>(topo.kv_block_ids, ptr, offset);
+    // DeepSeek-V4 SWA shared fields (mirror deserialize side below).
+    SerializeVector<int>(topo.swa_kv_block_ids, ptr, offset);
+    SerializeVector<uint32_t>(topo.swa_block_idx_offsets, ptr, offset);
+    SerializePod<uint32_t>(topo.swa_cached_block_count, ptr, offset);
+    // DeepSeek-V4 PP cross-stage compressor slot (chief-authority). The ONLY channel that
+    // carries the adopted slot to the remote PP-worker decode executor (the per-stage
+    // state_targets slot lives only in the Prefill-bound topology). -1 when absent.
+    SerializePod<int32_t>(topo.pd_v2_compressor_slot, ptr, offset);
+    SerializePod<size_t>(topo.stages.size(), ptr, offset);
+    for (const auto& st : topo.stages) {
+      SerializePod<uint32_t>(st.stage_idx, ptr, offset);
+      SerializePod<uint32_t>(st.layer_lo, ptr, offset);
+      SerializePod<uint32_t>(st.layer_hi, ptr, offset);
+      SerializePod<uint32_t>(st.nextn_lo, ptr, offset);
+      SerializePod<uint32_t>(st.nextn_hi, ptr, offset);
+      SerializePod<uint32_t>(st.node_layer_num, ptr, offset);
+      SerializeString(st.inference_addr, ptr, offset);
+      SerializePod<uint64_t>(st.block_size, ptr, offset);
+      SerializePod<size_t>(st.kv_pool_base_va.size(), ptr, offset);
+      for (uint64_t va : st.kv_pool_base_va) {
+        SerializePod<uint64_t>(va, ptr, offset);
+      }
+      // Per-layer prefix-sum KV offsets inside one block (non-uniform models;
+      // empty ⇒ legacy element_size stride). Both ends of this IPC are the same
+      // build, so no schema-evolution concern — only keep the two sides in sync.
+      SerializeVector<uint64_t>(st.layer_offsets, ptr, offset);
+      // DeepSeek-V4 per-rank SWA/compressor-state targets.
+      SerializePod<size_t>(st.state_targets.size(), ptr, offset);
+      for (const auto& t : st.state_targets) {
+        SerializePod<uint64_t>(t.swa_kv_pool_base_va, ptr, offset);
+        SerializePod<uint64_t>(t.c128_state_base_va, ptr, offset);
+        SerializePod<int32_t>(t.decode_compressor_slot_id, ptr, offset);
+        SerializePod<uint64_t>(t.c128_slot_stride_bytes, ptr, offset);
+        SerializePod<uint64_t>(t.c4_state_base_va, ptr, offset);
+        SerializePod<uint64_t>(t.c4_slot_stride_bytes, ptr, offset);
+        SerializePod<uint64_t>(t.c4_indexer_state_base_va, ptr, offset);
+        SerializePod<uint64_t>(t.c4_indexer_slot_stride_bytes, ptr, offset);
+      }
     }
-    SerializeString(req->pd_v2.decode_engine_inference_addr, ptr, offset);
-    SerializePod<uint32_t>(req->pd_v2.decode_attn_dp_group_id, ptr, offset);
   }
 
   return Status();
@@ -466,6 +549,7 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
 
     // req_id
     req->req_id = DeserializePod<int64_t>(ptr, offset);
+    req->internal_warmup = static_cast<InternalWarmupType>(DeserializePod<uint8_t>(ptr, offset));
 
     // logits_custom_length
     req->logits_custom_length = DeserializePod<size_t>(ptr, offset);
@@ -547,6 +631,7 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
 
     // kv_cached_token_num
     req->kv_cached_token_num = DeserializePod<int>(ptr, offset);
+    req->fa_cached_token_num = DeserializePod<size_t>(ptr, offset);
 
     // kv_from_remote (pd_v2). See SerializeInferRequests for rationale.
     req->kv_from_remote = DeserializePod<bool>(ptr, offset);
@@ -573,6 +658,11 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
 
     // prefix_cache_len
     req->prefix_cache_len = DeserializePod<int>(ptr, offset);
+    req->nextn_boundary_src_block = DeserializePod<int>(ptr, offset);
+    InheritNextnCacheFromPrefixHit(req->spec_state, req->prefix_cache_len);
+
+    // shared_req_ids (intra-batch prefix sharing)
+    DeserializeVector<int64_t>(req->shared_req_ids, ptr, offset);
 
     // flexible_cached_copy_tasks, not supported
 
@@ -598,17 +688,54 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
       DeserializeStructuredGeneratorConfig(req->structured_generator_config, ptr, offset);
     }
 
-    // pd_v2: Decode-side KV pool routing (mirror of serialize side above).
     {
-      const size_t target_count = DeserializePod<size_t>(ptr, offset);
-      req->pd_v2_decode_targets.resize(target_count);
-      for (size_t i = 0; i < target_count; ++i) {
-        req->pd_v2_decode_targets[i].decode_attn_tp_rank_in_group = DeserializePod<uint32_t>(ptr, offset);
-        req->pd_v2_decode_targets[i].kv_pool_base_va = DeserializePod<uint64_t>(ptr, offset);
-        DeserializeVector<int>(req->pd_v2_decode_targets[i].kv_block_ids, ptr, offset);
+      auto& topo = req->pd_v2_decode_topology;
+      topo.attn_tp_decode = DeserializePod<uint32_t>(ptr, offset);
+      topo.attn_dp_group_id = DeserializePod<uint32_t>(ptr, offset);
+      topo.element_size = DeserializePod<uint64_t>(ptr, offset);
+      topo.cached_block_count = DeserializePod<uint32_t>(ptr, offset);
+      topo.decode_prefix_cache_offset = DeserializePod<uint32_t>(ptr, offset);
+      DeserializeVector<int>(topo.kv_block_ids, ptr, offset);
+      // DeepSeek-V4 SWA shared fields (mirror serialize side above).
+      DeserializeVector<int>(topo.swa_kv_block_ids, ptr, offset);
+      DeserializeVector<uint32_t>(topo.swa_block_idx_offsets, ptr, offset);
+      topo.swa_cached_block_count = DeserializePod<uint32_t>(ptr, offset);
+      // DeepSeek-V4 PP cross-stage compressor slot (chief-authority) — mirror serialize.
+      topo.pd_v2_compressor_slot = DeserializePod<int32_t>(ptr, offset);
+      const size_t stage_count = DeserializePod<size_t>(ptr, offset);
+      topo.stages.resize(stage_count);
+      for (size_t i = 0; i < stage_count; ++i) {
+        auto& st = topo.stages[i];
+        st.stage_idx = DeserializePod<uint32_t>(ptr, offset);
+        st.layer_lo = DeserializePod<uint32_t>(ptr, offset);
+        st.layer_hi = DeserializePod<uint32_t>(ptr, offset);
+        st.nextn_lo = DeserializePod<uint32_t>(ptr, offset);
+        st.nextn_hi = DeserializePod<uint32_t>(ptr, offset);
+        st.node_layer_num = DeserializePod<uint32_t>(ptr, offset);
+        st.inference_addr = DeserializeString(ptr, offset);
+        st.block_size = DeserializePod<uint64_t>(ptr, offset);
+        const size_t va_count = DeserializePod<size_t>(ptr, offset);
+        st.kv_pool_base_va.resize(va_count);
+        for (size_t j = 0; j < va_count; ++j) {
+          st.kv_pool_base_va[j] = DeserializePod<uint64_t>(ptr, offset);
+        }
+        // Per-layer prefix-sum KV offsets inside one block (see serialize side).
+        DeserializeVector<uint64_t>(st.layer_offsets, ptr, offset);
+        // DeepSeek-V4 per-rank SWA/compressor-state targets.
+        const size_t state_count = DeserializePod<size_t>(ptr, offset);
+        st.state_targets.resize(state_count);
+        for (size_t k = 0; k < state_count; ++k) {
+          auto& t = st.state_targets[k];
+          t.swa_kv_pool_base_va = DeserializePod<uint64_t>(ptr, offset);
+          t.c128_state_base_va = DeserializePod<uint64_t>(ptr, offset);
+          t.decode_compressor_slot_id = DeserializePod<int32_t>(ptr, offset);
+          t.c128_slot_stride_bytes = DeserializePod<uint64_t>(ptr, offset);
+          t.c4_state_base_va = DeserializePod<uint64_t>(ptr, offset);
+          t.c4_slot_stride_bytes = DeserializePod<uint64_t>(ptr, offset);
+          t.c4_indexer_state_base_va = DeserializePod<uint64_t>(ptr, offset);
+          t.c4_indexer_slot_stride_bytes = DeserializePod<uint64_t>(ptr, offset);
+        }
       }
-      req->pd_v2_decode_engine_inference_addr = DeserializeString(ptr, offset);
-      req->pd_v2_decode_attn_dp_group_id = DeserializePod<uint32_t>(ptr, offset);
     }
 
     infer_reqs.push_back(req);
@@ -637,6 +764,7 @@ static Status SerializeInferRequestPatches(const std::vector<std::shared_ptr<Inf
 
     // kv_cached_token_num
     SerializePod<size_t>(req->kv_cached_token_num, ptr, offset);
+    SerializePod<size_t>(req->fa_cached_token_num, ptr, offset);
 
     // kv_from_remote (pd_v2)
     SerializePod<bool>(req->kv_from_remote, ptr, offset);
@@ -646,6 +774,9 @@ static Status SerializeInferRequestPatches(const std::vector<std::shared_ptr<Inf
 
     // prefix_cache_len
     SerializePod<int>(req->prefix_cache_len, ptr, offset);
+
+    // shared_req_ids (intra-batch prefix sharing)
+    SerializeVector<int64_t>(req->shared_req_ids, ptr, offset);
 
     // delta_kv_cache_blocks
     SerializeVector<int>(req->delta_kv_cache_blocks, ptr, offset);
@@ -696,6 +827,7 @@ static Status DeserializeInferRequestPatches(std::vector<std::shared_ptr<InferRe
 
     // kv_cached_token_num
     req_patch->kv_cached_token_num = DeserializePod<size_t>(ptr, offset);
+    req_patch->fa_cached_token_num = DeserializePod<size_t>(ptr, offset);
 
     // kv_from_remote (pd_v2)
     req_patch->kv_from_remote = DeserializePod<bool>(ptr, offset);
@@ -705,6 +837,9 @@ static Status DeserializeInferRequestPatches(std::vector<std::shared_ptr<InferRe
 
     // prefix_cache_len
     req_patch->prefix_cache_len = DeserializePod<int>(ptr, offset);
+
+    // shared_req_ids (intra-batch prefix sharing)
+    DeserializeVector<int64_t>(req_patch->shared_req_ids, ptr, offset);
 
     // delta_kv_cache_blocks
     DeserializeVector<int>(req_patch->delta_kv_cache_blocks, ptr, offset);
@@ -736,6 +871,10 @@ static Status DeserializeInferRequestPatches(std::vector<std::shared_ptr<InferRe
 }
 
 size_t ScheduleOutputParser::GetSerializedSize(const ScheduleOutput* schedule_output) {
+  if (!schedule_output->build_ahead_tokens.empty()) {
+    return 2 * sizeof(uint32_t) + 2 * sizeof(size_t) +
+           schedule_output->build_ahead_tokens.size() * sizeof(std::pair<int64_t, int>);
+  }
   // Use a large enough memory temporarily, change to really size layer.
   return 64 * 1024 * 1024;
 }
@@ -744,21 +883,23 @@ void ScheduleOutputParser::SetScheduleProcessor(const std::shared_ptr<SchedulePr
   schedule_processor_ = schedule_processor;
 }
 
-Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes) {
-  PROFILE_EVENT_SCOPE(serialize_schedule_output_total, "Engine.SerializeScheduleOutput.Total");
+Status ScheduleOutputParser::SnapshotTransferState(ScheduleOutput* schedule_output) {
+  PROFILE_EVENT_SCOPE(snapshot_transfer_state_total, "Engine.SnapshotTransferState.Total");
   KLLM_CHECK_WITH_INFO(schedule_processor_ != nullptr,
-                       "ScheduleOutputParser::schedule_processor_ is nullptr when serializing. "
-                       "Please call ScheduleOutputParser::SetScheduleProcessor(...) before SerializeScheduleOutput.");
-  {
-    PROFILE_EVENT_SCOPE(serialize_lock_wait, "Engine.SerializeScheduleOutput.LockWait");
-    schedule_processor_->Lock();
-  }
+                       "ScheduleOutputParser::schedule_processor_ is nullptr. "
+                       "Call SetScheduleProcessor before SnapshotTransferState.");
+
+  schedule_output->running_reqs_full.clear();
+  schedule_output->running_req_patches.clear();
+
   // 按 patch_transfer 分流: full transfer 走 InferRequest, 增量走 InferRequestPatch.
   // patch_transfer 与 forwarding_tokens 等字段均优先读 req_serialization_snapshots (见 schedule_output.h).
-  std::vector<std::shared_ptr<InferRequest>> full_running_reqs;
-  std::vector<std::shared_ptr<InferRequestPatch>> patch_running_reqs;
   {
-    PROFILE_EVENT_SCOPE(serialize_under_lock, "Engine.SerializeScheduleOutput.UnderLock");
+    PROFILE_EVENT_SCOPE(snapshot_lock_wait, "Engine.SnapshotTransferState.LockWait");
+    schedule_processor_->Lock();
+  }
+  {
+    PROFILE_EVENT_SCOPE(snapshot_under_lock, "Engine.SnapshotTransferState.UnderLock");
     for (const auto& req : schedule_output->running_reqs) {
       bool patch_transfer = req->patch_transfer;
       auto snap_it_pt = schedule_output->req_serialization_snapshots.find(req->req_id);
@@ -767,7 +908,13 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
         patch_transfer = snap_it_pt->second.patch_transfer;
       }
       if (!patch_transfer) {
-        full_running_reqs.push_back(req);
+        schedule_output->running_reqs_full.push_back(req);
+        // Advance forwarding_tokens_synced_num to the
+        // serialized token count so the first patch after a full transfer
+        // resumes from this offset instead of resending the whole prompt.
+        req->forwarding_tokens_synced_num = snap_it_pt != schedule_output->req_serialization_snapshots.end()
+                                                ? snap_it_pt->second.forwarding_tokens.size()
+                                                : req->forwarding_tokens.size();
         continue;
       }
 
@@ -777,22 +924,32 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
       patch_req->req_id = req->req_id;
       patch_req->infer_stage = req->infer_stage;
       patch_req->prefix_cache_len = req->prefix_cache_len;
+      // shared_req_ids (intra-batch prefix sharing, recomputed each Schedule)
+      patch_req->shared_req_ids = req->shared_req_ids;
       // pd_v2: kv_from_remote is per-request (not snapshot-tracked), so it is set
       // directly here; the remaining fields are populated from the snapshot below.
       patch_req->kv_from_remote = req->pd_v2.kv_from_remote;
       // pd_v2 split-fuse: default to live; overridden by snapshot below when
       // present (snapshot is the race-free source, same as `step`).
       patch_req->is_last_prefill_step = req->is_last_prefill_step;
-      patch_req->forwarding_tokens_offset = 0;
+      // kv_cache_blocks are transferred in full, not incrementally.
       patch_req->kv_cache_blocks_offset = 0;
+
+      // forwarding_tokens follows the launch-time snapshot (race-free source)
+      // when present, same as the full-transfer path.
+      const std::vector<int>* forwarding_tokens = &req->forwarding_tokens;
+      size_t kv_cached_token_num = req->kv_cached_token_num;
 
       auto snap_it = schedule_output->req_serialization_snapshots.find(req->req_id);
       if (snap_it != schedule_output->req_serialization_snapshots.end()) {
         const auto& snap = snap_it->second;
+        forwarding_tokens = &snap.forwarding_tokens;
+        kv_cached_token_num = snap.kv_cached_token_num;
+        patch_req->infer_stage = snap.infer_stage;
         patch_req->kv_cached_token_num = snap.kv_cached_token_num;
+        patch_req->fa_cached_token_num = snap.fa_cached_token_num;
         patch_req->forwarding_tokens_draft_num = snap.forwarding_tokens_draft_num;
         patch_req->sampling_token_num = snap.sampling_token_num;
-        patch_req->delta_forwarding_tokens = snap.forwarding_tokens;
         patch_req->delta_kv_cache_blocks = snap.kv_cache_blocks;
         patch_req->swa_kv_cache_blocks = snap.swa_kv_cache_blocks;
         patch_req->swa_kv_cache_block_idx_offsets = snap.swa_kv_cache_block_idx_offsets;
@@ -802,47 +959,90 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
         patch_req->is_last_prefill_step = snap.is_last_prefill_step;
       } else {
         patch_req->kv_cached_token_num = req->kv_cached_token_num;
+        patch_req->fa_cached_token_num = req->fa_cached_token_num;
         patch_req->forwarding_tokens_draft_num = req->forwarding_tokens_draft_num;
         patch_req->sampling_token_num = req->sampling_token_num;
-        // TODO(yancyliu): transfer full forwarding_tokens & kv_cache_blocks now, change to incremental later.
-        patch_req->delta_forwarding_tokens = req->forwarding_tokens;
         patch_req->delta_kv_cache_blocks = req->kv_cache_blocks;
         patch_req->swa_kv_cache_blocks = req->swa_kv_cache_blocks;
         patch_req->swa_kv_cache_block_idx_offsets = req->swa_kv_cache_block_idx_offsets;
         patch_req->mamba_kv_cache_block_id = req->mamba_kv_cache_block_id;
       }
 
-      patch_running_reqs.push_back(patch_req);
-    }
+      // Incremental forwarding_tokens transfer: only send tokens not yet synced
+      // to the executor side. Clamp synced_num to kv_cached_token_num so
+      // draft-token rejection (which shrinks forwarding_tokens) resends from a
+      // safe prefix.
+      const size_t safe_tokens_synced =
+          std::min(std::min(req->forwarding_tokens_synced_num, kv_cached_token_num), forwarding_tokens->size());
+      patch_req->forwarding_tokens_offset = safe_tokens_synced;
+      patch_req->delta_forwarding_tokens.assign(forwarding_tokens->begin() + safe_tokens_synced,
+                                                forwarding_tokens->end());
+      req->forwarding_tokens_synced_num = forwarding_tokens->size();
 
-    SerializeInit(*bytes);
-
-    // schedule_id
-    SerializePod<size_t>(schedule_output->schedule_id, ptr, *bytes);
-
-    // enable_profile_metrics + schedule_dispatch_time_ns
-    SerializePod<bool>(schedule_output->enable_profile_metrics, ptr, *bytes);
-    SerializePod<int64_t>(schedule_output->schedule_dispatch_time_ns, ptr, *bytes);
-
-    // finish_req_ids
-    SerializeVectorOfVector(schedule_output->finish_req_ids, ptr, *bytes);
-
-    // recompute_req_ids（必须在 finish_req_ids 之后，反序列化顺序需保持一致）
-    SerializeVectorOfVector<int64_t>(schedule_output->recompute_req_ids, ptr, *bytes);
-
-    // running reqs or executor running reqs.
-    // NOTE: Use lock & unlock here, because running_reqs maybe modified in scheduler thread.
-    // And this will cause wrong serialized bytes.
-    {
-      PROFILE_EVENT_SCOPE(serialize_full_reqs, "Engine.SerializeScheduleOutput.FullReqs");
-      SerializeInferRequests(full_running_reqs, &schedule_output->req_serialization_snapshots, ptr, *bytes);
-    }
-    {
-      PROFILE_EVENT_SCOPE(serialize_patch_reqs, "Engine.SerializeScheduleOutput.PatchReqs");
-      SerializeInferRequestPatches(patch_running_reqs, ptr, *bytes);
+      schedule_output->running_req_patches.push_back(std::move(patch_req));
     }
   }
   schedule_processor_->Unlock();
+
+  return Status();
+}
+
+Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes,
+                                                     bool local_shared_memory) {
+  PROFILE_EVENT_SCOPE(serialize_schedule_output_total, "Engine.SerializeScheduleOutput.Total");
+  SerializeInit(*bytes);
+
+  SerializePod<uint32_t>(kScheduleOutputIpcMagic, ptr, *bytes);
+  SerializePod<uint32_t>(kScheduleOutputIpcVersion, ptr, *bytes);
+
+  // schedule_id
+  SerializePod<size_t>(schedule_output->schedule_id, ptr, *bytes);
+  SerializeVector<std::pair<int64_t, int>>(schedule_output->build_ahead_tokens, ptr, *bytes);
+  if (!schedule_output->build_ahead_tokens.empty()) {
+    return Status();
+  }
+  SerializeVector<std::pair<int64_t, size_t>>(schedule_output->build_ahead_dependencies, ptr, *bytes);
+
+  KLLM_CHECK_WITH_INFO(schedule_processor_ != nullptr,
+                       "ScheduleOutputParser::schedule_processor_ is nullptr when serializing. "
+                       "Please call ScheduleOutputParser::SetScheduleProcessor(...) before SerializeScheduleOutput.");
+
+  // enable_profile_metrics + schedule_dispatch_time_ns + ModelPerf capture range
+  SerializePod<bool>(schedule_output->enable_profile_metrics, ptr, *bytes);
+  SerializePod<int64_t>(schedule_output->schedule_dispatch_time_ns, ptr, *bytes);
+  SerializePod<bool>(schedule_output->model_perf_config.capture_start, ptr, *bytes);
+  SerializePod<bool>(schedule_output->model_perf_config.capture_stop, ptr, *bytes);
+  SerializePod<bool>(schedule_output->model_perf_config.sync_ops, ptr, *bytes);
+  SerializePod<bool>(schedule_output->model_perf_config.tensor_save.enabled, ptr, *bytes);
+  SerializeString(schedule_output->model_perf_config.tensor_save.batch_id, ptr, *bytes);
+  SerializePod<uint32_t>(schedule_output->model_perf_config.tensor_save.round, ptr, *bytes);
+  SerializeString(schedule_output->model_perf_config.tensor_save.output_dir, ptr, *bytes);
+  SerializeString(schedule_output->model_perf_config.tensor_save.format, ptr, *bytes);
+  SerializePod<uint32_t>(schedule_output->model_perf_config.tensor_save.txt_elemt_size, ptr, *bytes);
+
+  // finish_req_ids
+  SerializeVectorOfVector(schedule_output->finish_req_ids, ptr, *bytes);
+
+  // recompute_req_ids（必须在 finish_req_ids 之后，反序列化顺序需保持一致）
+  SerializeVectorOfVector<int64_t>(schedule_output->recompute_req_ids, ptr, *bytes);
+
+  // live_req_ids（引擎侧全量存活请求集合，见 ScheduleOutput::live_req_ids）
+  SerializeVector<int64_t>(schedule_output->live_req_ids, ptr, *bytes);
+
+  // running reqs or executor running reqs, precomputed by SnapshotTransferState.
+  // NOTE: Use lock & unlock here, because running_reqs maybe modified in scheduler thread.
+  // And this will cause wrong serialized bytes.
+  {
+    PROFILE_EVENT_SCOPE(serialize_full_reqs, "Engine.SerializeScheduleOutput.FullReqs");
+    schedule_processor_->Lock();
+    SerializeInferRequests(schedule_output->running_reqs_full, &schedule_output->req_serialization_snapshots, ptr,
+                           *bytes, local_shared_memory);
+    schedule_processor_->Unlock();
+  }
+  // The patches were snapshotted by SnapshotTransferState and are immutable
+  // afterwards, so no lock is needed here. This keeps repeated serialization
+  // (local dispatch + distributed send) idempotent.
+  SerializeInferRequestPatches(schedule_output->running_req_patches, ptr, *bytes);
 
   // NOTE: structured_generator_configs and need_create_generator_req_ids are now
   // embedded in each ExecutorInferRequest, so we don't need to serialize them separately
@@ -854,18 +1054,46 @@ Status ScheduleOutputParser::DeserializeScheduleOutput(const void* ptr, Schedule
   PROFILE_EVENT_SCOPE(deserialize_schedule_output_total, "Executor.DeserializeScheduleOutput.Total");
   size_t offset = 0;
 
+  schedule_output->ResetDataForWorkers();
+
+  const uint32_t magic = DeserializePod<uint32_t>(ptr, offset);
+  const uint32_t version = DeserializePod<uint32_t>(ptr, offset);
+  KLLM_CHECK_WITH_INFO(magic == kScheduleOutputIpcMagic,
+                       "ScheduleOutput IPC magic mismatch; engine and executor may be from different builds.");
+  KLLM_CHECK_WITH_INFO(version == kScheduleOutputIpcVersion,
+                       "ScheduleOutput IPC version mismatch; engine and executor must be upgraded together.");
+
   // schedule_id
   schedule_output->schedule_id = DeserializePod<size_t>(ptr, offset);
 
-  // enable_profile_metrics + schedule_dispatch_time_ns
+  DeserializeVector<std::pair<int64_t, int>>(schedule_output->build_ahead_tokens, ptr, offset);
+  if (!schedule_output->build_ahead_tokens.empty()) {
+    schedule_output->ClearRunningReqs();
+    return Status();
+  }
+  DeserializeVector<std::pair<int64_t, size_t>>(schedule_output->build_ahead_dependencies, ptr, offset);
+
+  // enable_profile_metrics + schedule_dispatch_time_ns + ModelPerf capture range
   schedule_output->enable_profile_metrics = DeserializePod<bool>(ptr, offset);
   schedule_output->schedule_dispatch_time_ns = DeserializePod<int64_t>(ptr, offset);
+  schedule_output->model_perf_config.capture_start = DeserializePod<bool>(ptr, offset);
+  schedule_output->model_perf_config.capture_stop = DeserializePod<bool>(ptr, offset);
+  schedule_output->model_perf_config.sync_ops = DeserializePod<bool>(ptr, offset);
+  schedule_output->model_perf_config.tensor_save.enabled = DeserializePod<bool>(ptr, offset);
+  schedule_output->model_perf_config.tensor_save.batch_id = DeserializeString(ptr, offset);
+  schedule_output->model_perf_config.tensor_save.round = DeserializePod<uint32_t>(ptr, offset);
+  schedule_output->model_perf_config.tensor_save.output_dir = DeserializeString(ptr, offset);
+  schedule_output->model_perf_config.tensor_save.format = DeserializeString(ptr, offset);
+  schedule_output->model_perf_config.tensor_save.txt_elemt_size = DeserializePod<uint32_t>(ptr, offset);
 
   // finish_req_ids
   DeserializeVectorOfVector(schedule_output->finish_req_ids, ptr, offset);
 
   // recompute_req_ids（与序列化顺序保持一致）
   DeserializeVectorOfVector<int64_t>(schedule_output->recompute_req_ids, ptr, offset);
+
+  // live_req_ids（与序列化顺序保持一致）
+  DeserializeVector<int64_t>(schedule_output->live_req_ids, ptr, offset);
 
   // running reqs.
   {
@@ -919,7 +1147,9 @@ void ScheduleOutputPool::PutSendScheduleOutput(ScheduleOutput* schedule_output) 
 
   size_t serialized_bytes;
   packet->type = PacketType::CONTROL_REQ_SCHEDULE;
-  ScheduleOutputParser::SerializeScheduleOutput(schedule_output, packet->body, &serialized_bytes);
+  // A POSIX shm name is only valid on this worker. Keep the byte payload for
+  // distributed engine-to-engine transport until receiver-local arenas exist.
+  ScheduleOutputParser::SerializeScheduleOutput(schedule_output, packet->body, &serialized_bytes, false);
   packet->size = serialized_bytes;
 
   serialized_send_queue_.Put(packet);

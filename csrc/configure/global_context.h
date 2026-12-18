@@ -7,19 +7,53 @@
 
 #include "configure/environment.h"
 #include "configure/schedule_config_parser.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 
 class GlobalContext {
  public:
+  // attn_cp_size defaults to 1 (CP disabled) so the ~50 existing call sites — most of
+  // them CP-unrelated tests — keep compiling and behaving exactly as before.
   GlobalContext(const size_t tensor_parallel_size, const size_t attn_data_parallel_size,
-                const size_t max_multi_batch_size, std::shared_ptr<Environment> env);
+                const size_t max_multi_batch_size, std::shared_ptr<Environment> env, const size_t attn_cp_size = 1,
+                const int deployment_mode = 0, const int decode_grouping = 0);
 
   size_t GetTensorParallelSize() { return tensor_parallel_size_; }
+  // tp/dp: the head-sharding width of one TP group.
   size_t GetAttentionTensorParallelSize() { return tensor_parallel_size_ / attn_data_parallel_size_; }
   size_t GetAttentionDataParallelSize() { return attn_data_parallel_size_; }
+  size_t GetContextParallelSize() { return attn_cp_size_; }
+  int GetDeploymentMode() { return deployment_mode_; }
+  int GetDecodeGrouping() { return decode_grouping_; }
 
-  inline bool IsRunContextDecodeAndDecodeSerially() { return is_contextdecode_and_decode_run_serially_; }
+  // tp/cp: the width of one ATTN_TP group, which is what the CP group topology is built on.
+  // Distinct from GetAttentionTensorParallelSize() (= tp/dp); feeding the tp/dp value into the CP
+  // topology gives every rank its own colour and yields degenerate size-1 CP groups.
+  size_t GetAttentionTensorParallelSizeForCp() { return tensor_parallel_size_ / attn_cp_size_; }
+
+  // The actual head-sharding width attention weights (o_proj/kv_b_proj/q_b_proj and head_num_per_tp)
+  // must use: tp/dp when CP is disabled (matches the pre-CP behavior GetAttentionTensorParallelSize()
+  // already gives), tp/cp when CP is active. attn_data_parallel_size>1 and attn_cp_size>1 are
+  // mutually exclusive (enforced at config-parse time), so exactly one of the two divisors is ever
+  // > 1 and tp/(dp*cp) collapses to whichever one applies.
+  size_t GetAttentionWeightShardSize() { return tensor_parallel_size_ / (attn_data_parallel_size_ * attn_cp_size_); }
+
+  // deployment_mode == 1 ("add-card"): under the add-card topology each CP group is an independent
+  // tp-width replica of the model, so the MoE shared-expert weights must shard on the GROUP's width
+  // (tensor_parallel_size_ / attn_cp_size_) rather than the node's full width. The matching
+  // group-scoped AllReduce lives in DeepSeekV4DecoderLayer::Forward.
+  //
+  // IMPORTANT: this getter is for the shared expert ONLY. embed_tokens / lm_head must keep using
+  // GetTensorParallelSize().
+  //
+  // deployment_mode == 0 (or attn_cp_size_==1) returns tensor_parallel_size_ unchanged.
+  size_t GetModelTensorParallelSize() {
+    if (attn_cp_size_ > 1 && deployment_mode_ == 1) {
+      return tensor_parallel_size_ / attn_cp_size_;
+    }
+    return tensor_parallel_size_;
+  }
 
   inline bool IsGemmFp8Supported() { return is_gemm_fp8_supported_; }
 
@@ -66,6 +100,8 @@ class GlobalContext {
   uint16_t GetMasterPort() { return master_port_; }
 
   size_t GetMtpStepNum() const;
+  size_t GetEagle3StepNum() const;
+  size_t GetDraftStepNum() const;
   size_t GetDSparkBlockSize() const;
   int GetDSparkNoiseTokenId() const;
 
@@ -79,10 +115,11 @@ class GlobalContext {
 
   const size_t tensor_parallel_size_{0};
   const size_t attn_data_parallel_size_{0};
+  const size_t attn_cp_size_{1};
+  const int deployment_mode_{0};
+  const int decode_grouping_{0};
   static constexpr int defalt_device_id_{0};
 
-  // if true, only one thread execute context_decode/decode and context_decode decode run in sync
-  bool is_contextdecode_and_decode_run_serially_{true};
   bool is_gemm_fp8_supported_{false};
 
   // pipeline config.

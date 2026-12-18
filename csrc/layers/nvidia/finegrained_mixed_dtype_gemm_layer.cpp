@@ -59,7 +59,7 @@ size_t FinegrainedMixedDtypeGemmLayer::GetKernelWorkspaceSize() {
   return workspace_size;
 }
 
-Status FinegrainedMixedDtypeGemmLayer::Preprocess(const ModelConfig& model_config,
+Status FinegrainedMixedDtypeGemmLayer::Preprocess(const LayerCreateInfo& layer_info,
                                                   const RuntimeConfig& runtime_config) {
   static std::mutex g_mtx;
   std::lock_guard<std::mutex> guard(g_mtx);

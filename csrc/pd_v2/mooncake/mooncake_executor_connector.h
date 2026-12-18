@@ -51,6 +51,18 @@ class MooncakeExecutorConnector : public PdV2ConnectorInterface {
   Status RegisterKvPool(void* kv_pool_base, size_t total_bytes, size_t block_size, size_t num_blocks,
                         size_t num_layers) override;
 
+  // DeepSeek-V4: register the SWA pool (same structure as main KV) and the
+  // per-request c128 compressor-state pool. Both store shape locally + call
+  // ExecutorTentWrapper::RegisterKvPool so peer Prefill can RDMA-WRITE into
+  // them. Also served to the engine via IpcFuncWrapper (by pool type).
+  Status RegisterSwaPool(void* swa_pool_base, size_t total_bytes, size_t swa_block_size, size_t num_blocks) override;
+  Status RegisterC128StatePool(void* c128_state_base, size_t total_bytes, size_t slot_stride_bytes,
+                               size_t slot_num) override;
+  Status RegisterC4StatePool(void* c4_state_base, size_t total_bytes, size_t slot_stride_bytes,
+                             size_t slot_num) override;
+  Status RegisterC4IndexerStatePool(void* c4_indexer_state_base, size_t total_bytes, size_t slot_stride_bytes,
+                                    size_t slot_num) override;
+
   Status GetKvBufferVa(int /*rank*/, uint64_t* /*out_kv_pool_base_va*/, uint64_t* /*out_total_bytes*/) override;
 
   // Executor-only state accessor — used by the IpcFuncWrapper handler
@@ -67,13 +79,23 @@ class MooncakeExecutorConnector : public PdV2ConnectorInterface {
   bool GetLocalKvPoolShape(uint64_t* out_kv_pool_base_va, uint64_t* out_total_bytes, size_t* out_block_size,
                            size_t* out_num_blocks, size_t* out_num_layers) const override;
 
-  // High-level wrapper used by PdV2KvDispatcher: wraps tent_
-  // ->SubmitWriteAsync + TrackInflightBatch into one atomic step. On
-  // success *out_batch_id is non-zero and the connector remembers it
-  // for PdV2KvBarrier to consume. Returns non-OK on
-  // submitTransfer failure, in which case nothing is tracked.
-  Status SubmitWriteAsyncForRequest(const std::string& target_server_name, uint64_t target_va, void* source,
-                                    size_t length, uint64_t req_id, uint64_t* out_batch_id) override;
+  // Non-uniform per-layer KV addressing table (prefix sum, back() == block_size).
+  // Register stores it next to the pool shape; the getter serves both the local
+  // Prefill dispatcher and — via IpcFuncWrapper GetKvPoolBaseVa (pool_type=kMainKv)
+  // — the engine process building this node's DecodeTopology stage.
+  Status RegisterKvLayerOffsets(const std::vector<uint64_t>& layer_offsets) override;
+  bool GetLocalKvLayerOffsets(std::vector<uint64_t>* out) const override;
+
+  // DeepSeek-V4 local shape accessors (used by PdV2KvDispatcher on the
+  // Prefill executor to compute SWA / c128_state source+target offsets).
+  bool GetLocalSwaPoolShape(uint64_t* out_swa_pool_base_va, uint64_t* out_total_bytes, size_t* out_swa_block_size,
+                            size_t* out_num_blocks) const override;
+  bool GetLocalC128StateShape(uint64_t* out_base_va, uint64_t* out_total_bytes, size_t* out_slot_stride_bytes,
+                              size_t* out_slot_num) const override;
+  bool GetLocalC4StateShape(uint64_t* out_base_va, uint64_t* out_total_bytes, size_t* out_slot_stride_bytes,
+                            size_t* out_slot_num) const override;
+  bool GetLocalC4IndexerStateShape(uint64_t* out_base_va, uint64_t* out_total_bytes, size_t* out_slot_stride_bytes,
+                                   size_t* out_slot_num) const override;
 
   // Batched variant (A): coalesce all blocks of a (req, chunk) into ONE
   // Mooncake batch via ExecutorTentWrapper::SubmitWriteBatchAsync, then
@@ -101,9 +123,9 @@ class MooncakeExecutorConnector : public PdV2ConnectorInterface {
   bool CanAccept(uint64_t /*req_id*/, uint32_t /*input_token_count*/) override { return false; }
   Status SubmitPrefillRequest(uint64_t /*req_id*/, const std::vector<int>& /*input_tokens*/,
                               const std::vector<int>& /*kv_pool_block_ids*/,
-                              const SamplingConfigWire& /*sampling_config*/, uint32_t /*attn_dp_group_id*/,
-                              uint32_t /*cached_block_count*/, uint32_t /*decode_prefix_cache_offset*/,
-                              PdRequestCompleteCb /*on_complete*/, void* /*ctx*/) override;
+                              const SamplingConfigWire& /*sampling_config*/,
+                              const DecodeTopologyLite& /*decode_topology*/, PdRequestCompleteCb /*on_complete*/,
+                              void* /*ctx*/) override;
   Status Release(uint64_t /*req_id*/) override;
 
   // ===== Prefill side (engine-only) — all return invalid =====
@@ -125,6 +147,41 @@ class MooncakeExecutorConnector : public PdV2ConnectorInterface {
   size_t num_blocks_ = 0;
   size_t num_layers_ = 0;
   bool kv_pool_registered_ = false;
+  // Per-layer prefix-sum KV offsets inside one block (size num_layers_ + 1,
+  // back() == block_size_). Empty when the model's cache layout does not publish
+  // one (uniform models) — readers then fall back to block_size_ / num_layers_.
+  std::vector<uint64_t> kv_layer_offsets_;
+
+  // DeepSeek-V4 SWA pool (block-addressed, same structure as main KV).
+  uint64_t swa_pool_base_va_ = 0;
+  uint64_t swa_pool_total_bytes_ = 0;
+  size_t swa_block_size_ = 0;
+  size_t swa_num_blocks_ = 0;
+  bool swa_pool_registered_ = false;
+
+  // DeepSeek-V4 c128 compressor-state pool (slot-addressed:
+  // target = base + slot_id * slot_stride_bytes).
+  uint64_t c128_state_base_va_ = 0;
+  uint64_t c128_state_total_bytes_ = 0;
+  size_t c128_slot_stride_bytes_ = 0;
+  size_t c128_slot_num_ = 0;
+  bool c128_state_registered_ = false;
+
+  // DeepSeek-V4 c4 compressor-state pool (slot-addressed, structurally
+  // identical to c128).
+  uint64_t c4_state_base_va_ = 0;
+  uint64_t c4_state_total_bytes_ = 0;
+  size_t c4_slot_stride_bytes_ = 0;
+  size_t c4_slot_num_ = 0;
+  bool c4_state_registered_ = false;
+
+  // DeepSeek-V4 c4-indexer compressor-state pool (slot-addressed, structurally
+  // identical to c128).
+  uint64_t c4_indexer_state_base_va_ = 0;
+  uint64_t c4_indexer_state_total_bytes_ = 0;
+  size_t c4_indexer_slot_stride_bytes_ = 0;
+  size_t c4_indexer_slot_num_ = 0;
+  bool c4_indexer_state_registered_ = false;
 
   // req_id → in-flight Mooncake batch ids.
   mutable std::mutex inflight_mu_;

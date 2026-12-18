@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "runtime/profile_metrics.h"
@@ -11,6 +12,7 @@
 #include "runtime/schedule_output.h"
 #include "runtime/speculative/common/draft_tokens.h"
 #include "utils/logger.h"
+#include "utils/status.h"
 
 namespace ksana_llm {
 
@@ -59,14 +61,21 @@ class SamplingOutput {
  public:
   size_t schedule_id = DEFAULT_SCHEDULE_ID;
 
+  // Compact PP build-ahead message. Non-empty packets stop after this field;
+  // the complete SamplingOutput is still reported normally afterwards.
+  std::vector<std::pair<int64_t, int>> build_ahead_tokens;
+
   // The schedule output.
   std::shared_ptr<ScheduleOutput> schedule_output;
+
+  // Per-request execution failures returned to the scheduling process.
+  std::unordered_map<int64_t, Status> request_errors;
 
   // The sampling request.
   std::vector<SamplingRequest> sampling_reqs;
 
   // The sampling result.
-  std::unordered_map<int64_t, std::vector<int>> sampling_result;
+  std::unordered_map<int64_t, GenerationResult> sampling_result;
 
   // The samling top logprobs.
   std::unordered_map<int64_t, std::vector<std::vector<std::pair<int, float>>>> target_logprobs;

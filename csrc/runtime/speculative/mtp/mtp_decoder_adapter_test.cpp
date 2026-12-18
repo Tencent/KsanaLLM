@@ -5,6 +5,8 @@
 #include "runtime/speculative/mtp/mtp_decoder_adapter.h"
 
 #include <gtest/gtest.h>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -12,6 +14,7 @@
 #include "runtime/executor_infer_request.h"
 #include "runtime/speculative/common/draft_generator_interface.h"
 #include "runtime/speculative/mtp/mtp_decoder.h"
+#include "utils/waiter.h"
 
 namespace ksana_llm {
 
@@ -33,6 +36,27 @@ class MtpDecoderAdapterTest : public testing::Test {
 };
 
 TEST_F(MtpDecoderAdapterTest, GetNameReturnsMTP) { EXPECT_STREQ(adapter_->GetName(), "MTP"); }
+
+TEST_F(MtpDecoderAdapterTest, ShutdownCancelsWaitingMainWithoutArmingAnotherBatch) {
+  auto decoder = std::make_shared<MtpDecoder>(nullptr, 3, true, nullptr, &infer_req_mutex_);
+  MtpDecoderAdapter adapter(decoder, nullptr, nullptr, nullptr);
+  SpecContext first;
+  adapter.PreMainForward(first);
+  ASSERT_TRUE(first.execution_status.OK());
+  ASSERT_EQ(decoder->GetPrevMtpDoneWaiter()->Cnt(), 1);
+  auto next = std::async(std::launch::async, [&]() {
+    SpecContext ctx;
+    adapter.PreMainForward(ctx);
+    return ctx.execution_status;
+  });
+  EXPECT_EQ(next.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  adapter.Shutdown();
+  ASSERT_EQ(next.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  EXPECT_EQ(next.get().GetCode(), RET_SERVICE_TERMINATED);
+  EXPECT_EQ(decoder->GetPrevMtpDoneWaiter()->Cnt(), 1);
+  adapter.AfterForward(first);
+  EXPECT_EQ(decoder->GetPrevMtpDoneWaiter()->Cnt(), 0);
+}
 
 // GetSchedulingInfo delegates to MtpDecoder: extra_kv_tokens=step_num, extra_token_capacity=step_num-1,
 // workload_multiplier=step_num.
@@ -106,6 +130,19 @@ TEST_F(MtpDecoderAdapterTest, VerifyDelegatesToDefaultFilterDraftTokens) {
   EXPECT_EQ(req->generated_tokens[0], 30);
 }
 
+TEST_F(MtpDecoderAdapterTest, VerifyRejectsAllDrafts) {
+  auto req = std::make_shared<ExecutorInferRequest>();
+  req->req_id = 1;
+  req->spec_state.draft_tokens.mtp = {10, 20};
+  req->sampling_result_tokens = {99, 20, 30};
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req};
+  SpecContext ctx = SpecContext::ForVerify(&reqs);
+
+  adapter_->Verify(ctx);
+
+  EXPECT_TRUE(req->spec_state.accepted_tokens.empty());
+}
+
 // Verify is a no-op when ctx.reqs is null.
 TEST_F(MtpDecoderAdapterTest, VerifyNoopWhenReqsNull) {
   SpecContext ctx;
@@ -130,6 +167,74 @@ TEST_F(MtpDecoderAdapterTest, PreMainForwardWithValidDecoderNoSerialization) {
   ctx.forwarding_context = nullptr;
   adapter_->PreMainForward(ctx);
   SUCCEED();
+}
+
+TEST_F(MtpDecoderAdapterTest, VerifyReservesTargetTokenWithinOneAndTwoTokenBudgets) {
+  for (int budget : {1, 2}) {
+    auto req = std::make_shared<ExecutorInferRequest>();
+    req->input_tokens = {1, 2, 3};
+    req->forwarding_tokens = {1, 2, 3, 10, 20};
+    req->spec_state.forwarding_tokens_draft_num = 2;
+    req->spec_state.draft_tokens.mtp = {10, 20};
+    req->sampling_result_tokens = {10, 20, 30};
+    req->sampling_config.max_new_tokens = budget;
+    std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req};
+    SpecContext ctx = SpecContext::ForVerify(&reqs);
+    adapter_->Verify(ctx);
+    EXPECT_EQ(req->spec_state.accepted_tokens.size(), static_cast<size_t>(budget - 1));
+    EXPECT_EQ(req->generated_tokens, (std::vector<int>{budget == 1 ? 10 : 20}));
+  }
+}
+
+TEST_F(MtpDecoderAdapterTest, VerifyStopsAtFirstMismatchAndUsesCorrespondingTargetToken) {
+  auto req = std::make_shared<ExecutorInferRequest>();
+  req->spec_state.draft_tokens.mtp = {10, 20};
+  req->sampling_result_tokens = {10, 99, 30};
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req};
+  SpecContext ctx = SpecContext::ForVerify(&reqs);
+  adapter_->Verify(ctx);
+  EXPECT_EQ(req->spec_state.accepted_tokens, (std::vector<int>{10}));
+  EXPECT_EQ(req->generated_tokens, (std::vector<int>{99}));
+}
+
+}  // namespace ksana_llm
+
+namespace ksana_llm {
+
+// FillPrefillCache is the prefill-store entry point added with GLM5 MTP: it must be a no-op unless both a decoder
+// and a request batch are present, and it must surface a missing forward resource as an error instead of silently
+// skipping the store.
+TEST_F(MtpDecoderAdapterTest, FillPrefillCacheWithoutDecoderIsANoOp) {
+  MtpDecoderAdapter adapter(/*mtp_decoder=*/nullptr, /*model_executor=*/nullptr, /*model_sampler=*/nullptr,
+                            /*model_builder=*/nullptr);
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
+  reqs.push_back(std::make_shared<ExecutorInferRequest>());
+  EXPECT_TRUE(adapter.FillPrefillCache(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr).OK());
+}
+
+TEST_F(MtpDecoderAdapterTest, FillPrefillCacheWithAnEmptyBatchIsANoOp) {
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
+  EXPECT_TRUE(adapter_->FillPrefillCache(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr).OK());
+}
+
+TEST_F(MtpDecoderAdapterTest, FillPrefillCacheWithoutForwardResourcesReturnsAStatus) {
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
+  reqs.push_back(std::make_shared<ExecutorInferRequest>());
+  // The decoder is wired with null dependencies, so a real batch cannot be stored. The adapter must forward the
+  // call (not swallow it) and the decoder must report the failure as a Status: throwing here escaped the
+  // postprocess thread and terminated the process for what is a per-request data condition.
+  const Status status = adapter_->FillPrefillCache(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr);
+  EXPECT_FALSE(status.OK());
+  EXPECT_FALSE(status.GetMessage().empty());
+}
+
+
+// The decoder itself must treat an empty batch as "nothing to store" before touching any forward resource.
+TEST_F(MtpDecoderAdapterTest, DecoderFillPrefillCacheWithAnEmptyBatchIsANoOp) {
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs;
+  EXPECT_TRUE(decoder_->FillPrefillCache(reqs, /*hidden_unit=*/nullptr, /*schedule_output=*/nullptr,
+                                         /*model_executor=*/nullptr, /*model_builder=*/nullptr)
+                  .OK());
 }
 
 }  // namespace ksana_llm

@@ -9,6 +9,10 @@
 #  include "device/nvidia/nvidia_device_context_impl.h"
 #endif
 
+#ifdef ENABLE_DCU
+#  include "device/hygon/hygon_device_context_impl.h"
+#endif
+
 #ifdef ENABLE_ACL
 #  include "device/ascend/ascend_device_context_impl.h"
 #endif

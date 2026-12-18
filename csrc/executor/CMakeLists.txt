@@ -36,15 +36,44 @@ cpp_test(executor_block_manager_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/executor_block_manager_test.cpp
   DEPS executor cache_manager utils)
 
+cpp_test(executor_request_manager_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/executor_request_manager_test.cpp
+  DEPS executor utils)
+
 set(EXECUTOR_TEST_DEPS executor batch_scheduler runtime device utils
     ipc distributed connector transfer engine
     models model_loader cache_manager samplers configure service supervisor)
+if(WITH_KUNLUN)
+  cpp_test(model_executor_mtp_layout_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/model_executor_mtp_layout_test.cpp
+    DEPS ${EXECUTOR_TEST_DEPS})
+endif()
 cpp_test(global_cache_put_worker_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/global_cache_put_worker_test.cpp
   DEPS ${EXECUTOR_TEST_DEPS})
 
 cpp_test(inflight_resource_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/inflight_resource_test.cpp
+  DEPS ${EXECUTOR_TEST_DEPS})
+
+cpp_test(inference_executor_pd_v2_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/inference_executor_pd_v2_test.cpp
+  DEPS ${EXECUTOR_TEST_DEPS})
+
+cpp_test(inference_executor_eagle3_d2t_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/inference_executor_eagle3_d2t_test.cpp
+  DEPS ${EXECUTOR_TEST_DEPS})
+
+cpp_test(model_runner_build_ahead_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/model_runner_build_ahead_test.cpp
+  DEPS ${EXECUTOR_TEST_DEPS})
+
+cpp_test(model_builder_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/model_builder_test.cpp
+  DEPS executor utils)
+
+cpp_test(model_sampler_bitmask_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/model_sampler_bitmask_test.cpp
   DEPS ${EXECUTOR_TEST_DEPS})
 
 set(CUPTI_LIB_DIR "" CACHE PATH "Directory containing libcupti.so.11.8 (nvidia cuda_cupti conda package)")

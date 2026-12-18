@@ -30,6 +30,13 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   // True if request finished, that is, arrive max output len or encounter eos.
   inline bool CheckRequestFinish(const std::shared_ptr<InferRequest> req);
 
+  bool IsCompactPromptScoreRequest(const std::shared_ptr<InferRequest> &req) const;
+  size_t GetInflightLogitsMemoryCost(const std::shared_ptr<InferRequest> &req) const;
+  size_t GetPlanningLogitsMemoryCost(const std::shared_ptr<InferRequest> &req) const;
+  bool IsPromptScoreRequest(const std::shared_ptr<InferRequest> &req) const;
+  bool ShouldPipelinePromptScores() const;
+  bool ShouldDrainPromptScorePipelineForFairness() const;
+
   // Determine the number of draft_tokens to generate in the current step based on the scheduling status.
   void DetermineDraftNum(std::shared_ptr<InferRequest> req);
 
@@ -38,7 +45,9 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
 
   // Reset the req and cache status, finish or recompute req.
   // If terminated is true, the request is terminated and will notify to stop this request.
-  void ResetRequest(std::shared_ptr<InferRequest> req, Status ret_status, bool terminated);
+  // Returns true if the cache-manager-side destruction was deferred (pending an in-flight
+  // async global-cache put) rather than performed immediately.
+  bool ResetRequest(std::shared_ptr<InferRequest> req, Status ret_status, bool terminated);
 
   // Destroy the request and add it to the begining of waiting queue to recompute.
   void RecomputeRequest(std::shared_ptr<InferRequest> req);
@@ -58,6 +67,13 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   // step_token_without_kv_cache]
   std::pair<size_t, size_t> CheckRunningQueueStepTokens(const std::vector<std::shared_ptr<InferRequest>> &checking_reqs,
                                                         std::vector<std::shared_ptr<InferRequest>> &passed_reqs);
+
+  // 统计 waiting_queue 里的 split-fuse「续块」请求。
+  // 含义：显式 split-fuse 或线性 attention 快照对齐将 prefill 切成多块；已经跑过至少一块
+  // （kv_cache_blocks 非空，executor 侧 per-req 资源例如 compressor slot 仍占着），但还没
+  // prefill 完，因此人留在 waiting_queue（it++），没有进 decoding_queue。
+  // 不是新 waiting（KV 仍空），也不是 decode。两种截断均未开启时返回 0。
+  size_t GetSplitFuseHoldingReqNum() const;
 
   // Schedule the running/waiting queue.
   void ProcessDecodingQueue();
@@ -124,6 +140,17 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   // world_size
   // == rank % world_size) will be scheduled
   size_t active_dp_group_id_ = 0;
+
+  // 本轮 split-fuse 续块请求数快照（见 GetSplitFuseHoldingReqNum：waiting 里 KV 已分配、
+  // 仍在切块 prefill 的请求）。decoding / waiting 两次准入必须读同一个值，否则中途新请求
+  // 入队会让 ProcessWaitingQueue 里 passed_reqs 与 running_reqs 的等长断言失败。
+  size_t split_fuse_holding_req_num_ = 0;
+
+  // Recomputed at the start of every Schedule() call.
+  bool prompt_score_pipeline_active_this_schedule_ = false;
+  bool prompt_score_pipeline_draining_this_schedule_ = false;
+  bool token_id_compact_enabled_ = false;
+  bool prompt_score_pipeline_available_ = false;
 };
 
 }  // namespace ksana_llm

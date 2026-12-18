@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <algorithm>
+#include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <string>

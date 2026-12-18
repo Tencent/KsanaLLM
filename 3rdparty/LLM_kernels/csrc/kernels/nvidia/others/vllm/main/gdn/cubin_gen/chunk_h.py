@@ -24,7 +24,7 @@ from common import dump_kernel, set_global_seed, str_to_bool  # noqa: E402
 
 import triton  # noqa: E402
 
-from gdn.dtype_contract import resolve  # noqa: E402
+from gdn.dtype_contract import STATE_DTYPE_TOKEN, resolve  # noqa: E402
 
 from gdn.ops.chunk_delta_h import (  # noqa: E402
     gdn_chunk_gated_delta_rule_fwd_kernel_h_blockdim64 as _wrapped,
@@ -88,11 +88,14 @@ def main() -> int:
     g = torch.randn((B, T, args.H), dtype=g_dtype, device=device) if args.USE_G else None
     gk = None
     h = k.new_empty(B, NT, args.H, args.V, args.K)
-    h0_dtype = resolve("chunk_h", "h0", dtype)
     h0 = torch.zeros((N, args.H, args.V, args.K),
-                     dtype=h0_dtype, device=device) if args.USE_INITIAL_STATE else None
+                     dtype=resolve("chunk_h", "h0", dtype),
+                     device=device) if args.USE_INITIAL_STATE else None
     ht = torch.empty((N, args.H, args.V, args.K),
-                     dtype=torch.float32, device=device) if args.STORE_FINAL_STATE else None
+                     dtype=resolve("chunk_h", "ht", dtype),
+                     device=device) if args.STORE_FINAL_STATE else None
+    # h0/ht 是同一池行：kernel 对两者加同一整数偏移，元素宽度不同则步进字节数不同。
+    assert h0 is None or ht is None or h0.dtype == ht.dtype, "h0/ht must share the state dtype"
     # A4: per-seq pool row offsets (int64). Values are irrelevant for cubin
     # generation; the compile is a function of the signature only.
     h0_offsets = torch.zeros(N, dtype=torch.int64, device=device)
@@ -149,6 +152,7 @@ def main() -> int:
         f"_W_{args.num_warps}_S_{args.num_stages}"
         f"_H0OFF_1"
         f"_compute_type_{args.compute_type}"
+        f"_SSM_{STATE_DTYPE_TOKEN}"
     )
 
     os.makedirs(args.output_dir, exist_ok=True)

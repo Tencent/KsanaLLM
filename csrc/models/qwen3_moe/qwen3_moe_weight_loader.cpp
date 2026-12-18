@@ -10,6 +10,8 @@
 
 #include "model_loader/model_loader_utils.h"
 #include "models/base/utils.h"
+#include "models/eagle3/eagle3_draft_config.h"
+#include "models/eagle3/eagle3_draft_weight_loader.h"
 #include "models/qwen3_moe/qwen3_moe_config.h"
 
 namespace ksana_llm {
@@ -23,7 +25,7 @@ Qwen3MoeWeightLoader::Qwen3MoeWeightLoader(std::shared_ptr<BaseModelConfig> mode
   tp_ = runtime_config_.parallel_basic_config.tensor_parallel_size;
   weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
   std::shared_ptr<Qwen3MoeConfig> qwen3_moe_config = std::dynamic_pointer_cast<Qwen3MoeConfig>(model_config);
-  if (qwen3_moe_config && qwen3_moe_config->is_quant &&
+  if (qwen3_moe_config && qwen3_moe_config->quant != nullptr &&
       (qwen3_moe_config->quant_config.method == QUANT_FP8_E4M3 ||
        qwen3_moe_config->quant_config.method == QUANT_BLOCK_FP8_E4M3)) {
     weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_, qwen3_moe_config->quant_config);
@@ -185,10 +187,8 @@ Status Qwen3MoeWeightLoader::process_experts_proj(std::unordered_map<std::string
       for (size_t expert_idx = expert_start; expert_idx < expert_end; expert_idx++) {
         const char* first = use_vllm_moe ? "gate_proj" : "up_proj";
         const char* second = use_vllm_moe ? "up_proj" : "gate_proj";
-        concat_names.push_back(
-            fmt::format("{}{}.{}.{}", weight_prefix_name, expert_idx, first, weight_suffix));
-        concat_names.push_back(
-            fmt::format("{}{}.{}.{}", weight_prefix_name, expert_idx, second, weight_suffix));
+        concat_names.push_back(fmt::format("{}{}.{}.{}", weight_prefix_name, expert_idx, first, weight_suffix));
+        concat_names.push_back(fmt::format("{}{}.{}.{}", weight_prefix_name, expert_idx, second, weight_suffix));
       }
       common_weight_loader_->AutoMergeWeight(concat_names, gate_up_proj_name + weight_suffix, device_model_weights,
                                              dev_rank);
@@ -234,10 +234,10 @@ Status Qwen3MoeWeightLoader::process_experts_proj(std::unordered_map<std::string
     const int64_t scale_cols = first_scale.size(1);
     std::vector<torch::Tensor> expert_up_gate_scales;
     for (int expert_idx = 0; expert_idx < num_experts; expert_idx++) {
-      torch::Tensor s0 = common_weight_loader_->GetTorchTensorFromTensor(device_model_weights.at(
-          fmt::format("{}{}.{}.weight_scale", weight_prefix_name, expert_idx, first_proj)));
-      torch::Tensor s1 = common_weight_loader_->GetTorchTensorFromTensor(device_model_weights.at(
-          fmt::format("{}{}.{}.weight_scale", weight_prefix_name, expert_idx, second_proj)));
+      torch::Tensor s0 = common_weight_loader_->GetTorchTensorFromTensor(
+          device_model_weights.at(fmt::format("{}{}.{}.weight_scale", weight_prefix_name, expert_idx, first_proj)));
+      torch::Tensor s1 = common_weight_loader_->GetTorchTensorFromTensor(
+          device_model_weights.at(fmt::format("{}{}.{}.weight_scale", weight_prefix_name, expert_idx, second_proj)));
       expert_up_gate_scales.push_back(torch::cat({s0, s1}, 0));
     }
     torch::Tensor batched_up_gate_scale = torch::stack(expert_up_gate_scales, 0).contiguous();
@@ -252,24 +252,22 @@ Status Qwen3MoeWeightLoader::process_experts_proj(std::unordered_map<std::string
 
     std::vector<torch::Tensor> expert_down_scales;
     for (int expert_idx = 0; expert_idx < num_experts; expert_idx++) {
-      expert_down_scales.push_back(common_weight_loader_->GetTorchTensorFromTensor(device_model_weights.at(
-          fmt::format("{}{}.down_proj.weight_scale", weight_prefix_name, expert_idx))));
+      expert_down_scales.push_back(common_weight_loader_->GetTorchTensorFromTensor(
+          device_model_weights.at(fmt::format("{}{}.down_proj.weight_scale", weight_prefix_name, expert_idx))));
     }
     torch::Tensor batched_down_scale = torch::stack(expert_down_scales, 0).contiguous();
     const std::string down_scale_name = weight_prefix_name + "down_proj.weight_scale";
-    device_model_weights[down_scale_name] = Tensor(
-        MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32,
-        {static_cast<size_t>(num_experts), static_cast<size_t>(batched_down_scale.size(1)),
-         static_cast<size_t>(batched_down_scale.size(2))});
+    device_model_weights[down_scale_name] =
+        Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32,
+               {static_cast<size_t>(num_experts), static_cast<size_t>(batched_down_scale.size(1)),
+                static_cast<size_t>(batched_down_scale.size(2))});
     common_weight_loader_->GetTorchTensorFromTensor(device_model_weights[down_scale_name]).copy_(batched_down_scale);
     device_model_weights[weight_prefix_name + "down_proj.weight"].weight_scales =
         &device_model_weights[down_scale_name];
 
     for (int expert_idx = 0; expert_idx < num_experts; expert_idx++) {
-      device_model_weights.erase(
-          fmt::format("{}{}.{}.weight_scale", weight_prefix_name, expert_idx, first_proj));
-      device_model_weights.erase(
-          fmt::format("{}{}.{}.weight_scale", weight_prefix_name, expert_idx, second_proj));
+      device_model_weights.erase(fmt::format("{}{}.{}.weight_scale", weight_prefix_name, expert_idx, first_proj));
+      device_model_weights.erase(fmt::format("{}{}.{}.weight_scale", weight_prefix_name, expert_idx, second_proj));
       device_model_weights.erase(fmt::format("{}{}.down_proj.weight_scale", weight_prefix_name, expert_idx));
     }
   }
@@ -408,15 +406,27 @@ Status Qwen3MoeWeightLoader::PostProcessModelWeights(std::unordered_map<std::str
     registry["experts_proj"].Run<Status>(dev_weights_map, experts_proj_name, dev_rank);
   }
 
-  // 3. lm_head weights
-  const std::string lm_head_name = "lm_head.";
-  registry["lm_head"].Run<Status>(dev_weights_map, lm_head_name, dev_rank);
+  // 3. lm_head weights. Only the tail PP stage owns lm_head.weight; other
+  // stages filtered it out in FilterWeightNames.
+  if (context_->global->IsStandalone() || context_->global->IsDistributedLastWorker()) {
+    const std::string lm_head_name = "lm_head.";
+    registry["lm_head"].Run<Status>(dev_weights_map, lm_head_name, dev_rank);
+  }
+
+  std::shared_ptr<Qwen3MoeConfig> qwen3_moe_config = std::dynamic_pointer_cast<Qwen3MoeConfig>(model_config_);
+
+  // 4. EAGLE3 draft weights. They live in <model_dir>/draft_model and are published under the
+  // eagle3.* namespace so they cannot collide with the target's identically named tensors.
+  if (IsEagle3Active(qwen3_moe_config->eagle3, runtime_config_.eagle3_step_num)) {
+    Eagle3DraftWeightLoader draft_loader(*qwen3_moe_config->eagle3, qwen3_moe_config->model_format,
+                                         qwen3_moe_config->weight_data_type, model_config_, env_, context_);
+    STATUS_CHECK_RETURN(draft_loader.Load(dev_weights_map, dev_rank));
+  }
 
   // FP8 checkpoints store non-quantized weights (e.g. mlp.gate, embed, norm) as FP32; cast them to
   // weight_data_type so downstream matmul/layer layers see BF16. No-op for non-quant (BF16) checkpoints
   // (is_quant is false) and for already-BF16 weights.
-  std::shared_ptr<Qwen3MoeConfig> qwen3_moe_config = std::dynamic_pointer_cast<Qwen3MoeConfig>(model_config_);
-  if (qwen3_moe_config && qwen3_moe_config->is_quant &&
+  if (qwen3_moe_config && qwen3_moe_config->quant != nullptr &&
       qwen3_moe_config->weight_data_type != DataType::TYPE_FP32) {
     for (auto& [name, tensor] : dev_weights_map) {
       if (tensor.dtype != DataType::TYPE_FP32) continue;

@@ -1,0 +1,12 @@
+{
+  "^transformer\\.wte\\.weight$": "model.embed_tokens.weight",
+  "^transformer\\.wpe\\.weight$": "model.embed_positions.weight",
+  "^transformer\\.h\\.(\\d+)\\.ln_1\\.weight$": "model.layers.$1.input_layernorm.weight",
+  "^transformer\\.h\\.(\\d+)\\.attn\\.c_attn\\.weight$": "model.layers.$1.self_attn.W_pack.weight",
+  "^transformer\\.h\\.(\\d+)\\.attn\\.c_proj\\.weight$": "model.layers.$1.self_attn.o_proj.weight",
+  "^transformer\\.h\\.(\\d+)\\.ln_2\\.weight$": "model.layers.$1.post_attention_layernorm.weight",
+  "^transformer\\.h\\.(\\d+)\\.(mlp|ffn)\\.gate\\.weight$": "model.layers.$1.mlp.gate.weight",
+  "^transformer\\.h\\.(\\d+)\\.(mlp|ffn)\\.experts\\.(\\d+)\\.c_fc\\.weight$": "model.layers.$1.mlp.experts.$3.up_proj.weight",
+  "^transformer\\.h\\.(\\d+)\\.(mlp|ffn)\\.experts\\.(\\d+)\\.c_proj\\.weight$": "model.layers.$1.mlp.experts.$3.down_proj.weight",
+  "^transformer\\.ln_f\\.weight$": "model.norm.weight"
+}

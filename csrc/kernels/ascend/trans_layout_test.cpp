@@ -26,8 +26,8 @@ class TransLayoutTest : public testing::Test {
 
     auto env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path);
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config);
+    model_config = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config);
 
     auto block_cache_layout = GetTestModelCacheLayout(env);
     BlockManagerConfig block_manager_config;
@@ -39,7 +39,7 @@ class TransLayoutTest : public testing::Test {
   void TearDown() override {}
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
 
   std::shared_ptr<Context> context{nullptr};
   int default_rank{0};

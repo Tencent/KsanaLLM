@@ -1,0 +1,380 @@
+/*
+ * 版权声明:
+ *本文件是XFA项目的一部分，受版权保护。
+ *未经昆仑芯公司明确许可，任何单位或个人不得以任何形式复制、修改、分发或出版本文件的任何内容。
+ *版权所有者保留对本文件的所有权利。
+ *
+ *本软件可能包含第三方库或框架，其使用可能受各自的许可协议约束
+ *请在使用前仔细阅读相关许可协议，确保您的使用符合规定。
+ *
+ *备注:
+ *如有任何疑问或需要进一步的许可信息，请联系P-klx@kunlunxin.com。
+ */
+
+// Vendored from XFA master (klx/xhpc1/flash-attention hybrid_attention_multistream_cluster_with_mixed_cache.xpu) by
+// csrc/custom_op/kernel/flash_attention/README.md; only the include paths and the
+// namespace were rewritten (xfa/... -> xpu/..., fa_xpu3 -> custom_op).
+#include "xpu/kernel/cluster.h"
+#include "xpu/kernel/cluster_simd.h"
+#include "xpu/kernel/cluster_debug.h"
+#include "xpu/kernel/assert_device.h"
+
+namespace custom_op {
+
+constexpr int MAX_BATCH_NUM = 4096;
+constexpr int MAX_TOKEN_NUM_A_BUFFER = 1280;
+
+__device__ inline void clust_wait(_global_ptr_ int* buffer_flag, int& buf_num) {
+    if (buf_num > 0) {
+        buf_num -= 1;
+    } else {
+        while(1) {
+            int flag = 0;
+            GM2LM(buffer_flag, &flag, sizeof(int));
+            if (flag == 0) {
+                break;
+            }
+        }
+    }
+}
+
+__device__ inline void clust_signal(_global_ptr_ int* buffer_flag) {
+    int flag = 1;
+    mfence_lm();
+    LM2GM(&flag, buffer_flag, sizeof(int));
+}
+
+template <typename TID>
+class SeqlenMgr {
+private:
+    _shared_ptr_ TID* _qlod_sm;
+    _shared_ptr_ TID* _kvlod_sm;
+    _shared_ptr_ TID* _win_kvlod_sm;
+    int _cur_batch_id;
+    bool _q_is_varlen;
+    bool _kv_is_varlen;
+    bool _has_win_kvlen;
+public:
+    __device__ SeqlenMgr(_shared_ptr_ TID* qlod_sm, _shared_ptr_ TID* kvlod_sm, _shared_ptr_ TID* win_kvlod_sm,
+            bool q_is_varlen, bool kv_is_varlen, bool has_win_kvlen) :
+            _qlod_sm(qlod_sm), _kvlod_sm(kvlod_sm), _win_kvlod_sm(win_kvlod_sm), _cur_batch_id(0),
+            _q_is_varlen(q_is_varlen), _kv_is_varlen(kv_is_varlen), _has_win_kvlen(has_win_kvlen) {}
+    __device__ inline TID get_batch_id(int q_token_id, int max_seq_q) {
+        if (!_q_is_varlen) {
+            return q_token_id / max_seq_q;
+        } else {
+            while(_qlod_sm[_cur_batch_id] <= q_token_id) {
+                _cur_batch_id += 1;
+            }
+            _cur_batch_id -= 1;
+            return _cur_batch_id;
+        }
+    }
+    __device__ inline TID get_batch_q_token_offset(int batch_id, int max_seq_q) {
+        if (!_q_is_varlen) {
+            return batch_id * max_seq_q;
+        } else {
+            return _qlod_sm[batch_id];
+        }
+    }
+    __device__ inline TID get_cur_batch_q_len(int batch_id, int max_seq_q) {
+        if (!_q_is_varlen) {
+            return max_seq_q;
+        } else {
+            return abs_s(abs_s(_qlod_sm[batch_id + 1]) - abs_s(_qlod_sm[batch_id]));
+        }
+    }
+    __device__ inline TID get_cur_batch_kv_len(int batch_id, int max_seq_kv) {
+        return abs_s(_kvlod_sm[batch_id]);
+    }
+    __device__ inline TID get_cur_batch_win_kv_len(int batch_id, TID default_len) {
+        if (!_has_win_kvlen) {
+            return default_len;
+        }
+        return abs_s(_win_kvlod_sm[batch_id]);
+    }
+};
+
+template <typename TNOPE, typename TROPE, typename TDST, typename TID>
+__global__ void hybrid_attention_multistream_cluster_with_mixed_cache(const void* win_kv_cache, const TID* win_indices,
+        const void* com_kv_cache, const TID* com_indices, const TID* qlod, const TID* kvseqlen,
+        const TID* win_kvseqlen, TDST* kv_cache_gathered, int* signal_count, int64_t batch_num, int64_t max_seq_q,
+        int64_t max_seq_kv, int64_t max_seq_com_kv, int64_t head_dim, bool is_causal, int64_t max_window_size,
+        int64_t compress_ratio, int64_t com_topk, int64_t win_token_stride_byte, int64_t com_token_stride_byte) {
+    constexpr int BASE_BUF_NUM = 3;
+    const int clust_id = cluster_id();
+    const int clust_num = cluster_num();
+    const int cid = core_id();
+    const int ncores = core_num();
+    __simd__ int8_t data_lm_src[1280];
+    __simd__ TDST data_lm_dst[1024];
+    int8x64_t v_fix0, v_fix1;
+    float32x16_t v0, v1, v2, v3, v4, v5, v6, v7;
+    float16x32_t v_fp16_0, v_fp16_1;
+    __shared__ TID indices_sm[MAX_TOKEN_NUM_A_BUFFER];
+    __shared__ TID qlod_sm[MAX_BATCH_NUM + 1];
+    __shared__ TID kvseqlen_sm[MAX_BATCH_NUM + 1];
+    __shared__ TID win_kvseqlen_sm[MAX_BATCH_NUM + 1];
+    _global_ptr_ int* buffer_flag_base = signal_count + clust_id * 64;
+    const bool q_is_varlen = (qlod != nullptr);
+    const bool kv_is_varlen = (kvseqlen != nullptr);
+    const bool has_win_kvlen = (win_kvseqlen != nullptr);
+    const bool swa_only = (com_kv_cache == nullptr && com_indices == nullptr);
+    const bool com_only = (win_kv_cache == nullptr && win_indices == nullptr);
+    const int64_t win_indices_stride = max_window_size > 0 ? max_window_size : max_seq_kv;
+    const int64_t com_indices_stride = com_topk > 0 ? com_topk : max_seq_com_kv;
+    constexpr int64_t kv_token_size_byte = 448 * sizeof(TNOPE) + 64 * sizeof(TROPE) + 7 * sizeof(float);
+    const int per_token_lm_align_size = roundup(kv_token_size_byte, 64);
+    const int rope_offset = 448 * sizeof(TNOPE);
+    const int scale_offset = rope_offset + 64 * sizeof(TROPE);
+    int64_t max_kv_len = 0;
+    if (swa_only) {
+        max_kv_len = max_window_size;
+    } else if (com_only) {
+        max_kv_len = com_topk > 0 ? com_topk : max_seq_com_kv;
+    } else {
+        max_kv_len = com_topk > 0 ? max_window_size + com_topk : max_window_size + max_seq_com_kv;
+    }
+    max_kv_len = min(roundup(max_kv_len, 2), MAX_TOKEN_NUM_A_BUFFER);
+    const int buf_init_num = min(64, BASE_BUF_NUM * (MAX_TOKEN_NUM_A_BUFFER / max_kv_len));
+    if (cid == 0) {
+        if (q_is_varlen) {
+            GM2SM_ASYNC(qlod, qlod_sm, (batch_num + 1) * sizeof(TID));
+        }
+    }
+    if (cid == 1) {
+        if (kv_is_varlen) {
+            GM2SM_ASYNC(kvseqlen, kvseqlen_sm, batch_num * sizeof(TID));
+        }
+    }
+    if (cid == 2) {
+        if (has_win_kvlen) {
+            GM2SM_ASYNC(win_kvseqlen, win_kvseqlen_sm, batch_num * sizeof(TID));
+        }
+    }
+    mfence_sm();
+    sync_all();
+    SeqlenMgr<TID> seqlen_mgr(qlod_sm, kvseqlen_sm, win_kvseqlen_sm, q_is_varlen, kv_is_varlen, has_win_kvlen);
+    int valid_buf_num = buf_init_num;
+    int dst_buf_idx = 0;
+    int64_t q_token_num = q_is_varlen ? abs_s(qlod_sm[batch_num]) : batch_num * max_seq_q;
+    for (int64_t q_token_id = clust_id; q_token_id < q_token_num; q_token_id += clust_num) {
+        int batch_id = seqlen_mgr.get_batch_id(q_token_id, max_seq_q);
+        int cur_q_len = seqlen_mgr.get_cur_batch_q_len(batch_id, max_seq_q);
+        int cur_kv_len = seqlen_mgr.get_cur_batch_kv_len(batch_id, max_seq_kv);
+        int batch_in_q_offset = q_token_id - seqlen_mgr.get_batch_q_token_offset(batch_id, max_seq_q);
+        int valid_kv_len = is_causal ? cur_kv_len - cur_q_len + batch_in_q_offset + 1 : cur_kv_len;
+        int cur_extra_win_kv_len = seqlen_mgr.get_cur_batch_win_kv_len(batch_id, cur_kv_len);
+        int valid_win_kv_len = is_causal ?
+                cur_extra_win_kv_len - cur_q_len + batch_in_q_offset + 1 : cur_extra_win_kv_len;
+        valid_win_kv_len = max(valid_win_kv_len, 0);
+        int valid_com_kv_len = compress_ratio > 0 ? valid_kv_len / compress_ratio : valid_kv_len;
+        int win_kv_len = com_only ? 0 :
+                (max_window_size > 0 ? min(max_window_size, valid_win_kv_len) : valid_win_kv_len);
+        // com_topk == 0 is the "derive from kvseqlen / compress_ratio" mode; max_seq_com_kv is the
+        // row width (allocation bound) of com_indices, so the derived length must be clamped by it.
+        // Without the clamp a 512-token history over a 16-slot row walks 256 ids past the row and
+        // the gather faults (measured: cudaErrorIllegalAddress, kl3 status 700).
+        int com_kv_len = swa_only ? 0
+                : (com_topk > 0 ? min(valid_com_kv_len, com_topk)
+                                : min(valid_com_kv_len, static_cast<int>(max_seq_com_kv)));
+        int total_kv_len = win_kv_len + com_kv_len;
+        int core_start = 0;
+        int core_end = 0;
+        for (int indices_start = 0; indices_start < total_kv_len; indices_start += MAX_TOKEN_NUM_A_BUFFER) {
+            int cur_part_token_num = min(total_kv_len - indices_start, MAX_TOKEN_NUM_A_BUFFER);
+            // Stage only the ids consumed by this ring slot. max_seq_com_kv is
+            // a replay row pitch and may exceed cluster SM capacity.
+            for (int local = cid * 64; local < cur_part_token_num; local += ncores * 64) {
+                const int i = indices_start + local;
+                const int count = min(64, cur_part_token_num - local);
+                const int nw = min(count, max(0, win_kv_len - i));
+                if (nw > 0) {
+                    GM2SM_ASYNC(win_indices + q_token_id * win_indices_stride + i,
+                            indices_sm + local, nw * sizeof(TID));
+                }
+                if (count > nw) {
+                    GM2SM_ASYNC(com_indices + q_token_id * com_indices_stride + (i + nw - win_kv_len),
+                            indices_sm + local + nw, (count - nw) * sizeof(TID));
+                }
+            }
+            mfence_sm();
+            sync_all();
+            int cur_buf_idx = dst_buf_idx % buf_init_num;
+            _global_ptr_ TDST* kv_cache_gathered_base = kv_cache_gathered +
+                    (cur_buf_idx * clust_num + clust_id) * max_kv_len * head_dim;
+            _global_ptr_ int* cur_buffer_flag = buffer_flag_base + cur_buf_idx;
+            partition(cid, ncores, cur_part_token_num, 2, &core_start, &core_end);
+            core_start += indices_start;
+            core_end += indices_start;
+            if (cid == 0) {
+                clust_wait(cur_buffer_flag, valid_buf_num);
+            }
+            sync_all();
+            for (int i = core_start; i < core_end; i += 2) {
+                // Homogeneous XFA gather (hybrid_attention_multistream_cluster.xpu):
+                // no dequantization, and no conversion of an fp16 view of xbf16.
+                if constexpr (!xpu_std::is_same<TNOPE, int8_t>::value) {
+                    static_assert(xpu_std::is_same<TNOPE, TDST>::value, "plain KV must match ring dtype");
+                    int count = min(2, core_end - i);
+                    for (int j = 0; j < count; ++j) {
+                        const bool com = i + j >= win_kv_len;
+                        const TID row = indices_sm[i - indices_start + j];
+                        assert_device(row >= 0);
+                        const auto* base = reinterpret_cast<const _global_ptr_ int8_t*>(com ? com_kv_cache : win_kv_cache);
+                        GM2LM_ASYNC(base + static_cast<int64_t>(row) * (com ? com_token_stride_byte : win_token_stride_byte),
+                                data_lm_dst + j * head_dim, head_dim * sizeof(TDST));
+                    }
+                    mfence_lm();
+                    LM2GM(data_lm_dst, kv_cache_gathered_base + (i % MAX_TOKEN_NUM_A_BUFFER) * head_dim,
+                            count * head_dim * sizeof(TDST));
+                } else {
+                    TID kv_src_index = indices_sm[i - indices_start];
+                    assert_device(kv_src_index >= 0);
+                    if (i < total_kv_len) {
+                        const _global_ptr_ int8_t* kv_cache_src = (i >= win_kv_len) ?
+                                reinterpret_cast<const _global_ptr_ int8_t*>(com_kv_cache) +
+                                        kv_src_index * com_token_stride_byte :
+                                reinterpret_cast<const _global_ptr_ int8_t*>(win_kv_cache) +
+                                        kv_src_index * win_token_stride_byte;
+                        GM2LM_ASYNC(kv_cache_src, data_lm_src, kv_token_size_byte);
+                    }
+                    if (i + 1 < core_end) {
+                        kv_src_index = indices_sm[i - indices_start + 1];
+                        assert_device(kv_src_index >= 0);
+                        if (i + 1 < total_kv_len) {
+                            const _global_ptr_ int8_t* kv_cache_src = ((i + 1) >= win_kv_len) ?
+                                reinterpret_cast<const _global_ptr_ int8_t*>(com_kv_cache) +
+                                        kv_src_index * com_token_stride_byte :
+                                reinterpret_cast<const _global_ptr_ int8_t*>(win_kv_cache) +
+                                        kv_src_index * win_token_stride_byte;
+                            GM2LM_ASYNC(kv_cache_src, data_lm_src + per_token_lm_align_size, kv_token_size_byte);
+                        }
+                    }
+                    // Dequantization reads both LM slots, even for an odd tail.
+                    if (i + 1 >= core_end) {
+                        GM2LM_ASYNC(reinterpret_cast<const _global_ptr_ int8_t*>(
+                                i >= win_kv_len ? com_kv_cache : win_kv_cache) +
+                                static_cast<int64_t>(kv_src_index) *
+                                (i >= win_kv_len ? com_token_stride_byte : win_token_stride_byte),
+                                data_lm_src + per_token_lm_align_size, kv_token_size_byte);
+                    }
+                    mfence_lm();
+                    for (int j = 0; j < 448; j += 64) {
+                        const float* token0_src = reinterpret_cast<float*>(data_lm_src + j);
+                        const float* token1_src = reinterpret_cast<float*>(data_lm_src + per_token_lm_align_size + j);
+                        const float* token0_scale = reinterpret_cast<float*>(data_lm_src + scale_offset);
+                        const float* token1_scale = reinterpret_cast<float*>(data_lm_src + per_token_lm_align_size + scale_offset);
+                        TDST* token0_dst = data_lm_dst + j;
+                        TDST* token1_dst = data_lm_dst + head_dim + j;
+                        float scale0 = token0_scale[j / 64];
+                        float scale1 = token1_scale[j / 64];
+                        v_fix0 = reinterpret_cast<int8x64_t>(vload_lm_float32x16(token0_src));
+                        v_fix1 = reinterpret_cast<int8x64_t>(vload_lm_float32x16(token1_src));
+                        v0 = vfix82float_ll(v_fix0);
+                        v1 = vfix82float_lh(v_fix0);
+                        v2 = vfix82float_hl(v_fix0);
+                        v3 = vfix82float_hh(v_fix0);
+                        v4 = vfix82float_ll(v_fix1);
+                        v5 = vfix82float_lh(v_fix1);
+                        v6 = vfix82float_hl(v_fix1);
+                        v7 = vfix82float_hh(v_fix1);
+                        v0 = svmul_float32x16(scale0, v0);
+                        v1 = svmul_float32x16(scale0, v1);
+                        v2 = svmul_float32x16(scale0, v2);
+                        v3 = svmul_float32x16(scale0, v3);
+                        v4 = svmul_float32x16(scale1, v4);
+                        v5 = svmul_float32x16(scale1, v5);
+                        v6 = svmul_float32x16(scale1, v6);
+                        v7 = svmul_float32x16(scale1, v7);
+                        if constexpr(xpu_std::is_same<TDST, bfloat16>::value) {
+                            vstore2_lm(token0_dst, v0, v1);
+                            vstore2_lm(token1_dst, v4, v5);
+                            vstore2_lm(token0_dst + 32, v2, v3);
+                            vstore2_lm(token1_dst + 32, v6, v7);
+                        } else {
+                            __asm__ __volatile__("vfloat2fp16_l.rn %0, %1\t\n"
+                                    "vfloat2fp16_h.rn %0, %2"
+                                    : "=&v"(v_fp16_0)
+                                    : "v"(v0), "v"(v1));
+                            __asm__ __volatile__("vfloat2fp16_l.rn %0, %1\t\n"
+                                    "vfloat2fp16_h.rn %0, %2"
+                                    : "=&v"(v_fp16_1)
+                                    : "v"(v4), "v"(v5));
+                            vstore_lm_float16x32(token0_dst, v_fp16_0);
+                            vstore_lm_float16x32(token1_dst, v_fp16_1);
+                            __asm__ __volatile__("vfloat2fp16_l.rn %0, %1\t\n"
+                                    "vfloat2fp16_h.rn %0, %2"
+                                    : "=&v"(v_fp16_0)
+                                    : "v"(v2), "v"(v3));
+                            __asm__ __volatile__("vfloat2fp16_l.rn %0, %1\t\n"
+                                    "vfloat2fp16_h.rn %0, %2"
+                                    : "=&v"(v_fp16_1)
+                                    : "v"(v6), "v"(v7));
+                            vstore_lm_float16x32(token0_dst + 32, v_fp16_0);
+                            vstore_lm_float16x32(token1_dst + 32, v_fp16_1);
+                        }
+                    }
+                    for (int j = 0; j < 64; j += 64) {
+                        TROPE* token0_src = reinterpret_cast<TROPE*>(data_lm_src + rope_offset + j);
+                        TROPE* token1_src = reinterpret_cast<TROPE*>(data_lm_src + per_token_lm_align_size + rope_offset + j);
+                        TDST* token0_dst = reinterpret_cast<TDST*>(data_lm_dst + 448 + j);
+                        TDST* token1_dst = reinterpret_cast<TDST*>(data_lm_dst + head_dim + 448 + j);
+                        vload2_lm(token0_src, v0, v1);
+                        vload2_lm(token0_src + 32, v2, v3);
+                        vload2_lm(token1_src, v4, v5);
+                        vload2_lm(token1_src + 32, v6, v7);
+                        vstore2_lm(token0_dst, v0, v1);
+                        vstore2_lm(token0_dst + 32, v2, v3);
+                        vstore2_lm(token1_dst, v4, v5);
+                        vstore2_lm(token1_dst + 32, v6, v7);
+                    }
+                    mfence_lm();
+                    _global_ptr_ TDST* kv_cache_dst = kv_cache_gathered_base + (i % MAX_TOKEN_NUM_A_BUFFER) * head_dim;
+                    LM2GM(data_lm_dst, kv_cache_dst, 2 * head_dim * sizeof(TDST));
+                }
+            }
+            sync_all();
+            if (cid == 0) {
+                clust_signal(cur_buffer_flag);
+            }
+            dst_buf_idx++;
+        }
+    }
+}
+
+#define _XPU_DEF_HYBRID_ATTN_GATHER_CLUSTER(TNOPE, TROPE, TDST, TID)                                  \
+    template __global__ void                                                                          \
+    hybrid_attention_multistream_cluster_with_mixed_cache<TNOPE, TROPE, TDST, TID>(                   \
+                                                        const void* win_kv_cache,                     \
+                                                        const TID* win_indices,                       \
+                                                        const void* com_kv_cache,                     \
+                                                        const TID* com_indices,                       \
+                                                        const TID* qlod,                              \
+                                                        const TID* kvseqlen,                          \
+                                                        const TID* win_kvseqlen,                      \
+                                                        TDST* kv_cache_gathered,                      \
+                                                        int* signal_count,                            \
+                                                        int64_t batch_num,                            \
+                                                        int64_t max_seq_q,                            \
+                                                        int64_t max_seq_kv,                           \
+                                                        int64_t max_seq_com_kv,                       \
+                                                        int64_t head_dim,                             \
+                                                        bool is_causal,                               \
+                                                        int64_t max_window_size,                      \
+                                                        int64_t compress_ratio,                       \
+                                                        int64_t com_topk,                             \
+                                                        int64_t win_token_stride_byte,                \
+                                                        int64_t com_token_stride_byte);
+
+_XPU_DEF_HYBRID_ATTN_GATHER_CLUSTER(int8_t, bfloat16,  bfloat16,  int);
+_XPU_DEF_HYBRID_ATTN_GATHER_CLUSTER(int8_t, bfloat16,  float16,  int);
+_XPU_DEF_HYBRID_ATTN_GATHER_CLUSTER(int8_t, bfloat16,  float,     int);
+_XPU_DEF_HYBRID_ATTN_GATHER_CLUSTER(int8_t, float16,   float16,   int);
+_XPU_DEF_HYBRID_ATTN_GATHER_CLUSTER(bfloat16, bfloat16, bfloat16, int);
+_XPU_DEF_HYBRID_ATTN_GATHER_CLUSTER(float16, float16, float16, int);
+_XPU_DEF_HYBRID_ATTN_GATHER_CLUSTER(xbfloat16, bfloat16, xbfloat16, int);
+// for xbf16
+_XPU_DEF_HYBRID_ATTN_GATHER_CLUSTER(int8_t, xbfloat16, xbfloat16, int);
+_XPU_DEF_HYBRID_ATTN_GATHER_CLUSTER(int8_t, bfloat16,  xbfloat16, int);
+}

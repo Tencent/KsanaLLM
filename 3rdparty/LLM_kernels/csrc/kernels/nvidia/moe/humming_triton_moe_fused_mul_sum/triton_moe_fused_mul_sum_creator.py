@@ -24,11 +24,11 @@ if _HERE not in sys.path:
 from generate_triton_moe_fused_mul_sum import compute_block_k, generate_kernel_variant  # noqa: E402
 
 
-# Fixed top_k for KsanaLLM humming MoE.
-TOP_K = 6
+# top_k values for KsanaLLM humming MoE.
+TOP_KS = (3, 6)
 
-# Hidden sizes: Flash (4096) and Pro (7168).
-SIZES = (4096, 7168)
+# Hidden sizes: Flash (4096), DeepSeek-V4.1-Flash (5120) and Pro (7168).
+SIZES = (4096, 5120, 7168)
 
 # Expert-parallel on/off.
 IS_EPS = (0, 1)
@@ -45,22 +45,23 @@ def main():
     output_dir = sys.argv[1]
 
     variants = [
-        (size, is_ep, block_m)
+        (size, is_ep, top_k, block_m)
         for size in SIZES
         for is_ep in IS_EPS
+        for top_k in TOP_KS
         for block_m in BLOCK_MS
     ]
     total = len(variants)
     print(f"Generating {total} moe_fused_mul_sum kernel variants...")
 
-    for idx, (size, is_ep, block_m) in enumerate(variants, start=1):
+    for idx, (size, is_ep, top_k, block_m) in enumerate(variants, start=1):
         block_k = compute_block_k(size)
         print(
             f"[{idx}/{total}] size={size} is_ep={is_ep} "
-            f"top_k={TOP_K} BLOCK_M={block_m} BLOCK_K={block_k}"
+            f"top_k={top_k} BLOCK_M={block_m} BLOCK_K={block_k}"
         )
         generate_kernel_variant(
-            top_k=TOP_K,
+            top_k=top_k,
             size=size,
             is_ep=is_ep,
             block_m=block_m,

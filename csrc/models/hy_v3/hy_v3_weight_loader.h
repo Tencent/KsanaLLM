@@ -11,13 +11,16 @@
 
 namespace ksana_llm {
 
-// Weight loader for HunYuan V3 (hy_v3). BF16 and FP8-E4M3 static per-tensor.
+// Weight loader for HunYuan V3 (hy_v3). BF16, FP8-E4M3 static per-tensor, and Kunlun
+// w8a8_int8.
 //
 // hy_v3 = Qwen3-MoE attention (GQA + pre-RoPE QK-Norm, no QKV bias) + DeepSeek-V3
 // style MoE gating. Supports:
 //   - BF16 checkpoints (weights only, no scales)
 //   - FP8-E4M3 static per-tensor (weight_scale + input_scale per-projection scalar)
-//   - MTP head at layer index num_layer (num_nextn_predict_layers=1 typical)
+//   - w8a8_int8 per-channel (Kunlun only: INT8 weights + FP32 max-abs scales)
+//   - MTP head at layer index num_layer (num_nextn_predict_layers=1 typical; not supported
+//     on the w8a8_int8 path)
 class HyV3WeightLoader : public BaseModelWeightLoader {
  public:
   HyV3WeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
@@ -35,8 +38,21 @@ class HyV3WeightLoader : public BaseModelWeightLoader {
                                          int dev_rank) override;
 
  private:
+  Status ComputeExpertPartition(int dev_rank, size_t num_experts, size_t& num_experts_per_rank, size_t& expert_start,
+                                size_t& expert_end, size_t& moe_tp_size, size_t& tp_rank) const;
+
+  Status load_mlp_gate_up_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
+                              const std::string& weight_name, const Tensor& weight_tensor, int dev_rank);
+
+  Status load_mlp_down_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
+                           const std::string& weight_name, const Tensor& weight_tensor, int dev_rank);
+
+  Status LoadW8A8MlpWeight(std::unordered_map<std::string, Tensor>& device_model_weights,
+                         const std::string& weight_name, const Tensor& weight_tensor, int dev_rank,
+                         TensorParallelMode tp_mode);
+
   // Merge per-expert gate/up and down projections into batched [num_experts, ...] tensors.
-  // Dispatches to Fp8E4m3Method::process_experts_proj under FP8, else BF16 path.
+  // Dispatch to the checkpoint-specific weight method or the non-quantized loader.
   Status process_experts_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
                               const std::string& weight_prefix_name, int dev_rank);
 
@@ -47,6 +63,13 @@ class HyV3WeightLoader : public BaseModelWeightLoader {
                                  int first_k_dense_replace);
 
   bool IsFp8() const;
+
+  bool IsW8A8() const;
+
+  // w8a8_int8 checkpoints ship every non-quantized parameter (norms, embedding, lm_head, router
+  // gate) in BF16 while activations run in weight_data_type. Convert those tensors once, after
+  // all merges. Quantized INT8 weights and the FP32 e_score_correction_bias are left untouched.
+  Status CastW8A8WeightsToComputeType(std::unordered_map<std::string, Tensor>& dev_weights_map, int dev_rank);
 
   PipelineConfig pipeline_config_;
   RuntimeConfig runtime_config_;

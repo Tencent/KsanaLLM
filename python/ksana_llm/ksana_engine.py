@@ -2,6 +2,7 @@
 #
 # ==============================================================================
 import asyncio
+import functools
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -10,8 +11,8 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 
 import libtorch_serving
 from transformers import GenerationConfig, PreTrainedTokenizerFast
-
 from utilize.logger import init_logger
+
 from .arg_utils import EngineArgs
 from .exceptions import KsanaEngineError
 from .ksana_plugin import KsanaPlugin, PluginConfig, PluginTimingMetrics
@@ -95,7 +96,7 @@ ADMIT_RETRY_INTERVAL = float(os.environ.get("KSANA_ADMIT_RETRY_INTERVAL", "0.02"
 _ADMIT_RETRY_WARNED = False
 
 
-async def _submit_with_backpressure(loop, executor, fn, *fn_args):
+async def _submit_with_backpressure(loop, executor, function, *fn_args):
     """Hand a request to the C++ engine, waiting out a full admission buffer.
 
     Returns whatever fn returns -- a (status, payload) tuple -- so the caller's
@@ -105,7 +106,7 @@ async def _submit_with_backpressure(loop, executor, fn, *fn_args):
     deadline = time.time() + ADMIT_RETRY_TIMEOUT
     attempts = 0
     while True:
-        result = await loop.run_in_executor(executor, fn, *fn_args)
+        result = await loop.run_in_executor(executor, function, *fn_args)
         status = result[0]
         if status.OK() or status.GetCode() != libtorch_serving.RetCode.RET_EXCEED_CAPACITY:
             if attempts:
@@ -243,6 +244,9 @@ class KsanaLLMEngine:
         endpoint_config: EndpointConfig,
         pre_post_processor: TokenizerProcessorOpBase,
         json_model_override_args: str = None,
+        model_perf_config: str = None,
+        model_perf_output_dir: str = None,
+        enable_auto_prefix_cache: bool = False,
     ):
         """Initialize a KsanaLLMEngine instance.
 
@@ -255,6 +259,7 @@ class KsanaLLMEngine:
                 e.g. '{"num_layer":32,"rope_theta":500000.0}'.
         """
         self._config_file = config_file
+        self._enable_mm_prefix_cache = enable_auto_prefix_cache
 
         import os
 
@@ -275,10 +280,20 @@ class KsanaLLMEngine:
 
         # The serving instance.
         self._serving = libtorch_serving.Serving(
-            self._config_file, True, -1, _json_override
+            self._config_file,
+            True,
+            -1,
+            _json_override,
+            model_perf_config or "",
+            model_perf_output_dir or "",
         )
 
-        self._ksana_plugin = KsanaPlugin(plugin_config)
+        plugin_config.embedding_store = self._serving.create_embedding_store(
+            plugin_config.embedding_store_bytes, plugin_config.enable_embedding_cache)
+        try:
+            self._ksana_plugin = KsanaPlugin(plugin_config)
+        finally:
+            plugin_config.embedding_store = None
         logger.debug(f"KsanaPlugin initialized with plugin_name={plugin_config.plugin_name}")
 
         if endpoint_config.endpoint != "python":
@@ -310,17 +325,35 @@ class KsanaLLMEngine:
         """
         self._serving.init_ipc()
 
-    def initialize(self, think_end_token_id: Optional[int] = None) -> None:
+    def initialize(
+        self,
+        think_end_token_ids: Optional[list[int]] = None,
+    ) -> None:
         """Initialize the model.
-        
+
         Args:
-            think_end_token_id: Optional token ID marking the end of reasoning phase.
-                              For reasoning models like DeepSeek-R1, this token marks
-                              when to resume normal constrained decoding.
+            think_end_token_ids: Canonical reasoning-end token sequence. Empty
+                disables the engine-side reasoning wrapper.
         """
-        # Convert None to -1 for C++ compatibility
-        token_id = think_end_token_id if think_end_token_id is not None else -1
-        self._serving.init_serving(token_id)
+        if self._ksana_plugin.keep_embedding_store_shm_path:
+            self._serving.init_serving(
+                think_end_token_ids or [],
+                self._ksana_plugin.has_multimodal_encoder,
+                False,
+            )
+        else:
+            self._serving.init_serving(
+                think_end_token_ids or [],
+                self._ksana_plugin.has_multimodal_encoder,
+            )
+
+    async def close_engine(self) -> None:
+        try:
+            await asyncio.to_thread(self._ksana_plugin.close)
+        finally:
+            status = await asyncio.to_thread(self._serving.close)
+            if not status.OK():
+                raise KsanaEngineError(status.GetMessage(), status.GetCode().value)
 
     @classmethod
     def from_engine_args(cls, args: EngineArgs) -> "KsanaLLMEngine":
@@ -336,7 +369,8 @@ class KsanaLLMEngine:
             vit_model_type=args.multimodal_vit_model_type,
             encoder_url=args.encoder_url,
             encoder_timeout=args.encoder_timeout,
-            multimodal_cache_size=args.multimodal_cache_size,
+            embedding_store_bytes=args.embedding_store_bytes,
+            enable_embedding_cache=args.enable_embedding_cache,
         )
 
         endpoint_config = EndpointConfig(
@@ -358,6 +392,9 @@ class KsanaLLMEngine:
             endpoint_config=endpoint_config,
             pre_post_processor=pre_post_processor,
             json_model_override_args=args.json_model_override_args,
+            model_perf_config=args.model_perf_config,
+            model_perf_output_dir=args.model_perf_output_dir,
+            enable_auto_prefix_cache=args.enable_auto_prefix_cache,
         )
 
     def _build_generator_config(
@@ -397,9 +434,11 @@ class KsanaLLMEngine:
         # may come from an incomplete generation_config.json (e.g. some VL models).
         stop_token_ids = [tid for tid in stop_token_ids if tid is not None]
 
+        do_sample_val = _get_sampling_value(sampling_config, "do_sample", None)
+        default_top_k = 1024 if do_sample_val is True else 1
         generation_config = GenerationConfig(
-            top_k=_get_sampling_value(sampling_config, "topk", 1),
-            do_sample=_get_sampling_value(sampling_config, "do_sample", None),
+            top_k=_get_sampling_value(sampling_config, "topk", default_top_k),
+            do_sample=do_sample_val,
             top_p=_get_sampling_value(sampling_config, "topp", 1.0),
             temperature=_get_sampling_value(sampling_config, "temperature", 1.0),
             logprobs_num=_get_sampling_value(sampling_config, "logprobs", 0),
@@ -427,6 +466,11 @@ class KsanaLLMEngine:
                                                "length_penalty", 1.0),
             stop_strings=_get_sampling_value(sampling_config,
                                              "stop_strings", []),
+            no_stop_trim=_get_sampling_value(sampling_config,
+                                             "no_stop_trim", False),
+            include_stop_str_in_output=_get_sampling_value(
+                sampling_config, "include_stop_str_in_output", False
+            ),
             enable_thinking=_get_sampling_value(sampling_config,
                                                 "enable_thinking", True),
             ptp_token_num=_get_sampling_value(sampling_config,
@@ -443,8 +487,14 @@ class KsanaLLMEngine:
         self,
         request_dict: Dict[str, Any] = None,
         generation_config: GenerationConfig = None,
-    ) -> libtorch_serving.KsanaPythonInput:
-        """Build the KsanaPythonInput object."""
+        clear_prefix_cache: bool = False,
+    ):
+        """构造输入、计时对象和预处理参数，不执行编码。
+
+        返回固定的三元组，由 generate 调用统一预处理入口后提交推理。
+        ``clear_prefix_cache`` is supplied only by the internal /clear_cache
+        route, never read from the request body.
+        """
 
         prompt_text: Optional[str] = request_dict.pop("prompt", None)
         input_tokens = request_dict.pop("input_tokens", None)
@@ -453,6 +503,9 @@ class KsanaLLMEngine:
         # `additonal_params` are model specific params packed in a dict, e.g.,
         # `max_pixels`, `fps` for imgs and videos
         messages: Optional[List[Dict]] = request_dict.pop("messages", None)
+        multimodal_data: Optional[Dict[str, Any]] = request_dict.pop(
+            "multimodal_data", None
+        )
         use_chat_template = request_dict.pop("use_chat_template", False)
 
         if input_tokens is None and prompt_text:
@@ -462,10 +515,9 @@ class KsanaLLMEngine:
             input_tokens = self.pre_post_processor.encode(prompt_text)
 
         # Reject empty inputs early so we never feed an empty token vector into the
-        # C++ inference path (which historically segfaults on empty input).
-        # Common cause: clients posting an unsupported schema (e.g. sglang's
-        # {"text": ..., "sampling_params": {...}}) — Ksana /generate only
-        # understands "prompt" / "input_tokens" / "messages".
+        # C++ inference path (which historically segfaults on empty input). A request may
+        # defer tokenization to a plugin only when it carries raw messages; normalized image
+        # metadata by itself is not a substitute for prompt tokens.
         if (input_tokens is None or len(input_tokens) == 0) and messages is None:
             raise KsanaEngineError(
                 "Empty input: request must contain non-empty 'prompt', 'input_tokens', "
@@ -479,11 +531,12 @@ class KsanaLLMEngine:
         ksana_python_input = libtorch_serving.KsanaPythonInput()
         ksana_python_input.model_name = request_dict.pop("model_name", "")
         ksana_python_input.return_cache_stat = request_dict.pop("cache_stat", False)
+        ksana_python_input.clear = bool(clear_prefix_cache)
 
         # Set input tokens to the ksana_python_input
         if input_tokens is not None:
             ksana_python_input.input_tokens = input_tokens
-
+        logger.debug(f"prepare ksana_python_input.input_tokens: {ksana_python_input.input_tokens}")
         # Set the generation parameters to the ksana_python_input
         # sampling_config
         sampling_config = ksana_python_input.sampling_config
@@ -554,6 +607,16 @@ class KsanaLLMEngine:
         sampling_config.stop_strings = _get_generation_value(
             generation_config, "stop_strings", []
         )
+        if hasattr(sampling_config, "no_stop_trim"):
+            sampling_config.no_stop_trim = bool(
+                _get_generation_value(generation_config, "no_stop_trim", False)
+            )
+        if hasattr(sampling_config, "include_stop_str_in_output"):
+            sampling_config.include_stop_str_in_output = bool(
+                _get_generation_value(
+                    generation_config, "include_stop_str_in_output", False
+                )
+            )
         sampling_config.enable_thinking = _get_generation_value(
             generation_config, "enable_thinking", True
         )
@@ -563,12 +626,18 @@ class KsanaLLMEngine:
 
         def _check_do_sample_params():
             do_sample = True
-            if (_get_generation_value(generation_config, "do_sample", None)
-                    is False or sampling_config.topk == 1):
+            if (
+                _get_generation_value(generation_config, "do_sample", None) is False
+                or sampling_config.topk == 1
+                or sampling_config.temperature == 0.0
+            ):
                 do_sample = False
 
-            if (sampling_config.topk == 1 and _get_generation_value(
-                    generation_config, "do_sample", None) is True):
+            if (
+                sampling_config.topk == 1
+                and _get_generation_value(generation_config, "do_sample", None) is True
+                and sampling_config.temperature != 0.0
+            ):
                 print(
                     "Generation parameter topk cannot be 1 when do_sample is explicitly set to True!"
                 )
@@ -622,18 +691,35 @@ class KsanaLLMEngine:
         plugin_timing_metrics = PluginTimingMetrics()
         plugin_kwargs = {
             "messages": messages,
+            "multimodal_data": multimodal_data,
             "additional_params": request_dict.get("additional_params", {}),
             "prompt": prompt_text,
             "plugin_timing_metrics": plugin_timing_metrics,
+            "enable_mm_prefix_cache": self._enable_mm_prefix_cache,
         }
+        if "chat_template_options" in request_dict:
+            plugin_kwargs["chat_template_options"] = request_dict["chat_template_options"]
 
-        # First exec preprocessing of ksana plugin before inference
-        self._ksana_plugin.preprocess(ksana_python_input, **plugin_kwargs)
-
-        return ksana_python_input, plugin_timing_metrics
+        return ksana_python_input, plugin_timing_metrics, plugin_kwargs
 
     def _call_serving_generate(self, ksana_python_input, req_ctx):
         return self._serving.generate(ksana_python_input, req_ctx)
+
+    def get_clear_cache_stats(self):
+        """Metrics of the last engine-side prefix-cache clear (empty dict if unsupported).
+
+        The scheduler publishes them when the internal /clear_cache request finishes; reading them
+        here (instead of from the generate output) avoids the output snapshot being taken before
+        the scheduler reached the clear.
+        """
+        getter = getattr(self._serving, "get_last_clear_cache_stats", None)
+        if getter is None:
+            return {}
+        try:
+            return dict(getter())
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning("get_last_clear_cache_stats failed: %s", error)
+            return {}
 
     def _call_serving_generate_streaming(self, ksana_python_input, req_ctx):
         return self._serving.generate_streaming(ksana_python_input, req_ctx)
@@ -803,34 +889,32 @@ class KsanaLLMEngine:
         model_name: Optional[str] = None,
         streamer: Optional[bool] = None,
         req_ctx: Optional[Dict[str, str]] = None,
+        clear_prefix_cache: bool = False,
     ) -> Tuple[Any, Union[Dict[str, Any], AsyncGenerator], PluginTimingMetrics]:
         """The model generate interface."""
         start_time = time.time()
 
         if req_ctx is None:
             req_ctx = {}
-
-        # 格式化 header 信息用于 access log
-        headers_info = self._format_access_log_headers(req_ctx)
-
         # Build a  transformers generation_config from the request_dict
         # used to validate the values
         generation_config = self._build_generator_config(
             request_dict.get("sampling_config", {}))
 
         logger.debug(f"generation_config: max_new_tokens={generation_config.max_new_tokens}, "
-                    f"temperature={generation_config.temperature}, "
-                    f"top_p={generation_config.top_p}, top_k={generation_config.top_k}")
+                     f"temperature={generation_config.temperature}, "
+                     f"top_p={generation_config.top_p}, top_k={generation_config.top_k}")
 
-        # Build the ksana_python_input object in executor to avoid blocking event loop
-        # This is especially important for KsanaPluginEPD which makes synchronous ZMQ calls
         loop = asyncio.get_running_loop()
-        ksana_python_input, plugin_timing_metrics = await loop.run_in_executor(
-            plugin_executor,
-            self._build_python_input,
-            request_dict,
-            generation_config
+        ksana_python_input, plugin_timing_metrics, plugin_kwargs = await loop.run_in_executor(
+            plugin_executor, functools.partial(
+                self._build_python_input, request_dict, generation_config,
+                clear_prefix_cache=clear_prefix_cache,
+            ),
         )
+        ksana_python_input = await self._ksana_plugin.preprocess_async(
+            ksana_python_input, executor=plugin_executor, req_ctx=req_ctx, **plugin_kwargs)
+        headers_info = self._format_access_log_headers(req_ctx)
 
         # 获取输入 token 数量（用于 access log）
         input_tokens = len(ksana_python_input.input_tokens) if ksana_python_input.input_tokens else 0

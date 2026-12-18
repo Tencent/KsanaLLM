@@ -235,4 +235,21 @@ struct ConnectorConfig {
   }
 };
 
+/**
+ * @brief Whether this deployment runs PD disaggregation over the V1 NCCL
+ * connector.
+ *
+ * This is the only configuration that consumes the executor-side
+ * NcclExecutorHandler: the V1 NCCL communicators drive their send/recv through
+ * the ConnectorNccl* IPC callables, and the handler pre-allocates
+ * `2 * send_thread_num` staging blocks (`2 * 4 * 1048576 * sizeof(TaskKey)` =
+ * 704 MiB at the defaults) on every GPU. Single-machine deployments (no
+ * connector config at all, hence `group_role == NONE`) and pd_v2 (Mooncake)
+ * deployments never touch that pool, so they must not pay for it.
+ */
+inline bool UsesV1NcclConnector(const ConnectorConfig& connector_config) {
+  return !connector_config.is_pd_v2 && connector_config.group_role != GroupRole::NONE &&
+         connector_config.communication_type == CommunicationType::NCCL;
+}
+
 }  // namespace ksana_llm

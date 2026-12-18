@@ -25,8 +25,8 @@ class LlamaNvidiaConcatMlaTestSuit : public NvidiaTestSuitBase {
   using NvidiaTestSuitBase::stream;
 
   template <typename T>
-  void TestConcatMlaK(const int num_tokens, const int num_heads, const int qk_nope_head_dim, bool perf = false) {
-    const int qk_rope_head_dim = 64;
+  void TestConcatMlaK(const int num_tokens, const int num_heads, const int qk_nope_head_dim, const int qk_rope_head_dim,
+                      bool perf = false) {
     const int k_head_dim = qk_nope_head_dim + qk_rope_head_dim;
 
     // Allocate device memory
@@ -72,7 +72,8 @@ class LlamaNvidiaConcatMlaTestSuit : public NvidiaTestSuitBase {
       // Verify accuracy
       EXPECT_TRUE(CheckResult<T>("concat_mla_k_num_tokens_" + std::to_string(num_tokens) + "_num_heads_" +
                                      std::to_string(num_heads) + "_qk_nope_head_dim_" +
-                                     std::to_string(qk_nope_head_dim),
+                                     std::to_string(qk_nope_head_dim) + "_qk_rope_head_dim_" +
+                                     std::to_string(qk_rope_head_dim),
                                  k_meta, k_ref_meta, 1e-4, 1e-4));
     }
 
@@ -86,11 +87,13 @@ class LlamaNvidiaConcatMlaTestSuit : public NvidiaTestSuitBase {
 };
 
 TEST_F(LlamaNvidiaConcatMlaTestSuit, ConcatMlaKAccTest) {
-  for (const int qk_nope_head_dim : {128, 192}) {  // DeepSeek/GLM-5
-    for (const int num_tokens : {7, 33}) {
-      for (const int num_heads : {16, 128}) {
-        TestConcatMlaK<half>(num_tokens, num_heads, qk_nope_head_dim);
-        TestConcatMlaK<__nv_bfloat16>(num_tokens, num_heads, qk_nope_head_dim);
+  for (const int qk_nope_head_dim : {128, 192, 256}) {  // DeepSeek/GLM-5/GLM-5.3-Flash
+    for (const int qk_rope_head_dim : {64, 0}) {        // with/without rope
+      for (const int num_tokens : {7, 33}) {
+        for (const int num_heads : {16, 128}) {
+          TestConcatMlaK<half>(num_tokens, num_heads, qk_nope_head_dim, qk_rope_head_dim);
+          TestConcatMlaK<__nv_bfloat16>(num_tokens, num_heads, qk_nope_head_dim, qk_rope_head_dim);
+        }
       }
     }
   }
@@ -101,7 +104,7 @@ TEST_F(LlamaNvidiaConcatMlaTestSuit, DISABLED_ConcatMlaKPerfTest) {
   for (const int qk_nope_head_dim : {128, 192}) {  // DeepSeek/GLM-5
     for (const int num_heads : {16, 128}) {
       for (const int num_tokens : {8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768}) {
-        TestConcatMlaK<__nv_bfloat16>(num_tokens, num_heads, qk_nope_head_dim, /*perf*/ true);
+        TestConcatMlaK<__nv_bfloat16>(num_tokens, num_heads, qk_nope_head_dim, /*qk_rope_head_dim*/ 64, /*perf*/ true);
       }
     }
   }

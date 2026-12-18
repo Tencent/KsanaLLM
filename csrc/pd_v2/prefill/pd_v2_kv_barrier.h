@@ -26,9 +26,9 @@ namespace pd_v2 {
 // invokes WaitAndNotify(req_id) when a request finishes its forward
 // pass; barrier picks up the in-flight Mooncake batch ids the dispatcher
 // stashed in MooncakeExecutorConnector::inflight_batches_ and polls
-// each via PollBatchStatus until all reach COMPLETED (or any reaches
-// FAILED). Then fires IpcFuncWrapper::ReportPdV2BarrierDone so the
-// engine can release SendPrefillComplete back to peer Decode.
+// each via PollBatchStatus until all reach a terminal state. Then fires
+// IpcFuncWrapper::ReportPdV2BarrierDone so the engine can release
+// SendPrefillComplete back to peer Decode.
 //
 // Threading: a single dedicated background thread drains a work queue.
 // WaitAndNotify is non-blocking; it just enqueues the req_id.
@@ -41,9 +41,8 @@ class PdV2KvBarrier {
     // sweeps when batches are still in flight. 100us is cheap and
     // fast enough for sub-ms transfers; tune larger for slow links.
     std::chrono::microseconds poll_interval{100};
-    // Per-req timeout. Once exceeded, barrier reports kFailed even if
-    // some batches are still mid-flight (Mooncake CQE may be stuck or
-    // peer dropped). Default 30s — generous for typical forward times.
+    // Per-req timeout. Once exceeded, the result is marked failed, but it
+    // is not reported until all batches become terminal.
     std::chrono::milliseconds per_req_timeout{30 * 1000};
   };
 
@@ -61,45 +60,36 @@ class PdV2KvBarrier {
   // Decode side, dispatcher skipped all blocks). Empty inflight batches still need a report,
   // otherwise Decode side can wait forever at kWaitAsyncResult.
   //
-  // dispatch_failed: dispatcher passes true when any SubmitWriteAsync
-  // for this req returned non-OK. Barrier seeds its status with
-  // kBarrierStatusFailed in that case, so partial-submit failures
-  // (some blocks tracked-by-connector, one block silently skipped due
-  // to submit failure) surface as kFailed instead of false-OK kOk.
-  // Default false preserves the normal "no submit-side failure" path.
-  void WaitAndNotify(uint64_t req_id, bool dispatch_failed = false);
+  // dispatch_failed: dispatcher passes true when any
+  // SubmitWriteBatchAsyncForRequest for this req returned non-OK. Barrier
+  // seeds its status with kBarrierStatusFailed in that case, so
+  // partial-submit failures (some blocks tracked-by-connector, one block
+  // silently skipped due to submit failure) surface as kFailed instead
+  // of false-OK kOk. Default false preserves the normal "no submit-side
+  // failure" path.
+  void WaitAndNotify(uint64_t req_id, bool dispatch_failed = false,
+                     uint32_t expected_local_barrier_reports = 1);
 
   // Test access.
   size_t CompletedCountForTest() const { return completed_count_.load(std::memory_order_relaxed); }
   size_t FailedCountForTest() const { return failed_count_.load(std::memory_order_relaxed); }
-  // Peak queue backlog observed since construction. Also surfaced in the
-  // periodic backlog LOG so prod can spot barrier head-of-line buildup (single
-  // worker drains serially, a slow long-context req stalls short reqs behind it).
+  // Peak queue backlog observed since construction.
   size_t MaxQueueDepthForTest() const { return max_queue_depth_.load(std::memory_order_relaxed); }
 
  private:
-  void WorkerLoop();
-  void ProcessOne(uint64_t req_id, bool dispatch_failed);
+  struct QueueEntry {
+    uint64_t req_id;
+    bool failed;
+    uint32_t expected_local_barrier_reports;
+    bool timeout_logged = false;
+    std::chrono::steady_clock::time_point enqueue_time;
+  };
 
-  // Periodically (interval-gated) log current queue backlog so operators can
-  // detect head-of-line buildup without a metrics pipeline. Only ever called
-  // from the worker thread, matching how other queues log their depth from
-  // the scheduler thread. in_flight_req_id is the req currently draining.
+  void WorkerLoop();
+  bool ProcessOne(QueueEntry* entry);
   void MaybeLogBacklog(uint64_t in_flight_req_id);
 
   Deps deps_;
-
-  // Queue stores (req_id, dispatch_failed) so the worker can seed ProcessOne's
-  // initial barrier status with kFailed when dispatcher-side submit failed.
-  // Pair instead of separate maps keeps ordering deterministic with FIFO semantics.
-  struct QueueEntry {
-    uint64_t req_id;
-    bool dispatch_failed;
-    // Wall time the req entered the queue; the worker computes in-queue wait
-    // latency from it when it picks the entry up. That wait is the direct
-    // measure of head-of-line blocking and is included in the periodic LOG.
-    std::chrono::steady_clock::time_point enqueue_time;
-  };
 
   std::mutex mu_;
   std::condition_variable cv_;

@@ -7,9 +7,11 @@
 
 #include "layers/paged_mla_attention_layer.h"
 #include "layers/paged_sparse_mla_attention_layer.h"
+#include "models/base/attention_forward_context.h"
 #include "models/base/layer_creation_context.h"
 
 namespace ksana_llm {
+
 class PagedMlaAttention {
  public:
   // Disable a default constructor

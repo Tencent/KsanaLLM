@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "csrc/kernels/nvidia/others/tensorrt-llm/dev/common/cudaUtils.h"
+#include "csrc/utils/nvidia/jit_cache_dir.h"
 #include "jit_utils.cuh"
 #include "nvrtc.h"
 #include "runtime.cuh"
@@ -97,26 +98,13 @@ inline std::string generateUniqueId() {
 inline std::filesystem::path getDefaultUserDir() {
   static std::filesystem::path userDir;
   if (userDir.empty()) {
+    // Engine-specific full-path override first, then the shared JIT base dir.
     char const* cacheDir = getenv("KLLM_DG_CACHE_DIR");
-    if (cacheDir) {
+    if (cacheDir && *cacheDir != '\0') {
       userDir = cacheDir;
       std::filesystem::create_directories(userDir);
     } else {
-#ifdef _WIN32
-      char const* appData = getenv("APPDATA");
-      if (appData) {
-        userDir = std::filesystem::path(appData) / "ksanallm";
-      } else {
-        userDir = std::filesystem::temp_directory_path() / "ksanallm";
-      }
-#else
-      char const* homeDir = getenv("HOME");
-      if (homeDir) {
-        userDir = std::filesystem::path(homeDir) / ".ksanallm";
-      } else {
-        userDir = std::filesystem::temp_directory_path() / "ksanallm";
-      }
-#endif
+      userDir = std::filesystem::path(llm_kernels::nvidia::GetJitKernelCacheBaseDir()) / "trtllm_deepgemm_kernel_files";
     }
   }
   return userDir;
@@ -156,18 +144,53 @@ inline std::string getNvccCompiler() {
   return compiler;
 }
 
+// JIT kernels `#include <deep_gemm/nvrtc_cutlass.cuh>`; the -I root is the
+// directory that *contains* `deep_gemm/` (i.e. tensorrt-llm/dev).
+inline bool jitIncludeDirHasHeaders(std::filesystem::path const& dir) {
+  std::error_code ec;
+  return std::filesystem::exists(dir / "deep_gemm" / "nvrtc_cutlass.cuh", ec);
+}
+
 inline std::vector<std::filesystem::path> getJitIncludeDirs() {
   static std::vector<std::filesystem::path> includeDirs;
-  if (includeDirs.empty()) {
-    std::filesystem::path detail_path("3rdparty/LLM_kernels/csrc/kernels/nvidia/others/tensorrt-llm/dev");
-    const char* env_path_str = std::getenv("DEEPGEMM_INCLUDE_DIR");
-    if (env_path_str == nullptr || *env_path_str == '\0') {
-      std::filesystem::path dir_path = std::filesystem::current_path() / ".." / detail_path;
-      includeDirs.push_back(dir_path);
-    } else {
-      std::filesystem::path dir_path(env_path_str);
-      includeDirs.push_back(dir_path);
+  if (!includeDirs.empty()) {
+    return includeDirs;
+  }
+
+  std::vector<std::filesystem::path> candidates;
+  if (char const* env_path_str = std::getenv("DEEPGEMM_INCLUDE_DIR"); env_path_str != nullptr && *env_path_str != '\0') {
+    candidates.emplace_back(env_path_str);
+  }
+  // compiler.cuh lives in <root>/deep_gemm/; do not depend on process cwd
+  // (ctest WORKING_DIRECTORY is the per-target binary dir, not the repo/build root).
+  {
+    std::filesystem::path from_file = std::filesystem::path(__FILE__).parent_path().parent_path();
+    if (from_file.is_relative()) {
+      from_file = std::filesystem::current_path() / from_file;
     }
+    candidates.push_back(std::move(from_file));
+  }
+  // Legacy fallbacks: assumed `make test` was launched with cwd == build/ or repo/.
+  candidates.push_back(std::filesystem::current_path() / ".." /
+                       "3rdparty/LLM_kernels/csrc/kernels/nvidia/others/tensorrt-llm/dev");
+  candidates.push_back(std::filesystem::current_path() /
+                       "3rdparty/LLM_kernels/csrc/kernels/nvidia/others/tensorrt-llm/dev");
+
+  for (auto const& cand : candidates) {
+    std::error_code ec;
+    auto abs = std::filesystem::absolute(cand, ec);
+    if (ec) {
+      continue;
+    }
+    abs = abs.lexically_normal();
+    if (jitIncludeDirHasHeaders(abs)) {
+      includeDirs.push_back(std::move(abs));
+      break;
+    }
+  }
+  if (includeDirs.empty()) {
+    printf("Warning: DeepGEMM JIT include dir not found (need deep_gemm/nvrtc_cutlass.cuh). "
+           "Set DEEPGEMM_INCLUDE_DIR to tensorrt-llm/dev or the wheel ksana_llm package dir.\n");
   }
   return includeDirs;
 }

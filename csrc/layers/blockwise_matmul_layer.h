@@ -24,11 +24,27 @@ class BlockwiseMatMulLayer : public MatMulBaseLayer {
 
   virtual size_t GetWorkspaceSize() override;
 
-  virtual Status Preprocess(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) override;
+  virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
+
+  // Grouped-Bmm fast path (see Bmm::ForwardFp8Grouped): the caller pre-quantized the
+  // activation into this layer's workspace and the [m, n] result belongs to one column of a
+  // wider [rows, outer_stride] output. `outer_stride` is that row pitch in elements; with it
+  // the GEMM stores only the `m` real rows, while the activation scales keep the
+  // RoundUp(m, 4) pitch DeepGEMM derives for its scale TMA descriptor.
+  void EnablePitchedRowOutput(int output_outer_stride);
+
+  bool SupportsGroupMajorInput() const {
+    return block_size_ == 32 && !skip_quant_ && !scale_ue8m0_ && inter_data_type_ == TYPE_BF16;
+  }
 
   // --- test access ---
   void SetGemmType(BlockwiseMatMulLayer::Fp8GemmType gemm_type);
   BlockwiseMatMulLayer::Fp8GemmType PickGemmType(size_t m);
+
+#  ifdef ENABLE_CUDA
+  Status GetQuantizedInput(size_t rows, Tensor& quantized, Tensor& scales);
+  Status QuantizeInput(const Tensor& input, Tensor& quantized, Tensor& scales, const LayerExecContext& exec_ctx = {});
+#  endif
 
   // Profiling search results: Phase 1 thresholds + Phase 2 point-based lookup
   struct GemmTuningResult {
@@ -52,6 +68,8 @@ class BlockwiseMatMulLayer : public MatMulBaseLayer {
 
   void BuildDeepGemmKernels();
 
+  void BuildBridgeDeepGemmKernel();
+
  private:
   size_t max_m_;
   size_t n_;
@@ -64,9 +82,16 @@ class BlockwiseMatMulLayer : public MatMulBaseLayer {
   size_t cutlass_gemm_workspace_size_ = 0;
 
   bool deepgemm_enabled_ = false;
+  bool bridge_deepgemm_enabled_ = false;
+  bool scale_ue8m0_ = false;
 
   // When true, it indicates that quantization has already been performed elsewhere and stored in the workspace buffer
   bool skip_quant_ = false;
+
+  // Grouped-Bmm fast path (see EnablePitchedRowOutput): store only the real rows and let the
+  // bridge write into a wider output whose row pitch is output_outer_stride_ elements.
+  bool real_row_output_ = false;
+  int output_outer_stride_ = 0;
 
   float swiglu_limit_ = 0.0f;
 
@@ -86,6 +111,7 @@ class BlockwiseMatMulLayer : public MatMulBaseLayer {
   static constexpr size_t kPhase2StepThreshold_ = 8192;
 
 #  ifdef ENABLE_CUDA
+  torch::Tensor packed_weight_scales_;
   std::shared_ptr<llm_kernels::nvidia::DeepGEMMWrapper> trtllm_deepgemm_wrapper_;
   ksana_llm::nvidia::DeepSeekDeepGEMMWrapper* bridge_deepgemm_wrapper_ = nullptr;
 #  endif

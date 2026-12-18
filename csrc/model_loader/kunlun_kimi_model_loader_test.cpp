@@ -146,7 +146,7 @@ class KunlunKimiLoaderTest : public testing::Test {
       yaml << "    attn_data_para_size: 1\n";
       yaml << "    expert_world_size: 1\n";
       yaml << "    expert_para_size: 2\n";
-      yaml << "    enable_cuda_graph: true\n";
+      yaml << "    enable_cuda_graph: false\n";
       yaml << "  block_manager:\n";
       yaml << "    block_token_num: 64\n";
       yaml << "    reserved_device_memory_ratio: 0.05\n";
@@ -340,6 +340,7 @@ TEST_F(KunlunKimiLoaderTest, TestKimiK26WeightLoaderAndVerify) {
 
 // Non-Kunlun build: provide a placeholder to keep the test target well-formed.
 #  include <gtest/gtest.h>
-TEST(KunlunKimiLoaderTest, Placeholder) { GTEST_SKIP() << "Kunlun Kimi loader test requires ENABLE_KUNLUN"; }
+class KunlunKimiLoaderTest : public ::testing::Test {};
+TEST_F(KunlunKimiLoaderTest, Placeholder) { GTEST_SKIP() << "Kunlun Kimi loader test requires ENABLE_KUNLUN"; }
 
 #endif  // ENABLE_KUNLUN

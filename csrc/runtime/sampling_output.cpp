@@ -15,20 +15,40 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
   SerializeInit(*bytes);
   // schedule_id
   SerializePod<size_t>(sampling_output->schedule_id, ptr, *bytes);
+  SerializeVector<std::pair<int64_t, int>>(sampling_output->build_ahead_tokens, ptr, *bytes);
+  if (!sampling_output->build_ahead_tokens.empty()) {
+    return Status();
+  }
+
+  // request_errors
+  SerializePod<size_t>(sampling_output->request_errors.size(), ptr, *bytes);
+  for (const auto& [req_id, status] : sampling_output->request_errors) {
+    SerializePod<int64_t>(req_id, ptr, *bytes);
+    SerializePod<int>(static_cast<int>(status.GetCode()), ptr, *bytes);
+    SerializeString(status.GetMessage(), ptr, *bytes);
+  }
 
   // sampling_result
-  SerializeKeyToVector<int64_t, int>(sampling_output->sampling_result, ptr, *bytes);
+  // NOTE: each entry is a GenerationResult encoded via SerializeToVector (five
+  // length-prefixed int vectors).
+  std::vector<int> encoded_tokens;
+  SerializePod<size_t>(sampling_output->sampling_result.size(), ptr, *bytes);
+  for (const auto& [req_id, gen_result] : sampling_output->sampling_result) {
+    SerializePod<int64_t>(req_id, ptr, *bytes);
+    gen_result.SerializeToVector(encoded_tokens);
+    SerializeVector<int>(encoded_tokens, ptr, *bytes);
+  }
 
   // target_responses
   size_t target_response_size = 0;
   for (const auto& sampling_req : sampling_output->sampling_reqs) {
-    if (sampling_req.response != nullptr) {
+    if (sampling_req.response != nullptr && !sampling_req.response->empty()) {
       ++target_response_size;
     }
   }
   SerializePod<size_t>(target_response_size, ptr, *bytes);
   for (const auto& sampling_req : sampling_output->sampling_reqs) {
-    if (sampling_req.response != nullptr) {
+    if (sampling_req.response != nullptr && !sampling_req.response->empty()) {
       SerializePod<int64_t>(sampling_req.req_id, ptr, *bytes);
       // Serialize std::unordered_map<std::string, PythonTensor>
       SerializePod<size_t>(sampling_req.response->size(), ptr, *bytes);
@@ -44,10 +64,10 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
   // target_logprobs
   size_t target_logprobs_size = 0;
   for (const auto& sampling_req : sampling_output->sampling_reqs) {
-      if (!sampling_req.logprobs->empty()) {
-        ++target_logprobs_size;
-      }
+    if (!sampling_req.logprobs->empty()) {
+      ++target_logprobs_size;
     }
+  }
   SerializePod<size_t>(target_logprobs_size, ptr, *bytes);
   for (const auto& [req_id, req_logprobs] : sampling_output->target_logprobs) {
     if (!req_logprobs.empty()) {
@@ -55,11 +75,7 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
       // Serialize std::vector<std::vector<std::pair<int, float>>>
       SerializePod<size_t>(req_logprobs.size(), ptr, *bytes);
       for (const auto& topk_logprobs : req_logprobs) {
-        SerializePod<size_t>(topk_logprobs.size(), ptr, *bytes);
-        for (const auto& [token_id, logprob] : topk_logprobs) {
-          SerializePod<int>(token_id, ptr, *bytes);
-          SerializePod<float>(logprob, ptr, *bytes);
-        }
+        SerializeVector<std::pair<int, float>>(topk_logprobs, ptr, *bytes);
       }
     }
   }
@@ -69,10 +85,7 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
   if (sampling_output->has_profile_metrics) {
     std::vector<int> pm_buf;
     sampling_output->profile_metrics.SerializeTo(pm_buf);
-    SerializePod<size_t>(pm_buf.size(), ptr, *bytes);
-    for (int v : pm_buf) {
-      SerializePod<int>(v, ptr, *bytes);
-    }
+    SerializeVector<int>(pm_buf, ptr, *bytes);
   }
 
   return Status();
@@ -84,10 +97,37 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
 
   // schedule_id
   sampling_output->schedule_id = DeserializePod<size_t>(ptr, offset);
+  sampling_output->request_errors.clear();
+  DeserializeVector<std::pair<int64_t, int>>(sampling_output->build_ahead_tokens, ptr, offset);
+  if (!sampling_output->build_ahead_tokens.empty()) {
+    sampling_output->sampling_result.clear();
+    sampling_output->target_responses.clear();
+    sampling_output->target_logprobs.clear();
+    sampling_output->has_profile_metrics = false;
+    sampling_output->profile_metrics = ProfileMetrics{};
+    return Status();
+  }
+
+  // request_errors
+  const size_t request_error_size = DeserializePod<size_t>(ptr, offset);
+  for (size_t i = 0; i < request_error_size; ++i) {
+    const int64_t req_id = DeserializePod<int64_t>(ptr, offset);
+    const auto code = static_cast<RetCode>(DeserializePod<int>(ptr, offset));
+    const std::string message = DeserializeString(ptr, offset);
+    sampling_output->request_errors.emplace(req_id, Status(code, message));
+  }
 
   // sampling_result
   sampling_output->sampling_result.clear();
-  DeserializeKeyToVector<int64_t, int>(sampling_output->sampling_result, ptr, offset);
+  std::vector<int> encoded_tokens;
+  const size_t sampling_result_size = DeserializePod<size_t>(ptr, offset);
+  for (size_t i = 0; i < sampling_result_size; ++i) {
+    const int64_t req_id = DeserializePod<int64_t>(ptr, offset);
+    DeserializeVector<int>(encoded_tokens, ptr, offset);
+    GenerationResult gen_result;
+    gen_result.DeserializeFromVector(encoded_tokens);
+    sampling_output->sampling_result.emplace(req_id, std::move(gen_result));
+  }
 
   // target_responses
   sampling_output->target_responses.clear();
@@ -117,13 +157,8 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
     std::vector<std::vector<std::pair<int, float>>> req_logprobs;
     // Deserialize std::vector<std::vector<std::pair<int, float>>>
     for (size_t j = 0; j < req_logprobs_size; j++) {
-      const size_t topk_logprobs_size = DeserializePod<size_t>(ptr, offset);
       std::vector<std::pair<int, float>> topk_logprobs;
-      for (size_t k = 0; k < topk_logprobs_size; k++) {
-        const int token_id = DeserializePod<int>(ptr, offset);
-        const float logprob = DeserializePod<float>(ptr, offset);
-        topk_logprobs.emplace_back(token_id, logprob);
-      }
+      DeserializeVector<std::pair<int, float>>(topk_logprobs, ptr, offset);
       req_logprobs.emplace_back(std::move(topk_logprobs));
     }
     sampling_output->target_logprobs.emplace(req_id, std::move(req_logprobs));
@@ -133,11 +168,8 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
   sampling_output->has_profile_metrics = DeserializePod<bool>(ptr, offset);
   sampling_output->profile_metrics = ProfileMetrics{};
   if (sampling_output->has_profile_metrics) {
-    const size_t pm_size = DeserializePod<size_t>(ptr, offset);
-    std::vector<int> pm_buf(pm_size);
-    for (size_t i = 0; i < pm_size; i++) {
-      pm_buf[i] = DeserializePod<int>(ptr, offset);
-    }
+    std::vector<int> pm_buf;
+    DeserializeVector<int>(pm_buf, ptr, offset);
     ProfileMetrics::DeserializeFrom(pm_buf, 0, sampling_output->profile_metrics);
   }
 
@@ -145,6 +177,9 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
 }
 
 size_t SamplingOutputParser::GetSerializedSize(const SamplingOutput* sampling_output) {
+  if (!sampling_output->build_ahead_tokens.empty()) {
+    return 2 * sizeof(size_t) + sampling_output->build_ahead_tokens.size() * sizeof(std::pair<int64_t, int>);
+  }
   // Use a large enough memory temporarily, change to really size layer.
   return 64 * 1024 * 1024;
 }

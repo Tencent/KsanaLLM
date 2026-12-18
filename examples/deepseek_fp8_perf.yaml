@@ -17,11 +17,12 @@ setting:
     pipeline_para_comm_type: "default"
   # 调度相关配置
   batch_scheduler:
-    # 多batch并行（设置流水线并行时启用），大幅提升吞吐性能，默认为1。
+    # max_pp_batch_num 表示流水线内轮转的 schedule plan 数量，不是 GPU ModelInput 数量。
+    # EDS 缺省时按 PP stage 数 +（build-ahead 开启时 1，否则 0）自动推导；非 EDS 缺省为 1；显式填写会覆盖缺省值。
     max_pp_batch_num: 2
-    # 多batch并行负载均衡策略
+    # 旧 PP 请求分桶与桶间负载均衡策略
     pp_multibatch_wb_strategy:
-      # 是否启用多batch并行负载均衡
+      # 是否启用固定请求分桶，默认关闭；与 enable_executor_build_ahead 互斥
       enable: true
       # 在请求计算量未达标时最多hold的迭代次数，超过后强制commit
       prefill_hold_iters: 30

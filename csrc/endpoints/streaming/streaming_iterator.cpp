@@ -69,7 +69,8 @@ bool StreamingIterator::AddOutput(ksana_llm::KsanaPythonOutput& ksana_python_out
     total_token_nums += std::get<0>(output).size();
   }
 
-  if (!request_->has_stop_strings && total_token_nums == total_token_nums_) {
+  // 结束时返回最终快照，即使最后的 token 已经被前一次读取取走。
+  if (!all_finished && !request_->has_stop_strings && total_token_nums == total_token_nums_) {
     return false;
   }
 
@@ -83,14 +84,26 @@ bool StreamingIterator::AddOutput(ksana_llm::KsanaPythonOutput& ksana_python_out
     prefix_cache_hit_tokens_ = request_->prefix_cache_hit_tokens;
   }
   ksana_python_output.prefix_cache_hit_tokens = prefix_cache_hit_tokens_;
+  ksana_python_output.embedding_cache_hit_count = request_->embedding_cache_hit_count;
 
   for (size_t i = 0; i < request_->output_group.size(); i++) {
     OutputTuple& output = request_->output_group[i];
+    ksana_python_output.finish_reasons.push_back(
+        i < request_->finish_reasons.size() ? request_->finish_reasons[i] : "");
+    ksana_python_output.matched_stop.push_back(
+        i < request_->matched_stops.size() ? request_->matched_stops[i] : MatchedStop{});
     const auto& output_tokens = std::get<0>(output);
-    ksana_python_output.output_tokens.emplace_back(output_tokens.begin() + request_->input_tokens.size(),
-                                                   output_tokens.end());
+    const size_t offset = std::min(request_->input_tokens.size(), output_tokens.size());
+    ksana_python_output.output_tokens.emplace_back(output_tokens.begin() + offset, output_tokens.end());
     if (return_logprobs_) {
-      ksana_python_output.logprobs.push_back(std::get<1>(output));
+      const auto& req_logprobs = std::get<1>(output);
+      const size_t generated_len = ksana_python_output.output_tokens.back().size();
+      if (request_->sampling_config.logprobs_num > 0 && request_->input_top_logprobs_num == 0 &&
+          req_logprobs.size() > generated_len) {
+        ksana_python_output.logprobs.emplace_back(req_logprobs.begin(), req_logprobs.begin() + generated_len);
+      } else {
+        ksana_python_output.logprobs.push_back(req_logprobs);
+      }
     }
   }
   if (!request_->cache_stat.empty()) {
@@ -98,20 +111,11 @@ bool StreamingIterator::AddOutput(ksana_llm::KsanaPythonOutput& ksana_python_out
   }
 
   // Snapshot access-log timestamps so Python can compute waiting/ttft/tpot/total.
-  bool all_reqs_finished = !request_->finisheds.empty();
-  for (bool req_finished : request_->finisheds) {
-    all_reqs_finished = all_reqs_finished && req_finished;
-  }
-  SnapshotTimestamps(ksana_python_output, all_reqs_finished);
+  SnapshotTimestamps(ksana_python_output);
   return true;
 }
 
-void StreamingIterator::SnapshotTimestamps(ksana_llm::KsanaPythonOutput& ksana_python_output,
-                                           bool wait_put_done) const {
-  if (wait_put_done) {
-    request_->WaitGlobalCachePutDone();
-  }
-
+void StreamingIterator::SnapshotTimestamps(ksana_llm::KsanaPythonOutput& ksana_python_output) const {
   ksana_python_output.arrive_time_us = request_->timestamp_in_us;
   ksana_python_output.scheduled_time_us = request_->scheduled_time_us.load();
   ksana_python_output.first_token_time_us = request_->first_token_time_us.load();
@@ -129,15 +133,39 @@ void StreamingIterator::SnapshotTimestamps(ksana_llm::KsanaPythonOutput& ksana_p
     ksana_python_output.pd_v2_prefill_peer = request_->req_ctx->at("pd_v2_prefill_peer");
   }
 
+  // Prefix-cache clear metrics: written into req_ctx by the scheduler when the internal
+  // /clear_cache request finished, read back here so the HTTP layer can report them.
+  if (request_->req_ctx) {
+    const auto copy_clear_metric = [this](const char* key, int64_t& out) {
+      const auto it = request_->req_ctx->find(key);
+      if (it == request_->req_ctx->end()) {
+        return;
+      }
+      try {
+        out = std::stoll(it->second);
+      } catch (const std::exception&) {
+        // Malformed value: keep the default 0 instead of failing the request.
+      }
+    };
+    copy_clear_metric("clear_cache_freed_fa_blocks", ksana_python_output.clear_cache_freed_fa_blocks);
+    copy_clear_metric("clear_cache_freed_swa_blocks", ksana_python_output.clear_cache_freed_swa_blocks);
+    copy_clear_metric("clear_cache_skipped_active_swa_blocks",
+                      ksana_python_output.clear_cache_skipped_active_swa_blocks);
+  }
+
   // Prefix-cache hit from the Request member (single source of truth). Draft stats still come
   // from the req_ctx side-channel (written by the runtime per accepted draft batch).
   ksana_python_output.prefix_cache_hit_tokens = request_->prefix_cache_hit_tokens;
+  ksana_python_output.embedding_cache_hit_count = request_->embedding_cache_hit_count;
   if (request_->req_ctx) {
     if (request_->req_ctx->count("mtp_hit_tokens")) {
       ksana_python_output.draft_hit_tokens = std::stoi(request_->req_ctx->at("mtp_hit_tokens"));
     }
     if (request_->req_ctx->count("mtp_draft_tokens")) {
       ksana_python_output.draft_tokens = std::stoi(request_->req_ctx->at("mtp_draft_tokens"));
+    }
+    if (request_->req_ctx->count("mtp_verify_ct")) {
+      ksana_python_output.draft_verify_ct = std::stoi(request_->req_ctx->at("mtp_verify_ct"));
     }
   }
 

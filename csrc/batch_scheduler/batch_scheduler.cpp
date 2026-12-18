@@ -21,7 +21,6 @@
 #include "batch_scheduler/request_admission.h"
 #include "batch_scheduler/strategy/continuous_batching.h"
 #include "profiler/reporter.h"
-#include "profiler/sched_event_tracer.h"
 #include "runtime/fast_path_controller.h"
 #include "runtime/infer_request.h"
 #include "utils/channel.h"
@@ -31,14 +30,22 @@
 #include "utils/singleton.h"
 #include "utils/status.h"
 #include "utils/string_utils.h"
+#include "utils/utils.h"
+
+#include "runtime/prompt_score.h"
 
 namespace ksana_llm {
 
 BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_config, const RuntimeConfig& runtime_config,
                                std::shared_ptr<ScheduleOutputPool> schedule_output_pool)
     : batch_scheduler_config_(batch_scheduler_config),
-      dp_num_(runtime_config.parallel_basic_config.attn_data_parallel_size),
+      // decode_grouping == 1: the 2 CP groups {0,1,2,3}/{4,5,6,7} become 2 request-routing DP groups.
+      dp_num_(runtime_config.parallel_basic_config.IsAddCardDpGrouping()
+                  ? runtime_config.parallel_basic_config.attn_cp_size
+                  : runtime_config.parallel_basic_config.attn_data_parallel_size),
+      share_kv_cache_(runtime_config.parallel_basic_config.IsAddCardDpGrouping()),
       schedule_output_pool_(schedule_output_pool) {
+  token_id_compact_enabled_ = CanUseCompactTokenId(batch_scheduler_config, runtime_config);
   pp_batch_num_ = batch_scheduler_config_.max_pp_batch_num > 0 ? batch_scheduler_config_.max_pp_batch_num : 1;
 
   // max_waiting_queue_len is for each strategy
@@ -59,6 +66,7 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
 
   scheduler_shared_counter_ = std::make_shared<SchedulerSharedCounter>(dp_num_);
   scheduler_ticktok_ = std::make_shared<SchedulerTickTok>(dp_num_);
+  scheduler_ticktok_->SetSerialMode(share_kv_cache_);
 
   schedule_strategies_.resize(dp_num_);
   batch_states_.resize(dp_num_);
@@ -69,6 +77,7 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
     schedule_strategies_[i]->SetSharedCounter(scheduler_shared_counter_);
     schedule_strategies_[i]->SetSchedulerTickTok(scheduler_ticktok_);
     schedule_strategies_[i]->SetDataParaGroupId(i);
+    schedule_strategies_[i]->SetSerialMode(share_kv_cache_);
 
     batch_states_[i].resize(pp_batch_num_);
     for (size_t j = 0; j < pp_batch_num_; j++) {
@@ -145,7 +154,8 @@ Status BatchScheduler::AddInferRequest(std::vector<std::shared_ptr<InferRequest>
   KLLM_LOG_DEBUG << "batch scheduler add infer req " << infer_request->req_id << ", max_new_tokens "
                  << infer_request->sampling_config.max_new_tokens;
 
-  const Status finish_status = ValidateRequestAdmission(infer_request, batch_scheduler_config_);
+  const Status finish_status =
+      ValidateRequestAdmission(infer_request, batch_scheduler_config_, IsCompactPromptScoreRequest(infer_request));
   if (!finish_status.OK()) {
     KLLM_LOG_ERROR << "req_id: " << infer_request->req_id
                    << " request admission failed: " << finish_status.GetMessage();
@@ -262,6 +272,14 @@ Status BatchScheduler::EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<Inf
     waiting_reqs_.push_back(infer_request);
   }
   return Status();
+}
+
+bool BatchScheduler::IsCompactPromptScoreRequest(const std::shared_ptr<InferRequest>& req) const {
+  if (!req || req->logits_custom_length == 0 || req->request_target.size() != 1) {
+    return false;
+  }
+  return CanUseCompactPromptScore(req->request_target, &req->sampling_config, token_id_compact_enabled_,
+                                  &req->input_refit_embedding);
 }
 
 void BatchScheduler::BalanceWaitingReqs() {
@@ -405,7 +423,7 @@ bool BatchScheduler::TryToLaunchPlannedScheduleOutput(size_t multi_batch_id, Sch
   for (auto it = planned_schedule_output.running_reqs.begin(); it != planned_schedule_output.running_reqs.end();) {
     auto req = *it;
     KLLM_LOG_SCHEDULER << req->ScheduleStateToStr();
-    if (req->IsStopped()) {
+    if (req->IsStopped() || !req->finish_status.OK()) {
       RemoveRequestFromQueue(planned_schedule_output.running_reqs, req);
       stopped_reqs.push_back(req);
       KLLM_LOG_SCHEDULER << "Drop finished req=" << req->req_id;
@@ -430,6 +448,10 @@ bool BatchScheduler::TryToLaunchPlannedScheduleOutput(size_t multi_batch_id, Sch
     outputs.push_back(batch_states_[i][multi_batch_id]->schedule_output);
   }
   MergeScheduleInfoForWorkers(outputs, planned_schedule_output);
+
+  // The merge only sees this multi-batch's per-DP outputs; requests parked in another PP batch
+  // or a holding queue are still alive and their slots must not be swept.
+  FillLiveReqIds(planned_schedule_output);
 
   // 末位 token 占位 vs 真实 token 由 LaunchScheduleOutput 按 req 判定 (HasInflightTask),
   // 不再要求 batch 成员/顺序与上一步一致.
@@ -505,16 +527,30 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
   }
   BalancePPMultiBatchReqs(multi_batch_id);
 
-  std::vector<std::future<void>> futures;
-  for (size_t i = 0; i < dp_num_; i++) {
-    futures.push_back(threadpool_->Submit([this, i, multi_batch_id] {
+  // Under KLLM_PCP_OPT_8CARD_DP the routing groups share one node-wide cache_manager, which is not
+  // thread-safe, so run the strategies serially instead of submitting them to the threadpool.
+  if (share_kv_cache_) {
+    for (size_t i = 0; i < dp_num_; i++) {
       schedule_strategies_[i]->SetBatchState(batch_states_[i][multi_batch_id]);
       schedule_strategies_[i]->Schedule(dp_waiting_reqs_[i]);
-    }));
-  }
+    }
+  } else {
+    std::vector<std::future<void>> futures;
+    for (size_t i = 0; i < dp_num_; i++) {
+      futures.push_back(threadpool_->Submit([this, i, multi_batch_id] {
+        schedule_strategies_[i]->SetBatchState(batch_states_[i][multi_batch_id]);
+        schedule_strategies_[i]->Schedule(dp_waiting_reqs_[i]);
+      }));
+    }
 
-  for (auto& future : futures) {
-    future.wait();
+    for (auto& future : futures) {
+      // future.wait() does not observe exceptions stored in the packaged_task's shared state;
+      // only .get() rethrows them. A failed KLLM_CHECK inside the submitted Schedule() call was
+      // being silently discarded here, letting a partially-updated scheduler state (e.g. some
+      // requests in running_reqs never reaching SetPlanningTask()) flow on to the launch phase,
+      // which then crashed far later and on an unrelated request with a misleading assertion.
+      future.get();
+    }
   }
 
   size_t total_running_size = 0;
@@ -571,7 +607,45 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
   }
 
   ReportTotalState();
-  return schedule_output_group_;
+
+  // schedule_output_group_ aliases the persistent ScheduleOutput objects in
+  // BatchState. Detach their transient running-request lists before releasing
+  // schedule_mutex_; otherwise ScheduleProcessor's asynchronous consumer can
+  // clear the same vector while UpdateWithGenerationResult erases from it.
+  auto schedule_output_snapshot = std::make_shared<ScheduleOutputGroup>(dp_num_);
+  schedule_output_snapshot->schedule_id = schedule_output_group_->schedule_id;
+  for (size_t i = 0; i < dp_num_; ++i) {
+    auto* output = schedule_output_group_->outputs[i];
+    if (output != nullptr) {
+      schedule_output_snapshot->TakeRunningReqs(i, *output);
+    }
+  }
+  return schedule_output_snapshot;
+}
+
+void BatchScheduler::FillLiveReqIds(ScheduleOutput& schedule_output) {
+  schedule_output.live_req_ids.clear();
+  // The launching batch's running_reqs were swapped out of BatchState by TakeRunningReqs, so
+  // this output is the only scheduler-side record of them.
+  const size_t multi_batch_num = batch_states_.empty() ? 0 : batch_states_[0].size();
+  schedule_output.live_req_ids.reserve(schedule_output.running_reqs.size() +
+                                       dp_num_ * multi_batch_num * batch_scheduler_config_.max_batch_size);
+  for (const std::shared_ptr<InferRequest>& req : schedule_output.running_reqs) {
+    if (req != nullptr) {
+      schedule_output.live_req_ids.push_back(req->req_id);
+    }
+  }
+
+  for (size_t dp_idx = 0; dp_idx < dp_num_; ++dp_idx) {
+    for (size_t multi_batch_id = 0; multi_batch_id < batch_states_[dp_idx].size(); ++multi_batch_id) {
+      auto& batch_state = batch_states_[dp_idx][multi_batch_id];
+      std::lock_guard<std::mutex> guard(batch_state->queue_mutex);
+      batch_state->CollectLiveReqIdsUnderLock(schedule_output.live_req_ids);
+    }
+  }
+
+  // waiting_reqs_ is deliberately excluded: nothing in it has been dispatched, so it cannot hold
+  // an executor resource.
 }
 
 void BatchScheduler::ReportTotalState() {
@@ -612,11 +686,11 @@ void BatchScheduler::ReportTotalState() {
     total_free_blocks_num += cache_manager->GetUsableBlockNumber();
   }
   size_t total_block_num = total_used_blocks_num + total_free_blocks_num;
+  const size_t block_utils = total_block_num == 0 ? 0 : total_used_blocks_num * 100 / total_block_num;
   KLLM_LOG_INFO << "running_req_num=" << total_running_size << ", decoding_req_num=" << total_decoding_size
                 << ", waiting_req_num=" << total_waiting_size << ", transfer_req_num=" << total_transfer_size
                 << ", free_block_num=" << total_free_blocks_num
-                << ", block_utils=" << (total_used_blocks_num * 100 / total_block_num) << "% (" << total_used_blocks_num
-                << "/" << total_block_num << ")";
+                << ", block_utils=" << block_utils << "% (" << total_used_blocks_num << "/" << total_block_num << ")";
 
   // Balance reporting: per-multi_batch last step_token, instantaneous
   // imbalance ratio (min/max), and accumulated average ratio over rounds.

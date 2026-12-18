@@ -5,11 +5,58 @@
 #include "layers/custom_all_reduce_sum_layer.h"
 
 #include <unistd.h>
+#include <limits>
 
+#include "csrc/kernels/nvidia/all_gather/custom_all_gather.h"
 #include "csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 
 namespace ksana_llm {
+
+using llm_kernels::nvidia::kCustomAllGatherMaxBytes;
+using llm_kernels::nvidia::kCustomAllGatherRanks;
+
+size_t CustomAllReduceSumLayer::GetSignalBufferBytes(size_t max_message_bytes, uint32_t world_size,
+                                                     size_t max_push_message_bytes) {
+  KLLM_CHECK_WITH_INFO(world_size > 0 && world_size <= 8, "Invalid Custom AllReduce world size");
+  const size_t push_bytes =
+      llm_kernels::nvidia::CustomAllreduce::GetPushWorkspaceBytes(world_size, max_push_message_bytes);
+  const size_t overhead = push_bytes + sizeof(llm_kernels::nvidia::Signal) + 16 * world_size;
+  const size_t quotient = max_message_bytes / world_size;
+  const size_t remainder = max_message_bytes % world_size;
+  KLLM_CHECK_WITH_INFO(quotient <= std::numeric_limits<size_t>::max() - overhead - remainder,
+                       "Custom AllReduce signal size overflow");
+  return overhead + quotient + remainder;
+}
+
+bool CustomAllReduceSumLayer::IsPackedInput(const Tensor& input) const {
+  if (input.dtype != TYPE_FP16 && input.dtype != TYPE_BF16 && input.dtype != TYPE_FP32) {
+    return false;
+  }
+  const size_t bytes = input.GetTotalBytes();
+  return input.GetPtr<void>(false) != nullptr && bytes > 0 && bytes % 16 == 0;
+}
+
+bool CustomAllReduceSumLayer::IsValidInput(const Tensor& input) const {
+  return input.dtype == inter_data_type_ && IsPackedInput(input) &&
+         reinterpret_cast<uintptr_t>(input.GetPtr<void>(false)) % 16 == 0;
+}
+
+bool CustomAllReduceSumLayer::SupportsPrivateBuffers() const {
+  return max_message_bytes_ > 0 &&
+         llm_kernels::nvidia::CustomAllreduce::CanUsePush(world_size_, is_full_nvlink_, 16, max_push_message_bytes_);
+}
+
+bool CustomAllReduceSumLayer::CanUse(const Tensor& input, const Tensor* output) const {
+  // Legacy pull may overwrite an input before its peers read it. Push supports in-place output.
+  return CanUseV2(input) || (IsValidInput(input) && input.GetTotalBytes() <= max_message_bytes_ &&
+                             input.GetPtr<void>(false) == exported_input_ &&
+                             (output == nullptr || output->GetPtr<void>(false) != input.GetPtr<void>(false)));
+}
+
+bool CustomAllReduceSumLayer::CanUseV2(const Tensor& input) const {
+  return SupportsPrivateBuffers() && IsValidInput(input) && input.GetTotalBytes() <= max_push_message_bytes_;
+}
 
 Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                      std::shared_ptr<Context> context, int rank) {
@@ -22,13 +69,18 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
     return Status();
   }
 
-  int parameter_index = 0;
+  size_t parameter_index = 0;
   void* input = std::any_cast<void*>(parameters[parameter_index++]);
+  exported_input_ = input;
   void* signal = std::any_cast<void*>(parameters[parameter_index++]);
   size_t signal_sz = std::any_cast<size_t>(parameters[parameter_index++]);
   rank_data_ = std::any_cast<void*>(parameters[parameter_index++]);
   rank_data_sz_ = std::any_cast<size_t>(parameters[parameter_index++]);
   is_group_custom_all_reduce_ = std::any_cast<bool>(parameters[parameter_index++]);
+  max_message_bytes_ = std::any_cast<size_t>(parameters[parameter_index++]);
+  max_push_message_bytes_ = std::any_cast<size_t>(parameters[parameter_index++]);
+  owned_signal_ = signal;
+  signal_bytes_ = signal_sz;
 
   // NOTE(karlluo): For attention data parallelism, we do all reduce as group allreduce: just do allreduce with between
   // some gpus. The root rank is the first rank of the attention data parallel group. For example, if the rank is 0, 1,
@@ -49,6 +101,8 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
   } else {
     world_size_ = context_->global->GetTensorParallelSize();
   }
+  KLLM_CHECK_WITH_INFO(world_size_ > 0 && root_rank_ + world_size_ <= 8,
+                       "Custom AllReduce group exceeds the Signal pointer array");
 
   if (signal != nullptr) {
     CUDA_CHECK(cudaMemset(signal, 0x0, signal_sz));
@@ -59,6 +113,7 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
   input_handles_ = context_->device->ext->GetCustomAllReduceInputs();
 
   signals_[rank_] = signal;
+  context_->device->ext->GetCustomAllReduceSignalSizes()[rank_] = signal_sz;
   input_handles_[rank_] = input;
 
   // is full nvlink on each device
@@ -73,46 +128,116 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
   return Status();
 }
 
+bool CustomAllReduceSumLayer::CanAllGather(const Tensor& input) const {
+  if (!SupportsPrivateBuffers() || world_size_ != kCustomAllGatherRanks || root_rank_ != 0 || !IsPackedInput(input)) {
+    return false;
+  }
+  // AllGather needs world_size_ * bytes in a phase of world_size_ * slot_bytes.
+  // GetPushSlotBytes reserves >= kCustomAllGatherMaxBytes per slot, so this per-rank limit fits.
+  return input.GetTotalBytes() <= std::min(kCustomAllGatherMaxBytes, max_push_message_bytes_) && signals_ != nullptr &&
+         std::all_of(signals_, signals_ + world_size_, [](void* signal) { return signal != nullptr; });
+}
+
+void CustomAllReduceSumLayer::InitializeReduceOp() {
+  if (is_init_) return;
+  const auto& sizes = context_->device->ext->GetCustomAllReduceSignalSizes();
+  void** ipc_backup = context_->device->ext->GetCustomAllReduceInputsBackup();
+  for (uint32_t rank = root_rank_; rank < root_rank_ + world_size_; ++rank) {
+    bound_signals_[rank] = signals_[rank];
+    bound_signal_bytes_[rank] = sizes[rank];
+    bound_ipc_inputs_[rank] = ipc_backup[rank] != nullptr ? ipc_backup[rank] : input_handles_[rank];
+  }
+  CustomAllReduceInit(&reduce_op_, rank_data_, rank_data_sz_, rank_, world_size_, is_full_nvlink_, root_rank_,
+                      max_push_message_bytes_);
+  CustomAllReduceRegisterSignalBuffer(reduce_op_, signals_);
+  is_init_ = true;
+}
+
+Status CustomAllReduceSumLayer::AllGather(const Tensor& input, Tensor& output, size_t row_bytes) {
+  if (!CanAllGather(input)) {
+    return Status(RET_INVALID_ARGUMENT, "Custom AllGather requires a prepared TP4 push workspace");
+  }
+  STATUS_CHECK_RETURN(CheckSignalBuffers(GetSignalBufferBytes(0, world_size_, max_push_message_bytes_)));
+  InitializeReduceOp();
+  CustomAllGatherRun(reduce_op_, input.dtype, input.GetPtr<void>(), output.GetPtr<void>(), input.GetTotalBytes(),
+                     context_->device->ext->GetSmCount(), context_->device->GetPrimaryComputeStream().Get(), row_bytes);
+  return Status();
+}
+
+Status CustomAllReduceSumLayer::CheckSignalBuffers(size_t required_bytes) const {
+  if (context_ == nullptr || signals_ == nullptr || signal_bytes_ == 0) {
+    return Status(RET_INVALID_ARGUMENT, "Custom AllReduce signals are not initialized");
+  }
+  const auto& sizes = context_->device->ext->GetCustomAllReduceSignalSizes();
+  if (signals_[rank_] != owned_signal_ || sizes[rank_] != signal_bytes_) {
+    return Status(RET_INVALID_ARGUMENT, "Custom AllReduce local Signal binding was replaced");
+  }
+  for (uint32_t rank = root_rank_; rank < root_rank_ + world_size_; ++rank) {
+    if (signals_[rank] == nullptr || sizes[rank] < required_bytes) {
+      return Status(RET_INVALID_ARGUMENT, "Custom AllReduce peer Signal capacity is insufficient");
+    }
+    if (is_init_ && (signals_[rank] != bound_signals_[rank] || sizes[rank] != bound_signal_bytes_[rank])) {
+      return Status(RET_INVALID_ARGUMENT, "Custom AllReduce peer Signal binding was replaced");
+    }
+  }
+  return Status();
+}
+
 void CustomAllReduceSumLayer::Clear() {
+  max_message_bytes_ = 0;
+  max_push_message_bytes_ = 0;
   if (reduce_op_ != nullptr) {
     delete static_cast<llm_kernels::nvidia::CustomAllreduce*>(reduce_op_);
-    for (uint32_t rank = 0; rank < world_size_; rank++) {
+    reduce_op_ = nullptr;
+    for (uint32_t rank = root_rank_; rank < root_rank_ + world_size_; rank++) {
       if (static_cast<int>(rank) == rank_) {
         continue;
       }
-      if (signals_[rank] != nullptr) {
-        CUDA_CHECK(cudaIpcCloseMemHandle(signals_[rank]));
+      if (bound_signals_[rank] != nullptr) {
+        CUDA_CHECK(cudaIpcCloseMemHandle(bound_signals_[rank]));
       }
-      if (input_handles_[rank] != nullptr) {
-        CUDA_CHECK(cudaIpcCloseMemHandle(input_handles_[rank]));
+      // Shared registries may have changed since this operation bound its imports.
+      if (bound_ipc_inputs_[rank] != nullptr) {
+        CUDA_CHECK(cudaIpcCloseMemHandle(bound_ipc_inputs_[rank]));
       }
     }
+    is_init_ = false;
   }
 }
 
 template <typename T>
 Status CustomAllReduceSumLayer::ForwardT(const Tensor& input, Tensor& output) {
-  cudaStream_t* stream;
-  if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    stream = &(context_->device->GetPrimaryComputeStream().Get());
-  } else {
-    stream = &(context_->device->GetCommStream().Get());
-  }
+  cudaStream_t* stream = &context_->device->GetPrimaryComputeStream().Get();
   if (context_->global->GetTensorParallelSize() > 1) {
+    const size_t bytes = input.GetTotalBytes();
+    if (max_message_bytes_ == 0 || !IsValidInput(input) ||
+        bytes > std::max(max_message_bytes_, max_push_message_bytes_)) {
+      return Status(RET_INVALID_ARGUMENT, "Custom AllReduce message exceeds its initialized capacity or pack contract");
+    }
+    const bool use_push = CanUseV2(input);
+    STATUS_CHECK_RETURN(
+        CheckSignalBuffers(GetSignalBufferBytes(use_push ? 0 : bytes, world_size_, max_push_message_bytes_)));
     void* inp = input.GetPtr<void>();
     void* result = output.GetPtr<void>();
     int data_size = input.GetElementNumber();
-    // Initialize the workspace on the first forward
-    if (!is_init_) {
-      CustomAllReduceInit(&reduce_op_, rank_data_, rank_data_sz_, rank_, world_size_, is_full_nvlink_, root_rank_);
-
-      // Should register new signal buffer every time later.
-      CustomAllReduceRegisterSignalBuffer(reduce_op_, signals_);
+    // Initialize reduce_op and signal buffers only once.
+    InitializeReduceOp();
+    // Restore peer IPC device pointers before registering.
+    // When NVLS multicast is supported, init_multicast_communication.cpp overwrites
+    // input_handles_[peer] with UC VAS before the first ForwardT. The backup array
+    // preserves the imported base addresses. Without multicast, input_handles_ can
+    // contain valid request views and must be left unchanged; the backups are then
+    // used only to close the original IPC mappings during cleanup.
+    void** ipc_backup = context_->device->ext->GetCustomAllReduceInputsBackup();
+    for (uint32_t i = 0; i < world_size_; ++i) {
+      if (context_->device->ext->IsMulticastSupported() && static_cast<int>(i) != rank_ && ipc_backup[i] != nullptr) {
+        input_handles_[i] = ipc_backup[i];
+      }
+    }
+    // Only legacy pull kernels need the peer input table; push reads the local input directly.
+    input_handles_[rank_] = inp;
+    if (!use_push) {
       CustomAllReduceRegisterBuffer(reduce_op_, input_handles_, *stream);
-
-      // Must sync, otherwise the CustomAllReduceRun maybe hanged.
-      cudaStreamSynchronize(*stream);
-      is_init_ = true;
     }
     CustomAllReduceRun<T>(reduce_op_, inp, result, data_size, *stream);
     // To avoid getting stuck during CustomAllReduce.

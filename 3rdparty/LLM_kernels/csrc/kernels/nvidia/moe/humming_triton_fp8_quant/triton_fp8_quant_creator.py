@@ -30,6 +30,8 @@ from generate_triton_silu_mul_quant import generate_kernel_variant as generate_s
 MODELS = (
     ("Flash", 4096, 2048),
     ("Pro",   7168, 3072),
+    # DeepSeek-V4.1-Flash: H=5120 (config.json "dim"), I=2304 (moe_inter_dim).
+    ("V41Flash", 5120, 2304),
 )
 
 # TP / EP combinations to enumerate.
@@ -43,14 +45,21 @@ def collect_n_values():
     For each combination we need two kernels:
       N1 = H                 (GEMM1: full hidden_size)
       N2 = ceil(I / moe_tp)  (GEMM2: inter_size sharded by moe_tp = max(tp/ep, 1))
+
+    Both generators require N to be a multiple of 64, so a combination whose sharded
+    inter_size is not divisible by 64 (e.g. DeepSeek-V4.1-Flash's I=2304 with moe_tp=8 -> 288)
+    cannot be built at all and is skipped instead of aborting the whole batch.
     """
     n_set = set()
-    for _name, h, i in MODELS:
+    for name, h, i in MODELS:
         for tp in TPS:
             for ep in EPS:
                 moe_tp = max(tp // ep, 1)
-                n_set.add(h)
-                n_set.add((i + moe_tp - 1) // moe_tp)  # ceil(I / moe_tp)
+                for n in (h, -(-i // moe_tp)):  # ceil(I / moe_tp)
+                    if n % 64 != 0:
+                        print(f"skipping N={n} ({name}, moe_tp={moe_tp}): generators require a multiple of 64")
+                        continue
+                    n_set.add(n)
     return sorted(n_set)
 
 

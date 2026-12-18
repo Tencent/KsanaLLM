@@ -14,6 +14,7 @@
 #include "base_strategy.h"
 #include "batch_scheduler/global_cache_put_tracker.h"
 #include "batch_scheduler/planning_workload_estimator.h"
+#include "batch_scheduler/request_admission.h"
 #include "batch_scheduler/request_finish_checker.h"
 #include "batch_scheduler/state/scheduler_tick_tok.h"
 #include "cache_manager/prefix_cache_manager.h"
@@ -22,6 +23,7 @@
 #include "runtime/speculative/common/spec_scheduling_info.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
 #include "transfer/transfer_engine.h"
+#include "utils/clear_cache_stats.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"
@@ -29,6 +31,9 @@
 #include "utils/status.h"
 #include "utils/stop_checker.h"
 #include "utils/tokenizer.h"
+#include "utils/utils.h"
+
+#include "runtime/prompt_score.h"
 
 namespace ksana_llm {
 
@@ -63,6 +68,16 @@ ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfi
     KLLM_LOG_INFO << "decode dp_max_batch_size_:" << dp_max_batch_size_
                   << ", dp_max_decode_batch_size_:" << dp_max_decode_batch_size_;
   }
+
+  token_id_compact_enabled_ = CanUseCompactTokenId(batch_scheduler_config_, runtime_config_);
+  prompt_score_pipeline_available_ = batch_scheduler_config_.enable_prompt_score_pipeline &&
+                                     batch_scheduler_config_.enable_async && token_id_compact_enabled_;
+
+  if (prompt_score_pipeline_available_) {
+    KLLM_LOG_INFO << "Prompt-score scheduler pipeline available: depth=2, split_fuse_token_num="
+                  << batch_scheduler_config_.split_fuse_token_num
+                  << "; requests with unfinished prefill retain serial scheduling.";
+  }
 }
 
 size_t ContinuousBatchingStrategy::GetMaxRequiredTokenNum(const size_t token_num) const {
@@ -91,6 +106,20 @@ SpecSchedulingInfo ContinuousBatchingStrategy::GetAggregatedSchedulingInfo() con
     info.workload_multiplier = runtime_config_.mtp_step_num;
   }
   return info;
+}
+
+bool ContinuousBatchingStrategy::IsCompactPromptScoreRequest(const std::shared_ptr<InferRequest> &req) const {
+  return req && req->logits_custom_length > 0 &&
+         CanUseCompactPromptScore(req->request_target, &req->sampling_config, token_id_compact_enabled_,
+                                  &req->input_refit_embedding);
+}
+
+size_t ContinuousBatchingStrategy::GetInflightLogitsMemoryCost(const std::shared_ptr<InferRequest> &req) const {
+  return IsCompactPromptScoreRequest(req) ? 1 : req->sampling_token_num;
+}
+
+size_t ContinuousBatchingStrategy::GetPlanningLogitsMemoryCost(const std::shared_ptr<InferRequest> &req) const {
+  return IsCompactPromptScoreRequest(req) ? 1 : req->GetPlanningSamplingTokenNum();
 }
 
 bool ContinuousBatchingStrategy::CheckRequestTimeout(const std::shared_ptr<InferRequest> req) {
@@ -123,6 +152,8 @@ Status ContinuousBatchingStrategy::RecomputeMockRequest(std::shared_ptr<InferReq
 
   // Reset finished flag to allow MockRequest to be scheduled again
   req->finished = false;
+  req->finish_reason.clear();
+  req->matched_stop = std::monostate{};
   req->finish_status = Status();
   req->Restart();  // Restart the MockRequest so it can be scheduled again.
 
@@ -141,19 +172,6 @@ Status ContinuousBatchingStrategy::RecomputeMockRequest(std::shared_ptr<InferReq
 }
 
 bool ContinuousBatchingStrategy::CheckRequestFinish(const std::shared_ptr<InferRequest> req) {
-#ifdef CLEAR_CACHE
-  // For testing purposes only
-  // TODO(robertyuan): Remove this to right place
-  if (req->input_tokens.size() == 2 && req->input_tokens[0] == 0 && req->input_tokens[1] == 0) {
-    size_t freed_fa = 0;
-    size_t freed_swa = 0;
-    auto *prefix_cache_manager_ptr = dynamic_cast<PrefixCacheManager *>(cache_manager_.get());
-    if (prefix_cache_manager_ptr != nullptr) {
-      prefix_cache_manager_ptr->ClearAllCachedBlocksForTest(freed_fa, freed_swa);
-      KLLM_LOG_WARNING << "CLEAR_CACHE freed FA blocks=" << freed_fa << ", leftover SWA swept=" << freed_swa;
-    }
-  }
-#endif
   if (IsRequestFinished(req, batch_scheduler_config_)) {
     KLLM_LOG_SCHEDULER << "Request " << req->req_id << " had finished."
                        << " req output_tokens size: " << req->output_tokens.size()
@@ -166,6 +184,37 @@ bool ContinuousBatchingStrategy::CheckRequestFinish(const std::shared_ptr<InferR
   // TODO(robertyuan): User defined checking. Move this to PostGenHook
   // When stop strings are checked and matched, stop early
   return stop_checker_->CheckIncrementalStopStrings(req);
+}
+
+bool ContinuousBatchingStrategy::IsPromptScoreRequest(const std::shared_ptr<InferRequest> &req) const {
+  return prompt_score_pipeline_available_ && req->req_id >= 0 && req->internal_warmup == InternalWarmupType::NONE &&
+         IsCompactPromptScoreRequest(req);
+}
+
+bool ContinuousBatchingStrategy::ShouldPipelinePromptScores() const {
+  if (!prompt_score_pipeline_available_) {
+    return false;
+  }
+  bool found_eligible_inflight = false;
+  for (const auto &req : batch_state_->decoding_queue) {
+    if (req->HasInflightTask()) {
+      if (!IsPromptScoreRequest(req) || req->GetRemainingWorkload().prefill_token_num != 0) {
+        return false;
+      }
+      found_eligible_inflight = true;
+    } else if (!IsPromptScoreRequest(req)) {
+      return false;
+    }
+  }
+  return found_eligible_inflight;
+}
+
+bool ContinuousBatchingStrategy::ShouldDrainPromptScorePipelineForFairness() const {
+  if (!prompt_score_pipeline_active_this_schedule_) {
+    return false;
+  }
+  return std::any_of(batch_state_->waiting_queue.begin(), batch_state_->waiting_queue.end(),
+                     [this](const auto &req) { return !IsPromptScoreRequest(req); });
 }
 // TODO(robertyuan): Move to PostScheduleHook
 void ContinuousBatchingStrategy::DetermineDraftNum(std::shared_ptr<InferRequest> req) {
@@ -206,14 +255,6 @@ void ContinuousBatchingStrategy::SyncRecomputeRequest(std::shared_ptr<InferReque
                 << ", total_recomputed_token_num=" << total_recomputed_token_num;
   REPORT_COUNTER("recomputed_request_num", 1);
 
-  // Rollback structured generator state if exists
-  if (req->structured_generator != nullptr) {
-    size_t rollback_token_num = req->output_tokens.size();
-    KLLM_LOG_DEBUG << "Rolling back structured generator for req_id=" << req->req_id << " by " << rollback_token_num
-                   << " tokens";
-    req->structured_generator->Rollback(rollback_token_num);
-  }
-
   // Add request to the beginning of waiting queue.
   req->kv_cache_blocks.clear();
   req->accepted_tokens.clear();
@@ -240,9 +281,19 @@ void ContinuousBatchingStrategy::SyncRecomputeRequest(std::shared_ptr<InferReque
   }
 
   static constexpr bool terminate = false;
-  ResetRequest(req, Status(RET_SUCCESS, "RecomputeRequest"), terminate);
-
-  batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
+  const bool destroy_deferred = ResetRequest(req, Status(RET_SUCCESS, "RecomputeRequest"), terminate);
+  if (destroy_deferred) {
+    // The cache-manager-side PrefixCachedRequest for this req_id is still alive (its
+    // destruction waits on an in-flight async global-cache put) -- re-admitting into
+    // waiting_queue right now would let ProcessWaitingQueue's first-prefill-step
+    // GetRequestPrefixBlockNumber call find that stale, still-kRunning cached_request and
+    // trip its state guard (observed: prefix_cache_manager.cpp's "expected kWaiting or
+    // kRemoteLoading" assertion). Park it; Schedule() requeues it once the real destroy has
+    // actually run (via DrainPutCompletions -> TryFinishDeferred).
+    batch_state_->pending_recompute_after_put[req->req_id] = req;
+  } else {
+    batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
+  }
 }
 
 void ContinuousBatchingStrategy::StopRequest(std::shared_ptr<InferRequest> req, Status ret_status,
@@ -256,19 +307,22 @@ void ContinuousBatchingStrategy::StopRequest(std::shared_ptr<InferRequest> req, 
 }
 
 void ContinuousBatchingStrategy::SyncStopRequest(std::shared_ptr<InferRequest> req, Status ret_status,
-                                                 RequestState req_state) {
+                                                 RequestState /*req_state*/) {
   StampOnce(req->finish_time_us);
   ResetRequest(req, ret_status, true);
-  // Record finish req_id
-  if (req_state == RequestState::kRunning) {
-    if (req->attn_dp_group_id >= batch_state_->schedule_output->finish_req_ids.size()) {
-      size_t needed_push_size = req->attn_dp_group_id - batch_state_->schedule_output->finish_req_ids.size() + 1;
-      for (size_t idx = 0; idx < needed_push_size; ++idx) {
-        batch_state_->schedule_output->finish_req_ids.push_back(std::vector<int64_t>{});
-      }
+  // finish_req_ids is the executor Free list, not classified by stop reason.
+  // Callers already distinguished finish vs timeout vs abort via ret_status
+  // (ResetRequest writes that into req->finish_status for the client). Every
+  // stop still records the id here so the executor can Free compressor slots.
+  // Waiting-queue stops may still hold a slot (split-fuse); Free is a no-op if
+  // the req never ran. Do not gate this on req_state == kRunning.
+  if (req->attn_dp_group_id >= batch_state_->schedule_output->finish_req_ids.size()) {
+    size_t needed_push_size = req->attn_dp_group_id - batch_state_->schedule_output->finish_req_ids.size() + 1;
+    for (size_t idx = 0; idx < needed_push_size; ++idx) {
+      batch_state_->schedule_output->finish_req_ids.push_back(std::vector<int64_t>{});
     }
-    batch_state_->schedule_output->finish_req_ids[req->attn_dp_group_id].push_back(req->req_id);
   }
+  batch_state_->schedule_output->finish_req_ids[req->attn_dp_group_id].push_back(req->req_id);
   KLLM_LOG_SCHEDULER << "Stopped req_id=" << req->req_id << ", finished=" << req->finished
                      << ", ret_status=" << ret_status.GetCode() << ", batch_state=" << *batch_state_;
 }
@@ -350,7 +404,7 @@ void ContinuousBatchingStrategy::RemoveRequestFromBatchState(const std::shared_p
   // TODO(robertyuan): request maybe moved to another batch state.
 }
 
-void ContinuousBatchingStrategy::ResetRequest(std::shared_ptr<InferRequest> req, Status ret_status, bool terminate) {
+bool ContinuousBatchingStrategy::ResetRequest(std::shared_ptr<InferRequest> req, Status ret_status, bool terminate) {
   KLLM_LOG_SCHEDULER << "ResetRequest " << req->ScheduleStateToStr() << ", ret_status:" << ret_status.ToString()
                      << ", terminate:" << terminate;
 
@@ -360,14 +414,33 @@ void ContinuousBatchingStrategy::ResetRequest(std::shared_ptr<InferRequest> req,
     req->Stop();
   }
 
-  // 若有 pending put，延迟调用 DestroyFinishedRequest，等待所有设备 put 完成后再释放 block
-  if (!global_cache_put_tracker_ || !global_cache_put_tracker_->DeferDestructionIfNeeded(req->req_id)) {
+  // 若有 pending put，延迟调用 DestroyFinishedRequest，等待所有设备 put 完成后再释放 block。
+  // 返回值告诉调用方析构是否被延迟——SyncRecomputeRequest 需要据此决定能否立即把请求
+  // 重新放回 waiting_queue（见该函数注释）。
+  const bool deferred = global_cache_put_tracker_ && global_cache_put_tracker_->DeferDestructionIfNeeded(req->req_id);
+  if (!deferred) {
     cache_manager_->DestroyFinishedRequest(req->req_id);
   }
 
   if (terminate) {
     req->Notify();
   }
+  return deferred;
+}
+
+size_t ContinuousBatchingStrategy::GetSplitFuseHoldingReqNum() const {
+  // Linear-attention snapshots also split prefill and retain per-request slots while waiting.
+  if (batch_scheduler_config_.split_fuse_token_num == 0 && !runtime_config_.linear_attn_snapshot_enabled) {
+    return 0;
+  }
+
+  size_t holding_req_num = 0;
+  for (const auto &req : batch_state_->waiting_queue) {
+    if (!req->kv_cache_blocks.empty()) {
+      ++holding_req_num;
+    }
+  }
+  return holding_req_num;
 }
 
 std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepTokens(
@@ -390,6 +463,13 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
 
   scheduler_ticktok_->Barrier();
 
+  // 续块请求不在 decoding_queue 里，但它在 executor 侧持有的 per-req 资源池按 max_batch_size 定容，
+  // 故必须占住名额：否则 decode 吃满 max_batch_size 后，持有资源的请求总数会超出池容量。
+  // 各 dp 分别累加自己的份额，再用 Barrier 保证全部可见后才有 dp 开始消费名额。
+  scheduler_shared_counter_->step_batch_size.Increase(split_fuse_holding_req_num_);
+
+  scheduler_ticktok_->Barrier();
+
   size_t step_token_num = 0, step_not_kv_cached_token_num = 0;
   size_t total_sampling_token_num = 0, req_num = 0;
 
@@ -397,8 +477,16 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
   // the req_token_num is the snapshot when the request is added to running queue.
   // it may be smaller than the actual token number when the request is running.
   size_t local_step_token_num = 0;
+  int request_target_mode = -1;
   for (auto it = checking_reqs.begin(); it != checking_reqs.end();) {
     const auto &req = *it;
+    const bool compact_prompt_score = IsCompactPromptScoreRequest(req);
+    const int current_mode = compact_prompt_score ? static_cast<int>(TokenReduceMode::GATHER_TOKEN_ID) : 0;
+    if (request_target_mode != -1 && request_target_mode != current_mode) {
+      ++it;
+      continue;
+    }
+    const size_t req_logits_cost = GetInflightLogitsMemoryCost(req);
     // TODO(robertyuan): replace with step_token_num. They should be same in all case, check later
     const size_t not_kv_cached_token_num = req->GetPlanningQueryLen();
     size_t req_token_num = runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv
@@ -407,6 +495,11 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
     if (batch_scheduler_config_.ptp_step_num > 0) {
       // When using Parallel-Token-Predict, we used not_kv_cached_token_num to raise max_batch_size
       req_token_num = not_kv_cached_token_num;
+    }
+    // Compact output has one FP32 value per selected position. Even if KV
+    // reuse reduces compute tokens, reserve enough step capacity for every row.
+    if (compact_prompt_score) {
+      req_token_num = std::max(req_token_num, req->logits_custom_length);
     }
     KLLM_LOG_DEBUG << fmt::format("Request {} req_token_num: {}, not_kv_cached_token_num: {}", req->req_id,
                                   req_token_num, not_kv_cached_token_num);
@@ -419,7 +512,7 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
     total_sampling_token_num = scheduler_shared_counter_->step_logits_num.Get();
 
     if (step_token_num + req_token_num > dp_max_step_token_num_ ||
-        total_sampling_token_num + req->sampling_token_num > dp_max_logits_num_ || req_num >= dp_max_batch_size_ ||
+        total_sampling_token_num + req_logits_cost > dp_max_logits_num_ || req_num >= dp_max_batch_size_ ||
         passed_reqs.size() >= per_dp_max_batch_size_) {
       scheduler_ticktok_->Unlock();
       ++it;
@@ -429,9 +522,10 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
 
     scheduler_shared_counter_->step_batch_size.Increase(1);
     scheduler_shared_counter_->step_token_num.Increase(req_token_num);
-    scheduler_shared_counter_->step_logits_num.Increase(req->sampling_token_num);
+    scheduler_shared_counter_->step_logits_num.Increase(req_logits_cost);
     local_step_token_num += req_token_num;
     passed_reqs.push_back(req);
+    request_target_mode = current_mode;
     scheduler_ticktok_->Unlock();
 
     ++it;
@@ -457,6 +551,8 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(const std::vector<std::sh
     }
     // clear flexible cache copy tasks after context stage is finished
     req->flexible_cached_copy_tasks.clear();
+    // clear batch shared prefix after context stage; stale shared_r breaks decode own_token_num layout
+    req->shared_req_ids.clear();
 
     ReportRequestProgressInfo(req);
 
@@ -467,10 +563,24 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(const std::vector<std::sh
 
     req->req_ctx->emplace("status_code", std::to_string(static_cast<int>(req->finish_status.GetCode())));
 
+    if (!req->finish_status.OK()) {
+      StopRequest(req, req->finish_status, RequestState::kRunning);
+      RemoveRequestFromBatchState(req);
+      has_block_freed = true;
+      continue;
+    }
+
     // Always update cache manager, even if request is finished.
     bool block_merged = false;
+    // The KDA state is published on prefill step boundaries only, so the recorded hit length has
+    // to end on a block boundary. Per-block validity is tracked by
+    // PrefixCachedBlock::has_linear_attn_snapshot, which is what the hit side matches on,
+    // so the granularity here is the block size (not split_fuse_token_num).
+    const size_t shareable_tokens =
+        LinearAttnShareableTokens(req->kv_cached_token_num, runtime_config_.attn_backend_config.block_token_num,
+                                  runtime_config_.linear_attn_snapshot_enabled);
     const Status status = cache_manager_->UpdateRequestTokens(
-        req->req_id, req->forwarding_tokens, req->kv_cached_token_num, req->kv_cache_blocks, block_merged,
+        req->req_id, req->forwarding_tokens, shareable_tokens, req->kv_cache_blocks, block_merged,
         req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets);
 
     if (!status.OK()) {
@@ -517,7 +627,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(const std::vector<std::sh
         REPORT_METRIC("forward_req_error_num", req->finish_status.GetCode());
       }
 
-      StopRequest(req, Status(RET_SUCCESS), RequestState::kRunning);
+      StopRequest(req, req->finish_status, RequestState::kRunning);
 
       // Put mock request back to mock_queue.
       if (req->is_mock_req) {
@@ -551,7 +661,11 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(const std::vector<std::sh
     }
 
     // Not finished, notify streaming iterator.
-    req->NotifyStep();
+    // Intermediate split-fuse chunks stay in kContext and do not produce a
+    // generated token. NotifyStep would stamp TTFT at the first chunk.
+    if (req->infer_stage != InferStage::kContext) {
+      req->NotifyStep();
+    }
   }
 
   if (batch_state_->async_recomputed_reqs.size() > 0) {
@@ -572,14 +686,20 @@ void ContinuousBatchingStrategy::ProcessDecodingQueue() {
   KLLM_LOG_SCHEDULER << "ProcessDecodingQueue invoked: " << *batch_state_
                      << ", total_free_block_num:" << cache_manager_->GetUsableBlockNumber();
 
-  // Estimate inflight task result and update planning workloads
-  for (auto &req : batch_state_->decoding_queue) {
+  std::vector<std::shared_ptr<InferRequest>> passed_reqs;
+  std::vector<std::shared_ptr<InferRequest>> decoding_candidates;
+  decoding_candidates.reserve(batch_state_->decoding_queue.size());
+  for (const auto &req : batch_state_->decoding_queue) {
+    if (prompt_score_pipeline_active_this_schedule_ && req->HasInflightTask() && IsPromptScoreRequest(req) &&
+        req->GetRemainingWorkload().prefill_token_num == 0) {
+      continue;
+    }
+    decoding_candidates.push_back(req);
+  }
+  for (auto &req : decoding_candidates) {
     EstimateRequestPlanningWorkload(req, GetAggregatedSchedulingInfo().workload_multiplier);
   }
-
-  // Check decoding queue to determine whether it exceeds the max_step_token_num.
-  std::vector<std::shared_ptr<InferRequest>> passed_reqs;
-  CheckRunningQueueStepTokens(batch_state_->decoding_queue, passed_reqs);
+  CheckRunningQueueStepTokens(decoding_candidates, passed_reqs);
 
   if (passed_reqs.size() == 0) {
     return;
@@ -592,12 +712,15 @@ void ContinuousBatchingStrategy::ProcessDecodingQueue() {
     const size_t max_required_token_num = GetMaxRequiredTokenNum(req->GetPlanningSequenceLen());
     const size_t req_step_block_num = cache_manager_->GetRequestStepBlockNumber(req->req_id, max_required_token_num);
 
-    Status status =
-        cache_manager_->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks,
-                                              req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
-                                              req->mamba_kv_cache_block_id);
+    Status status = cache_manager_->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks,
+                                                          req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
+                                                          req->mamba_kv_cache_block_id);
+    // -1 on failure: a failed allocation must not keep the previous step's boundary block.
+    req->nextn_boundary_src_block = -1;
     if (status.OK()) {
+      req->nextn_boundary_src_block = cache_manager_->GetNextnBoundarySrcBlock(req->req_id);
       DetermineDraftNum(req);
+      req->attn_dp_group_id = static_cast<uint32_t>(dp_group_id_);
       batch_state_->schedule_output->running_reqs.push_back(req);
       ++it;
       continue;
@@ -631,15 +754,26 @@ void ContinuousBatchingStrategy::ProcessDecodingQueue() {
     // If waiting queue cannot release any blocks and no asyn recopmute/stop tasks, try to recompute some decoding
     // tasks;
     // TODO(robertyuan): optimize choice to balance wasted computing and decoding in future
+    // PP batch slots share one cache manager. A slot may have only one decoding
+    // request while another slot holds the blocks it needs. In that case both
+    // slots must be allowed to recompute; otherwise neither can make progress.
+    const size_t used_block_num = cache_manager_->GetUsedBlockNumber();
+    const size_t dummy_reserved_block_num = cache_manager_->GetDummyReservedBlockNumber();
+    const size_t request_used_block_num =
+        used_block_num > dummy_reserved_block_num ? used_block_num - dummy_reserved_block_num : 0;
+    const bool other_cache_holder = request_used_block_num > req->kv_cache_blocks.size();
     if ((recomputing_waiting_task_num == 0) && (batch_state_->async_stoped_reqs.size() == 0) &&
-        (batch_state_->async_recomputed_reqs.size() == 0) && (batch_state_->decoding_queue.size() > 1)) {
+        (batch_state_->async_recomputed_reqs.size() == 0) &&
+        (batch_state_->decoding_queue.size() > 1 || other_cache_holder)) {
       // 触发 preempt（recompute）：打印决策上下文，便于事后分析"为什么调度器选择 preempt"。
       KLLM_LOG_WARNING << "ProcessRunningQueue PREEMPT triggered: req_id=" << req->req_id
                        << ", req_step_block_num=" << req_step_block_num
                        << ", planning_seq_len=" << req->GetPlanningSequenceLen()
                        << ", alloc_msg=" << status.GetMessage()
                        << " | usable=" << cache_manager_->GetUsableBlockNumber()
-                       << ", decoding_q=" << batch_state_->decoding_queue.size()
+                       << ", decoding_q=" << batch_state_->decoding_queue.size() << ", used_blocks=" << used_block_num
+                       << ", dummy_reserved=" << dummy_reserved_block_num
+                       << ", req_blocks=" << req->kv_cache_blocks.size()
                        << ", waiting_q=" << batch_state_->waiting_queue.size()
                        << ", running=" << batch_state_->schedule_output->running_reqs.size();
       RecomputeRequest(req);
@@ -670,12 +804,21 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       CheckRunningQueueStepTokens(batch_state_->schedule_output->running_reqs, passed_reqs);
   KLLM_CHECK(passed_reqs.size() == batch_state_->schedule_output->running_reqs.size());
 
-  size_t step_batch_size = batch_state_->schedule_output->running_reqs.size() + batch_state_->transfer_queue.size();
+  // 与 CheckRunningQueueStepTokens 同理：续块请求已持有 per-req 资源，先占住名额。它们本轮若被重新准入，
+  // 不会再占第二个名额（见下方 holds_batch_slot），故这里种下的是「恰好一次」而非额外加码。
+  size_t step_batch_size = batch_state_->schedule_output->running_reqs.size() + batch_state_->transfer_queue.size() +
+                           split_fuse_holding_req_num_;
   // Per-DP local batch count, tracks this DP's own request count (not shared across DPs).
   size_t per_dp_batch_size = step_batch_size;
   size_t step_logits_num = 0;
+  int request_target_mode = -1;
   for (const auto &req : batch_state_->schedule_output->running_reqs) {
-    step_logits_num += req->GetPlanningSamplingTokenNum();
+    const bool compact_prompt_score = IsCompactPromptScoreRequest(req);
+    const int current_mode = compact_prompt_score ? static_cast<int>(TokenReduceMode::GATHER_TOKEN_ID) : 0;
+    KLLM_CHECK_WITH_INFO(request_target_mode == -1 || request_target_mode == current_mode,
+                         "Prompt scoring cannot share a forward batch with ordinary generation.");
+    request_target_mode = current_mode;
+    step_logits_num += GetPlanningLogitsMemoryCost(req);
   }
 
   scheduler_ticktok_->Barrier();
@@ -707,6 +850,12 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     return;
   }
 
+  if (prompt_score_pipeline_draining_this_schedule_) {
+    KLLM_LOG_SCHEDULER << "Drain prompt-score pipeline before admitting ordinary waiting requests.";
+    scheduler_ticktok_->Skip();
+    return;
+  }
+
   for (auto it = batch_state_->waiting_queue.begin(); it != batch_state_->waiting_queue.end();) {
     auto req = *it;
     req->cache_manager = cache_manager_;
@@ -717,7 +866,9 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     auto req = *it;
     EstimateRequestPlanningWorkload(req, GetAggregatedSchedulingInfo().workload_multiplier);
 
-    // Check timeout, no finished req in waiting queue.
+    // Waiting timeout / abort: reason is the Status passed to StopRequest.
+    // SyncStopRequest still pushes req_id into finish_req_ids (same list as a
+    // successful finish) so the executor can Free any held compressor slot.
     if (CheckRequestTimeout(req)) {
       KLLM_LOG_SCHEDULER << "req timeout in waiting:" << req->req_id
                          << ", schedule_time_in_ms=" << batch_state_->schedule_time_in_ms
@@ -737,30 +888,18 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       continue;
     }
 
-    if (!req->draft_tokens.spec.empty() && !batch_scheduler_config_.enable_speculative_decoding) {
-      // Ignore draft tokens when speculative decoding is disabled
-      req->draft_tokens.spec.clear();
-    } else if (!req->draft_tokens.spec.empty()) {
-      // Filter user-provided draft tokens: drop invalid ids and cap length.
-      auto &spec = req->draft_tokens.spec;
-      std::vector<int> filtered;
-      filtered.reserve(spec.size());
-      for (const int draft_token : spec) {
-        if (draft_token < 0 || draft_token >= static_cast<int>(batch_scheduler_config_.max_vocab_size)) {
-          continue;
-        }
-        if (filtered.size() + kStepGenerateTokenNum >= dp_max_logits_num_) {
-          break;
-        }
-        filtered.push_back(draft_token);
-      }
-      spec = std::move(filtered);
+    if (prompt_score_pipeline_active_this_schedule_ && !IsPromptScoreRequest(req)) {
+      ++it;
+      continue;
     }
+
+    SanitizeUserDraftTokens(*req, batch_scheduler_config_, dp_max_logits_num_);
 
     bool is_first_prefill_step = true;
     bool is_last_prefill_step = true;
     size_t req_step_block_num = 0;  // block number to be allocated in this step
     size_t shared_token_num = 0;
+    size_t shared_block_num = 0;
     size_t seq_token_num = req->GetPlanningSequenceLen();  // Trying to process remaining prefilling tokens
 
     // Reject empty requests early to prevent size_t underflow in prefix cache logic.
@@ -784,7 +923,6 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       KLLM_LOG_SCHEDULER << "req_id: " << req->req_id << ", seq token num = " << seq_token_num
                          << ", prepared for prefix cached token num = " << prepared_shared_token_num;
       // Find shared blocks in first step
-      size_t shared_block_num = 0;
       cache_manager_->GetRequestPrefixBlockNumber(req->req_id, req->GetPrefillingTokens(), prepared_shared_token_num,
                                                   shared_block_num, req_step_block_num, shared_token_num);
       if (shared_token_num > 0) {
@@ -809,6 +947,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     // If splitfuse is enabled, and token number to be processed is larger than split_fuse_token_num,
     // adjust planning workload
     size_t req_step_token_num = seq_token_num - shared_token_num;
+
     if ((batch_scheduler_config_.split_fuse_token_num > 0) &&
         (req_step_token_num > batch_scheduler_config_.split_fuse_token_num)) {
       // not the last prefill step, adjust planning workload
@@ -824,6 +963,29 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
       assert(seq_token_num == shared_token_num + req_step_token_num);
       assert(!planning_workload.IsEmpty());
+    }
+
+    // KDA 快照只在步末发布：把本步截到 64 块边界，尾巴留给下一步，
+    // 这样每一步的步末都落在块边界上（都有 state 快照），radix 才能按 64 token 复用。
+    if (runtime_config_.linear_attn_snapshot_enabled && !runtime_config_.linear_attn_prefill_snapshot_enabled) {
+      const size_t snapshot_block = runtime_config_.attn_backend_config.block_token_num;
+      const size_t snapshot_boundary = (seq_token_num / snapshot_block) * snapshot_block;
+      // Same as the EDS path: a tail shorter than one block stays in this step.
+      if (snapshot_boundary > shared_token_num && snapshot_boundary < seq_token_num) {
+        is_last_prefill_step = false;
+        planning_workload.prefill_token_num -= seq_token_num - snapshot_boundary;
+        req_step_token_num = snapshot_boundary - shared_token_num;
+        req->SetPlanningWorkload(planning_workload);
+        seq_token_num = req->GetPlanningSequenceLen();
+        assert(seq_token_num == shared_token_num + req_step_token_num);
+      }
+    }
+
+    if (runtime_config_.enable_decoder_swa_bounded_replay) {
+      planning_workload = req->GetPlanningWorkload();
+      planning_workload.sampling_token_num = is_last_prefill_step ? std::max(size_t{1}, req->logits_custom_length) : 0;
+      req->sampling_token_num = planning_workload.sampling_token_num;
+      req->SetPlanningWorkload(planning_workload);
     }
 
     // Account for user-provided draft tokens (e.g., ASR custom) that are not
@@ -850,24 +1012,43 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     size_t req_token_num = runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv
                                ? req_step_token_num
                                : seq_token_num;
-    // Reserve at least mtp_step_num tokens per request to ensure
-    // prefill drafts fit within buffers sized for speculative decoding.
-    req_token_num = std::max(req_token_num, runtime_config_.mtp_step_num);
-    if (step_logits_num + req->sampling_token_num <= dp_max_logits_num_ && step_batch_size < dp_max_batch_size_ &&
-        per_dp_batch_size < per_dp_max_batch_size_ && step_token_num + req_token_num <= dp_max_step_token_num_ &&
+    // Use the same registry-derived depth as block reservation so every model-backed decoder, including EAGLE3,
+    // receives enough per-step capacity without adding method-specific scheduler branches.
+    req_token_num = std::max(req_token_num, GetAggregatedSchedulingInfo().extra_kv_tokens);
+    // 续块请求的名额已计入上面的 split_fuse_holding_req_num_ 预留，本次准入不占新名额：既不受 batch 上限
+    // 阻挡，也不累加计数器。两者缺一不可——若仍受上限阻挡，预留量顶满 max_batch_size 时它会把自己挡在门外，
+    // 永远等不到下一块、永不释放资源（死锁）；若仍累加，同一请求会被计两次而虚占名额。
+    // token / logits / block 上限照旧遵守：它确实要进本步 forward，那几个上限约束的是 buffer 尺寸。
+    const bool holds_batch_slot = !req->kv_cache_blocks.empty();
+    const bool compact_prompt_score = IsCompactPromptScoreRequest(req);
+    const int current_target_mode = compact_prompt_score ? static_cast<int>(TokenReduceMode::GATHER_TOKEN_ID) : 0;
+    if (compact_prompt_score) {
+      req_token_num = std::max(req_token_num, req->logits_custom_length);
+    }
+    const bool target_mode_compatible = request_target_mode == -1 || request_target_mode == current_target_mode;
+    const size_t req_logits_cost = GetPlanningLogitsMemoryCost(req);
+    if (target_mode_compatible && step_logits_num + req_logits_cost <= dp_max_logits_num_ &&
+        (holds_batch_slot || (step_batch_size < dp_max_batch_size_ && per_dp_batch_size < per_dp_max_batch_size_)) &&
+        step_token_num + req_token_num <= dp_max_step_token_num_ &&
         req_step_block_num + launch_block_threshold <= total_free_block_num) {
       // Assume we could succ, so that the AllocateRequestBlocks is not blocked.
-      scheduler_shared_counter_->step_batch_size.Increase(1);
+      if (!holds_batch_slot) {
+        scheduler_shared_counter_->step_batch_size.Increase(1);
+        per_dp_batch_size++;
+      }
       scheduler_shared_counter_->step_token_num.Increase(req_token_num);
-      scheduler_shared_counter_->step_logits_num.Increase(req->sampling_token_num);
-      per_dp_batch_size++;
+      scheduler_shared_counter_->step_logits_num.Increase(req_logits_cost);
       scheduler_ticktok_->Unlock();
 
-      Status status =
-          cache_manager_->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks,
-                                                req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
-                                                req->mamba_kv_cache_block_id);
+      Status status = cache_manager_->AllocateRequestBlocks(
+          req->req_id, req_step_block_num, req->kv_cache_blocks, req->swa_kv_cache_blocks,
+          req->swa_kv_cache_block_idx_offsets, req->mamba_kv_cache_block_id);
+      // -1 on failure: a failed allocation must not keep the previous step's boundary block.
+      req->nextn_boundary_src_block = -1;
       if (status.OK()) {
+        req->nextn_boundary_src_block = cache_manager_->GetNextnBoundarySrcBlock(req->req_id);
+        req->ApplySwaEncoderReplayAfterAllocate(cache_manager_, shared_block_num, is_first_prefill_step);
+        request_target_mode = current_target_mode;
         step_not_kv_cached_token_num += seq_token_num - shared_token_num;
 
         // Prefix/flexible 命中硬上限 seq-1，shared_token_num 恒小于 seq_token_num，不再走 FullHit 回退。
@@ -895,7 +1076,17 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
         // pd_v2 split-fuse: whether this forward is the final prefill chunk.
         req->is_last_prefill_step = is_last_prefill_step;
+        req->attn_dp_group_id = static_cast<uint32_t>(dp_group_id_);
         batch_state_->schedule_output->running_reqs.push_back(req);
+        // Update batch shared prefix information after split fuse
+        // Must be called AFTER the request is confirmed admitted into running_reqs.
+        size_t logits_slice_begin = 0;
+        auto logits_it = req->request_target.find("logits");
+        if (logits_it != req->request_target.end() && !logits_it->second.slice_pos.empty()) {
+          logits_slice_begin = static_cast<size_t>(logits_it->second.slice_pos.front().first);
+        }
+        cache_manager_->AddBatchShared(req->req_id, req->GetPrefillingTokens(), shared_token_num, seq_token_num,
+                                       logits_slice_begin, req->shared_req_ids);
         StampOnce(req->scheduled_time_us);
         if (is_last_prefill_step) {
           if (connector_config_.group_role == GroupRole::PREFILL && !req->is_mock_req) {
@@ -924,9 +1115,12 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
         continue;
       } else {
         // decrease counter if failed, thread-safe, no timing-control needed.
-        scheduler_shared_counter_->step_batch_size.Decrease(1);
+        // 持槽请求上面没有 Increase，这里也不能 Decrease，否则会把预留量减穿。
+        if (!holds_batch_slot) {
+          scheduler_shared_counter_->step_batch_size.Decrease(1);
+        }
         scheduler_shared_counter_->step_token_num.Decrease(req_token_num);
-        scheduler_shared_counter_->step_logits_num.Decrease(req->sampling_token_num);
+        scheduler_shared_counter_->step_logits_num.Decrease(req_logits_cost);
 
         KLLM_LOG_ERROR << "Allocate blocks error, waiting req can not be launched, " << req->ScheduleStateToStr()
                        << ", msg=" << status.GetMessage();
@@ -959,6 +1153,27 @@ void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferReque
   if (global_cache_put_tracker_ != nullptr) {
     global_cache_put_tracker_->DrainPutCompletions();
   }
+  // Requeue any SyncRecomputeRequest-parked requests whose cache-manager-side destroy has
+  // actually finished by now (DrainPutCompletions just ran TryFinishDeferred for whatever
+  // completed). Must happen every Schedule() call, not just when running_reqs is empty, so a
+  // park doesn't outlive the step in which its put finishes.
+  if (!batch_state_->pending_recompute_after_put.empty()) {
+    for (auto it = batch_state_->pending_recompute_after_put.begin();
+         it != batch_state_->pending_recompute_after_put.end();) {
+      const bool still_deferred =
+          global_cache_put_tracker_ != nullptr && global_cache_put_tracker_->IsDeferred(it->first);
+      if (still_deferred) {
+        ++it;
+        continue;
+      }
+      if (!it->second->IsStopped()) {
+        batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), it->second);
+      }
+      it = batch_state_->pending_recompute_after_put.erase(it);
+    }
+  }
+  // Clear batch shared prefix information
+  cache_manager_->ClearBatchShared();
   scheduler_ticktok_->SetThreadIndex(dp_group_id_);
   if (dp_group_id_ == 0) {
     scheduler_shared_counter_->step_batch_size.Reset(0);
@@ -980,8 +1195,14 @@ void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferReque
   }
 
   ProcessTransferQueue();
+  prompt_score_pipeline_active_this_schedule_ = ShouldPipelinePromptScores();
+  prompt_score_pipeline_draining_this_schedule_ = ShouldDrainPromptScorePipelineForFairness();
   auto transfer_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
   REPORT_METRIC("batch_scheduler_transfer_queue_time_us", transfer_queue_end_us - start_us);
+  split_fuse_holding_req_num_ = GetSplitFuseHoldingReqNum();
+  // Decode is now scheduled alongside prefill (mixed prefill/decode batching): the cross-group
+  // decode merge in DeepSeekV4DecoderLayer::Forward is an all_gather + de-pad, which no longer breaks
+  // the CP scatter/gather on a mixed token layout, so decode rows no longer need to be deferred.
   ProcessDecodingQueue();
   auto running_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
   REPORT_METRIC("batch_scheduler_running_queue_time_us", running_queue_end_us - transfer_queue_end_us);
@@ -992,12 +1213,15 @@ void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferReque
   auto add_transfer_meta_end_us = ProfileTimer::GetCurrentTimeInUs();
   REPORT_METRIC("batch_scheduler_add_transfer_meta_time_us", add_transfer_meta_end_us - waiting_queue_end_us);
 
-  // Must barrier before reorder.
-  scheduler_ticktok_->Barrier();
+  // Must barrier before reorder. In serial mode (share_kv_cache) the dp groups run one at a time, so
+  // there is no cross-group concurrency to synchronize -- skip both the barrier and the reorder.
+  if (!serial_mode_) {
+    scheduler_ticktok_->Barrier();
 
-  // Change next visit order of dp groups, for load balance.
-  if (dp_group_id_ == 0) {
-    scheduler_ticktok_->Reorder();
+    // Change next visit order of dp groups, for load balance.
+    if (dp_group_id_ == 0) {
+      scheduler_ticktok_->Reorder();
+    }
   }
 
   batch_state_->schedule_output->SetPlanningTask();

@@ -27,6 +27,7 @@ class PdV2BarrierDoneRequest : public IpcRequest {
 
   int64_t req_id = -1;
   uint8_t status = 0;
+  uint32_t expected_local_barrier_reports = 1;
 };
 
 class PdV2BarrierDoneResponse : public IpcResponse {
@@ -38,7 +39,8 @@ class PdV2BarrierDoneResponse : public IpcResponse {
 // to the registered callback (PdV2PrefillIntakeWrapper::OnBarrierDone).
 class PdV2BarrierDoneCallable : public IpcCallable {
  public:
-  using BarrierCallback = std::function<void(int64_t req_id, uint8_t status)>;
+  using BarrierCallback =
+      std::function<void(int64_t req_id, uint8_t status, uint32_t expected_local_barrier_reports)>;
 
   virtual ~PdV2BarrierDoneCallable() {}
   virtual Status Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) override;

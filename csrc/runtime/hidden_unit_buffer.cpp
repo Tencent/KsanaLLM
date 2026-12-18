@@ -43,10 +43,9 @@ size_t HiddenUnitBufferHelper::GetHostBufferPacketSize(Packet* packet) {
 }
 
 void HiddenUnitBufferHelper::InitializeHiddenUnitConfig() {
-  ModelConfig model_config;
-  Status status = env_->GetModelConfig(model_config);
-  if (!status.OK()) {
-    KLLM_LOG_ERROR << "GetModelConfig failed. status: " << status.ToString();
+  auto base_cfg = env_->GetBaseModelConfig();
+  if (!base_cfg) {
+    KLLM_LOG_ERROR << "base_model_config not initialized";
     return;
   }
 
@@ -56,13 +55,13 @@ void HiddenUnitBufferHelper::InitializeHiddenUnitConfig() {
   RuntimeConfig runtime_config;
   Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
 
-  weight_type_ = model_config.weight_data_type;
+  weight_type_ = base_cfg->weight_data_type;
   tensor_para_size_ = runtime_config.parallel_basic_config.tensor_parallel_size;
   max_token_num_ = runtime_config.max_step_token_num;
-  hidden_unit_size_ = model_config.hidden_units * model_config.mhc_config.hc_mult;
-  if (model_config.attn_res_config.attn_res_block_size > 0) {
+  hidden_unit_size_ = base_cfg->hidden_units * (base_cfg->mhc ? base_cfg->mhc->hc_mult : 1);
+  if (base_cfg->attn_res && base_cfg->attn_res->attn_res_block_size > 0) {
     hidden_unit_size_ *=
-        DivRoundUp(pipeline_config.upper_layer_idx + 1, model_config.attn_res_config.attn_res_block_size);
+        DivRoundUp(pipeline_config.upper_layer_idx + 1, base_cfg->attn_res->attn_res_block_size);
   }
 
   KLLM_LOG_INFO << "HiddenUnitBufferPool::InitializeHiddenUnitConfig weight_type:" << weight_type_

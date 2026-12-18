@@ -159,6 +159,35 @@ DE-->>C: streamed / final output
 ```
 
 
+### 2.3 KV 传输量优化（Decode prefix cache 自查 + SWA 尾部传输）
+
+Decode 节点在准入时会自查本地缓存命中，并把命中结果告知 Prefill，让 Prefill **只回传 Decode 缺失的部分**：
+
+| 通道 | 传输策略 | 关键字段 |
+| --- | --- | --- |
+| FA / 主 KV | 跳过 Decode 已命中的前缀 block，从 `cached_block_count` 起写 | `cached_block_count`、`decode_prefix_cache_offset` |
+| SWA | 只传 decode 滑窗真正需要的**尾部至多 W 块**，按 **FA 全局索引精确配对**写入，并跳过 Decode 已命中的共享块 | `swa_kv_block_ids`（已裁剪）、`swa_block_idx_offsets`（与 ids 一一对应的 FA 索引）、`swa_cached_block_count` |
+| c128 / c4 / c4-indexer state | 整 slot 直传（不受 prefix 命中影响） | `decode_compressor_slot_id` 及各 `base_va` / `slot_stride` |
+
+**滑窗块数 W**：由 `pd_v2::SwaWindowBlockNum()` 统一给出，公式与 cache manager 内部一致
+`W = ceil(sliding_window_size / block_token_num) + 1`（DeepSeek-V4 下 = 2）。Decode 与 Prefill 共用该口径。
+
+**SWA 尾部收敛的时机与语义**：Decode 在派发请求给 Prefill 之前（路由已确定为远端 Prefill、构造 wire 之前）调用
+`CacheManagerInterface::DropUnbackedSwaBlocks`，把该请求的 SWA 收敛为尾部 W 块，其余块释放并**解除与 FA block 的绑定**（裁剪失败则直接 fail 该请求，绝不带着超过 W 的列表下发）。这样：
+
+- wire 上携带的 `swa_kv_block_ids` 本身就等于「Prefill 应写入的目标集合」，是**紧凑数组**（下标 `0..n-1`，与 FA 全局 block 索引无对应关系）；同时并列携带 `swa_block_idx_offsets`（每个目标块对应的 FA 全局索引）。
+- **Prefill 侧按 FA 全局索引精确配对写入**：维护本地 FA 索引 → SWA block 指针的映射，对 Decode 目标尾部 `min(d_n - swa_cached, W)` 块逐个按「索引相等」查找本地源块后写入。**不能按两端数组尾部对齐**——两端的 prefix 命中范围、为将生成 token 预留的块数都可能不同，SWA 窗口覆盖的 FA 区间会错开（实测 input=1014 时 Prefill offsets={0..4}、Decode 目标 offsets={2,3}，尾部对齐会把 Prefill 的预留块写进 Decode 的滑窗关键块，整体错位一块 → decode 第二个 token 起乱码）；**也不能用 FA offset 直接索引 Decode 数组**（紧凑数组必然越界）。
+- 配不上（`missing > 0`，含对端为旧版本未携带 offsets 的混部场景）时计入 `dispatch_failed`：barrier 上报失败、Decode 端请求显式失败可重试，而不是静默留脏块。PD 双端需同版本升级。
+- 被释放的 SWA block 解绑后，后续首个 decode step 的 `AppendFilledCachedBlock` 不会把「从未写入内容」的 SWA 误标为有效可复用，避免其它请求 prefix 命中读到脏数据（表现为输出乱码/重复）。
+- 自然覆盖「只需 1 块」的场景：525 token 请求占 3 个 block，二次请求命中 2 块时只需回传剩余部分。
+
+**两种 cache 路径兼容**：Decode 可自由开关 `enable_auto_prefix_cache`。
+
+- 开启（`PrefixCacheManager`）：FA 命中数 > 0、跳过前缀块；裁剪时树上共享块只归还可回收池，不误释放其它请求仍在使用的块。
+- 关闭（`DirectCacheManager`）：命中数恒为 0、FA 全量回传；SWA 仍享受「至多 W 块」优化，裁掉的块直接归还池。
+
+**可观测性**：`[PD-DUMP][D传输前]`（Decode 侧命中数 / 裁剪前后块数）、`[PD-DUMP][P接收后]`（Prefill 引擎侧）、`[PD-DUMP][P传输前]` 与 `[PD-DUMP][P传输前-SWA]`（Prefill 执行器侧实际写入块数）三处逐字段对照，可端到端核验命中与传输是否一致；当 Prefill 无法配齐 Decode 所需的 SWA 索引时（`missing > 0`）打印 ERROR 并将本次传输标记失败（提示两端 SWA 配置/版本不一致，需同版本升级）。
+
 ### 2.4 模块目录
 
 ```text

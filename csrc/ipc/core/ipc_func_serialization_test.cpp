@@ -3,12 +3,15 @@
 ==============================================================================*/
 
 #include <gtest/gtest.h>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "ipc/core/ipc_func_serialization.h"
+#include "ipc/functions/load_model.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"
 
@@ -28,6 +31,30 @@ class IpcFuncSerializationTest : public ::testing::Test {
   size_t buffer_size;
   uint8_t* buffer;
 };
+
+TEST_F(IpcFuncSerializationTest, LoadModelCarriesEmbeddingStoreDescriptorWithoutPayload) {
+  LoadModelRequest request;
+  request.embedding_store = {"worker-embedding-store", "embedding-shared-memory", uint64_t{4} << 30, 7, 0, 0};
+  size_t bytes = 0;
+  ASSERT_TRUE(request.Serialize(buffer, &bytes).OK());
+  EXPECT_LT(bytes, 256u);
+  LoadModelRequest restored;
+  ASSERT_TRUE(restored.Deserialize(buffer).OK());
+  EXPECT_EQ(restored.embedding_store.embedding_store_id, request.embedding_store.embedding_store_id);
+  EXPECT_EQ(restored.embedding_store.name, request.embedding_store.name);
+  EXPECT_EQ(restored.embedding_store.capacity, uint64_t{4} << 30);
+  EXPECT_EQ(restored.embedding_store.generation, 7u);
+  EXPECT_EQ(restored.embedding_store.offset, 0u);
+  EXPECT_EQ(restored.embedding_store.bytes, 0u);
+
+  // IPC reuses request objects: a subsequent text-only startup must clear the descriptor.
+  LoadModelRequest text_only;
+  ASSERT_TRUE(text_only.Serialize(buffer, &bytes).OK());
+  ASSERT_TRUE(restored.Deserialize(buffer).OK());
+  EXPECT_TRUE(restored.embedding_store.embedding_store_id.empty());
+  EXPECT_TRUE(restored.embedding_store.name.empty());
+  EXPECT_EQ(restored.embedding_store.capacity, 0u);
+}
 
 // Test basic POD type serialization/deserialization
 TEST_F(IpcFuncSerializationTest, TestPodTypes) {
@@ -425,4 +452,42 @@ TEST_F(IpcFuncSerializationTest, TestOffsetParameter) {
 
   EXPECT_EQ(int_val, int_val_des);
   EXPECT_EQ(str_val, str_val_des);
+}
+
+// Wire format contract: a serialized vector must be [size_t count][raw elements
+// contiguous], byte-identical to a bulk memcpy. This locks the wire format so
+// implementation changes (e.g. bulk copy optimizations) stay compatible.
+TEST_F(IpcFuncSerializationTest, TestVectorWireFormatStable) {
+  size_t offset = 0;
+
+  std::vector<uint8_t> byte_vec = {0, 1, 2, 127, 128, 250, 251, 252, 253, 254, 255};
+  SerializeVector<uint8_t>(byte_vec, buffer, offset);
+
+  size_t expected_count = byte_vec.size();
+  EXPECT_EQ(offset, sizeof(size_t) + byte_vec.size());
+  EXPECT_EQ(0, std::memcmp(buffer, &expected_count, sizeof(size_t)));
+  EXPECT_EQ(0, std::memcmp(buffer + sizeof(size_t), byte_vec.data(), byte_vec.size()));
+
+  offset = 0;
+  std::vector<uint8_t> byte_des;
+  DeserializeVector<uint8_t>(byte_des, buffer, offset);
+  EXPECT_EQ(byte_des, byte_vec);
+
+  offset = 0;
+  std::vector<std::pair<int, float>> pair_vec = {{7, -0.5f}, {-9, 1.25f}, {123456789, 0.0f}};
+  SerializeVector<std::pair<int, float>>(pair_vec, buffer, offset);
+
+  expected_count = pair_vec.size();
+  EXPECT_EQ(offset, sizeof(size_t) + pair_vec.size() * sizeof(std::pair<int, float>));
+  EXPECT_EQ(0, std::memcmp(buffer, &expected_count, sizeof(size_t)));
+  EXPECT_EQ(0, std::memcmp(buffer + sizeof(size_t), pair_vec.data(), pair_vec.size() * sizeof(std::pair<int, float>)));
+
+  offset = 0;
+  std::vector<std::pair<int, float>> pair_des;
+  DeserializeVector<std::pair<int, float>>(pair_des, buffer, offset);
+  EXPECT_EQ(pair_des.size(), pair_vec.size());
+  for (size_t i = 0; i < pair_vec.size(); ++i) {
+    EXPECT_EQ(pair_des[i].first, pair_vec[i].first);
+    EXPECT_FLOAT_EQ(pair_des[i].second, pair_vec[i].second);
+  }
 }

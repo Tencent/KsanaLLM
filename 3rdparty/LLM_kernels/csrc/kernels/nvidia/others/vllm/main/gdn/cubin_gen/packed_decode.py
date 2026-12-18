@@ -28,7 +28,7 @@ from common import dump_kernel, set_global_seed, str_to_bool  # noqa: E402
 
 import triton  # noqa: E402
 
-from gdn.dtype_contract import resolve  # noqa: E402
+from gdn.dtype_contract import STATE_DTYPE_TOKEN, resolve  # noqa: E402
 
 from gdn.ops.fused_recurrent import (  # noqa: E402
     fused_recurrent_gated_delta_rule_packed_decode_kernel as _jit_kernel,
@@ -101,9 +101,11 @@ def main() -> int:
     dt_bias = torch.randn((HV,), dtype=dt_bias_dtype, device=device)
     out = torch.empty((B, 1, HV, V), dtype=dtype, device=device)
 
-    # fp32 state pool [2, HV, V, K]：slot 0 = NULL_BLOCK_ID，slot 1 有效；
+    # state pool [2, HV, V, K]：slot 0 = NULL_BLOCK_ID，slot 1 有效；
     # h0 == ht（INPLACE）。slot 行距运行时传入，dummy 用小形状即可。
-    state_pool = torch.randn((2, HV, V, K), dtype=torch.float32, device=device)
+    state_pool = torch.randn((2, HV, V, K),
+                             dtype=resolve("packed_decode", "h0", dtype),
+                             device=device)
     h0 = state_pool
     ht = state_pool
 
@@ -152,10 +154,11 @@ def main() -> int:
         f"_SB_{stride_b_tok}"
         f"_SISQ_{stride_indices_seq}"
         f"_H_{H}_HV_{HV}_K_{K}_V_{V}_BK_{BK}_BV_{BV}"
-        f"_SPT_{args.SOFTPLUS_THRESHOLD}"
+        f"_SPT_{int(args.SOFTPLUS_THRESHOLD)}"
         f"_L2N_{int(bool(args.USE_QK_L2NORM_IN_KERNEL))}"
         f"_W_{args.num_warps}_S_{args.num_stages}"
         f"_compute_type_{args.compute_type}"
+        f"_SSM_{STATE_DTYPE_TOKEN}"
     )
 
     os.makedirs(args.output_dir, exist_ok=True)

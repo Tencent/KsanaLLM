@@ -4,7 +4,6 @@
 
 #include <cstdlib>
 
-#include "configure/model_config.h"
 #include "test.h"
 #include "utils/indexer_skip_config.h"
 

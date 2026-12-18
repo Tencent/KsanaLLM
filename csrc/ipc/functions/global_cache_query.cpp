@@ -13,6 +13,8 @@
 #include "ipc/ipc_func_wrapper.h"
 #include "profiler/timer.h"
 #include "utils/logger.h"
+#include "utils/ret_code.h"
+#include "utils/singleton.h"
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
@@ -46,6 +48,55 @@ Status GlobalCacheQueryRequest::Deserialize(const void* ptr) {
   swa_window_block_num = DeserializePod<size_t>(ptr, offset);
   max_cached_len = DeserializePod<size_t>(ptr, offset);
   return Status();
+}
+
+// 与 GlobalCacheQueryRequest::Serialize 字段一一对应，先算字节数再分配，避免固定缓冲越界写。
+static size_t SerializedGlobalCacheQueryRequestSize(const GlobalCacheQueryRequest& req) {
+  size_t n = 0;
+  n += sizeof(int64_t);  // req_id
+  n += sizeof(size_t) + req.token_ids.size() * sizeof(int);
+  n += sizeof(size_t);  // local_cached_len
+  n += sizeof(int);     // block_size
+  n += sizeof(size_t) + req.kv_cache_block_ids.size() * sizeof(int);
+  n += sizeof(int64_t);  // enqueue_wall_us
+  n += sizeof(size_t) + req.swa_kv_cache_block_ids.size() * sizeof(int);
+  n += sizeof(size_t) + req.swa_block_idx_offsets.size() * sizeof(size_t);
+  n += sizeof(size_t);  // swa_window_block_num
+  n += sizeof(size_t);  // max_cached_len
+  return n;
+}
+
+// 先按实际大小分配，再写节点号、每机卡数和 IPC 查询请求。
+Status SerializeGlobalCachePpQuery(int pp_rank, int tp_size, const GlobalCacheQueryRequest& req,
+                                   std::vector<uint8_t>* out) {
+  if (out == nullptr) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "SerializeGlobalCachePpQuery out is null");
+  }
+  const size_t req_bytes_needed = SerializedGlobalCacheQueryRequestSize(req);
+  out->resize(sizeof(int) * 2 + req_bytes_needed);
+  size_t offset = 0;
+  SerializePod<int>(pp_rank, out->data(), offset);
+  SerializePod<int>(tp_size, out->data(), offset);
+  size_t req_bytes = 0;
+  Status st = req.Serialize(out->data() + offset, &req_bytes);
+  if (!st.OK()) {
+    return st;
+  }
+  if (req_bytes != req_bytes_needed) {
+    return Status(RetCode::RET_RUNTIME_FAILED, "SerializeGlobalCachePpQuery size mismatch");
+  }
+  return Status();
+}
+
+// 先读包头节点号/每机卡数，再交给 IPC Deserialize。节点号只给日志，不作为执行依据。
+Status DeserializeGlobalCachePpQuery(const void* ptr, int* pp_rank, int* tp_size, GlobalCacheQueryRequest* req) {
+  if (ptr == nullptr || pp_rank == nullptr || tp_size == nullptr || req == nullptr) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "DeserializeGlobalCachePpQuery null arg");
+  }
+  size_t offset = 0;
+  *pp_rank = DeserializePod<int>(ptr, offset);
+  *tp_size = DeserializePod<int>(ptr, offset);
+  return req->Deserialize(reinterpret_cast<const uint8_t*>(ptr) + offset);
 }
 
 Status GlobalCacheQueryCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
@@ -162,7 +213,11 @@ Status GlobalCacheQueryCallable::Call(const IpcRequest* request, IpcResponse* re
   // SWA 上下文：只有拿到 SWA block 指针才启用对齐相位。缺任何一项就退回纯主 KV 行为，
   // 此时 swa_aligned_hit_len 保持 0，fetcher 会按「无 SWA 对齐结果」处理。
   GlobalCacheSwaContext swa_ctx;
-  bool use_swa = swa_block_allocator_manager_ != nullptr && !real_req->swa_kv_cache_block_ids.empty() &&
+  CacheManagerConfig cache_cfg;
+  Singleton<Environment>::GetInstance()->GetCacheManagerConfig(cache_cfg);
+  // encoder replay 只认 FA，不传 SWA context。
+  bool use_swa = !cache_cfg.enable_swa_encoder_replay && swa_block_allocator_manager_ != nullptr &&
+                 !real_req->swa_kv_cache_block_ids.empty() &&
                  real_req->swa_kv_cache_block_ids.size() == real_req->swa_block_idx_offsets.size();
   if (use_swa) {
     std::call_once(swa_block_allocator_group_once_, [this]() {

@@ -12,7 +12,8 @@ import sys
 # /__FILE__ resolution paths apply. setdefault preserves any explicit user override.
 _pkg_dir = os.path.dirname(os.path.abspath(__file__))
 if "site-packages" in _pkg_dir or "dist-packages" in _pkg_dir:
-    print(f"[ksana_llm] wheel install detected, setting kernel data env vars to {_pkg_dir}", flush=True)
+    print(f"[ksana_llm] wheel install detected, setting kernel data env vars to {_pkg_dir}",
+          file=sys.stderr, flush=True)
     for _var in ("KSANA_TRITON_KERNEL_PATH", "DEEPGEMM_INCLUDE_DIR",
                  "KSANA_HUMMING_BASE_DIR", "HUMMING_INCLUDE_DIR"):
         os.environ.setdefault(_var, _pkg_dir)
@@ -50,6 +51,17 @@ _pkg_kernel_dir = os.path.dirname(os.path.abspath(__file__))
 if os.path.isdir(os.path.join(_pkg_kernel_dir, "triton_kernel_files")):
     os.environ.setdefault("KSANA_TRITON_KERNEL_PATH", _pkg_kernel_dir)
 
+# Point the native engram meta loader at the wheel-bundled generator script.
+# EngramMetaLoader::FindGeneratorScript (csrc/modules/engram/engram_meta.cpp) only
+# checks $KSANA_ENGRAM_META_GENERATOR and a few cwd-relative "tools/gen_engram_meta.py"
+# paths, which an installed wheel (started via `python -m ksana_llm.serving_server`
+# from an arbitrary cwd) never matches unless the env var is exported by hand.
+# Source-tree dev has no ksana_llm/tools/, so the guard skips and the existing
+# cwd-relative resolution keeps working.
+_engram_meta_generator = os.path.join(_pkg_kernel_dir, "tools", "gen_engram_meta.py")
+if os.path.isfile(_engram_meta_generator):
+    os.environ.setdefault("KSANA_ENGRAM_META_GENERATOR", _engram_meta_generator)
+
 # pd_v2 forks ksana_executor child processes that dlopen
 # libpd_v2_connector_mooncake.so via inference_executor.cpp. The .so has
 # undefined references to IpcFuncWrapper::PdV2GetKvPoolBaseVa etc. that
@@ -61,10 +73,13 @@ if os.path.isdir(os.path.join(_pkg_kernel_dir, "triton_kernel_files")):
 _old_flags = sys.getdlopenflags()
 sys.setdlopenflags(_old_flags | os.RTLD_GLOBAL)
 try:
-    from ksana_llm import libtorch_serving
-    sys.modules['libtorch_serving'] = libtorch_serving
-except ImportError:
-    import libtorch_serving  # fallback: find via PYTHONPATH / sys.path
+    try:
+        from ksana_llm import libtorch_serving
+        sys.modules['libtorch_serving'] = libtorch_serving
+    except ImportError:
+        import libtorch_serving  # fallback: find via PYTHONPATH / sys.path
+finally:
+    sys.setdlopenflags(_old_flags)
 
 # Optional submodules (may not be present in all deployments)
 try:
@@ -79,8 +94,6 @@ except ImportError:
         import ksana_encoder
     except ImportError:
         print(f"Warning: Failed to import optional modules, please check")
-finally:
-    sys.setdlopenflags(_old_flags)
 
 # Expose request_id as a top-level module so bare `from request_id import ...`
 # works both in dev mode (python/request_id.py on sys.path) and after wheel

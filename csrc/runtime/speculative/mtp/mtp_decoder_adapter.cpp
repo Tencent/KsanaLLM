@@ -35,12 +35,15 @@ void MtpDecoderAdapter::PreMainForward(SpecContext& ctx) {
   if (!mtp_decoder_) return;
 
   // 1. MTP serialization: Wait for previous MTP forward, then arm for upcoming one.
-  // Wait/Reset/Notify run on the same main inference thread, so no extra lock is needed —
-  // the sequence Wait()→Reset(1)→…→Notify() is serialized across iterations by design.
+  // Main forward acquires the wait; the postprocess completion hook releases it
+  // after the draft state has been restored.
   if (mtp_decoder_->IsSerializationRequired()) {
     auto waiter = mtp_decoder_->GetPrevMtpDoneWaiter();
     if (waiter) {
-      waiter->Wait();
+      if (!waiter->Wait()) {
+        ctx.execution_status = Status(RET_SERVICE_TERMINATED, "MTP decoder is stopping");
+        return;
+      }
       waiter->Reset(1);
     }
   }
@@ -57,12 +60,24 @@ void MtpDecoderAdapter::BeforeForward(SpecContext& ctx) {
 
 void MtpDecoderAdapter::ExecuteForward(SpecContext& ctx) {
   if (!mtp_decoder_ || !ctx.reqs || !ctx.hidden_unit || !ctx.schedule_output) return;
-  mtp_decoder_->ExecuteForward(*ctx.reqs, ctx.hidden_unit, ctx.schedule_output, model_executor_, model_sampler_,
-                               model_builder_);
+  const Status status = mtp_decoder_->ExecuteForward(*ctx.reqs, ctx.hidden_unit, ctx.schedule_output, model_executor_,
+                                                     model_sampler_, model_builder_);
+  if (mtp_decoder_->RequiresSuccessfulForward()) STATUS_CHECK_FAILURE(status);
+}
+
+Status MtpDecoderAdapter::FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                                           HiddenUnitDeviceBuffer* hidden_unit,
+                                           std::shared_ptr<ScheduleOutput> schedule_output) {
+  if (!mtp_decoder_ || reqs.empty()) {
+    return Status();
+  }
+  return mtp_decoder_->FillPrefillCache(reqs, hidden_unit, schedule_output, model_executor_, model_builder_);
 }
 
 void MtpDecoderAdapter::AfterForward(SpecContext& ctx) {
-  // Notify handled internally by MtpDecoder::ExecuteForward.
+  if (mtp_decoder_ && mtp_decoder_->IsSerializationRequired()) {
+    mtp_decoder_->GetPrevMtpDoneWaiter()->Notify();
+  }
 }
 
 void MtpDecoderAdapter::Shutdown() {
@@ -84,7 +99,7 @@ namespace {
 
 SpeculativeResourceProfile MtpEstimateProfile(const BatchSchedulerConfig& cfg) {
   SpeculativeResourceProfile profile;
-  if (cfg.mtp_step_num > 0) {
+  if (cfg.mtp_step_num > 0 && cfg.dspark_block_size == 0) {
     auto info = MtpDecoder::ComputeSchedulingInfo(cfg.mtp_step_num);
     profile.extra_decode_tokens_per_req = cfg.mtp_step_num;
     profile.workload_multiplier = info.workload_multiplier;
@@ -120,7 +135,8 @@ const bool kMtpPostInitRegistered = []() {
       auto* draft_model = base_model->GetDraftModel();
       auto* delegate = dynamic_cast<ModelDelegate*>(base_model.get());
       if (!draft_model || !delegate) return;
-      const bool mtp_serialize = context->global->IsSamplingNode() && context->global->GetMaxPpBatchNum() > 1;
+      const bool mtp_serialize = context->global->IsSamplingNode() &&
+                                 (context->global->GetMaxPpBatchNum() > 1 || delegate->RequiresSerializedMtpForward());
       auto mtp_decoder = std::make_shared<MtpDecoder>(draft_model, mtp_step_num, mtp_serialize, delegate,
                                                       &executor_runtime->GetInferReqMutex());
       auto adapter = std::make_unique<MtpDecoderAdapter>(mtp_decoder, executor_runtime->GetModelExecutor().get(),

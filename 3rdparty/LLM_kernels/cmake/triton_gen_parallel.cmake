@@ -79,6 +79,10 @@ endfunction()
 #   3. every listed file exists under ${TRITON_KERNEL_PATH}/${NAME} and still hashes to that md5.
 # Missing / empty / malformed stamps mean regenerate. There is no fallback to
 # older path-only manifests, root md5_sum/, or build-tree md5 files.
+#
+# NOTE: the stamp hashes kernel SOURCE only and carries no architecture. Two
+# different SMs must therefore not share one TRITON_KERNEL_PATH; give each SM
+# its own path (KSANA_TRITON_KERNEL_PATH) instead.
 function(_ksana_triton_stamp_trusted stamp_file artifact_dir out_var)
   set(_manifest "${stamp_file}.files")
   if(NOT EXISTS "${stamp_file}" OR NOT EXISTS "${_manifest}" OR "${artifact_dir}" STREQUAL "")
@@ -220,6 +224,9 @@ function(ksana_enqueue_triton_gen)
   _ksana_json_escape(ARG_MD5_VALUE _md5v_e)
   _ksana_json_escape(_staging _artdir_e)
   _ksana_json_escape(_live_dir _livedir_e)
+  # source_root lets the artifact cache normalise machine-specific absolute
+  # paths out of the cache key, so two checkouts of the same commit share.
+  _ksana_json_escape(CMAKE_SOURCE_DIR _srcroot_e)
 
   set(_cmd_json "")
   foreach(_a IN LISTS _cmd_out)
@@ -247,7 +254,7 @@ function(ksana_enqueue_triton_gen)
   endforeach()
 
   file(APPEND "${_jobs_file}"
-    "{\"name\": \"${_name_e}\", \"cwd\": \"${_cwd_e}\", \"cmd\": [${_cmd_json}], \"env\": {${_env_json}}, \"md5_file\": \"${_md5f_e}\", \"md5_value\": \"${_md5v_e}\", \"artifact_dir\": \"${_artdir_e}\", \"live_dir\": \"${_livedir_e}\", \"multi_gpu\": ${_multi_gpu_json}}\n")
+    "{\"name\": \"${_name_e}\", \"cwd\": \"${_cwd_e}\", \"cmd\": [${_cmd_json}], \"env\": {${_env_json}}, \"md5_file\": \"${_md5f_e}\", \"md5_value\": \"${_md5v_e}\", \"artifact_dir\": \"${_artdir_e}\", \"live_dir\": \"${_livedir_e}\", \"source_root\": \"${_srcroot_e}\", \"multi_gpu\": ${_multi_gpu_json}}\n")
   message(STATUS "Queued triton/tilelang gen: ${ARG_NAME} (${_multi_gpu_msg})")
 endfunction()
 

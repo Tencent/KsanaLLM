@@ -36,7 +36,7 @@ class FakeConnector : public PdV2ConnectorInterface {
   Status GetKvBufferVa(int, uint64_t*, uint64_t*) override { return Status(); }
   bool CanAccept(uint64_t, uint32_t) override { return true; }
   Status SubmitPrefillRequest(uint64_t, const std::vector<int>&, const std::vector<int>&, const SamplingConfigWire&,
-                              uint32_t, uint32_t, uint32_t, PdRequestCompleteCb, void*) override {
+                              const DecodeTopologyLite&, PdRequestCompleteCb, void*) override {
     return Status();
   }
   Status Release(uint64_t req_id) override {
@@ -85,6 +85,16 @@ SamplingConfigWire MakeWire(int32_t max_new_tokens = 4) {
   w.stop_token_ids = {2, 3};
   w.ptp_token_num = 0;
   return w;
+}
+
+DecodeTopology MakeTopology(uint32_t attn_tp_decode = 1) {
+  DecodeTopology topo;
+  topo.attn_tp_decode = attn_tp_decode;
+  DecodeStagePlacement s0;
+  s0.stage_idx = 0;
+  s0.kv_pool_base_va.assign(attn_tp_decode, 0x1000);
+  topo.stages.push_back(s0);
+  return topo;
 }
 
 }  // namespace
@@ -158,6 +168,8 @@ TEST_F(PdV2PrefillEndpointTest, TrampolineDispatchesToOnIncoming) {
   req.decode_engine_inference_addr = "decode:42";
   req.input_tokens = {1, 2, 3};
   req.sampling_config_wire = &wire;
+  auto topo = MakeTopology();
+  req.decode_topology_wire = &topo;
   PdV2PrefillEndpoint::OnIncomingTrampoline(req, ep.get());
   EXPECT_EQ(ep->NumIncomingAdmittedForTest(), 1u);
   auto submitted = TryReadOne();
@@ -179,7 +191,7 @@ TEST_F(PdV2PrefillEndpointTest, OnIncomingMissingDepsDrops) {
   EXPECT_EQ(ep.NumIncomingAdmittedForTest(), 0u);
 }
 
-// Unsupported topology (num_decode_targets > prefill_attn_tp): reject with
+// Unsupported topology (attn_tp_decode > prefill_attn_tp): reject with
 // kFailed via SendPrefillComplete; snapshot_fn absent -> health defaulted true.
 TEST_F(PdV2PrefillEndpointTest, OnIncomingTopologyRejectNoSnapshot) {
   auto ep = MakeEndpoint(/*prefill_attn_tp=*/1);
@@ -189,7 +201,8 @@ TEST_F(PdV2PrefillEndpointTest, OnIncomingTopologyRejectNoSnapshot) {
   req.decode_engine_inference_addr = "decode:8";
   req.input_tokens = {1};
   req.sampling_config_wire = &wire;
-  req.num_decode_targets = 2;  // > prefill_attn_tp(1)
+  auto topo_too_wide = MakeTopology(/*attn_tp_decode=*/2);
+  req.decode_topology_wire = &topo_too_wide;
   ep->OnIncoming(req);
   ASSERT_EQ(conn_->send_calls, 1);
   EXPECT_EQ(conn_->last_status, PdCompleteStatus::kFailed);
@@ -213,11 +226,54 @@ TEST_F(PdV2PrefillEndpointTest, OnIncomingTopologyRejectWithSnapshot) {
   IncomingPrefillRequest req;
   req.req_id = 9;
   req.sampling_config_wire = &wire;
-  req.num_decode_targets = 5;  // > 2
+  auto topo_too_wide = MakeTopology(/*attn_tp_decode=*/5);
+  req.decode_topology_wire = &topo_too_wide;
   ep->OnIncoming(req);
   ASSERT_EQ(conn_->send_calls, 1);
   EXPECT_TRUE(called);
   EXPECT_EQ(conn_->last_health.free_kv_blocks, 9u);
+}
+
+// Missing decode topology (null wire pointer): reject with kFailed, no admit.
+TEST_F(PdV2PrefillEndpointTest, OnIncomingNullTopologyRejects) {
+  auto ep = MakeEndpoint();
+  auto wire = MakeWire();
+  IncomingPrefillRequest req;
+  req.req_id = 20;
+  req.decode_engine_inference_addr = "decode:20";
+  req.input_tokens = {1, 2};
+  req.sampling_config_wire = &wire;
+  req.decode_topology_wire = nullptr;
+  ep->OnIncoming(req);
+  ASSERT_EQ(conn_->send_calls, 1);
+  EXPECT_EQ(conn_->last_status, PdCompleteStatus::kFailed);
+  EXPECT_EQ(conn_->last_req_id, 20u);
+  EXPECT_EQ(conn_->last_peer_addr, "decode:20");
+  EXPECT_EQ(ep->NumIncomingAdmittedForTest(), 0u);
+  EXPECT_EQ(TryReadOne(), nullptr);
+}
+
+// Mixed-version / malformed frame: decode_topology key absent -> msgpack falls
+// back to a default DecodeTopology with no stages. Must fail closed instead of
+// admitting a prefill that would transfer zero KV blocks.
+TEST_F(PdV2PrefillEndpointTest, OnIncomingEmptyTopologyRejects) {
+  auto ep = MakeEndpoint();
+  auto wire = MakeWire();
+  IncomingPrefillRequest req;
+  req.req_id = 21;
+  req.decode_engine_inference_addr = "decode:21";
+  req.input_tokens = {1, 2};
+  req.sampling_config_wire = &wire;
+  DecodeTopology empty_topo;
+  empty_topo.attn_tp_decode = 1;
+  req.decode_topology_wire = &empty_topo;
+  req.kv_block_ids = {1, 2};
+  ep->OnIncoming(req);
+  ASSERT_EQ(conn_->send_calls, 1);
+  EXPECT_EQ(conn_->last_status, PdCompleteStatus::kFailed);
+  EXPECT_EQ(conn_->last_req_id, 21u);
+  EXPECT_EQ(ep->NumIncomingAdmittedForTest(), 0u);
+  EXPECT_EQ(TryReadOne(), nullptr);
 }
 
 // Null sampling_config_wire: drop without admitting.
@@ -231,8 +287,8 @@ TEST_F(PdV2PrefillEndpointTest, OnIncomingNullWireDrops) {
   EXPECT_EQ(TryReadOne(), nullptr);
 }
 
-// Happy path with no decode targets: request admitted + submitted to channel,
-// sampling config translated, pd_v2 fields populated.
+// Happy path: request admitted + submitted to channel, sampling config
+// translated, pd_v2 fields populated.
 TEST_F(PdV2PrefillEndpointTest, OnIncomingAdmitsAndSubmits) {
   auto ep = MakeEndpoint();
   auto wire = MakeWire(/*max_new_tokens=*/4);
@@ -241,8 +297,9 @@ TEST_F(PdV2PrefillEndpointTest, OnIncomingAdmitsAndSubmits) {
   req.decode_engine_inference_addr = "decode:11";
   req.input_tokens = {100, 101, 102};
   req.sampling_config_wire = &wire;
-  req.num_decode_targets = 0;
-  req.decode_attn_dp_group_id = 3;
+  auto topo = MakeTopology();
+  topo.attn_dp_group_id = 3;
+  req.decode_topology_wire = &topo;
   ep->OnIncoming(req);
 
   EXPECT_EQ(ep->NumIncomingAdmittedForTest(), 1u);
@@ -252,45 +309,44 @@ TEST_F(PdV2PrefillEndpointTest, OnIncomingAdmitsAndSubmits) {
   EXPECT_EQ(submitted->req_id, 11);
   EXPECT_EQ(submitted->input_tokens, (std::vector<int>{100, 101, 102}));
   EXPECT_TRUE(submitted->is_pd_v2_prefill);
-  EXPECT_EQ(submitted->pd_v2_decode_peer_addr, "decode:11");
-  EXPECT_EQ(submitted->pd_v2_decode_attn_dp_group_id, 3u);
+  EXPECT_EQ(submitted->pd_v2_decode_topology.attn_dp_group_id, 3u);
   EXPECT_EQ(submitted->sampling_config.topk, 5);
   EXPECT_EQ(submitted->sampling_config.max_new_tokens, 4);
   EXPECT_EQ(submitted->sampling_config.stop_token_ids, (std::vector<int>{2, 3}));
+  EXPECT_TRUE(submitted->sampling_config.no_stop_trim);
+  EXPECT_TRUE(submitted->sampling_config.include_stop_str_in_output);
   EXPECT_TRUE(static_cast<bool>(submitted->waiter));
 }
 
-// Happy path WITH decode targets: targets parsed into pd_v2_decode_targets, and
+// Happy path WITH decode topology: stages parsed into pd_v2_decode_topology, and
 // the request's pd_v2_on_destroy invokes connector->Release when destroyed.
 TEST_F(PdV2PrefillEndpointTest, OnIncomingParsesDecodeTargetsAndReleaseOnDestroy) {
   auto ep = MakeEndpoint();
   auto wire = MakeWire();
 
-  std::vector<DecodeTarget> targets(2);
-  targets[0].decode_attn_tp_rank_in_group = 0;
-  targets[0].kv_pool_base_va = 0x1000;
-  targets[0].kv_block_ids = {1, 2};
-  targets[0].cached_block_count = 1;
-  targets[1].decode_attn_tp_rank_in_group = 1;
-  targets[1].kv_pool_base_va = 0x2000;
-  targets[1].kv_block_ids = {3};
+  DecodeTopology topo;
+  topo.attn_tp_decode = 2;
+  topo.cached_block_count = 1;
+  DecodeStagePlacement s0;
+  s0.stage_idx = 0;
+  s0.kv_pool_base_va = {0x1000, 0x2000};
+  topo.stages.push_back(s0);
 
   IncomingPrefillRequest req;
   req.req_id = 12;
   req.decode_engine_inference_addr = "decode:12";
   req.input_tokens = {7, 8};
   req.sampling_config_wire = &wire;
-  req.decode_targets_wire = targets.data();
-  req.num_decode_targets = 2;
+  req.decode_topology_wire = &topo;
+  req.kv_block_ids = {1, 2};
   ep->OnIncoming(req);
 
   auto submitted = TryReadOne();
   ASSERT_NE(submitted, nullptr);
-  ASSERT_EQ(submitted->pd_v2_decode_targets.size(), 2u);
-  EXPECT_EQ(submitted->pd_v2_decode_targets[0].kv_pool_base_va, 0x1000u);
-  EXPECT_EQ(submitted->pd_v2_decode_targets[0].kv_block_ids, (std::vector<int>{1, 2}));
-  EXPECT_EQ(submitted->pd_v2_decode_targets[0].cached_block_count, 1u);
-  EXPECT_EQ(submitted->pd_v2_decode_targets[1].kv_pool_base_va, 0x2000u);
+  ASSERT_EQ(submitted->pd_v2_decode_topology.stages.size(), 1u);
+  EXPECT_EQ(submitted->pd_v2_decode_topology.stages[0].kv_pool_base_va[0], 0x1000u);
+  EXPECT_EQ(submitted->pd_v2_decode_topology.kv_block_ids, (std::vector<int>{1, 2}));
+  EXPECT_EQ(submitted->pd_v2_decode_topology.cached_block_count, 1u);
 
   // pd_v2_on_destroy is wired to fire from InferRequest's destroy chain
   // (model_driver AddOnDestroy), NOT from ~Request, so invoke it directly to
@@ -310,7 +366,8 @@ TEST_F(PdV2PrefillEndpointTest, OnBarrierDoneForwardsToCompletion) {
   req.decode_engine_inference_addr = "decode:13";
   req.input_tokens = {1, 2};
   req.sampling_config_wire = &wire;
-  req.num_decode_targets = 1;  // expects 1 barrier report
+  auto topo = MakeTopology();
+  req.decode_topology_wire = &topo;
   ep->OnIncoming(req);
   auto submitted = TryReadOne();
   ASSERT_NE(submitted, nullptr);
@@ -325,6 +382,32 @@ TEST_F(PdV2PrefillEndpointTest, OnBarrierDoneForwardsToCompletion) {
   EXPECT_EQ(conn_->last_status, PdCompleteStatus::kOk);
   EXPECT_EQ(conn_->last_tokens, (std::vector<int>{999}));
   EXPECT_EQ(ep->NumCompletedForTest(), 1u);
+}
+
+// on_kv_settled_fn is forwarded into the embedded completion and fires once the
+// request's local barrier closes.
+TEST_F(PdV2PrefillEndpointTest, OnKvSettledFnForwardedToCompletion) {
+  std::vector<uint64_t> settled;
+  PdV2PrefillEndpoint::Deps deps;
+  deps.local_endpoint = local_endpoint_;
+  deps.connector = conn_;
+  deps.on_kv_settled_fn = [&settled](uint64_t req_id) { settled.push_back(req_id); };
+  auto ep = std::make_unique<PdV2PrefillEndpoint>(std::move(deps));
+
+  auto wire = MakeWire();
+  IncomingPrefillRequest req;
+  req.req_id = 14;
+  req.decode_engine_inference_addr = "decode:14";
+  req.input_tokens = {1, 2};
+  req.sampling_config_wire = &wire;
+  auto topo = MakeTopology();
+  req.decode_topology_wire = &topo;
+  ep->OnIncoming(req);
+  ASSERT_NE(TryReadOne(), nullptr);
+
+  EXPECT_TRUE(settled.empty());
+  ep->OnBarrierDone(14, 0);
+  EXPECT_EQ(settled, (std::vector<uint64_t>{14}));
 }
 
 }  // namespace pd_v2

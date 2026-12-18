@@ -36,9 +36,9 @@ include(external/xgrammar)
 #
 # Because pd_v2 is an isolated directory wired in only through a dlopen'd
 # C-ABI connector (libpd_v2_connector_mooncake.so) — nothing links it
-# statically — skipping it costs the rest of the build NOTHING. So we DEFAULT
-# the option OFF on old glibc (normal builds stay fully green), and only if the
-# user *explicitly* requests it there do we fail loudly: it cannot work.
+# statically — skipping it costs the rest of the build NOTHING. Default ON
+# for CUDA and Kunlun with glibc >= 2.35. Explicit ON with an older glibc
+# fails at configure time.
 include(CheckCXXSourceCompiles)
 set(_kllm_save_req_quiet "${CMAKE_REQUIRED_QUIET}")
 set(CMAKE_REQUIRED_QUIET ON)
@@ -47,15 +47,23 @@ check_cxx_source_compiles(
   _KLLM_PD_V2_GLIBC_OK)
 set(CMAKE_REQUIRED_QUIET "${_kllm_save_req_quiet}")
 
-if(_KLLM_PD_V2_GLIBC_OK)
+if(_KLLM_PD_V2_GLIBC_OK AND (WITH_CUDA OR WITH_KUNLUN))
   set(_kllm_pd_v2_default ON)
 else()
   set(_kllm_pd_v2_default OFF)
 endif()
 
 option(ENABLE_PD_V2_MOONCAKE
-       "Build the vendored Mooncake transfer-engine (tent) needed by pd_v2 (requires glibc >= 2.35)."
+       "Build libpd_v2_connector_mooncake.so (CUDA or Kunlun, glibc >= 2.35)."
        ${_kllm_pd_v2_default})
+
+if(NOT (WITH_CUDA OR WITH_KUNLUN))
+  if(ENABLE_PD_V2_MOONCAKE)
+    message(STATUS
+      "ENABLE_PD_V2_MOONCAKE requires WITH_CUDA or WITH_KUNLUN; disabling pd_v2 Mooncake connector.")
+    set(ENABLE_PD_V2_MOONCAKE OFF)
+  endif()
+endif()
 
 if(NOT _KLLM_PD_V2_GLIBC_OK)
   if(ENABLE_PD_V2_MOONCAKE)
@@ -72,8 +80,20 @@ if(NOT _KLLM_PD_V2_GLIBC_OK)
   endif()
 endif()
 
-if(ENABLE_PD_V2_MOONCAKE)
-  include(external/mooncake_tent)
+option(WITH_ENCODER_TENT "Build the optional embedding TENT transport" OFF)
+if(WITH_ENCODER_TENT AND NOT _KLLM_PD_V2_GLIBC_OK)
+  message(FATAL_ERROR "WITH_ENCODER_TENT requires glibc >= 2.35; use OFF for shmem or ZeroMQ TCP output")
+endif()
+
+# One provisioning file for both Mooncake consumers (pd_v2's tent backend and
+# global_cache_connector's real store backend): one source tree, one deps
+# prefix, one sub-build. USE_MOONCAKE_REAL_STORE widens that sub-build from the
+# transfer-engine subtree to the whole monorepo, since mooncake-store can only
+# be configured from the root and that build subsumes the tent-only one.
+if(ENABLE_PD_V2_MOONCAKE OR USE_MOONCAKE_REAL_STORE OR WITH_ENCODER_TENT)
+  include(external/mooncake)
+else()
+  file(REMOVE "${CMAKE_BINARY_DIR}/mooncake_runtime_paths.txt" "${CMAKE_BINARY_DIR}/mooncake_bin_paths.txt")
 endif()
 
 include_directories(
@@ -110,17 +130,18 @@ add_subdirectory(periphery)
 
 add_library(ksana_llm_libs INTERFACE)
 target_link_libraries(ksana_llm_libs INTERFACE
-  model_loader
-  models
-  modules
-  model_base
-  layers
   service
   supervisor
   engine
   -Wl,--start-group
+  model_loader
+  models
+  modules
+  model_base
+  runtime
   executor
   -Wl,--whole-archive
+  layers
   ipc
   -Wl,--no-whole-archive
   -Wl,--end-group
@@ -131,7 +152,6 @@ target_link_libraries(ksana_llm_libs INTERFACE
   batch_scheduler
   cache_manager
   distributed
-  runtime
   configure 
   endpoints
   samplers
@@ -145,7 +165,18 @@ target_link_libraries(ksana_llm_libs INTERFACE
   ${XPU_SHARED_LIBS}
 )
 
+add_subdirectory(multimodal)
+target_link_libraries(ksana_llm_libs INTERFACE encoder_client)
 add_subdirectory(torch_op)
+
+# 开启真实 Mooncake Store 时，make torch_serving 一并编 connector，whl 与本地 make 都能拿到插件。
+if(TARGET torch_serving AND TARGET mooncake_connector)
+  add_dependencies(torch_serving mooncake_connector)
+endif()
+# Build the dynamically loaded PD v2 connector alongside torch_serving.
+if(TARGET torch_serving AND TARGET pd_v2_connector_mooncake)
+  add_dependencies(torch_serving pd_v2_connector_mooncake)
+endif()
 
 # LLM_kernels 远程缓存 upload：挂到 torch_serving，使 make torch_serving 也会上传
 if(LLM_KERNELS_REMOTE_CACHE_UPLOAD_ENABLED AND TARGET llm_kernels_remote_cache_upload AND TARGET torch_serving)

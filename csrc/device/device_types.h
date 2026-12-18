@@ -13,6 +13,7 @@
 #define DEVICE_TYPE_ASCEND 1
 #define DEVICE_TYPE_ZIXIAO 2
 #define DEVICE_TYPE_KUNLUN 3
+#define DEVICE_TYPE_HYGON 4
 
 // Unknown device type.
 #define DEVICE_TYPE_UNKNOWN -1
@@ -20,6 +21,8 @@
 // Select active device type.
 #ifdef ENABLE_CUDA
 #  define ACTIVE_DEVICE_TYPE DEVICE_TYPE_NVIDIA
+#elif defined(ENABLE_DCU)
+#  define ACTIVE_DEVICE_TYPE DEVICE_TYPE_HYGON
 #elif defined(ENABLE_ACL)
 #  define ACTIVE_DEVICE_TYPE DEVICE_TYPE_ASCEND
 #elif defined(ENABLE_TOPS)
@@ -39,6 +42,14 @@
 #  ifdef ENABLE_FP8
 #    include <cuda_fp8.h>
 #  endif
+#endif
+
+#ifdef ENABLE_DCU
+#  include <hip/hip_bfloat16.h>
+#  include <hip/hip_fp16.h>
+#  include <hip/hip_runtime.h>
+#  include <hipblas/hipblas.h>
+#  include <hipblaslt/hipblaslt.h>
 #endif
 
 #ifdef ENABLE_ACL
@@ -69,6 +80,13 @@ typedef __nv_bfloat16 bfloat16;
 typedef __nv_fp8_e4m3 fp8e4m3;
 typedef __nv_fp8_e5m2 fp8e5m2;
 #  endif
+#elif defined(ENABLE_DCU)
+// On DCU, float16 remains a storage-only alias (uint16_t).
+// bfloat16 maps to hip_bfloat16 (struct) so that templated kernels can
+// instantiate bf16 paths distinctly from fp16 without duplicate-symbol
+// conflicts.
+typedef uint16_t float16;
+typedef hip_bfloat16 bfloat16;
 #elif defined(ENABLE_ACL)
 typedef aclFloat16 float16;
 typedef int16_t bfloat16;
@@ -86,7 +104,7 @@ typedef uint16_t bfloat16;
 
 // All the available data format, for ascend aclTensor.
 enum DataFormat {
-#if defined(ENABLE_CUDA)
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   FORMAT_DEFAULT
 #elif defined(ENABLE_ACL)
   FORMAT_DEFAULT = aclFormat::ACL_FORMAT_ND,
@@ -125,7 +143,7 @@ inline DataFormat GetTensorFormat(aclFormat data_format) {
 
 // All the available data types.
 enum DataType {
-#if defined(ENABLE_CUDA)
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   TYPE_INVALID,
   TYPE_BOOL,
   TYPE_UINT8,
@@ -242,6 +260,11 @@ enum DataType {
   TYPE_FP8_E8M0,
   TYPE_FP4_E2M1FN_x2,
 #endif
+#if defined(ENABLE_ACL)
+  TYPE_NVFP4_DS_MLA = aclDataType::ACL_DT_UNDEFINED - 12,
+#else
+  TYPE_NVFP4_DS_MLA,  // packed 384 B record; no scalar element size
+#endif
 };
 
 __attribute__((unused)) static std::string GetTypeString(DataType dtype) {
@@ -268,6 +291,7 @@ __attribute__((unused)) static std::string GetTypeString(DataType dtype) {
                                                                   {TYPE_VOID, "void"},
                                                                   {TYPE_POINTER, "pointer"},
                                                                   {TYPE_FP8_DS_MLA, "fp8_ds_mla"},
+                                                                  {TYPE_NVFP4_DS_MLA, "nvfp4_ds_mla"},
                                                                   {TYPE_FP8_E8M0, "fp8_e8m0"},
                                                                   {TYPE_FP4_E2M1FN_x2, "fp4_e2m1fn_x2"}};
   return type_map.count(dtype) ? type_map.at(dtype) : "invalid";

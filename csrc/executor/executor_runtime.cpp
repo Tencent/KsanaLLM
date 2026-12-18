@@ -3,8 +3,15 @@
 ==============================================================================*/
 
 #include "executor/executor_runtime.h"
+
+#include "fmt/format.h"
+
+#include "device/device_utils.h"
+#include "models/base/forwarding_context.h"
 #include "models/base/model_delegate.h"
 #include "models/common/common_model.h"
+#include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
+#include "runtime/prompt_score.h"
 #include "runtime/speculative/orchestration/composite_speculative_decoder.h"
 #include "runtime/structured_generation/xgrammar/xgrammar_structured_generator_creator.h"
 #include "utils/logger.h"
@@ -28,12 +35,17 @@ void ExecutorRuntime::SetModelInstance(std::shared_ptr<ModelInstance> model_inst
   model_instance_ = model_instance;
 }
 
-void ExecutorRuntime::SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight) {
+void ExecutorRuntime::SetModelWeight(std::shared_ptr<BaseWeight> model_weight) {
   model_weight_ = model_weight;
 }
 
 void ExecutorRuntime::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager) {
   block_allocator_manager_ = block_allocator_manager;
+}
+
+void ExecutorRuntime::SetDraftBlockAllocatorManager(
+    std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager) {
+  draft_block_allocator_manager_ = draft_block_allocator_manager;
 }
 
 void ExecutorRuntime::SetSwaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> swa_block_allocator_manager) {
@@ -58,26 +70,17 @@ Status ExecutorRuntime::InitializeStructuredGeneratorFactory() {
       return Status(RET_RUNTIME_FAILED, "Vocab info not initialized");
     }
     try {
-      // Create StructuredGeneratorFactory with vocab_info (including think_end_token_id for reasoning mode)
+      // Create StructuredGeneratorFactory with vocab_info (including think_end_token_ids for reasoning mode)
       structured_generator_factory_ = std::make_shared<StructuredGeneratorFactory>(vocab_info);
       KLLM_LOG_INFO << "Created structured generator factory with vocab_size: " << vocab_info.vocab_size
-                    << ", think_end_token_id: " << vocab_info.think_end_token_id;
+                    << ", think_end_token_ids size: " << vocab_info.think_end_token_ids.size();
 
       auto owned_grammar_backend = GrammarBackend::Create(vocab_info);
-      if (!owned_grammar_backend) {
-        // Keep an empty factory on platforms where XGrammar is unavailable. This
-        // allows ordinary inference to start while constrained requests fail
-        // explicitly with an unsupported-constraint error.
-        KLLM_LOG_WARNING << "Grammar backend is unavailable; structured constraints are disabled";
-        generation_controller_->SetStructuredGeneratorFactory(structured_generator_factory_);
-        return Status();
-      }
       // All constraint creators for this model share one compiler and its
       // cache; the constraint type only selects the compile entry point.
       std::shared_ptr<GrammarBackend> grammar_backend(std::move(owned_grammar_backend));
       for (const auto constraint_type : {StructuredConstraintType::JSON, StructuredConstraintType::REGEX,
-                                         StructuredConstraintType::GRAMMAR,
-                                         StructuredConstraintType::STRUCTURAL_TAG}) {
+                                         StructuredConstraintType::GRAMMAR, StructuredConstraintType::STRUCTURAL_TAG}) {
         structured_generator_factory_->RegisterCreator(
             constraint_type, std::make_unique<GrammarGeneratorCreator>(grammar_backend, constraint_type));
       }
@@ -92,6 +95,22 @@ Status ExecutorRuntime::InitializeStructuredGeneratorFactory() {
 }
 
 Status ExecutorRuntime::Initialize() {
+  BatchSchedulerConfig scheduler_config;
+  RuntimeConfig runtime_config;
+  STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(scheduler_config));
+  STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
+  if (scheduler_config.enable_prompt_score_pipeline) {
+    if (scheduler_config.enable_executor_build_ahead) {
+      return Status(RET_INVALID_ARGUMENT, "Prompt-score pipeline and executor build-ahead cannot be enabled together.");
+    }
+    if (GetPromptScoreKernels() == nullptr) {
+      return Status(RET_NOT_IMPLEMENTED, "Prompt-score pipeline is not implemented by this execution backend.");
+    }
+    if (!context_->global->IsStandalone() || !scheduler_config.enable_async ||
+        !CanUseCompactTokenId(scheduler_config, runtime_config)) {
+      return Status(RET_INVALID_ARGUMENT, "Unsupported configuration for prompt-score pipeline.");
+    }
+  }
   // Allocate necessary device memory after block manager initialized
   hidden_unit_buffer_pool_->InitializeHiddenUnitBuffer();
 
@@ -103,8 +122,17 @@ Status ExecutorRuntime::Initialize() {
   model_builder_ = std::make_shared<ModelBuilder>(context_);
   model_builder_->SetModelInstance(model_instance_);
   model_builder_->SetBlockAllocatorManager(block_allocator_manager_);
+  if (draft_block_allocator_manager_) {
+    model_builder_->SetDraftBlockAllocatorManager(draft_block_allocator_manager_);
+  }
   if (swa_block_allocator_manager_) {
     model_builder_->SetSwaBlockAllocatorManager(swa_block_allocator_manager_);
+    // Resolve MQA SWA/tail base pointers eagerly so that KV-write paths that bypass PrepareMqa
+    // (e.g. DSpark InjectKV) never observe raw per-layer offsets.
+    Status swa_status = ResolveMqaSwaBasePointers();
+    if (!swa_status.OK()) {
+      return swa_status;
+    }
   }
 
   model_executor_ = std::make_shared<ModelExecutor>();
@@ -112,11 +140,32 @@ Status ExecutorRuntime::Initialize() {
   model_executor_->SetModelWeight(model_weight_);
   model_executor_->SetBlockAllocatorManager(block_allocator_manager_);
 
+  // KUNLUN forward layout switch: setting.global.enable_kunlun_mixed_forward (default on).
+  // true -> one mixed forward; false -> split kContext->kDecode sub-forwards. Inert on CUDA/ACL.
+  env_->GetRuntimeConfig(runtime_config);
+  model_executor_->SetKunlunMixedForward(runtime_config.enable_kunlun_mixed_forward);
+#ifdef ENABLE_KUNLUN
+  KLLM_LOG_INFO << "enable_kunlun_mixed_forward: " << runtime_config.enable_kunlun_mixed_forward;
+#endif
+
   model_sampler_ = std::make_shared<ModelSampler>(env_, context_);
 
   // Execute post-init callbacks (e.g. speculative decoder lazy creation).
   for (auto& cb : post_init_cbs_) {
     cb();
+  }
+
+  // A registered method may defer construction until the model and runtime are
+  // available (DFlash2 does this).  Resource sizing has already consumed the
+  // speculative profile, so silently continuing without the promised decoder
+  // would waste capacity and leave scheduler/executor behavior inconsistent.
+  if (scheduler_config.enable_speculative_decoding &&
+      (!composite_decoder_ || composite_decoder_->GetDecoderCount() == 0)) {
+    const std::string message = fmt::format(
+        "Speculative decoding method '{}' did not register a decoder during post-init",
+        scheduler_config.speculative_method);
+    KLLM_LOG_ERROR << message;
+    return Status(RET_RUNTIME_FAILED, message);
   }
 
   // Verify speculative decoder compatibility after all decoders are registered.
@@ -128,6 +177,16 @@ Status ExecutorRuntime::Initialize() {
   }
 
   return Status();
+}
+
+Status ExecutorRuntime::ResolveMqaSwaBasePointers() {
+  auto* delegate = dynamic_cast<ModelDelegate*>(model_instance_->GetBaseModel().get());
+  if (delegate == nullptr) {
+    // Not a delegate-based model; MQA SWA eager resolve not applicable.
+    return Status();
+  }
+  // The resolution itself lives in models/deepseek_v4 so model tests can exercise it directly.
+  return ksana_llm::ResolveMqaSwaBasePointers(delegate->GetForwardingContext(), swa_block_allocator_manager_);
 }
 
 void ExecutorRuntime::UpdateCachedRequests(std::shared_ptr<ScheduleOutput> schedule_output) {
@@ -167,9 +226,6 @@ Status ExecutorRuntime::PrepareModelInputGpu(std::shared_ptr<NewModelInput> mode
   if (model_instance_ == nullptr || model_input == nullptr) {
     return Status(RET_INVALID_ARGUMENT, "PrepareModelInputGpu invalid argument.");
   }
-  if (!context_->device->IsDualH2DStreamsEnabled()) {
-    return Status();
-  }
   Status status =
       model_instance_->PrepareModelInputGpu(model_input->reqs, ksana_llm::RunMode::kMain, model_input->slot_index);
   if (status.OK()) {
@@ -190,6 +246,7 @@ Status ExecutorRuntime::Forward(std::shared_ptr<NewModelInput> model_input, Hidd
       }
     }
     composite_decoder_->PreMainForward(ctx);
+    STATUS_CHECK_RETURN(ctx.execution_status);
   }
 
   return model_executor_->Forward(model_input, hidden_unit, model_output);

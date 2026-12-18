@@ -39,23 +39,56 @@ void BasicWorkloadBalancer::AddInferRequests(std::vector<InferRequestPtr>& reque
 
   std::lock_guard<std::mutex> guard(mu_);
   std::vector<size_t> dp_req_loads(dp_num_, 0);
-  // Sum across ALL PP batches: DP assignment happens before PP batch assignment,
-  // so we need the global per-DP load picture to balance correctly.
-  size_t num_pp_batches = context.GetNumPpBatches();
+  std::vector<size_t> dp_token_loads(dp_num_, 0);
+  const auto remaining_tokens = [](const InferRequest& req) -> size_t {
+    int64_t tokens_num = 0;
+    if (req.forwarding_tokens.size() > 0) {
+      tokens_num = static_cast<int64_t>(req.forwarding_tokens.size()) - static_cast<int64_t>(req.kv_cached_token_num);
+    } else {
+      tokens_num = static_cast<int64_t>(req.input_tokens.size()) - static_cast<int64_t>(req.kv_cached_token_num);
+    }
+    tokens_num = tokens_num > 0 ? tokens_num : 1;
+    return static_cast<size_t>(tokens_num);
+  };
+
+  // Sum schedule_states[row][dp_idx] over every row to obtain the global load
+  // of each DP rank. Default EDS populates only row 0; the legacy
+  // pp_multibatch_wb_strategy may populate several PP-batch rows.
+  const size_t schedule_state_row_count = context.GetScheduleStateRowCount();
   for (size_t dp_idx = 0; dp_idx < dp_num_; ++dp_idx) {
-    for (size_t bid = 0; bid < num_pp_batches; ++bid) {
-      const DpScheduleState& dp_state = context.GetDpScheduleState(bid, dp_idx);
+    for (size_t schedule_state_row_index = 0; schedule_state_row_index < schedule_state_row_count;
+         ++schedule_state_row_index) {
+      const DpScheduleState& dp_state = context.GetDpScheduleState(schedule_state_row_index, dp_idx);
       dp_req_loads[dp_idx] +=
           dp_state.preprocessing_reqs.size() + dp_state.prefilling_reqs.size() + dp_state.decoding_reqs.size();
+      for (const auto& item : dp_state.preprocessing_reqs) {
+        dp_token_loads[dp_idx] += remaining_tokens(*item.second);
+      }
+      for (const auto& req : dp_state.prefilling_reqs) {
+        dp_token_loads[dp_idx] += remaining_tokens(*req);
+      }
+      for (const auto& req : dp_state.decoding_reqs) {
+        dp_token_loads[dp_idx] += remaining_tokens(*req);
+      }
     }
   }
 
   const auto get_rr_distance = [this](size_t dp_idx) { return (dp_idx + dp_num_ - next_dp_idx_) % dp_num_; };
 
+  // Sort a copy so the caller's request order is unchanged (PP distributor depends on it).
+  std::vector<InferRequestPtr> sorted_reqs;
+  sorted_reqs.reserve(requests.size());
   for (auto& req : requests) {
-    if (req == nullptr) {
-      continue;
+    if (req != nullptr) {
+      sorted_reqs.push_back(req);
     }
+  }
+  std::stable_sort(sorted_reqs.begin(), sorted_reqs.end(),
+                   [&remaining_tokens](const InferRequestPtr& lhs, const InferRequestPtr& rhs) {
+                     return remaining_tokens(*lhs) > remaining_tokens(*rhs);
+                   });
+
+  for (auto& req : sorted_reqs) {
     size_t best_dp_idx = 0;
     bool has_best = false;
     for (size_t dp_idx = 0; dp_idx < dp_num_; ++dp_idx) {
@@ -68,13 +101,22 @@ void BasicWorkloadBalancer::AddInferRequests(std::vector<InferRequestPtr>& reque
         best_dp_idx = dp_idx;
         continue;
       }
-      if (dp_req_loads[dp_idx] == dp_req_loads[best_dp_idx] && get_rr_distance(dp_idx) < get_rr_distance(best_dp_idx)) {
+      if (dp_req_loads[dp_idx] != dp_req_loads[best_dp_idx]) {
+        continue;
+      }
+      if (dp_token_loads[dp_idx] < dp_token_loads[best_dp_idx]) {
+        best_dp_idx = dp_idx;
+        continue;
+      }
+      if (dp_token_loads[dp_idx] == dp_token_loads[best_dp_idx] &&
+          get_rr_distance(dp_idx) < get_rr_distance(best_dp_idx)) {
         best_dp_idx = dp_idx;
       }
     }
 
     req->attn_dp_group_id = static_cast<uint32_t>(best_dp_idx);
     ++dp_req_loads[best_dp_idx];
+    dp_token_loads[best_dp_idx] += remaining_tokens(*req);
     next_dp_idx_ = (best_dp_idx + 1) % dp_num_;
   }
 }
@@ -149,19 +191,29 @@ bool BasicWorkloadBalancer::IsRequestAcceptable(const InferRequestPtr& req, cons
   }
   // per-dp quota 是 round-1/round-2 的公平分配 (max_step_token_num/dp), 用来防止 head dp 在多请求
   // 竞争时吃光全局预算 —— 它约束的是"多个请求挤一个 dp 时各自的份额", 不该约束"单个请求能多大"。
-  // 因此仅在该 dp 本步已有请求 (running_step_token_num > 0) 时才用它限制新请求; 当 dp 空时, 这个
-  // 请求会单独成批, 只受下面的全局 max_step_token_num (kernel/显存单步上限) 约束。否则 seq >
-  // max_step_token_num/dp 的单个大请求会被 per-dp quota 死拒 → backend recompute 活锁
+  // 因此仅在该 dp 本步已有请求 (running_step_token_num > 0) 且本条自身装得下
+  // (per_dp_step_token_num <= step_token_limit) 时才用它限制新请求。
+  // 当 dp 空，或本条原子块已经超过限额时，跳过 per-DP，只受下面的全局 max_step_token_num
+  // (kernel/显存单步上限) 约束。否则 seq > max_step_token_num/dp 的单个大请求会被 per-dp quota
+  // 死拒 → 路上已有 decode 时 split-fuse chunk 进不去，backend recompute 活锁
   // (standalone 无逃逸口直接死锁)。DEFAULT(ContinuousBatching) 调度器用全局共享预算 + ticktok
-  // 轮转, 单请求本就只受全局上限; 这里让 EDS 在"单请求成批"场景与之对齐。
+  // 轮转, 单请求本就只受全局上限; 这里让 EDS 在"单条原子块"场景与之对齐。
   if (dp_batch.running_step_token_num > 0 &&
-      dp_batch.running_step_token_num + per_dp_step_token_num > step_token_limit) {
+      dp_batch.running_step_token_num + per_dp_step_token_num > step_token_limit &&
+      per_dp_step_token_num <= step_token_limit) {
     return false;
   }
+  // per_dp_step_token_num > step_token_limit → 单条原子块超限额，跳过 per-DP，落到下面全局门
   // 全局单步 token 上限 (MLA prefix_kv_buffer 等 kernel/显存约束)。prefill 传整条 seq (含命中
   // prefix), decode 传 per-step query。单个请求 ≤ max_token_len ≤ max_step_token_num (见
   // schedule_config_parser 的重置保证), 故 dp 空时单请求成批总能通过这一关。
   if (batch.running_step_token_num + seq_token_num > max_step_token_num_) {
+    return false;
+  }
+  // GPU 还在执行上一拍时，Schedule() 会改写尚未发射的计划。本 DP 已有 prefill 时，
+  // 拒绝本步 token 更大的 prefill，避免和小块绑在同一拍拉高 TTFT。更小的块和 decode 仍可加入。
+  if (dp_batch.arm_prefill_size_join_guard && req->GetPlanningWorkload().prefill_token_num > 0 &&
+      per_dp_step_token_num > dp_batch.running_step_token_num) {
     return false;
   }
   return true;

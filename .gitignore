@@ -121,6 +121,7 @@ python/ksana_plugin/arc_hunyuan_video/ARIAL.TTF
 docs/superpowers/
 .superpowers/
 plans
+spec/
 
 dist
 
@@ -131,3 +132,4 @@ docker/ksana-xpu-sdk-*.tar.gz
 docker/xtdk-llvm15-ubuntu2004_x86_64.tar.gz
 # 旧的手工软链目录（已废弃，头文件/库均由镜像与 pip install xtorch_ops 提供）
 .infer_ops_aligned/
+python/ksana_llm.egg-info/

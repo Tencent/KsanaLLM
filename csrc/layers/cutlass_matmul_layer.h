@@ -29,7 +29,7 @@ class CutlassMatMulLayer : public MatMulBaseLayer {
 
   virtual size_t GetWorkspaceSize() override;
 
-  virtual Status Preprocess(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) override;
+  virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
 
   virtual Status Forward(const Tensor* input, const Tensor* weight, Tensor* output,
                          const LayerExecContext& exec_ctx = {}) override;
@@ -43,7 +43,7 @@ class CutlassMatMulLayer : public MatMulBaseLayer {
   size_t GetWorkspaceSizeT();
 
   template <typename T>
-  Status PreprocessT(const ModelConfig& model_config_, const RuntimeConfig& runtime_config);
+  Status PreprocessT(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config);
 
   template <typename T>
   Status ForwardT(const Tensor& input, const Tensor& weight, Tensor& output, const LayerExecContext& exec_ctx);

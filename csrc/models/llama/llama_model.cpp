@@ -8,7 +8,7 @@
 #include <vector>
 namespace ksana_llm {
 
-Status Llama::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) {
+Status Llama::GetModelRunConfig(ModelRunConfig& model_run_config) {
   model_run_config.position_encoding = PositionEncoding::ROPE;
   model_run_config.layernorm_position = LayerNormPosition::PRE_NORM;
   return Status();
@@ -38,12 +38,12 @@ Status Llama::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& f
 /* **************************************
  * LlamaModel
  */
-LlamaModel::LlamaModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                       std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+LlamaModel::LlamaModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                       std::shared_ptr<BaseWeight> base_weight,
                        std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context) {
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
-  llama_.GetModelRunConfig(model_run_config, model_config);
+  llama_.GetModelRunConfig(model_run_config);
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
 

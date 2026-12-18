@@ -5,24 +5,77 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <limits>
+#include <memory>
 #include <set>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "connector/task_key.h"
 #include "endpoints/streaming/streaming_iterator.h"
+#include "runtime/forward_request.h"
 #include "runtime/infer_request.h"
+#include "runtime/sampling_request.h"
 #include "utils/id_generator.h"
 #include "utils/request.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
 
+TEST(GreedyLogitsRowsTest, ProducerAndSamplerRequireTheSameContiguousRows) {
+  SamplingConfig config;
+  std::vector<ForwardRequest> forward(2);
+  std::vector<SamplingRequest> sampling(2);
+  const auto initialize = [&config](auto& requests) {
+    for (auto& req : requests) req.sampling_config = &config;
+    requests[0].sampling_token_num = 2;
+    requests[0].logits_offset = 0;
+    requests[1].sampling_token_num = 3;
+    requests[1].logits_offset = 2;
+  };
+  initialize(forward);
+  initialize(sampling);
+  EXPECT_EQ(GetContiguousGreedyLogitsRows(forward), 5u);
+  EXPECT_EQ(GetContiguousGreedyLogitsRows(sampling), 5u);
+  forward[1].logits_offset = sampling[1].logits_offset = 3;
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(forward));
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(sampling));
+  forward[1].logits_offset = sampling[1].logits_offset = 2;
+  config.repetition_penalty = 1.1f;
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(forward));
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(sampling));
+}
+
+TEST(GreedyLogitsRowsTest, RejectsEmptyZeroAndOverflowingRows) {
+  SamplingConfig config;
+  std::vector<SamplingRequest> requests;
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(requests));
+  requests.resize(2);
+  for (auto& req : requests) req.sampling_config = &config;
+  requests[0].sampling_token_num = 0;
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(requests));
+  requests[0].sampling_token_num = std::numeric_limits<size_t>::max();
+  requests[1].logits_offset = requests[0].sampling_token_num;
+  EXPECT_FALSE(GetContiguousGreedyLogitsRows(requests));
+}
+
 class RequestTest : public testing::Test {
  protected:
   void SetUp() override {}
 
   void TearDown() override {}
+
+  void FinishIterator(const std::shared_ptr<Request>& request, StreamingIterator& iterator) {
+    // AddOutput alone does not retire the iterator; GetNext owns completion.
+    request->finisheds.assign(request->finisheds.size(), true);
+    request->step_waiter = std::make_shared<Waiter>(0);
+    KsanaPythonOutput output;
+    ASSERT_TRUE(iterator.GetNext(output).OK());
+    KsanaPythonOutput ended;
+    EXPECT_EQ(iterator.GetNext(ended).GetCode(), RET_STOP_ITERATION);
+  }
 };
 
 // Test for `VerifyArgs()` of `SamplingConfig`.
@@ -38,8 +91,20 @@ TEST_F(RequestTest, SamplingConfig) {
   EXPECT_TRUE(sampling_config.VerifyArgs().OK());
   EXPECT_EQ(sampling_config.temperature, 1.f);
 
+  // temperature == 0.f with sampling parameters must normalize to greedy.
+  sampling_config.topk = 20;
+  sampling_config.topp = 0.8f;
+  sampling_config.temperature = 0.f;
+  EXPECT_TRUE(sampling_config.VerifyArgs().OK());
+  EXPECT_EQ(sampling_config.topk, 1);
+  EXPECT_EQ(sampling_config.topp, 1.f);
+  EXPECT_EQ(sampling_config.temperature, 1.f);
+
+  // Out-of-range topk must still be rejected even when temperature == 0.f.
   sampling_config.topk = 0;
+  sampling_config.temperature = 0.f;
   EXPECT_EQ(sampling_config.VerifyArgs().GetCode(), RET_INVALID_ARGUMENT);
+  sampling_config.temperature = 1.f;
 
   sampling_config.topk = 1234;
   EXPECT_EQ(sampling_config.VerifyArgs().GetCode(), RET_INVALID_ARGUMENT);
@@ -106,6 +171,34 @@ TEST_F(RequestTest, PrefixCacheHitTokens) {
   }
 }
 
+TEST_F(RequestTest, EmbeddingCacheHitCountPropagation) {
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  ksana_python_input->input_tokens = {1, 2, 3};
+  ksana_python_input->embedding_cache_hit_count = 3;
+
+  auto request = std::make_shared<Request>(ksana_python_input, nullptr);
+  EXPECT_EQ(request->embedding_cache_hit_count, 3);
+  KsanaPythonOutput output(request);
+  EXPECT_EQ(output.embedding_cache_hit_count, 3);
+
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  (*req_ctx)["embedding_cache_hit_count"] = "5";
+  auto request_with_ctx = std::make_shared<Request>(ksana_python_input, req_ctx);
+  EXPECT_EQ(request_with_ctx->embedding_cache_hit_count, 5);
+  request_with_ctx->finisheds = {true};
+  request_with_ctx->abort_waiter = std::make_shared<Waiter>(0);
+  request_with_ctx->output_group[0] =
+      std::make_tuple(std::vector<int>{1, 2, 3, 4}, std::vector<std::vector<std::pair<int, float>>>(), 0.0f);
+  StreamingIterator iterator(request_with_ctx, ksana_python_input);
+  KsanaPythonOutput stream_output;
+  EXPECT_TRUE(iterator.AddOutput(stream_output));
+  EXPECT_EQ(stream_output.embedding_cache_hit_count, 5);
+  KsanaPythonOutput snapshot;
+  iterator.SnapshotTimestamps(snapshot);
+  EXPECT_EQ(snapshot.embedding_cache_hit_count, 5);
+  FinishIterator(request_with_ctx, iterator);
+}
+
 // Test for draft hit-rate stats in KsanaPythonOutput
 TEST_F(RequestTest, DraftHitTokens) {
   std::shared_ptr<KsanaPythonInput> ksana_python_input = std::make_shared<KsanaPythonInput>();
@@ -118,16 +211,19 @@ TEST_F(RequestTest, DraftHitTokens) {
     auto ksana_python_output = KsanaPythonOutput(request);
     EXPECT_EQ(ksana_python_output.draft_hit_tokens, 0);
     EXPECT_EQ(ksana_python_output.draft_tokens, 0);
+    EXPECT_EQ(ksana_python_output.draft_verify_ct, 0);
   }
 
   // Test case 2: With draft stats in req_ctx
   {
     (*req_ctx)["mtp_hit_tokens"] = "72";
     (*req_ctx)["mtp_draft_tokens"] = "104";
+    (*req_ctx)["mtp_verify_ct"] = "13";
     std::shared_ptr<Request> request = std::make_shared<Request>(ksana_python_input, req_ctx);
     auto ksana_python_output = KsanaPythonOutput(request);
     EXPECT_EQ(ksana_python_output.draft_hit_tokens, 72);
     EXPECT_EQ(ksana_python_output.draft_tokens, 104);
+    EXPECT_EQ(ksana_python_output.draft_verify_ct, 13);
   }
 
   // Test case 3: req_ctx is nullptr -> defaults to 0
@@ -136,6 +232,7 @@ TEST_F(RequestTest, DraftHitTokens) {
     auto ksana_python_output = KsanaPythonOutput(request);
     EXPECT_EQ(ksana_python_output.draft_hit_tokens, 0);
     EXPECT_EQ(ksana_python_output.draft_tokens, 0);
+    EXPECT_EQ(ksana_python_output.draft_verify_ct, 0);
   }
 }
 
@@ -155,6 +252,7 @@ TEST_F(RequestTest, StreamingIteratorPrefixCacheHitTokens) {
   request->abort_waiter = std::make_shared<Waiter>(0);
   request->output_group.push_back(
       std::make_tuple(std::vector<int>{1, 2, 3, 4, 5, 6, 7}, std::vector<std::vector<std::pair<int, float>>>(), 0.0f));
+  request->finish_reasons.emplace_back();
 
   StreamingIterator iterator(request, ksana_python_input);
 
@@ -164,6 +262,7 @@ TEST_F(RequestTest, StreamingIteratorPrefixCacheHitTokens) {
   EXPECT_TRUE(has_output);
   EXPECT_EQ(output.prefix_cache_hit_tokens, 50);
   EXPECT_EQ(output.input_tokens.size(), 5);
+  FinishIterator(request, iterator);
 }
 
 // ==================== IdGenerator encoding tests ====================
@@ -246,6 +345,18 @@ TEST_F(RequestTest, ReqIdLargeInt64FromHeader) {
 
   EXPECT_EQ(request->req_id, header_value);
   EXPECT_GT(request->req_id, static_cast<int64_t>(std::numeric_limits<int32_t>::max()));
+}
+
+TEST_F(RequestTest, NegativeExternalIdsDoNotBecomeInternalWarmupMetadata) {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->input_tokens = {1, 2};
+  auto context = std::make_shared<std::unordered_map<std::string, std::string>>();
+  for (int64_t id : {int64_t{-2}, std::numeric_limits<int64_t>::min()}) {
+    (*context)["request-id"] = std::to_string(id);
+    Request request(input, context);
+    EXPECT_EQ(request.req_id, id);
+    EXPECT_EQ(request.internal_warmup, InternalWarmupType::NONE);
+  }
 }
 
 // Test that kv_comm_group_key is parsed from "kv-comm-group-key" header.
@@ -678,6 +789,7 @@ TEST_F(RequestTest, StreamingIteratorAddOutputCopiesTimestamps) {
   request->abort_waiter = std::make_shared<Waiter>(0);
   request->output_group.push_back(
       std::make_tuple(std::vector<int>{1, 2, 3, 4, 5}, std::vector<std::vector<std::pair<int, float>>>(), 0.0f));
+  request->finish_reasons.emplace_back();
 
   request->scheduled_time_us.store(10);
   request->first_token_time_us.store(20);
@@ -706,6 +818,7 @@ TEST_F(RequestTest, StreamingIteratorAddOutputCopiesTimestamps) {
   KsanaPythonOutput snapshot2;
   iterator.SnapshotTimestamps(snapshot2);
   EXPECT_EQ(snapshot2.finish_time_us, 333u);
+  FinishIterator(request, iterator);
 }
 
 namespace {
@@ -747,30 +860,141 @@ TEST_F(RequestTest, StreamingIteratorIntermediateChunkDoesNotWaitPutDone) {
   EXPECT_LT(elapsed_ms, 200);
   EXPECT_EQ(output.global_cache_put_after_finish_ms, -1.0);
   EXPECT_TRUE(fixture.request->global_cache_put_pending.load(std::memory_order_acquire));
+  FinishIterator(fixture.request, iterator);
 }
 
-// 最后一个 chunk / 显式 SnapshotTimestamps 仍会等待 put 完成。
-TEST_F(RequestTest, StreamingIteratorFinalSnapshotWaitsPutDone) {
+// 默认配置下，最后一个 chunk / 显式 SnapshotTimestamps 也不等待 put 完成：
+// 业务连接先结束，Request 由 GlobalCachePutTracker 的 pending_requests_ 持有，
+// 迟到的 put 指标由 [GC-PUT-LATE] 补记。
+TEST_F(RequestTest, StreamingIteratorFinalSnapshotDoesNotWaitPutDone) {
   auto fixture = MakeStreamingRequestForPutWaitTest();
   fixture.request->finisheds = {true};
 
   StreamingIterator iterator(fixture.request, fixture.ksana_python_input);
 
-  std::thread notify_thread([request = fixture.request]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    request->NotifyGlobalCachePutDone();
-  });
-
   const auto start = std::chrono::steady_clock::now();
   KsanaPythonOutput output;
   EXPECT_TRUE(iterator.AddOutput(output));
-  notify_thread.join();
   const auto elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 
-  EXPECT_GE(elapsed_ms, 120);
-  EXPECT_FALSE(fixture.request->global_cache_put_pending.load(std::memory_order_acquire));
-  EXPECT_EQ(output.global_cache_put_after_finish_ms, 0.0);
+  EXPECT_LT(elapsed_ms, 200);
+  EXPECT_TRUE(fixture.request->global_cache_put_pending.load(std::memory_order_acquire));
+  EXPECT_EQ(output.global_cache_put_after_finish_ms, -1.0);
+  FinishIterator(fixture.request, iterator);
+}
+
+TEST_F(RequestTest, FinishReasonsKeepChoiceAlignmentAndSnapshotOwnership) {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->input_tokens = {10, 11};
+  input->sampling_config.num_return_sequences = 2;
+  auto req = std::make_shared<Request>(input, nullptr);
+  std::get<0>(req->output_group[0]) = {10, 11, 4, 1};
+  std::get<0>(req->output_group[1]) = {10, 11, 4, 5};
+  req->finish_reasons[0] = "stop";
+  req->finish_reasons[1] = "length";
+  KsanaPythonOutput full(req);
+  EXPECT_EQ(full.output_tokens, (std::vector<std::vector<int>>{{4, 1}, {4, 5}}));
+  EXPECT_EQ(full.finish_reasons, (std::vector<std::string>{"stop", "length"}));
+  req->finish_reasons[0].clear();
+  EXPECT_EQ(full.finish_reasons[0], "stop");
+}
+
+TEST_F(RequestTest, StreamingPublishesFinalSnapshotOnceWithoutNewTokens) {
+  auto fixture = MakeStreamingRequestForPutWaitTest();
+  fixture.request->global_cache_put_pending.store(false);
+  fixture.request->finisheds = {false};
+  fixture.request->step_waiter = std::make_shared<Waiter>(1);
+  StreamingIterator iterator(fixture.request, fixture.ksana_python_input);
+  fixture.request->step_waiter->Notify();
+  KsanaPythonOutput first;
+  ASSERT_TRUE(iterator.GetNext(first).OK());
+  EXPECT_EQ(first.finish_reasons, (std::vector<std::string>{""}));
+  fixture.request->finish_reasons[0] = "length";
+  fixture.request->finisheds = {true};
+  fixture.request->step_waiter->Notify();
+  KsanaPythonOutput final_output;
+  ASSERT_TRUE(iterator.GetNext(final_output).OK());
+  EXPECT_EQ(final_output.output_tokens, first.output_tokens);
+  EXPECT_EQ(final_output.finish_reasons, (std::vector<std::string>{"length"}));
+  KsanaPythonOutput ended;
+  EXPECT_EQ(iterator.GetNext(ended).GetCode(), RET_STOP_ITERATION);
+}
+
+TEST_F(RequestTest, StreamingAlwaysPublishesAnEmptyFinalSnapshot) {
+  auto fixture = MakeStreamingRequestForPutWaitTest();
+  fixture.request->global_cache_put_pending.store(false);
+  fixture.request->output_tokens = fixture.request->input_tokens;
+  fixture.request->finish_reasons[0] = "stop";
+  fixture.request->finisheds = {true};
+  fixture.request->step_waiter = std::make_shared<Waiter>(0);
+  StreamingIterator iterator(fixture.request, fixture.ksana_python_input);
+  KsanaPythonOutput final_output;
+  ASSERT_TRUE(iterator.GetNext(final_output).OK());
+  EXPECT_TRUE(final_output.output_tokens[0].empty());
+  EXPECT_EQ(final_output.finish_reasons, (std::vector<std::string>{"stop"}));
+  KsanaPythonOutput ended;
+  EXPECT_EQ(iterator.GetNext(ended).GetCode(), RET_STOP_ITERATION);
+}
+
+TEST_F(RequestTest, KsanaPythonOutputCopiesMatchedStopAndAlignsLogprobs) {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->input_tokens = {10, 11};
+  input->sampling_config.num_return_sequences = 3;
+  input->sampling_config.logprobs_num = 1;
+  auto req = std::make_shared<Request>(input, nullptr);
+
+  // Choice 0: matched int stop_token_id, trimmed token + extra pre-trim logprob defensively clipped.
+  std::get<0>(req->output_group[0]) = {10, 11, 42};
+  std::get<1>(req->output_group[0]) = {{{42, -0.1f}}, {{2, -0.2f}}};
+  req->finish_reasons[0] = "stop";
+  req->matched_stops[0] = 2;
+
+  // Choice 1: matched string stop_string.
+  std::get<0>(req->output_group[1]) = {10, 11, 43};
+  std::get<1>(req->output_group[1]) = {{{43, -0.1f}}};
+  req->finish_reasons[1] = "stop";
+  req->matched_stops[1] = std::string("STOP");
+
+  // Choice 2: unmatched (length).
+  std::get<0>(req->output_group[2]) = {10, 11, 44};
+  std::get<1>(req->output_group[2]) = {{{44, -0.1f}}};
+  req->finish_reasons[2] = "length";
+
+  KsanaPythonOutput full(req);
+  ASSERT_EQ(full.matched_stop.size(), 3u);
+  ASSERT_TRUE(std::holds_alternative<int>(full.matched_stop[0]));
+  EXPECT_EQ(std::get<int>(full.matched_stop[0]), 2);
+  ASSERT_TRUE(std::holds_alternative<std::string>(full.matched_stop[1]));
+  EXPECT_EQ(std::get<std::string>(full.matched_stop[1]), "STOP");
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(full.matched_stop[2]));
+  ASSERT_EQ(full.logprobs.size(), 3u);
+  EXPECT_EQ(full.logprobs[0].size(), 1u);
+  EXPECT_EQ(full.logprobs[1].size(), 1u);
+}
+
+TEST_F(RequestTest, StreamingIteratorPublishesMatchedStopAndAlignedLogprobs) {
+  auto fixture = MakeStreamingRequestForPutWaitTest();
+  fixture.ksana_python_input->sampling_config.logprobs_num = 1;
+  fixture.request->sampling_config.logprobs_num = 1;
+  fixture.request->global_cache_put_pending.store(false);
+  fixture.request->output_tokens = {1, 2, 3, 42};
+  fixture.request->logprobs = {{{42, -0.1f}}, {{99, -0.2f}}};
+  fixture.request->finish_reasons[0] = "stop";
+  fixture.request->matched_stops[0] = 99;
+  fixture.request->finisheds = {true};
+  fixture.request->step_waiter = std::make_shared<Waiter>(0);
+
+  StreamingIterator iterator(fixture.request, fixture.ksana_python_input);
+  KsanaPythonOutput final_output;
+  ASSERT_TRUE(iterator.GetNext(final_output).OK());
+  EXPECT_EQ(final_output.output_tokens, (std::vector<std::vector<int>>{{42}}));
+  EXPECT_EQ(final_output.finish_reasons, (std::vector<std::string>{"stop"}));
+  ASSERT_EQ(final_output.matched_stop.size(), 1u);
+  ASSERT_TRUE(std::holds_alternative<int>(final_output.matched_stop[0]));
+  EXPECT_EQ(std::get<int>(final_output.matched_stop[0]), 99);
+  ASSERT_EQ(final_output.logprobs.size(), 1u);
+  EXPECT_EQ(final_output.logprobs[0].size(), 1u);
 }
 
 }  // namespace ksana_llm

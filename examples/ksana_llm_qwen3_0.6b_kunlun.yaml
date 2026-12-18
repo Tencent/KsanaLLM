@@ -11,6 +11,15 @@ setting:
     embed_tokens_use_cpu: false
     enable_cuda_graph: true
     enable_full_shared_expert: false
+    enable_kunlun_mixed_forward: false
+    # 稠密 MLP 的 INT8 (W8A8)，默认关。载入期把 mlp.gate_up_proj / mlp.down_proj 量化成
+    # (int8 + per-output-channel fp32 scale)；forward 侧不改代码 —— MatMulLayerFactory 看到
+    # (TYPE_INT8, weight_scales) 自动路由到 KunlunInt8MatMulLayer，激活的 per-token 量化在
+    # kernel 内做。W8A8 的精度压力比 W8A16 大，建议开之前先测输出质量。
+    enable_mlp_int8: false
+    # lm_head 的 INT8 (W8A8)，默认关，与上面独立。量化 lm_head.weight（[vocab/tp, hidden]）。
+    # ⚠ 精度风险最高：这个 GEMM 直接产出 logits、直接决定 argmax，建议单独开、单独 A/B。
+    enable_lm_head_int8: false
 
   batch_scheduler:
     scheduler_type: 0

@@ -39,19 +39,59 @@ class LlamaNvidiaActivationTestSuit : public NvidiaTestSuitBase {
     }
   }
 
-  template <template <typename T> class Activation, typename T>
-  void RunActivationRef(const std::string& kernel_name) {
-    std::string type_str = "float";
-    if (std::is_same<T, half>::value) {
-      type_str = "half";
-    } else if (std::is_same<T, __nv_bfloat16>::value) {
-      type_str = "bfloat16";
+  // Host float32 activation value. Mirrors the torch reference this replaced (torch.nn.SiLU/GELU/ReLU),
+  // where GELU is the exact erf form rather than the tanh approximation used inside the kernel.
+  template <template <typename> class Activation>
+  static float HostActivationValue(float x) {
+    if constexpr (std::is_same_v<Activation<float>, SiluActivation<float>>) {
+      return x / (1.0f + std::exp(-x));
+    } else if constexpr (std::is_same_v<Activation<float>, GeluActivation<float>>) {
+      return 0.5f * x * (1.0f + std::erf(x * 0.7071067811865476f));
+    } else {  // ReluActivation
+      return x > 0.0f ? x : 0.0f;
     }
+  }
 
-    std::stringstream ss;
-    ss << "python activation_test.py --activation_kernel=" << kernel_name << " --type=" << type_str << " --activation=";
-    ss << GetActivationName<Activation, T>();
-    system(ss.str().c_str());
+  // Host reference for InvokeGenericActivation: out = T(act(x)) * gated, i.e. the activation result is
+  // rounded to T before the gated multiply, exactly like `act(input) * gated_weight` does in torch.
+  template <template <typename T> class Activation, typename T>
+  void FillActivationRef(BufferMeta& input_meta, BufferMeta& gated_weight_meta, BufferMeta& output_ref_meta,
+                         const size_t m, const size_t n) {
+    BufferMeta input_host = CopyToHost<T>(input_meta);
+    BufferMeta gated_host = CopyToHost<T>(gated_weight_meta);
+    const T* h_input = reinterpret_cast<const T*>(input_host.data_ptr);
+    const T* h_gated = reinterpret_cast<const T*>(gated_host.data_ptr);
+    T* h_ref = reinterpret_cast<T*>(output_ref_meta.data_ptr);
+    for (size_t i = 0; i < m * n; ++i) {
+      const T act = static_cast<T>(HostActivationValue<Activation>(ActivationTypeToFloat<T>(h_input[i])));
+      h_ref[i] = static_cast<T>(ActivationTypeToFloat<T>(act) * ActivationTypeToFloat<T>(h_gated[i]));
+    }
+    DeleteBuffer(gated_host);
+    DeleteBuffer(input_host);
+  }
+
+  // Host reference for InvokeRowBasedActivation: out = T(act(clamp(gate))) * clamp(up), with the
+  // activation rounded to T before the multiply, matching `act(gate_proj_output) * up_proj_output`.
+  template <template <typename T> class Activation, typename T, bool HAS_SWIGLU_LIMIT>
+  void FillRowBasedActivationRef(BufferMeta& input_meta, BufferMeta& output_ref_meta, const size_t m, const size_t n,
+                                 const float swiglu_limit) {
+    BufferMeta input_host = CopyToHost<T>(input_meta);
+    const T* h_input = reinterpret_cast<const T*>(input_host.data_ptr);
+    T* h_ref = reinterpret_cast<T*>(output_ref_meta.data_ptr);
+    const size_t mid_col = n / 2;
+    for (size_t r = 0; r < m; ++r) {
+      for (size_t c = 0; c < mid_col; ++c) {
+        T gate = h_input[r * n + c];
+        T up = h_input[r * n + mid_col + c];
+        if constexpr (HAS_SWIGLU_LIMIT) {
+          gate = static_cast<T>(fminf(ActivationTypeToFloat<T>(gate), swiglu_limit));
+          up = static_cast<T>(fminf(fmaxf(ActivationTypeToFloat<T>(up), -swiglu_limit), swiglu_limit));
+        }
+        const T act = static_cast<T>(HostActivationValue<Activation>(ActivationTypeToFloat<T>(gate)));
+        h_ref[r * mid_col + c] = static_cast<T>(ActivationTypeToFloat<T>(act) * ActivationTypeToFloat<T>(up));
+      }
+    }
+    DeleteBuffer(input_host);
   }
 
   template <template <typename T> class Activation, typename T>
@@ -108,22 +148,16 @@ class LlamaNvidiaActivationTestSuit : public NvidiaTestSuitBase {
                                                      /*is_random_init*/ true);
       BufferMeta output_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n},
                                                /*is_random_init*/ false);
-      BufferMeta output_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n},
+      BufferMeta output_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_CPU, {m, n},
                                                    /*is_random_init*/ false);
 
-      input_meta.SaveToNpy<T>("activation_test_input.npy");
-      gated_weight_meta.SaveToNpy<T>("activation_test_gated_weight.npy");
-      system(("python activation_test.py --activation_kernel=InvokeGenericActivation --type=" + type_str +
-              " --activation=all")
-                 .c_str());
-
-      output_ref_meta.LoadNpy<T>("activation_test_output_silu.npy", MemoryType::MEMORY_GPU);
+      FillActivationRef<SiluActivation, T>(input_meta, gated_weight_meta, output_ref_meta, m, n);
       RunActivation<SiluActivation, T>(stream, input_meta, gated_weight_meta, output_meta, output_ref_meta, m, n,
                                        type_str);
-      output_ref_meta.LoadNpy<T>("activation_test_output_gelu.npy", MemoryType::MEMORY_GPU);
+      FillActivationRef<GeluActivation, T>(input_meta, gated_weight_meta, output_ref_meta, m, n);
       RunActivation<GeluActivation, T>(stream, input_meta, gated_weight_meta, output_meta, output_ref_meta, m, n,
                                        type_str);
-      output_ref_meta.LoadNpy<T>("activation_test_output_relu.npy", MemoryType::MEMORY_GPU);
+      FillActivationRef<ReluActivation, T>(input_meta, gated_weight_meta, output_ref_meta, m, n);
       RunActivation<ReluActivation, T>(stream, input_meta, gated_weight_meta, output_meta, output_ref_meta, m, n,
                                        type_str);
 
@@ -143,7 +177,7 @@ class LlamaNvidiaActivationTestSuit : public NvidiaTestSuitBase {
                                               /*is_random_init*/ true);
       BufferMeta output_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n / 2},
                                                /*is_random_init*/ false);
-      BufferMeta output_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n / 2},
+      BufferMeta output_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_CPU, {m, n / 2},
                                                    /*is_random_init*/ false);
 
       std::string type_str = "float";
@@ -152,11 +186,9 @@ class LlamaNvidiaActivationTestSuit : public NvidiaTestSuitBase {
       } else if (std::is_same<T, __nv_bfloat16>::value) {
         type_str = "bfloat16";
       }
-      input_meta.SaveToNpy<T>("row_based_activation_test_input.npy");
 
-      RunActivationRef<Activation, T>("InvokeRowBasedActivation");
-
-      output_ref_meta.LoadNpy<T>("row_based_activation_test_output.npy", MemoryType::MEMORY_GPU);
+      FillRowBasedActivationRef<Activation, T, /*HAS_SWIGLU_LIMIT*/ false>(input_meta, output_ref_meta, m, n,
+                                                                           /*swiglu_limit=*/0.0f);
 
       InvokeRowBasedActivation<Activation, T, /*HAS_SWIGLU_LIMIT*/ false>(reinterpret_cast<T*>(output_meta.data_ptr),
                                                                           reinterpret_cast<T*>(input_meta.data_ptr), m,
@@ -190,7 +222,7 @@ class LlamaNvidiaActivationTestSuit : public NvidiaTestSuitBase {
 
     BufferMeta input_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n}, /*is_random_init*/ true);
     BufferMeta output_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n / 2}, false);
-    BufferMeta output_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n / 2}, false);
+    BufferMeta output_ref_meta = CreateBuffer<T>(MemoryType::MEMORY_CPU, {m, n / 2}, false);
 
     std::string type_str = "float";
     if (std::is_same<T, half>::value)
@@ -198,16 +230,8 @@ class LlamaNvidiaActivationTestSuit : public NvidiaTestSuitBase {
     else if (std::is_same<T, __nv_bfloat16>::value)
       type_str = "bfloat16";
 
-    input_meta.SaveToNpy<T>("row_based_activation_test_input.npy");
-
-    // Extended Python command: includes --swiglu_limit
-    std::stringstream ss;
-    ss << "python activation_test.py --activation_kernel=InvokeRowBasedActivation"
-       << " --type=" << type_str << " --activation=silu"
-       << " --swiglu_limit=" << swiglu_limit;
-    system(ss.str().c_str());
-
-    output_ref_meta.LoadNpy<T>("row_based_activation_test_output.npy", MemoryType::MEMORY_GPU);
+    FillRowBasedActivationRef<Activation, T, /*HAS_SWIGLU_LIMIT*/ true>(input_meta, output_ref_meta, m, n,
+                                                                        swiglu_limit);
 
     InvokeRowBasedActivation<Activation, T, /*HAS_SWIGLU_LIMIT*/ true>(reinterpret_cast<T*>(output_meta.data_ptr),
                                                                        reinterpret_cast<T*>(input_meta.data_ptr), m, n,

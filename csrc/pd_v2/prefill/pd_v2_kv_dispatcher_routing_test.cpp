@@ -31,19 +31,18 @@ namespace {
 // Mirror of dispatcher's selection rule. Returns the participating
 // Prefill ranks (set) for a single request, given the matrix cell.
 //   d_gid     : Decode-side attn_dp_group_id assigned by workload balancer
-//   d_attn_tp : Decode TP / Decode DP   (= req->pd_v2_decode_targets.size())
+//   d_attn_tp : Decode TP / Decode DP   (= req->pd_v2_decode_topology.attn_tp_decode)
 //   p_tp      : Prefill total TP        (number of Prefill executor ranks
 //                                        that participate in dispatcher polling)
 std::set<int> ParticipatingPrefillRanks(uint32_t d_gid, uint32_t d_attn_tp, uint32_t p_tp) {
-  // Decode wire packs `d_attn_tp` DecodeTargets: r = 0 .. d_attn_tp - 1.
-  std::vector<DecodeTargetLite> targets(d_attn_tp);
-  for (uint32_t r = 0; r < d_attn_tp; ++r) {
-    targets[r].decode_attn_tp_rank_in_group = r;
-  }
+  // Decode topology exposes `d_attn_tp` attn_tp ranks r = 0 .. d_attn_tp - 1
+  // (the index into DecodeStagePlacementLite::kv_pool_base_va). Mirror of the
+  // dispatcher rule pd_v2_kv_dispatcher.cpp:133:
+  //   target_device_id = attn_dp_group_id * d_attn_tp + tp_rank.
   std::set<int> hits;
   for (int my_rank = 0; my_rank < static_cast<int>(p_tp); ++my_rank) {
-    for (const auto& t : targets) {
-      const uint32_t target_device_id = d_gid * d_attn_tp + t.decode_attn_tp_rank_in_group;
+    for (uint32_t r = 0; r < d_attn_tp; ++r) {
+      const uint32_t target_device_id = d_gid * d_attn_tp + r;
       if (static_cast<int>(target_device_id) == my_rank) {
         hits.insert(my_rank);
         break;
@@ -54,8 +53,8 @@ std::set<int> ParticipatingPrefillRanks(uint32_t d_gid, uint32_t d_attn_tp, uint
 }
 
 // Mirror of PdV2KvDispatcher::BuildDispatchPlans per-request admission gate
-bool ShouldDispatchReq(bool has_decode_targets, bool infer_stage_is_context, int step, bool is_last_prefill_step) {
-  if (!has_decode_targets) return false;
+bool ShouldDispatchReq(bool has_decode_topology, bool infer_stage_is_context, int step, bool is_last_prefill_step) {
+  if (!has_decode_topology) return false;
   if (!infer_stage_is_context && step != 0) return false;
   if (!is_last_prefill_step) return false;
   return true;
@@ -64,31 +63,31 @@ bool ShouldDispatchReq(bool has_decode_targets, bool infer_stage_is_context, int
 }  // namespace
 
 TEST(PdV2KvDispatcherSplitFuse, NonFinalChunkDeferred) {
-  EXPECT_FALSE(ShouldDispatchReq(/*has_decode_targets=*/true, /*infer_stage_is_context=*/true, /*step=*/0,
+  EXPECT_FALSE(ShouldDispatchReq(/*has_decode_topology=*/true, /*infer_stage_is_context=*/true, /*step=*/0,
                                  /*is_last_prefill_step=*/false));
-  EXPECT_FALSE(ShouldDispatchReq(/*has_decode_targets=*/true, /*infer_stage_is_context=*/false, /*step=*/0,
+  EXPECT_FALSE(ShouldDispatchReq(/*has_decode_topology=*/true, /*infer_stage_is_context=*/false, /*step=*/0,
                                  /*is_last_prefill_step=*/false));
 }
 
 TEST(PdV2KvDispatcherSplitFuse, LastChunkOrSingleShotDispatched) {
-  EXPECT_TRUE(ShouldDispatchReq(/*has_decode_targets=*/true, /*infer_stage_is_context=*/true, /*step=*/0,
+  EXPECT_TRUE(ShouldDispatchReq(/*has_decode_topology=*/true, /*infer_stage_is_context=*/true, /*step=*/0,
                                 /*is_last_prefill_step=*/true));
 }
 
 TEST(PdV2KvDispatcherSplitFuse, PrefixHitFlippedToDecodeStep0Dispatched) {
-  EXPECT_TRUE(ShouldDispatchReq(/*has_decode_targets=*/true, /*infer_stage_is_context=*/false, /*step=*/0,
+  EXPECT_TRUE(ShouldDispatchReq(/*has_decode_topology=*/true, /*infer_stage_is_context=*/false, /*step=*/0,
                                 /*is_last_prefill_step=*/true));
 }
 
 TEST(PdV2KvDispatcherSplitFuse, SteadyStateDecodeSkipped) {
-  EXPECT_FALSE(ShouldDispatchReq(/*has_decode_targets=*/true, /*infer_stage_is_context=*/false, /*step=*/3,
+  EXPECT_FALSE(ShouldDispatchReq(/*has_decode_topology=*/true, /*infer_stage_is_context=*/false, /*step=*/3,
                                  /*is_last_prefill_step=*/true));
 }
 
 TEST(PdV2KvDispatcherSplitFuse, LocalReqNeverDispatchedEvenNonFinalChunk) {
-  EXPECT_FALSE(ShouldDispatchReq(/*has_decode_targets=*/false, /*infer_stage_is_context=*/true, /*step=*/0,
+  EXPECT_FALSE(ShouldDispatchReq(/*has_decode_topology=*/false, /*infer_stage_is_context=*/true, /*step=*/0,
                                  /*is_last_prefill_step=*/false));
-  EXPECT_FALSE(ShouldDispatchReq(/*has_decode_targets=*/false, /*infer_stage_is_context=*/true, /*step=*/0,
+  EXPECT_FALSE(ShouldDispatchReq(/*has_decode_topology=*/false, /*infer_stage_is_context=*/true, /*step=*/0,
                                  /*is_last_prefill_step=*/true));
 }
 

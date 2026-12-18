@@ -17,7 +17,7 @@ LocalLoadView ReadLocalLoad(const ScheduleContext& ctx, size_t dp_idx, uint32_t 
   view.step_latency_us = step_latency_us;
   view.step_latency_us_inst = step_latency_us_inst;
 
-  const DpScheduleState& dp_state = ctx.GetDpScheduleState(ctx.GetCurrentMultiBatchId(), dp_idx);
+  const DpScheduleState& dp_state = ctx.GetDpScheduleState(ctx.GetScheduleStateRowIndex(), dp_idx);
   view.waiting_reqs = static_cast<uint32_t>(dp_state.prefilling_reqs.size());
   view.running_reqs = static_cast<uint32_t>(dp_state.decoding_reqs.size());
   for (const auto& req : dp_state.prefilling_reqs) {

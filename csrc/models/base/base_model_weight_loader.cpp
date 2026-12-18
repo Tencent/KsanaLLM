@@ -9,6 +9,7 @@
 #include <algorithm>
 
 #include "fmt/core.h"
+#include "nlohmann/json.hpp"
 
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/kernel_wrapper.h"
@@ -16,6 +17,11 @@
 
 #ifdef ENABLE_ACL
 #  include "kernels/ascend/kernel_wrapper.h"
+#endif
+
+#ifdef ENABLE_KUNLUN
+#  include "device/device_context.h"
+#  include "kernels/kunlun/basic_kernel_wrapper.h"
 #endif
 
 #include "device/device_types.h"
@@ -122,7 +128,8 @@ std::string BaseModelWeightLoader::GetWeightMapPath(const std::string& model_pat
   std::string& weight_path = optional_file.GetOptionalFile(model_path, "weight_map", model_type + weight_map_suffix);
   if (weight_path.empty()) {  // searching weight_map under ksana_llm
     Dl_info info;
-    if (dladdr(reinterpret_cast<void*>(&BaseModelWeightLoader::GetWeightMapPath), &info)) {
+    static int anchor = 0;
+    if (dladdr(static_cast<void*>(&anchor), &info)) {
       std::filesystem::path so_path = std::filesystem::absolute(info.dli_fname);
       const std::string kRelativePath = "../../python";
       std::string ksana_weight_map_path = so_path.parent_path() / kRelativePath / "weight_map";
@@ -210,6 +217,28 @@ Status BaseModelWeightLoader::CastDeviceTensorType(Tensor& input_tensor, DataTyp
     // Inplace cast
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::HalfToBFloat16(
         input_tensor.GetPtr<void>(), input_tensor.GetElementNumber(), context_->device->GetMemoryManageStream().Get()));
+  } else {
+    KLLM_THROW(fmt::format("Unsupported tensor cast from type {} to {}", input_tensor.dtype, new_dtype));
+  }
+#endif
+#ifdef ENABLE_KUNLUN
+  auto* ctx = static_cast<xpytorch::xpu::api::Context*>(
+      GetXpuKernelCtxPtr(context_->device.get(), context_->device->GetMemoryManageStream()));
+  if ((input_tensor.dtype == DataType::TYPE_BF16 && new_dtype == DataType::TYPE_FP16) ||
+      (input_tensor.dtype == DataType::TYPE_FP16 && new_dtype == DataType::TYPE_BF16)) {
+    // Equal-width (2-byte) bf16<->fp16 cast: in-place with the SAME pointer.
+    XPU_CHECK(XpuCastDeviceTensor(ctx, input_tensor.GetPtr<void>(), input_tensor.dtype, input_tensor.GetPtr<void>(),
+                                  new_dtype, input_tensor.GetElementNumber()));
+    input_tensor.dtype = new_dtype;
+  } else if ((input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_FP16) ||
+             (input_tensor.dtype == DataType::TYPE_FP16 && new_dtype == DataType::TYPE_FP32) ||
+             (input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_BF16) ||
+             (input_tensor.dtype == DataType::TYPE_BF16 && new_dtype == DataType::TYPE_FP32)) {
+    // Width-changing fp32 <-> fp16/bf16: out-of-place into a new tensor.
+    Tensor new_tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
+    XPU_CHECK(XpuCastDeviceTensor(ctx, input_tensor.GetPtr<void>(), input_tensor.dtype, new_tensor.GetPtr<void>(),
+                                  new_dtype, input_tensor.GetElementNumber()));
+    input_tensor = new_tensor;
   } else {
     KLLM_THROW(fmt::format("Unsupported tensor cast from type {} to {}", input_tensor.dtype, new_dtype));
   }

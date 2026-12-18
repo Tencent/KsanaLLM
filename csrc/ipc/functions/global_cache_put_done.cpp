@@ -36,8 +36,11 @@ Status GlobalCachePutDoneCallable::Call(const IpcRequest* request, IpcResponse* 
                      << ", req_id=" << real_req->req_id << ", fa_put_blocks=" << real_req->fa_put_blocks
                      << ", swa_put_blocks=" << real_req->swa_put_blocks;
 
+  // tracker 只在 master。worker 没有 tracker，把本机卡号交给 forwarder 回传。
   if (tracker_) {
     tracker_->OnDevicePutDone(real_req->device_id, real_req->req_id, real_req->fa_put_blocks, real_req->swa_put_blocks);
+  } else if (forwarder_) {
+    forwarder_(real_req->device_id, real_req->req_id, real_req->fa_put_blocks, real_req->swa_put_blocks);
   } else {
     KLLM_LOG_WARNING << "tracker not set";
   }
@@ -47,6 +50,11 @@ Status GlobalCachePutDoneCallable::Call(const IpcRequest* request, IpcResponse* 
 
 void GlobalCachePutDoneCallable::SetGlobalCachePutTracker(std::shared_ptr<GlobalCachePutTracker> tracker) {
   tracker_ = tracker;
+}
+
+// worker 没有 tracker 时注入；卡号仍是本机卡号。
+void GlobalCachePutDoneCallable::SetPutDoneForwarder(GlobalCachePutDoneForwarder forwarder) {
+  forwarder_ = std::move(forwarder);
 }
 
 }  // namespace ksana_llm

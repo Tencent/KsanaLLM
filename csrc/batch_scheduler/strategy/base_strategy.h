@@ -39,6 +39,9 @@ class BaseScheduleStrategy {
   void SetDataParaGroupId(size_t dp_group_id);
   void SetTransferEngine(std::shared_ptr<TransferEngine> transfer_engine);
   void SetGlobalCachePutTracker(std::shared_ptr<GlobalCachePutTracker> tracker);
+  // Under KLLM_PCP_OPT_8CARD_DP the dp groups share one node-wide cache_manager and are scheduled
+  // serially (not via the threadpool), so the cross-dp SchedulerTickTok barrier must be skipped.
+  void SetSerialMode(bool serial_mode) { serial_mode_ = serial_mode; }
 
   std::shared_ptr<CacheManagerInterface>& GetCacheManager() { return cache_manager_; }
 
@@ -67,6 +70,9 @@ class BaseScheduleStrategy {
 
   // The dp group id.
   size_t dp_group_id_;
+
+  // True when the dp groups are scheduled serially (share_kv_cache) rather than concurrently.
+  bool serial_mode_ = false;
 };
 
 }  // namespace ksana_llm

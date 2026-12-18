@@ -7,7 +7,9 @@
 
 #include "layers/flash_mla_attention_layer.h"
 #include "layers/flash_sparse_mla_attention_layer.h"
+#include "models/base/attention_forward_context.h"
 #include "models/base/layer_creation_context.h"
+#include "models/communicator/cp_communicator.h"
 #include "modules/basic/linear.h"
 
 namespace ksana_llm {
@@ -23,7 +25,9 @@ class FlashMlaAttention {
   Status Forward(const std::shared_ptr<ModelInput>& model_input, const AttentionForwardContext& attn_ctx,
                  std::vector<Tensor>& k_buffer, std::vector<Tensor>& v_buffer, Tensor& context_q_nope_rope_tensor,
                  Tensor& context_q_nope_tensor, Tensor& context_q_rope_tensor, Tensor& kv_buffer_tensor,
-                 Tensor& k_rope_buffer_tensor, Tensor& indices_tensor, std::vector<Tensor>& output_tensors);
+                 Tensor& k_rope_buffer_tensor, Tensor& indices_tensor, std::vector<Tensor>& output_tensors,
+                 std::shared_ptr<CpCommunicator> cp_communicator, Tensor& cp_full_kv_buffer,
+                 Tensor& cp_full_k_rope_buffer, Tensor& cp_full_k_nope_buffer, Tensor& cp_full_v_buffer);
 
  protected:
   std::shared_ptr<Linear> kv_b_nope_proj_;

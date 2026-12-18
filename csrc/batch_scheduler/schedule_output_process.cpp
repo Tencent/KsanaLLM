@@ -3,7 +3,23 @@
 
 #include "batch_scheduler/schedule_output_process.h"
 
+#include <vector>
+
 namespace ksana_llm {
+
+namespace {
+
+// SyncStopRequest indexes by req->attn_dp_group_id. A DP1 id written at [0]
+// (group_id still 0) must still be copied onto the dispatched SO.
+std::vector<int64_t> FlattenReqIds(const std::vector<std::vector<int64_t>>& nested) {
+  std::vector<int64_t> out;
+  for (const auto& v : nested) {
+    out.insert(out.end(), v.begin(), v.end());
+  }
+  return out;
+}
+
+}  // namespace
 
 void MergeScheduleOutputGroupRunningRequests(std::shared_ptr<ScheduleOutputGroup>& schedule_output_group,
                                              ScheduleOutput& merged_schedule_output) {
@@ -58,12 +74,8 @@ void MergeScheduleInfoForWorkers(const std::vector<ScheduleOutput*>& outputs, Sc
       continue;
     }
 
-    if (!schedule_output->finish_req_ids.empty()) {
-      merged_schedule_output.finish_req_ids[attn_dp_idx] = schedule_output->finish_req_ids[0];
-    }
-    if (!schedule_output->recompute_req_ids.empty()) {
-      merged_schedule_output.recompute_req_ids[attn_dp_idx] = schedule_output->recompute_req_ids[0];
-    }
+    merged_schedule_output.finish_req_ids[attn_dp_idx] = FlattenReqIds(schedule_output->finish_req_ids);
+    merged_schedule_output.recompute_req_ids[attn_dp_idx] = FlattenReqIds(schedule_output->recompute_req_ids);
     schedule_output->ResetDataForWorkers();
   }
 }

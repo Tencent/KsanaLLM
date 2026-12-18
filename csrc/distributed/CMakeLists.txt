@@ -52,8 +52,13 @@ if(WITH_ACL)
 endif()
 
 if(WITH_KUNLUN)
-  # Kunlun XPU: exclude NCCL data channel (uses BKCL instead)
+  # Kunlun XPU uses BKCL rather than the NVIDIA NCCL data channel.
   list(FILTER distributed_SRCS EXCLUDE REGEX ".*nccl_data_channel.cpp")
+endif()
+
+if(WITH_DCU)
+  # DCU uses RCCL and excludes NVIDIA-specific distributed sources.
+  list(FILTER distributed_SRCS EXCLUDE REGEX ".*/nvidia/.*")
 endif()
 
 list(FILTER distributed_SRCS EXCLUDE REGEX ".*test.cpp")
@@ -109,16 +114,15 @@ if(WITH_CUDA AND TARGET deepep AND WITH_TESTING)
     ${PROJECT_SOURCE_DIR}/csrc/distributed/expert_parallel/deepep_wrapper_test.cpp
   )
 
-  # 仅链接测试所需的最小依赖集
+  # 仅链接测试所需的最小依赖集。对象库会直接加入链接，不需要 whole-archive；
+  # utils 按需提取对象，避免引入测试未使用的 attention backend 及其 Environment 依赖。
   # 注意：使用 --allow-multiple-definitions 因为 deepep_wrapper_test.cpp 通过
   # deepep_wrapper.h → deep_ep.h → deepep_headers.h 间接包含了 DeepEP 的 config.hpp/event.hpp，
   # 这些头文件中有非 inline 函数定义（get_low_latency_rdma_size_hint, create_event, stream_wait），
   # 与 deepep_related_objs unity build 中的相同符号冲突。两者来自完全相同的头文件，安全合并。
   target_link_libraries(deepep_wrapper_test PRIVATE
-    -Wl,--whole-archive
     deepep_related_objs
     utils
-    -Wl,--no-whole-archive
     -Wl,-z,muldefs
     deepep
     gtest -pthread

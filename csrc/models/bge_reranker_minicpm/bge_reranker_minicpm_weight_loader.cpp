@@ -20,7 +20,8 @@ BgeRerankerMinicpmWeightLoader::BgeRerankerMinicpmWeightLoader(std::shared_ptr<B
 
   // Initialize WeightMethod with QuantConfig for FP8 support
   auto bge_reranker_minicpm_config = std::dynamic_pointer_cast<BgeRerankerMinicpmConfig>(model_config_);
-  if (bge_reranker_minicpm_config->is_quant && bge_reranker_minicpm_config->quant_config.method == QUANT_FP8_E4M3) {
+  if (bge_reranker_minicpm_config->quant != nullptr &&
+      bge_reranker_minicpm_config->quant_config.method == QUANT_FP8_E4M3) {
     weight_method_ =
         std::make_shared<WeightMethod>(common_weight_loader_, tp_, bge_reranker_minicpm_config->quant_config);
   } else {

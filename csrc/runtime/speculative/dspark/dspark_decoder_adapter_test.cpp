@@ -96,6 +96,22 @@ TEST_F(DSparkDecoderAdapterTest, VerifyDelegatesToDefaultFilterDraftTokens) {
   EXPECT_EQ(req->generated_tokens[0], 30);
 }
 
+TEST_F(DSparkDecoderAdapterTest, MiddleChunkVerificationHasNoGeneratedOrDraftTokens) {
+  auto req = std::make_shared<ExecutorInferRequest>();
+  req->req_id = 2;
+  req->infer_stage = InferStage::kContext;
+  req->is_last_prefill_step = false;
+  req->sampling_token_num = 0;
+  req->generated_tokens = {42};
+  req->spec_state.draft_tokens.mtp = {10, 20};
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs{req};
+  SpecContext ctx = SpecContext::ForVerify(&reqs);
+  adapter_->Verify(ctx);
+  EXPECT_TRUE(req->generated_tokens.empty());
+  EXPECT_EQ(req->spec_state.draft_tokens.size(), 0u);
+  EXPECT_TRUE(req->spec_state.accepted_tokens.empty());
+}
+
 // Verify is a no-op when ctx.reqs is null.
 TEST_F(DSparkDecoderAdapterTest, VerifyNoopWhenReqsNull) {
   SpecContext ctx;

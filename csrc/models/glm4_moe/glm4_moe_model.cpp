@@ -9,8 +9,8 @@
 #include "layers/concat_layer.h"
 #include "layers/emb_lookup_layer.h"
 #include "models/glm4_moe/glm4_moe_mtp_draft_model.h"
+#include "modules/basic/layernorm.h"
 #include "profiler/profile_event.h"
-#include "profiler/sched_event_tracer.h"
 
 namespace ksana_llm {
 
@@ -39,10 +39,10 @@ Glm4MoeDecoderLayer::Glm4MoeDecoderLayer(int layer_idx, bool is_moe, TensorBuffe
 
   if (is_moe) {
     expert_gate_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
-                                            model_creation_config.attn_config.model_config.quant_config.backend);
+                                            model_creation_config.attn_config.layer_info.quant_backend);
 
     // MoE with e_score_correction_bias
-    if (model_creation_config.attn_config.model_config.moe_config.use_e_score_correction_bias) {
+    if (model_creation_config.attn_config.layer_info.moe->use_e_score_correction_bias) {
       moe_ = std::make_shared<MoE>(
           layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight", layer_prefix + ".mlp.experts.down_proj.weight",
           layer_prefix + ".mlp.gate.e_score_correction_bias", creation_context, MoeScaleNormMode::NO_NORM);
@@ -150,10 +150,10 @@ Status Glm4MoeDecoderLayer::ForwardMlp(std::vector<Tensor>& hidden_buffer_tensor
 Glm4MoeMtpLayer::Glm4MoeMtpLayer(int layer_idx, TensorBuffer* moe_buffer, LayerCreationContext& creation_context,
                                  ModelCreationConfig& model_creation_config,
                                  std::shared_ptr<Glm4MoeDecoderLayer> decoder_layer) {
-  enorm_ = std::make_shared<Layernorm>(fmt::format("model.layers.{}.enorm.weight", layer_idx),
-                                       model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
-  hnorm_ = std::make_shared<Layernorm>(fmt::format("model.layers.{}.hnorm.weight", layer_idx),
-                                       model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
+  eh_norm_ = std::make_shared<Layernorm>(fmt::format("model.layers.{}.enorm.weight", layer_idx),
+                                         fmt::format("model.layers.{}.hnorm.weight", layer_idx),
+                                         model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps,
+                                         creation_context);
 
   concat_layer_ = std::make_shared<ConcatLayer>();
   concat_layer_->Init({size_t{1}}, creation_context.runtime_config, creation_context.context, creation_context.rank);
@@ -165,7 +165,7 @@ Glm4MoeMtpLayer::Glm4MoeMtpLayer(int layer_idx, TensorBuffer* moe_buffer, LayerC
   emb_lookup_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
 
   eh_proj_ = std::make_shared<Linear>(fmt::format("model.layers.{}.eh_proj.weight", layer_idx), creation_context,
-                                      model_creation_config.attn_config.model_config.quant_config.backend);
+                                      model_creation_config.attn_config.layer_info.quant_backend);
 
   decoder_layer_ = decoder_layer;
 
@@ -173,23 +173,17 @@ Glm4MoeMtpLayer::Glm4MoeMtpLayer(int layer_idx, TensorBuffer* moe_buffer, LayerC
 }
 
 Status Glm4MoeMtpLayer::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) {
-  RecordRequestSchedEvents(forwarding_context.GetBatchRequestSchedInfo(), forwarding_context.GetCurrentRank(),
-                           forwarding_context.GetModelInput()->attn_dp_group_id_, "MTP", RequestEventPhase::Begin);
   auto& mtp_hidden_buffer = forwarding_context.GetForwardingBuffers()->GetNextStepHiddenBuffer();
   const auto& model_input = forwarding_context.GetModelInput();
   {
     CREATE_BUFFER_SCOPE(shared_buffer, forwarding_context.GetForwardingBuffers()->shared_buffer);
 
-    // Embedding Norm
-    enorm_->Forward(residual_buffer[0], residual_buffer[0]);
-
-    // gather last token hidden
+    // Gather first so both paths share token count for fused RMSNorm.
     STATUS_CHECK_RETURN(
         static_cast<AssembleTokensHiddenLayer*>(gather_layer_.get())
             ->Forward(&mtp_hidden_buffer[0], model_input->GetEffectiveNextNGatherIdxTensor(), &shared_buffer[0]));
-
-    // last token hidden norm
-    hnorm_->Forward(shared_buffer[0], mtp_hidden_buffer[0]);
+    STATUS_CHECK_RETURN(eh_norm_->ForwardParallel(residual_buffer[0], shared_buffer[0], residual_buffer[0],
+                                                  mtp_hidden_buffer[0]));
 
     // concat embedding_norm and hidden norm
     static_cast<ConcatLayer*>(concat_layer_.get())
@@ -202,8 +196,6 @@ Status Glm4MoeMtpLayer::Forward(std::vector<Tensor>& residual_buffer, Forwarding
   const bool is_multi_token_forward = model_input->multi_token_request_num > 0;
   STATUS_CHECK_RETURN(decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
 
-  RecordRequestSchedEvents(forwarding_context.GetBatchRequestSchedInfo(), forwarding_context.GetCurrentRank(),
-                           forwarding_context.GetModelInput()->attn_dp_group_id_, "MTP", RequestEventPhase::End);
   return Status();
 }
 
@@ -211,22 +203,21 @@ Status Glm4MoeMtpLayer::Forward(std::vector<Tensor>& residual_buffer, Forwarding
  * Glm4Moe
  ***********************************************************/
 
-Status Glm4Moe::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) {
+Status Glm4Moe::GetModelRunConfig(ModelRunConfig& model_run_config) {
   model_run_config.position_encoding = PositionEncoding::ROPE;
   model_run_config.layernorm_position = LayerNormPosition::PRE_NORM;
   return Status();
 }
 
 Status Glm4Moe::CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) {
-  auto& model_config = model_creation_config.attn_config.model_config;
-  DataType weight_type = model_config.weight_data_type;
+  DataType weight_type = Singleton<Environment>::GetInstance()->GetBaseModelConfig()->weight_data_type;
 
   // Get first_k_dense_replace from model config
-  first_k_dense_replace_ = model_config.moe_config.first_k_dense_replace;
+  first_k_dense_replace_ = Singleton<Environment>::GetInstance()->GetBaseModelConfig()->moe->first_k_dense_replace;
 
   // Create MoE buffer
   size_t max_token_num = creation_context.runtime_config.max_step_token_num;
-  size_t moe_buffer_size = max_token_num * model_config.hidden_units;
+  size_t moe_buffer_size = max_token_num * Singleton<Environment>::GetInstance()->GetBaseModelConfig()->hidden_units;
   moe_buffer_ = creation_context.buffer_mgr_->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
   // Create decoder layers
@@ -249,12 +240,12 @@ Status Glm4Moe::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext&
   return Status();
 }
 
-Glm4MoeModel::Glm4MoeModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                           std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+Glm4MoeModel::Glm4MoeModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                           std::shared_ptr<BaseWeight> base_weight,
                            std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context) {
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
-  glm4moe_.GetModelRunConfig(model_run_config, model_config);
+  glm4moe_.GetModelRunConfig(model_run_config);
 
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
@@ -264,12 +255,12 @@ Status Glm4MoeModel::CreateLayers(LayerCreationContext& creation_context, ModelC
   STATUS_CHECK_RETURN(status);
 
   // Create MTP layers if configured
-  auto& model_config = model_creation_config.attn_config.model_config;
-  if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config.num_layer)) {
-    int first_k_dense_replace = model_config.moe_config.first_k_dense_replace;
-    DataType weight_type = model_config.weight_data_type;
+  if (pipeline_config_.lower_nextn_layer_idx >=
+      static_cast<int>(Singleton<Environment>::GetInstance()->GetBaseModelConfig()->num_layer)) {
+    int first_k_dense_replace = Singleton<Environment>::GetInstance()->GetBaseModelConfig()->moe->first_k_dense_replace;
+    DataType weight_type = Singleton<Environment>::GetInstance()->GetBaseModelConfig()->weight_data_type;
     size_t max_token_num = creation_context.runtime_config.max_step_token_num;
-    size_t moe_buffer_size = max_token_num * model_config.hidden_units;
+    size_t moe_buffer_size = max_token_num * Singleton<Environment>::GetInstance()->GetBaseModelConfig()->hidden_units;
     // Create separate MoE buffer for MTP decoder layers
     TensorBuffer* moe_buffer =
         CommonModel::GetBufferManager()->CreateBufferTensor("mtp_moe_buffer", {moe_buffer_size}, weight_type);
@@ -286,9 +277,10 @@ Status Glm4MoeModel::CreateLayers(LayerCreationContext& creation_context, ModelC
 
     // Allocate and inject next-step hidden buffer for MTP (owned by model).
     if (creation_context.runtime_config.mtp_step_num > 0) {
-      next_step_hidden_tensors_ = {
-          Tensor(MemoryLocation::LOCATION_DEVICE, model_config.weight_data_type,
-                 {max_token_num * model_config.hidden_units * model_config.mhc_config.hc_mult})};
+      const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
+      const size_t hc_mult = base_cfg->mhc ? base_cfg->mhc->hc_mult : 1;
+      next_step_hidden_tensors_ = {Tensor(MemoryLocation::LOCATION_DEVICE, base_cfg->weight_data_type,
+                                          {max_token_num * base_cfg->hidden_units * hc_mult})};
       forwarding_context_->GetForwardingBuffers()->SetExternalNextStepHiddenBuffer(&next_step_hidden_tensors_);
     }
 

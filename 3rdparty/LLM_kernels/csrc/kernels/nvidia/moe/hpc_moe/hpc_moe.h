@@ -1,11 +1,11 @@
 /* Copyright 2026 Tencent Inc.  All rights reserved.
  *
  * hpc-ops FP8 fused-MoE kernel interface (blockwise and per-tensor quantization).
- * Source: https://github.com/Tencent/hpc-ops (submodule pinned to 8d300e1)
- * SM90+ (Hopper) only. Compiled as static lib with isolated cutlass 4.4.2.
+ * Source: https://github.com/Tencent/hpc-ops (submodule pinned to 1cd3329)
+ * SM90+ (Hopper) only.
  *
  * Forwards a Qwen3-MoE expert compute to the hpc-ops kernels
- * (hpc::fuse_moe::fuse_moe_blockwise_fp8_async / fuse_moe_pertensor_fp8_async). Gated at
+ * (hpc::fuse_moe::fuse_moe_blockwise_async / fuse_moe_async). Gated at
  * the layer level by the `setting.moe_backend.moe_impl` switch; when it does not resolve
  * to hpc the default KsanaLLM MoE path is used unchanged.
  *

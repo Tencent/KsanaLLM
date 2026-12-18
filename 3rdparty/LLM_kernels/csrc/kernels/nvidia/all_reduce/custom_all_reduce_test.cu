@@ -49,11 +49,7 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
  public:
   void SetUp() override {
     NvidiaTestSuitBase::SetUp();
-    // 判断GPU是否是90以及以上的显卡
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);  // 获取设备0的属性
-    int major = prop.major;
-    skip_test = major < 9;
+    skip_test = GetSMVersion() < 90;
   }
 
   void TearDown() override { NvidiaTestSuitBase::TearDown(); }
@@ -65,7 +61,8 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
  protected:
   template <typename T>
   void RunCustomAllReduce(int cur_rank, int total_ranks, ncclComm_t &comm, size_t data_size, void **signals,
-                          void **data_handles, void **input_handles, std::atomic<int> &counter, bool is_full_nvlink) {
+                          void **data_handles, void **input_handles, std::atomic<int> &counter, bool is_full_nvlink,
+                          bool use_push = false) {
     std::string type_str = "float";
     ncclDataType_t ncclDtype = ncclFloat;
     if (std::is_same<T, half>::value) {
@@ -87,9 +84,12 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
     data_handles[cur_rank] = (char *)buffer_meta.data_ptr;
 
     size_t largest_part = (data_size * sizeof(T)) / total_ranks + (data_size * sizeof(T)) % total_ranks;
+    const size_t push_limit = use_push ? (total_ranks == 8 ? 2 : 8) * size_t{1024 * 1024} : 0;
+    const size_t push_bytes = CustomAllreduce::GetPushWorkspaceBytes(total_ranks, push_limit);
     BufferMeta meta_meta =
-        CreateBuffer<T>(MemoryType::MEMORY_GPU, {(sizeof(Signal) + largest_part) / sizeof(T)}, false);
+        CreateBuffer<T>(MemoryType::MEMORY_GPU, {(push_bytes + sizeof(Signal) + largest_part) / sizeof(T)}, false);
     signals[cur_rank] = meta_meta.data_ptr;
+    CHECK_NVIDIA_CUDA_ERROR(cudaMemset(signals[cur_rank], 0, push_bytes + sizeof(Signal) + largest_part));
 
     BufferMeta self_data_meta = CreateBuffer<T>(MemoryType::MEMORY_GPU, {static_cast<size_t>(data_size)}, true);
     T *self_data = static_cast<T *>(self_data_meta.data_ptr);
@@ -109,7 +109,7 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
     void *rank_data = rank_data_meta.data_ptr;
 
     std::vector<int64_t> offsets(total_ranks, 0);
-    CustomAllreduce custom_all_reduce(rank_data, rank_data_sz, cur_rank, total_ranks, is_full_nvlink);
+    CustomAllreduce custom_all_reduce(rank_data, rank_data_sz, cur_rank, total_ranks, is_full_nvlink, 0, push_limit);
     custom_all_reduce.RegisterSignalBuffer((Signal **)signals);
     // hack buffer registration
     void *data[8];
@@ -153,6 +153,16 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
     constexpr float rtol = std::is_same<T, half>::value ? 1e-4 : std::is_same<T, __nv_bfloat16>::value ? 5e-3 : 1e-5;
     EXPECT_TRUE(CheckResult<T>("custom_all_reduce_" + type_str + "_size_" + std::to_string(data_size * sizeof(T)),
                                refer_result_meta, result_meta, atol, rtol));
+    if (use_push && custom_all_reduce.UsesPush(buffer_size)) {
+      for (int i = 0; i < 4; ++i) custom_all_reduce.AllReduce<T>(stream, self_data, result, data_size);
+      CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+      EXPECT_TRUE(CheckResult<T>("push_eager_" + type_str, refer_result_meta, result_meta, atol, rtol));
+      CHECK_NVIDIA_CUDA_ERROR(cudaMemsetAsync(self_data, 0, buffer_size, stream));
+      CHECK_NVIDIA_CUDA_ERROR(cudaMemsetAsync(refer_result, 0, buffer_size, stream));
+      for (int i = 0; i < 4; ++i) custom_all_reduce.AllReduce<T>(stream, self_data, result, data_size);
+      CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+      EXPECT_TRUE(CheckResult<T>("push_zero_" + type_str, refer_result_meta, result_meta, atol, rtol));
+    }
     CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamDestroy(stream));
 
@@ -164,7 +174,7 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
   template <typename T>
   void RunCustomAllReduceThread(int cur_rank, int total_ranks, ncclUniqueId nccl_id, void **signals,
                                 void **data_handles, void **input_handles, std::atomic<int> &counter,
-                                bool is_full_nvlink) {
+                                bool is_full_nvlink, bool use_push = false) {
     CHECK_NVIDIA_CUDA_ERROR(cudaSetDevice(cur_rank));
     for (int i = 0; i < total_ranks; i++) {
       if (i != cur_rank) {
@@ -177,10 +187,11 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
     ncclComm_t comm;
     NCCLCHECK(ncclCommInitRank(&comm, total_ranks, nccl_id, cur_rank));
     std::vector<size_t> tokens = {8, 16, 32, 128};
+    if (use_push) tokens.insert(tokens.end(), {256, 512, 1024});
     size_t hidden_size = 7168;
     for (int token : tokens) {
       RunCustomAllReduce<T>(cur_rank, total_ranks, comm, token * hidden_size, signals, data_handles, input_handles,
-                            counter, is_full_nvlink);
+                            counter, is_full_nvlink, use_push);
     }
     for (int i = 0; i < total_ranks; ++i) {
       if (i != cur_rank) {
@@ -190,12 +201,12 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
   }
 
   template <typename T>
-  void TestCustomAllReduce() {
-    int device_count = -1;
-    CHECK_NVIDIA_CUDA_ERROR(cudaGetDeviceCount(&device_count));
+  void TestCustomAllReduce(bool use_push = false) {
+    const int device_count = GetDeviceCount();
     if (device_count < 2 || device_count > 8 || device_count % 2 != 0) {
       GTEST_SKIP_("This test is just for 2,4,6,8 GPUs");
     }
+    if (use_push && GetSMVersion() / 10 != 9) GTEST_SKIP() << "Push all-reduce is enabled on SM90";
 
     int total_ranks = device_count;
     ncclUniqueId nccl_id;
@@ -223,7 +234,7 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
       run_threads.emplace_back(std::shared_ptr<std::thread>(new std::thread(
           &LlamaNvidiaCustomAllReduceTestSuit::RunCustomAllReduceThread<T>, this, cur_rank, total_ranks, nccl_id,
           static_cast<void **>(signals.data()), static_cast<void **>(data_handles.data()),
-          static_cast<void **>(input_handles.data()), std::ref<std::atomic<int>>(counter), is_full_nvlink)));
+          static_cast<void **>(input_handles.data()), std::ref<std::atomic<int>>(counter), is_full_nvlink, use_push)));
     }
     for (int cur_rank = 0; cur_rank < total_ranks; ++cur_rank) {
       run_threads[cur_rank]->join();
@@ -364,8 +375,7 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
     // |----------------barrier----------------|
     // |       MOE tensor para forward         |
     // |---------------------------------------|
-    int device_count = -1;
-    CHECK_NVIDIA_CUDA_ERROR(cudaGetDeviceCount(&device_count));
+    const int device_count = GetDeviceCount();
     if (device_count < 4 || device_count > 8 || device_count % 2 != 0) {
       GTEST_SKIP_("Custom Group AllReduce is just for 4,6,8 GPUs");
     }
@@ -421,6 +431,10 @@ TEST_F(LlamaNvidiaCustomAllReduceTestSuit, BFloat16CustomAllReduceTest) {
     TestCustomAllReduce<__nv_bfloat16>();
   }
 }
+
+TEST_F(LlamaNvidiaCustomAllReduceTestSuit, FloatPushAllReduceTest) { TestCustomAllReduce<float>(true); }
+TEST_F(LlamaNvidiaCustomAllReduceTestSuit, HalfPushAllReduceTest) { TestCustomAllReduce<half>(true); }
+TEST_F(LlamaNvidiaCustomAllReduceTestSuit, BFloat16PushAllReduceTest) { TestCustomAllReduce<__nv_bfloat16>(true); }
 
 TEST_F(LlamaNvidiaCustomAllReduceTestSuit, FloatCustomGroupAllReduceTest) {
   if (!skip_test) {

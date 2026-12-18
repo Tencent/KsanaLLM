@@ -27,7 +27,7 @@ HummingJitCompiler* GetJitCompiler();
 /// Returns 8 if no JIT compiler is set or no kernel is found.
 /// If out_meta != nullptr, writes the selected KernelMeta* to *out_meta (or nullptr if none).
 int32_t get_kernel_block_m(int64_t size_m, int64_t size_n, int64_t size_k, GemmType gemm_type,
-                           ComputeDtype compute_dtype, const KernelMeta** out_meta = nullptr);
+                           ComputeDtype compute_dtype, const KernelMeta** out_meta = nullptr, int64_t num_experts = 0);
 
 /// Core MoE Humming GEMM dispatch function.
 /// All buffers must be pre-allocated on GPU by the caller.

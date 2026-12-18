@@ -168,6 +168,7 @@ INSTANTIATE_HD_MEMBERS(__nv_bfloat16, 512);
       const int32_t*, int64_t, uint32_t, cudaStream_t)
 INSTANTIATE_HD_MEMBERS(__nv_bfloat16, 512, llm_kernels::utils::KVCacheType::kFp8DsMla);
 INSTANTIATE_HD_MEMBERS(__nv_bfloat16, 512, llm_kernels::utils::KVCacheType::kFp8E4M3);
+INSTANTIATE_HD_MEMBERS(__nv_bfloat16, 512, llm_kernels::utils::KVCacheType::kNvfp4DsMla);
 #undef INSTANTIATE_HD_MEMBERS
 
 #define INSTANTIATE_HD_MEMBERS(OUT_T, HD)                                                                \

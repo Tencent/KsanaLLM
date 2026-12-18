@@ -65,9 +65,25 @@ Status SetEPCommunicationConfigCallable::Call(const IpcRequest* request, IpcResp
                    "aggregated_comm_configs.size()="
                 << set_request->aggregated_comm_configs.size();
 
-  // Initialize will call the strategy's Initialize method.
-  // The aggregated_comm_configs contains initialization data from all executors.
-  Status init_status = expert_parallel_manager->Initialize(set_request->aggregated_comm_configs);
+  // All executor configs are ordered by node, then local executor rank. Keep
+  // only the matching expert TP shard from each node for this EP domain.
+  const auto& parallel_config = common_model->layer_creation_context_.runtime_config.parallel_basic_config;
+  const size_t tp = parallel_config.tensor_parallel_size;
+  const size_t ep = parallel_config.expert_parallel_size;
+  const size_t world = parallel_config.expert_world_size;
+  if (ep == 0 || tp == 0 || tp % ep != 0 ||
+      set_request->aggregated_comm_configs.size() != world * tp) {
+    return Status(RET_INVALID_ARGUMENT, "Invalid executor communication config layout for expert parallelism");
+  }
+  const size_t shard_begin = static_cast<size_t>(context->to_rank) / ep * ep;
+  std::vector<EPCommunicationConfig> domain_configs;
+  domain_configs.reserve(world * ep);
+  for (size_t node = 0; node < world; ++node) {
+    for (size_t expert_rank = 0; expert_rank < ep; ++expert_rank) {
+      domain_configs.push_back(set_request->aggregated_comm_configs[node * tp + shard_begin + expert_rank]);
+    }
+  }
+  Status init_status = expert_parallel_manager->Initialize(domain_configs);
   if (!init_status.OK()) {
     KLLM_LOG_ERROR << "Failed to initialize expert parallel manager: " << init_status.GetMessage();
     return init_status;

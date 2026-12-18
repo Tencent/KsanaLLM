@@ -30,7 +30,10 @@ Status CreateExecutorRuntimeRequest::Serialize(void* ptr, size_t* bytes) const {
     }
     SerializePod<int>(vocab_info.vocab_type, ptr, *bytes);
     SerializePod<bool>(vocab_info.add_prefix_space, ptr, *bytes);
-    SerializePod<int>(vocab_info.think_end_token_id, ptr, *bytes);
+    SerializePod<size_t>(vocab_info.think_end_token_ids.size(), ptr, *bytes);
+    for (int token_id : vocab_info.think_end_token_ids) {
+      SerializePod<int>(token_id, ptr, *bytes);
+    }
   }
 
   return Status();
@@ -55,7 +58,11 @@ Status CreateExecutorRuntimeRequest::Deserialize(const void* ptr) {
     }
     vocab_info.vocab_type = DeserializePod<int>(ptr, offset);
     vocab_info.add_prefix_space = DeserializePod<bool>(ptr, offset);
-    vocab_info.think_end_token_id = DeserializePod<int>(ptr, offset);
+    size_t think_end_count = DeserializePod<size_t>(ptr, offset);
+    vocab_info.think_end_token_ids.resize(think_end_count);
+    for (size_t i = 0; i < think_end_count; ++i) {
+      vocab_info.think_end_token_ids[i] = DeserializePod<int>(ptr, offset);
+    }
   }
 
   return Status();
@@ -84,7 +91,7 @@ Status CreateExecutorRuntimeCallable::Call(const IpcRequest* request, IpcRespons
   const CreateExecutorRuntimeRequest* req = reinterpret_cast<const CreateExecutorRuntimeRequest*>(request);
   if (req->vocab_info.initialized && env_) {
     KLLM_LOG_INFO << "Vocab info received via IPC, vocab_size: " << req->vocab_info.vocab_size
-                  << ", think_end_token_id: " << req->vocab_info.think_end_token_id;
+                  << ", think_end_token_ids size: " << req->vocab_info.think_end_token_ids.size();
     env_->SetVocabInfo(req->vocab_info);
   }
 

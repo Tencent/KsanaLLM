@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 
 namespace ksana_llm {
 
@@ -13,11 +14,12 @@ class IdGenerator {
   // When output_group > 1 (beam search / multi-return), each branch gets
   // a unique req_id = base_id | branch_index.
   static constexpr int kSubIdBits = 8;
+  static constexpr int kGrpcRequestIdBit = 62;
 
   int64_t Gen() {
-    // Keep the highest sign bit to 0, shift left to reserve low bits for sub-id.
-    return static_cast<int64_t>((id_.fetch_add(1, std::memory_order_relaxed) & ((1ul << (63 - kSubIdBits)) - 1))
-                                << kSubIdBits);
+    // Keep the sign bit and the gRPC namespace bit clear.
+    constexpr uint64_t kCounterMask = (1ULL << (kGrpcRequestIdBit - kSubIdBits)) - 1;
+    return static_cast<int64_t>((id_.fetch_add(1, std::memory_order_relaxed) & kCounterMask) << kSubIdBits);
   }
 
  private:

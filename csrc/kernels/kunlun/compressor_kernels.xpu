@@ -1,0 +1,248 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "xpu/kernel/cluster.h"
+#include "xpu/kernel/cluster_simd.h"
+#include "xpu/kernel/xtdk.h"
+#include "xpu/kernel/xtdk_math.h"
+#include "xpu/kernel/xtdk_simd.h"
+
+namespace {
+
+constexpr int kHeadDim = 512;
+constexpr int kRopeDim = 64;
+constexpr int kNopeDim = kHeadDim - kRopeDim;
+constexpr int kIndexBatch = 32;
+
+__attribute__((always_inline)) __device__ inline void LoadBf16Pair(const uint16_t* input, float32x16_t& even,
+                                                                   float32x16_t& odd) {
+  odd = reinterpret_cast<float32x16_t>(vload_lm_int16x32_mz(input, 0xaaaaaaaa));
+  even = reinterpret_cast<float32x16_t>(
+      vshuffle2_float16x32(reinterpret_cast<float16x32_t>(vload_lm_int16x32_mz(input, 0x55555555))));
+}
+
+__attribute__((always_inline)) __device__ inline void StoreXbf16Pair(uint16_t* output, float32x16_t even,
+                                                                     float32x16_t odd) {
+  vstore_lm_xbfloat16x32(output, vfloat2xbf16_lh(vvmerge_l_float32x16(even, odd), vvmerge_h_float32x16(even, odd)));
+}
+
+__attribute__((always_inline)) __device__ inline void RotateAndEncode(uint16_t* data, const float* cs) {
+#pragma unroll
+  for (int d = 0; d < kNopeDim; d += 32) {
+    float32x16_t even, odd;
+    LoadBf16Pair(data + d, even, odd);
+    StoreXbf16Pair(data + d, even, odd);
+  }
+#pragma unroll
+  for (int d = 0; d < kRopeDim; d += 32) {
+    float32x16_t even, odd;
+    LoadBf16Pair(data + kNopeDim + d, even, odd);
+    const auto cos = vload_lm_float32x16(cs + d / 2);
+    const auto sin = vload_lm_float32x16(cs + kRopeDim / 2 + d / 2);
+    // Keep separate FP32 multiply/negate/add operations and convert only at the final XB store.
+    const auto rotated_even =
+        vvadd_float32x16(vvmul_float32x16(cos, even), svmul_float32x16(-1.0f, vvmul_float32x16(sin, odd)));
+    const auto rotated_odd = vvadd_float32x16(vvmul_float32x16(even, sin), vvmul_float32x16(odd, cos));
+    StoreXbf16Pair(data + kNopeDim + d, rotated_even, rotated_odd);
+  }
+}
+
+__attribute__((always_inline)) __device__ inline __global_ptr__ uint16_t* CacheRow(__global_ptr__ uint16_t* cache,
+                                                                                   int64_t slot, uint32_t page_bits,
+                                                                                   int64_t page_stride) {
+  return reinterpret_cast<__global_ptr__ uint16_t*>(reinterpret_cast<__global_ptr__ uint8_t*>(cache) +
+                                                    (slot >> page_bits) * page_stride) +
+         (slot & ((int64_t{1} << page_bits) - 1)) * kHeadDim;
+}
+
+}  // namespace
+
+// Each destination is a distinct cell holding the latest token written into that cell.
+__global__ void pcp_c2_restore_state_kernel(const uint16_t* projected, const int64_t* copies, void* state,
+                                            int64_t count, bool use_fp32) {
+  constexpr int kStateWidth = 2 * kHeadDim;
+  const int64_t lane = core_id() * cluster_num() + cluster_id();
+  const int64_t stride = core_num() * cluster_num();
+  __simd__ int64_t mapping[2];
+  __simd__ uint16_t input[kStateWidth];
+  __simd__ float row[kStateWidth];
+  for (int64_t i = lane; i < count; i += stride) {
+    GM2LM_ASYNC(copies + 2 * i, mapping, sizeof(mapping));
+    mfence_lm();
+    GM2LM_ASYNC(projected + mapping[0] * kStateWidth, input, sizeof(input));
+    mfence_lm();
+    if (use_fp32) {
+      for (int d = 0; d < kStateWidth; d += 32) {
+        float32x16_t even, odd;
+        LoadBf16Pair(input + d, even, odd);
+        vstore_lm_float32x16(row + d, vvmerge_l_float32x16(even, odd));
+        vstore_lm_float32x16(row + d + 16, vvmerge_h_float32x16(even, odd));
+      }
+      mfence_lm();
+      LM2GM_ASYNC(row, static_cast<__global_ptr__ float*>(state) + mapping[1] * kStateWidth, sizeof(row));
+    } else {
+      LM2GM_ASYNC(input, static_cast<__global_ptr__ uint16_t*>(state) + mapping[1] * kStateWidth, sizeof(input));
+    }
+    mfence();
+  }
+}
+
+// At most one token per core (guaranteed by the launcher), without SM setup or a cluster barrier.
+__global__ void compressor_rope_kv_insert_small_kernel(const uint16_t* input, const float* cos_sin,
+                                                       const int64_t* positions, const int64_t* slots, uint16_t* cache,
+                                                       int64_t num_tokens, uint32_t page_bits, int64_t page_stride,
+                                                       int64_t position_mask) {
+  const int64_t tid = core_id() * cluster_num() + cluster_id();
+  if (tid >= num_tokens) return;
+  __simd__ uint16_t data[kHeadDim];
+  __simd__ float cs[kRopeDim];
+  __simd__ int64_t slot_lm[1];
+  __simd__ int64_t pos_lm[1];
+  GM2LM_ASYNC(slots + tid, slot_lm, sizeof(slot_lm));
+  GM2LM_ASYNC(positions + tid, pos_lm, sizeof(pos_lm));
+  mfence_lm();
+  const int64_t slot = slot_lm[0];
+  if (slot < 0) return;
+  GM2LM_ASYNC(input + tid * kHeadDim, data, sizeof(data));
+  GM2LM_ASYNC(cos_sin + (pos_lm[0] & position_mask) * kRopeDim, cs, sizeof(cs));
+  mfence_lm();
+  RotateAndEncode(data, cs);
+  mfence_lm();
+  LM2GM_ASYNC(data, CacheRow(cache, slot, page_bits, page_stride), sizeof(data));
+  mfence();
+}
+
+// Each core owns consecutive rows with batched metadata and resident LM weights.
+// A single initial cluster barrier publishes the shared weight for larger batches.
+__global__ void indexer_norm_rope_kv_insert_kernel(uint16_t* key, const uint16_t* weight, float eps,
+                                                   const float* cos_sin, const int64_t* positions, const int64_t* slots,
+                                                   uint16_t* cache, int64_t num_tokens, uint32_t page_bits,
+                                                   int64_t page_stride) {
+  constexpr int kDim = 128, kNope = 64;
+  const int64_t tid = core_id() * cluster_num() + cluster_id();
+  const int64_t threads = core_num() * cluster_num();
+  const int64_t count = num_tokens / threads, remainder = num_tokens % threads;
+  const int64_t begin = count * tid + (tid < remainder ? tid : remainder);
+  const int64_t end = begin + count + (tid < remainder);
+  __simd__ uint16_t weights[kDim];
+  __simd__ __shared__ uint16_t weight_sm[kDim];
+  // Hundreds of DMA reads from the same weight address serialize in GM.
+  // Share one weight load per cluster once the batch occupies multiple cores.
+  if (num_tokens > 64) {
+    if (core_id() == 0) GM2SM_ASYNC(weight, weight_sm, sizeof(weight_sm));
+    mfence_sm();
+    sync_all();
+    if (begin == end) return;
+#pragma unroll
+    for (int d = 0; d < kDim; d += 32) vstore_lm_int16x32_mz(weights + d, vload_sm_int16x32_mz(weight_sm + d));
+  } else {
+    if (begin == end) return;
+    GM2LM_ASYNC(weight, weights, sizeof(weights));
+  }
+  __simd__ uint16_t data[kDim], encoded[kDim];
+  __simd__ float cs[kRopeDim];
+  __simd__ int64_t slot_lm[kIndexBatch], pos_lm[kIndexBatch];
+  for (int64_t batch = begin; batch < end; batch += kIndexBatch) {
+    const int len = static_cast<int>(end - batch < kIndexBatch ? end - batch : kIndexBatch);
+    GM2LM_ASYNC(slots + batch, slot_lm, len * sizeof(int64_t));
+    GM2LM_ASYNC(positions + batch, pos_lm, len * sizeof(int64_t));
+    mfence_lm();
+    for (int row = 0; row < len; ++row) {
+      GM2LM_ASYNC(key + (batch + row) * kDim, data, sizeof(data));
+      GM2LM_ASYNC(cos_sin + pos_lm[row] * kRopeDim, cs, sizeof(cs));
+      mfence_lm();
+      float32x16_t values[8], scales[8], square = vset_zero();
+      for (int d = 0; d < kDim; d += 32) {
+        float32x16_t even, odd, we, wo;
+        LoadBf16Pair(data + d, even, odd);
+        LoadBf16Pair(weights + d, we, wo);
+        values[d / 16] = odd;
+        values[d / 16 + 1] = even;
+        scales[d / 16] = wo;
+        scales[d / 16 + 1] = we;
+        // Same odd/even accumulation order as infer_rms_layer_norm_ns.
+        square = vvmac_float32x16(odd, odd, square);
+        square = vvmac_float32x16(even, even, square);
+      }
+      for (int shift = 256; shift > 16; shift >>= 1) square = vvadd_float32x16(square, vsrlp_float32x16(shift, square));
+      const float inv = 1.f / sqrt(vextract_float32x16(square, 1) * (1.f / kDim) + eps);
+#pragma unroll
+      for (int d = 0; d < kDim; d += 32) {
+        // RMSNorm -> RoPE stays in FP32 registers; convert independently at the two final stores.
+        auto odd = vvmul_float32x16(svmul_float32x16(inv, values[d / 16]), scales[d / 16]);
+        auto even = vvmul_float32x16(svmul_float32x16(inv, values[d / 16 + 1]), scales[d / 16 + 1]);
+        if (d >= kNope) {
+          const auto cos = vload_lm_float32x16(cs + (d - kNope) / 2);
+          const auto sin = vload_lm_float32x16(cs + kRopeDim / 2 + (d - kNope) / 2);
+          const auto rotated_even =
+              vvadd_float32x16(vvmul_float32x16(cos, even), svmul_float32x16(-1.f, vvmul_float32x16(sin, odd)));
+          odd = vvadd_float32x16(vvmul_float32x16(even, sin), vvmul_float32x16(odd, cos));
+          even = rotated_even;
+        }
+        vstore2_lm_unordered(reinterpret_cast<bfloat16*>(data + d), odd, even);
+        StoreXbf16Pair(encoded + d, even, odd);
+      }
+      mfence_lm();
+      LM2GM_ASYNC(data, key + (batch + row) * kDim, sizeof(data));
+      if (slot_lm[row] >= 0) {
+        auto* dst = reinterpret_cast<__global_ptr__ uint16_t*>(reinterpret_cast<__global_ptr__ uint8_t*>(cache) +
+                                                               (slot_lm[row] >> page_bits) * page_stride) +
+                    (slot_lm[row] & ((int64_t{1} << page_bits) - 1)) * kDim;
+        LM2GM_ASYNC(encoded, dst, sizeof(encoded));
+      }
+      mfence();
+    }
+  }
+}
+
+// Prefill: each core owns consecutive rows, allowing batched slot/position DMA without SM barriers.
+// Three row buffers overlap next-row loads, current-row encoding and the previous cache write.
+__global__ void compressor_rope_kv_insert_prefill_kernel(const uint16_t* input, const float* cos_sin,
+                                                         const int64_t* positions, const int64_t* slots,
+                                                         uint16_t* cache, int64_t num_tokens, uint32_t page_bits,
+                                                         int64_t page_stride, int64_t position_mask) {
+  const int64_t tid = core_id() * cluster_num() + cluster_id();
+  const int64_t threads = core_num() * cluster_num();
+  const int64_t count = num_tokens / threads;
+  const int64_t remainder = num_tokens % threads;
+  const int64_t begin = count * tid + (tid < remainder ? tid : remainder);
+  const int64_t end = begin + count + (tid < remainder);
+  if (begin == end) return;
+  __simd__ uint16_t data[3][kHeadDim];
+  __simd__ float cs[2][kRopeDim];
+  __simd__ int64_t slot_lm[kIndexBatch];
+  __simd__ int64_t pos_lm[kIndexBatch];
+  for (int64_t batch = begin; batch < end; batch += kIndexBatch) {
+    const int len = static_cast<int>(end - batch < kIndexBatch ? end - batch : kIndexBatch);
+    GM2LM_ASYNC(slots + batch, slot_lm, len * sizeof(int64_t));
+    GM2LM_ASYNC(positions + batch, pos_lm, len * sizeof(int64_t));
+    mfence_lm();
+    int current = 0;
+    while (current < len && slot_lm[current] < 0) ++current;
+    if (current == len) continue;
+    int row_index = 0;
+    int cs_index = 0;
+    GM2LM_ASYNC(input + (batch + current) * kHeadDim, data[row_index], sizeof(data[0]));
+    GM2LM_ASYNC(cos_sin + (pos_lm[current] & position_mask) * kRopeDim, cs[cs_index], sizeof(cs[0]));
+    mfence_lm();
+    while (current < len) {
+      int next = current + 1;
+      while (next < len && slot_lm[next] < 0) ++next;
+      const int next_row = (row_index + 1) % 3;
+      const int next_cs = cs_index ^ 1;
+      if (next < len) {
+        GM2LM_ASYNC(input + (batch + next) * kHeadDim, data[next_row], sizeof(data[0]));
+        GM2LM_ASYNC(cos_sin + (pos_lm[next] & position_mask) * kRopeDim, cs[next_cs], sizeof(cs[0]));
+      }
+      RotateAndEncode(data[row_index], cs[cs_index]);
+      // Drain prefetch only after computation; also publish the encoded row to the store DMA.
+      mfence_lm();
+      LM2GM_ASYNC(data[row_index], CacheRow(cache, slot_lm[current], page_bits, page_stride), sizeof(data[0]));
+      row_index = next_row;
+      cs_index = next_cs;
+      current = next;
+    }
+  }
+  mfence();
+}

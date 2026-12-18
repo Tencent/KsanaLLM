@@ -6,7 +6,6 @@
 
 #include <cuda_runtime.h>
 
-#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -20,6 +19,7 @@
 #include "executor/layer_progress_tracker.h"
 #include "kernels/nvidia/basic_kernel_wrapper.h"
 #include "kernels/nvidia/flash_attn_cpp_wrapper.h"
+#include "models/communicator/cp_communicator.h"
 #include "pd_v2/prefill/pd_v2_layer_event_tracker.h"
 #include "utils/logger.h"
 #include "utils/search_status.h"
@@ -45,9 +45,15 @@ void MlaAttenVarlenAbsorb(void* output_buffer, void* q_nope_rope_ptr, void* k_pe
                           void* dst_flexible_rotary_embedding_pos_ptr, void* flexible_rotary_embedding_mask_ptr,
                           void* flexible_offset_uint64_ptr, int flexible_len, size_t chunk_q_tokens_offset,
                           size_t chunk_q_tokens, size_t chunk_kv_tokens_offset, size_t chunk_kv_tokens,
-                          int chunk_batch_size, void* chunk_kv_cu_seq_lens_ptr) {
-  // output_buffer layout(temporary use): [k_nope]
-  void* k_nope_ptr = static_cast<SCALAR_T*>(output_buffer) + chunk_q_tokens_offset * num_heads * qk_nope_head_dim;
+                          int chunk_batch_size, void* chunk_kv_cu_seq_lens_ptr, void* cp_k_nope_ptr) {
+  // output_buffer layout(temporary use): [k_nope]. Context parallelism already has this chunk's
+  // absorbed k-nope sitting in a dedicated full-sequence buffer (gathered across CP ranks before
+  // this call), addressed by the caller's own chunk_kv_tokens_offset -- unlike output_buffer, which
+  // aliases the final attention-output buffer and is only valid at chunk_q_tokens_offset.
+  void* k_nope_ptr = cp_k_nope_ptr != nullptr
+                         ? cp_k_nope_ptr
+                         : static_cast<void*>(static_cast<SCALAR_T*>(output_buffer) +
+                                              chunk_q_tokens_offset * num_heads * qk_nope_head_dim);
   void* k_rope_buffer = k_pe_ptr;
   void* k_ptr = k_buffer;
   void* v_ptr = v_buffer;
@@ -208,8 +214,8 @@ void MlaAttenVarlenAbsorb(void* output_buffer, void* q_nope_rope_ptr, void* k_pe
   const auto output_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
   auto input_options = output_options;
 
-  // Only use FP8 inference for FA3
-  // FA3 is only applicable to Hopper architecture, so it is unnecessary to check the compute capability
+  // FP8 descale is FA3-only; FA4 takes none.
+  // TODO(zezhao): SM120 + fp8 KV cache still hands fp8 tensors to FA4; init should reject, or FA4 needs fp8.
   c10::optional<at::Tensor> k_descale = c10::nullopt;
   c10::optional<at::Tensor> v_descale = c10::nullopt;
   if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
@@ -299,7 +305,8 @@ void MlaAttenVarlenAbsorb(void* output_buffer, void* q_nope_rope_ptr, void* k_pe
       QuantMode mm_quant_mode, void* src_flexible_rotary_embedding_pos_ptr,                                           \
       void* dst_flexible_rotary_embedding_pos_ptr, void* flexible_rotary_embedding_mask_ptr,                          \
       void* flexible_offset_uint64_ptr, int flexible_len, size_t chunk_q_tokens_offset, size_t chunk_q_tokens,        \
-      size_t chunk_kv_tokens_offset, size_t chunk_kv_tokens, int chunk_batch_size, void* chunk_kv_cu_seq_lens_ptr)
+      size_t chunk_kv_tokens_offset, size_t chunk_kv_tokens, int chunk_batch_size, void* chunk_kv_cu_seq_lens_ptr,    \
+      void* cp_k_nope_ptr)
 MLA_ATTEN_VARLEN_ABSORB(float, float, llm_kernels::utils::KVCacheType::kAuto);
 MLA_ATTEN_VARLEN_ABSORB(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
 MLA_ATTEN_VARLEN_ABSORB(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2);
@@ -318,12 +325,18 @@ Status FlashMlaAttentionLayer::Init(const std::vector<std::any>& parameters, con
 #ifndef ENABLE_FLASH_ATTN_WITH_CACHE
   KLLM_THROW("MLA Only support ENABLE_FLASH_ATTN_WITH_CACHE.");
 #endif
-  if (!IsUsingFA3()) {
-    KLLM_THROW("MLA只支持FA3，请在配置中启用FlashAttention 3");
+  // MLA takes the non-paged varlen path (block_table is always nullopt below). FA3 and FA4 serve it,
+  // FA2/vLLM do not, so the gate is by capability rather than by a specific implementation.
+  if (!IsMlaAttentionAvailable()) {
+    KLLM_THROW(
+        "MLA requires FlashAttention 3 (Hopper) or FlashAttention 4 (SM120 fallback): enable "
+        "FlashAttention 3 in the configuration, or install flash-attn-4.");
   }
   max_step_token_num_ = runtime_config.max_step_token_num;
   max_chunked_kv_tokens_ = runtime_config.max_chunked_kv_tokens;
-  return AttentionLayer::Init(parameters, runtime_config, context, rank);
+  STATUS_CHECK_RETURN(AttentionLayer::Init(parameters, runtime_config, context, rank));
+
+  return Status();
 }
 
 size_t FlashMlaAttentionLayer::GetWorkspaceSize() {
@@ -396,6 +409,9 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
   const Tensor& k_buffer = *inputs.k_buffer;
   const Tensor& v_buffer = *inputs.v_buffer;
 
+  // Context parallelism: cp_communicator is non-null only when cp_size > 1 for this layer.
+  const bool cp_active = inputs.cp_communicator != nullptr;
+
   Tensor& output = *out;
 
   const int layer_block_num = forward_shape.shape[2];
@@ -410,11 +426,15 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
   void* kv_b_nope_weight_scale = nullptr;
   void* v_head_weight_scale = nullptr;
   if (this->mm_quant_mode_ == QUANT_BLOCK_FP8_E4M3) {
-    kv_b_nope_weight_scale = kv_b_nope_proj_weight.weight_scales->GetPtr<void>();
-    v_head_weight_scale = v_head_proj_weight.weight_scales->GetPtr<void>();
+    if (kv_b_nope_proj_weight.weight_scales != nullptr && v_head_proj_weight.weight_scales != nullptr) {
+      kv_b_nope_weight_scale = kv_b_nope_proj_weight.weight_scales->GetPtr<void>();
+      v_head_weight_scale = v_head_proj_weight.weight_scales->GetPtr<void>();
+    }
   } else if (this->mm_quant_mode_ == QUANT_GPTQ) {
-    kv_b_nope_weight_scale = kv_b_nope_proj_weight.scales->GetPtr<void>();
-    v_head_weight_scale = v_head_proj_weight.scales->GetPtr<void>();
+    if (kv_b_nope_proj_weight.scales != nullptr && v_head_proj_weight.scales != nullptr) {
+      kv_b_nope_weight_scale = kv_b_nope_proj_weight.scales->GetPtr<void>();
+      v_head_weight_scale = v_head_proj_weight.scales->GetPtr<void>();
+    }
   }
 
   auto& stream = this->context_->device->GetPrimaryComputeStream();
@@ -440,12 +460,37 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
     CUDA_CHECK_LAST_ERROR(this->rotary_embedding_cuda_->Forward<SCALAR_T>());
   }
 
+  if (cp_active) {
+    // Gather this rank's locally-RoPE'd k_pe into the full sequence, mirroring the compressed-latent
+    // gather FlashMlaAttention::Forward already did for kv_buffer/cp_full_kv_buffer before the absorb
+    // projections ran (local RoPE must run first, using this rank's own zigzag-local positions, so
+    // this gather cannot happen any earlier than here). const_cast is safe: AllGatherKv never
+    // mutates its local_kv argument (only full_kv, and only on the CP-disabled identity path); a
+    // Tensor's device pointer is writable regardless of the wrapping reference's constness, same as
+    // the RoPE call above already relies on for this same k_rope_buffer reference.
+    STATUS_CHECK_RETURN(inputs.cp_communicator->AllGatherKv(const_cast<Tensor&>(k_rope_buffer),
+                                                            *inputs.cp_full_k_rope_buffer, *inputs.token_reverse_index,
+                                                            inputs.cp_max_rank_tokens));
+  }
+
   // copy new k&v to kv cache block
   // Use compressed kvcache, k is [num_token, qk_rope_head_dim], v is  [num_token, kv_lora_rank]
+  //
+  // PCP replicates the full KV cache on every rank (see cp_coordinator.h), so once CP is active this
+  // must write the full gathered latent using the full per-request offsets (dp_input_offset) rather
+  // than this rank's local zigzag-chunk view (dp_prefill_q_offset) -- PCP forbids prefix-cache-hit
+  // requests (PrepareCpLocalPositions), so "new tokens to write" is simply every token.
+  const Tensor& kv_cache_src = cp_active ? *inputs.cp_full_kv_buffer : kv_buffer;
+  const Tensor& k_rope_cache_src = cp_active ? *inputs.cp_full_k_rope_buffer : k_rope_buffer;
+  const Tensor& kv_cache_write_offset = dp_prefill_q_offset;
+  // Under CP, cp_full_kv_buffer holds all new tokens gathered from every rank; its shape[0] is
+  // the total new-token count to write into the KV cache. Without CP, total_q_tokens is correct.
+  const int total_kv_cache_tokens = cp_active ? static_cast<int>(inputs.cp_full_kv_buffer->shape[0]) : total_q_tokens;
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaFlashKVCacheCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
-      kv_buffer.GetPtr<SCALAR_T>(), k_rope_buffer.GetPtr<SCALAR_T>(), k_list, k_list, dp_input_prefix.GetPtr<size_t>(),
-      dp_prefill_q_offset.GetPtr<size_t>(), kv_cache_offset.GetPtr<int>(), this->block_token_num_, batch_size,
-      total_q_tokens, this->kv_lora_rank_, this->qk_rope_head_dim_, this->k_scale_, this->v_scale_, stream.Get()));
+      kv_cache_src.GetPtr<SCALAR_T>(), k_rope_cache_src.GetPtr<SCALAR_T>(), k_list, k_list,
+      dp_input_prefix.GetPtr<size_t>(), kv_cache_write_offset.GetPtr<size_t>(), kv_cache_offset.GetPtr<int>(),
+      this->block_token_num_, batch_size, total_kv_cache_tokens, this->kv_lora_rank_, this->qk_rope_head_dim_,
+      this->k_scale_, this->v_scale_, stream.Get()));
 
   void* q_nope_rope_ptr = q_nope_rope_tensor.GetPtr<void>();
   void* fp8_work_buffer = this->workspace_buffer_ ? this->workspace_buffer_->template GetPtr<void>() : nullptr;
@@ -489,28 +534,59 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
   for (size_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
     const int chunk_kv_batch_start = chunk_kv_batch_starts_ptr[chunk_idx];
     const int chunk_kv_batch_end = chunk_kv_batch_starts_ptr[chunk_idx + 1];
-    const size_t chunk_q_tokens_offset = dp_prefill_q_offset_uint64_ptr[chunk_kv_batch_start];
-    const size_t chunk_kv_tokens_offset = dp_input_offset_uint64_ptr[chunk_kv_batch_start];
+
+    size_t chunk_q_tokens_offset, chunk_q_tokens, chunk_kv_tokens_offset, chunk_kv_tokens;
+    SCALAR_T* k_pe_src = k_rope_buffer.GetPtr<SCALAR_T>();
+    SCALAR_T* compressed_kv_src = kv_buffer.GetPtr<SCALAR_T>();
+    SCALAR_T* v_src = v_buffer.GetPtr<SCALAR_T>();
+    void* cp_k_nope_chunk_ptr = nullptr;
+
+    if (cp_active) {
+      // PrepareChunkKV forces exactly one slot per chunk under CP (see its comment there), so this
+      // chunk is slot chunk_kv_batch_start: local_tokens/causal_len come straight off that slot
+      // instead of differencing the request-granular dp_prefill_q_offset/dp_input_offset arrays, and
+      // k-pe/compressed-kv/v/k-nope are read from the full-sequence buffers gathered across CP ranks
+      // (the compressed-latent + absorb outputs were gathered in FlashMlaAttention::Forward before
+      // the projections ran; k_rope_buffer was just gathered above, after local RoPE), indexed by
+      // the KV-side offset since Q and KV no longer share the same local token range under CP.
+      const auto& slot = (*inputs.cp_slots)[chunk_kv_batch_start];
+      chunk_q_tokens_offset = (*inputs.cp_slot_q_offsets)[chunk_kv_batch_start];
+      chunk_q_tokens = static_cast<size_t>(slot.local_tokens);
+      chunk_kv_tokens_offset = (*inputs.cp_slot_kv_offsets)[chunk_kv_batch_start];
+      chunk_kv_tokens = static_cast<size_t>(slot.causal_len);
+      k_pe_src = inputs.cp_full_k_rope_buffer->GetPtr<SCALAR_T>();
+      compressed_kv_src = inputs.cp_full_kv_buffer->GetPtr<SCALAR_T>();
+      v_src = inputs.cp_full_v_buffer->GetPtr<SCALAR_T>();
+      cp_k_nope_chunk_ptr = inputs.cp_full_k_nope_buffer->GetPtr<SCALAR_T>() +
+                            chunk_kv_tokens_offset * this->num_heads_ * this->qk_nope_head_dim_;
+    } else {
+      chunk_q_tokens_offset = dp_prefill_q_offset_uint64_ptr[chunk_kv_batch_start];
+      chunk_q_tokens = dp_prefill_q_offset_uint64_ptr[chunk_kv_batch_end] - chunk_q_tokens_offset;
+      chunk_kv_tokens_offset = dp_input_offset_uint64_ptr[chunk_kv_batch_start];
+      chunk_kv_tokens = dp_input_offset_uint64_ptr[chunk_kv_batch_end] - chunk_kv_tokens_offset;
+    }
+    // Non-CP k-pe/compressed-kv/v share chunk_q_tokens_offset's basis: with no prefix support at CP
+    // scope, "new tokens" (Q side) and "kv tokens" (KV side) are the same token range there.
+    const size_t kv_side_offset = cp_active ? chunk_kv_tokens_offset : chunk_q_tokens_offset;
+
     MlaAttenVarlenAbsorb<SCALAR_T, CACHE_T, KV_DTYPE>(
         output.GetPtr<void>(), q_nope_rope_ptr + chunk_q_tokens_offset * q_nope_rope_per_token_size,
-        k_rope_buffer.GetPtr<SCALAR_T>() + chunk_q_tokens_offset * this->qk_rope_head_dim_,
-        kv_buffer.GetPtr<SCALAR_T>() + chunk_q_tokens_offset * this->kv_lora_rank_,
+        k_pe_src + kv_side_offset * this->qk_rope_head_dim_, compressed_kv_src + kv_side_offset * this->kv_lora_rank_,
         kv_b_nope_proj_weight.GetPtr<void>(), v_head_proj_weight.GetPtr<void>(), kv_b_nope_weight_scale,
         v_head_weight_scale, fp8_work_buffer, this->context_->device->ext->GetCublasHandle(),
         this->context_->device->ext->GetCublasLtHandle(), k_buffer.GetPtr<void>(),
-        v_buffer.GetPtr<SCALAR_T>() + chunk_q_tokens_offset * this->num_heads_ * this->v_head_dim_,
-        dp_input_offset.GetPtr<size_t>(), this->attn_scale_, this->rotary_embedding_cuda_, max_tokens, max_kv_tokens,
-        batch_size, this->num_heads_, this->qk_rope_head_dim_, this->qk_nope_head_dim_, this->kv_lora_rank_,
-        this->v_head_dim_, this->k_scale_, this->v_scale_, k_scale_ptr, v_scale_ptr, this->is_causal_, this->rank_,
-        this->block_token_num_, k_list, dp_input_prefix.GetPtr<size_t>(), kv_cache_offset.GetPtr<int>(), stream.Get(),
-        total_prefix_tokens, dp_prefill_q_offset.GetPtr<size_t>(),
+        v_src + kv_side_offset * this->num_heads_ * this->v_head_dim_, dp_input_offset.GetPtr<size_t>(),
+        this->attn_scale_, this->rotary_embedding_cuda_, max_tokens, max_kv_tokens, batch_size, this->num_heads_,
+        this->qk_rope_head_dim_, this->qk_nope_head_dim_, this->kv_lora_rank_, this->v_head_dim_, this->k_scale_,
+        this->v_scale_, k_scale_ptr, v_scale_ptr, this->is_causal_, this->rank_, this->block_token_num_, k_list,
+        dp_input_prefix.GetPtr<size_t>(), kv_cache_offset.GetPtr<int>(), stream.Get(), total_prefix_tokens,
+        dp_prefill_q_offset.GetPtr<size_t>(),
         chunk_kv_cu_extend_lens_tensor.GetPtr<int>() + (chunk_kv_batch_start + chunk_idx), this->mm_quant_mode_,
         dp_src_flexible_rotary_embedding_pos.GetPtr<void>(), dp_dst_flexible_rotary_embedding_pos.GetPtr<void>(),
         dp_flexible_rotary_embedding_mask.GetPtr<void>(), dp_flexible_offset_uint64.GetPtr<void>(), flexible_len,
-        chunk_q_tokens_offset, dp_prefill_q_offset_uint64_ptr[chunk_kv_batch_end] - chunk_q_tokens_offset,
-        chunk_kv_tokens_offset, dp_input_offset_uint64_ptr[chunk_kv_batch_end] - chunk_kv_tokens_offset,
+        chunk_q_tokens_offset, chunk_q_tokens, chunk_kv_tokens_offset, chunk_kv_tokens,
         chunk_kv_batch_end - chunk_kv_batch_start,
-        chunk_kv_cu_seq_lens_tensor.GetPtr<int>() + (chunk_kv_batch_start + chunk_idx));
+        chunk_kv_cu_seq_lens_tensor.GetPtr<int>() + (chunk_kv_batch_start + chunk_idx), cp_k_nope_chunk_ptr);
   }
 
   KLLM_LOG_DEBUG << "RecordLayerProgress, layer_index: " << this->layer_index_ << ", rank: " << this->rank_;

@@ -11,10 +11,12 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "runtime/infer_request.h"
 #include "runtime/threadpool.h"
+#include "utils/status.h"
 
 namespace ksana_llm {
 
@@ -23,6 +25,7 @@ class IpcFuncWrapper;
 // 全局 cache 异步拉取的完成信息，由 executor 通过 IPC 报告给 engine。
 struct GlobalCacheQueryResult {
   int64_t req_id = -1;
+  // 本机 IPC 报的是本机卡号 0,1,2…；回 master 前要改成全局卡号。Fetcher 只认全局卡号。
   int device_id = -1;
   std::vector<int> matched_ranges;
   bool success = false;
@@ -41,14 +44,42 @@ struct GlobalCacheQueryResult {
   std::vector<size_t> swa_filled_block_idxs;
 };
 
+// Worker 收集本机各卡查询结果；回 master 前由 ModelDriver 把卡号换成全局编号。
+// 本机没有 CacheManager。Wait 在收齐、超时或停服务时返回当前结果并清掉记录，避免再 Wait 一次卡死。
+class GlobalCacheQueryCollector {
+ public:
+  // 同一 req_id 再次 Begin 会丢掉上一轮还没 Wait 完的记录。
+  void Begin(int64_t req_id, int expected_devices);
+  // 本机 IPC 仍报本机卡号；同一张卡报第二次忽略。Wait 已经返回后的迟到完成直接丢掉。
+  void OnDeviceComplete(const GlobalCacheQueryResult& result);
+  // 收齐、超时或停服务时返回当前结果并清掉记录。没见过的 req_id 返回空。
+  std::vector<GlobalCacheQueryResult> Wait(int64_t req_id, int timeout_ms);
+  // 析构或停服务前叫醒所有还在 Wait 的线程。
+  void Stop();
+
+ private:
+  struct Pending {
+    int expected = 0;
+    std::vector<GlobalCacheQueryResult> results;
+    // 本机卡号；同一张卡报第二次不计入 expected。
+    std::unordered_set<int> completed_device_ids;
+    std::condition_variable cv;
+    bool done = false;
+  };
+  mutable std::mutex mutex_;
+  std::unordered_map<int64_t, std::shared_ptr<Pending>> pending_;
+  bool stopped_ = false;
+};
+
 // GlobalCacheFetcher 管理 PrepareRequest 之后的全局 cache 异步拉取生命周期。
 //
 // 流程:
-//   1. PrepareRequest 完成后，调用 SubmitRequest 将请求放入传输队列。
-//   2. GlobalCacheFetcher 通过 IPC 广播通知每个 executor 执行 QueryAndFetch。
-//   3. 每个 executor 完成后通过 IPC 回调 OnDeviceComplete。
-//   4. 当某个请求在所有卡上都完成时，将其移入已完成队列。
-//   5. 调度线程通过 TakeCompletedRequests 取出已完成的请求。
+//   1. PrepareRequest 完成后 SubmitRequest（要等齐的卡数 = 机器数 × 每机卡数）。
+//   2. 本机只向自己的卡发 IPC；多机时再把同一套 block id 发给各 worker。
+//   3. 每张卡完成时 OnDeviceComplete（多机时卡号必须是全局编号）。
+//   4. 收齐后 Finalize（IPC/timeout）：只把 L 写到 req->global_swa_aligned_hit_len 并入队，不改 cache 池。
+//   5. 调度线程 TakeCompletedRequests / TakeRejectedRequests：按 L-W drop unbacked SWA
+//      （与 Put Drain 一样，须与 Allocate / UpdateRequestTokens 同持 infer_request_mutex_）。
 class GlobalCacheFetcher {
  public:
   // role:
@@ -70,10 +101,11 @@ class GlobalCacheFetcher {
   // 本地 prefix cache 匹配的 token 数从 req 的 workload 中获取。
   void SubmitRequest(std::shared_ptr<InferRequest> req);
 
-  // 由 IPC callable 调用，报告某个 executor（device）上的查询完成。
+  // IPC 或 worker 回包都会进这里。多机时卡号必须已是全局编号（节点×每机卡数+本机卡号）。
+  // 非法或已经记过的卡号直接丢掉，避免先补了失败、后又收到成功而记两次。
   void OnDeviceComplete(const GlobalCacheQueryResult& result);
 
-  // 取出所有已完成全局 cache 拉取的请求（由调度线程调用）。
+  // 调度器取出已完成请求。swap 后在 fetcher 锁外按 req 上的 L drop unbacked SWA。
   std::vector<std::shared_ptr<InferRequest>> TakeCompletedRequests();
 
   // 是否还有正在传输中的请求。
@@ -94,7 +126,19 @@ class GlobalCacheFetcher {
   // 设置请求完成时的回调（由 GlobalCacheQueryHook 调用，用于驱动事件驱动调度器）
   void SetCompletionCallback(CompletionCallback callback);
 
-  // 取出被拒绝的请求（由 hook 的 UpdateAsyncResult 使用）
+  // 告诉 Fetcher 本机有几张卡、一共几台机器。单机时即使设了远程回调也不会发到 worker。
+  void SetPipelineShape(int tp_size, int world_size);
+
+  // 多机时通过此回调把查询发到 worker。sent_node_ranks 记下发成功的节点；
+  // 有的 worker 没发出去时，只给这些节点记失败，已经发出的仍等回包。
+  using RemoteQueryFn =
+      std::function<Status(int64_t req_id, const std::vector<int>& token_ids, size_t local_cached_len, int block_size,
+                           const std::vector<int>& kv_cache_block_ids, const std::vector<int>& swa_kv_cache_block_ids,
+                           const std::vector<size_t>& swa_block_idx_offsets, size_t swa_window_block_num,
+                           size_t max_cached_len, std::vector<int>* sent_node_ranks)>;
+  void SetRemoteQueryFn(RemoteQueryFn fn);
+
+  // 调度器取出被拒绝的请求。若已写 L，同样在 fetcher 锁外 drop。
   std::vector<std::shared_ptr<InferRequest>> TakeRejectedRequests();
 
   // Exposed for unit tests.
@@ -112,6 +156,13 @@ class GlobalCacheFetcher {
                              size_t swa_aligned_hit_len = 0);
 
  private:
+  // 不走远端：仅用本地 prefix 命中更新 workload，然后把请求放进 completed/rejected 队列。
+  // 两条路径共用：未配置 IPC 后端，或全局 cache 熔断窗口内跳过查询。
+  // 异步模式（IsAsync()）下入队后还要在锁外补发 completion_callback_，与 OnDeviceComplete
+  // 对齐：hook 只在同步模式 drain 队列，异步模式全靠这个回调唤醒，漏发会让请求永久挂起。
+  // 同步模式不发回调（hook 直接 TakeCompletedRequests），避免重复唤醒。
+  void CompleteWithLocalCache(std::shared_ptr<InferRequest> req, size_t local_cached_len);
+
   // 单个请求的异步拉取跟踪信息
   struct PendingRequest {
     std::shared_ptr<InferRequest> req;
@@ -145,18 +196,27 @@ class GlobalCacheFetcher {
     size_t query_seq_len = 0;
   };
 
-  // 向所有 executor 发送全局 cache 查询 IPC
+  // 本机只向自己的卡发 IPC；多机再走 remote_fn，block id 与 master 下发的相同。
+  // 有的 worker 没发出去时，只给这些节点记失败，已经发出的仍等回包。
   void DispatchQueryToExecutors(const PendingRequest& pending);
+
+  // 给没发成功的 worker 节点补查询失败。sent_node_ranks 为空时，所有 worker 都补失败。
+  void CompleteUnsentWorkerDevices(int64_t req_id, const std::vector<int>& sent_node_ranks);
 
   // 从 local_cached_len 出发，在所有设备的区间中求最长连续前缀。
   // 逐 token 位置推进，任一设备不覆盖即终止。
   static size_t GetAllDevicesContiguousPrefixLen(const std::vector<std::vector<int>>& per_device_ranges,
                                                  size_t local_cached_len);
 
-  // 收齐各卡（或超时强制失败）后更新 workload、移出 pending，并在锁外触发 callback。
+  // 收齐各卡（或超时强制失败）后更新 workload、把 L 记在 req 上、移出 pending，锁外触发 callback。
+  // 不在此处 DropUnbacked：本函数跑在 IPC/timeout 线程，cache_manager 无锁。
   // 调用方持有 mutex_；本函数可能 unlock。
   void FinalizePendingLocked(std::unordered_map<int64_t, PendingRequest>::iterator it,
                              std::unique_lock<std::mutex>& lock);
+
+  // 按 req->global_swa_aligned_hit_len 算 keep_start=hit_block_num-W 并 DropUnbackedSwaBlocks。
+  // 仅 TakeCompletedRequests / TakeRejectedRequests 在 fetcher mutex_ 外调用。
+  void DropUnbackedSwaAfterAdoptedHit(std::shared_ptr<InferRequest>& req);
 
   void TimeoutLoop();
   void SweepTimeouts();
@@ -168,6 +228,10 @@ class GlobalCacheFetcher {
 
 
   int device_count_ = 1;
+  // 0 表示还没告诉 Fetcher 本机有几张卡；这时按构造时的总卡数发 IPC（单机旧路径）。
+  int tp_size_ = 0;
+  int world_size_ = 1;
+  RemoteQueryFn remote_query_fn_;
   size_t sliding_window_size_ = 0;
   std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper_;
   std::string role_;  // "" / "prefill" / "decode" / "pd_v2_prefill" / "pd_v2_decode"

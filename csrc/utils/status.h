@@ -61,7 +61,6 @@ class Status {
     }                                         \
   } while (0)
 
-
 #define STATUS_CHECK_FAILURE(status)           \
   do {                                         \
     auto &&_status = (status);                 \

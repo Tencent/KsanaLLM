@@ -23,12 +23,16 @@ Status FlashAttentionLayer::Init(const std::vector<std::any>& parameters, const 
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 Status FlashAttentionLayer::ForwardT(const CudaForwardParams& p, Tensor* output) {
+  c10::cuda::CUDAStreamGuard torch_stream_guard(
+      c10::cuda::getStreamFromExternal(this->context_->device->GetPrimaryComputeStream().Get(), this->rank_));
+
   int max_tokens = p.max_tokens;
   int batch_size = p.batch_size;
   int layer_block_num = p.layer_block_num;
   int total_tokens = static_cast<int>(p.qkv->shape[0]) - p.decode_token_num;
 
-  void** k_list = p.kv_list->GetPtr<void*>() + this->layer_index_ * layer_block_num * 2;
+  const int cache_layer_index = this->layer_index_;
+  void** k_list = p.kv_list->GetPtr<void*>() + cache_layer_index * layer_block_num * 2;
   void** v_list = k_list + layer_block_num;
 
   int64_t kv_cache_block_num = 0;
@@ -43,8 +47,8 @@ Status FlashAttentionLayer::ForwardT(const CudaForwardParams& p, Tensor* output)
   if (enable_blocked_multi_token_forwarding_kv_ || use_flashinfer_for_decode_) {
     kv_cache_block_num = *(p.kv_cache_base_ptr->GetPtr<int64_t>());
     layer_kv_cache_ptr = p.kv_cache_base_ptr->GetPtr<void*>() + 1;
-    k_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2];
-    v_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2 + 1];
+    k_cache_ptr = layer_kv_cache_ptr[cache_layer_index * 2];
+    v_cache_ptr = layer_kv_cache_ptr[cache_layer_index * 2 + 1];
     block_table_ptr = p.block_table->GetPtr<int32_t>();
     max_blocks_per_seq = static_cast<int>(p.block_table->shape[1]);
     input_without_prefix_offset_ptr = p.input_without_prefix_offset->GetPtr<size_t>();
@@ -66,7 +70,8 @@ Status FlashAttentionLayer::ForwardT(const CudaForwardParams& p, Tensor* output)
       kv_cache_block_num, max_blocks_per_seq, input_without_prefix_offset_ptr, max_forwarding_tokens,
       this->enable_qk_pre_norm_before_rotary_pos_, this->no_rope_, this->attn_temperature_tuning_, this->attn_scale_,
       this->floor_scale_, this->enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_,
-      use_hpc_attention_);
+      use_hpc_attention_, p.allow_paged_fa3,
+      this->workspace_buffer_ ? this->workspace_buffer_->GetPtr<void>() : nullptr);
 
   Singleton<LayerProgressTracker>::GetInstance()->RecordLayerProgress(
       this->rank_, this->layer_index_, this->context_->device->GetPrimaryComputeStream());

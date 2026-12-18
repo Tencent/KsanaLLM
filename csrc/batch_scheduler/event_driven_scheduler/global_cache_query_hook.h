@@ -50,9 +50,12 @@ class GlobalCacheQueryHook : public ScheduleHookInterface {
   size_t DeferredCountForTest() const;
 
  private:
-  // 对单个请求执行 prefix cache 查找 + block 分配。
+  // 查询本地前缀并为整段序列预留 FA，作为全局 cache 的写入目标。
   // 成功返回 true，失败（如 block 不足）返回 false。
   bool PrepareRequest(InferRequestPtr& req, std::shared_ptr<CacheManagerInterface> cache_manager);
+
+  // 在调度线程绑定 replay 窗口，并将 Prefill 起点回退到窗口左端。绑定失败则结束请求。
+  bool BindEncoderReplaySwaAfterGlobalCache(InferRequestPtr& req, std::shared_ptr<CacheManagerInterface> cache_manager);
 
   // kBlocksFreed 事件处理: EDS 释放 KV block 后 (HandleStopRequest / HandleRecomputeRequest)
   // 唤醒本 Hook 重试 deferred admission。投递一个 sentinel EventAsyncTaskFinishedInfo, 使 EDS

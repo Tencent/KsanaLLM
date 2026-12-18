@@ -11,12 +11,14 @@
 
 #include "cache_manager/block_allocator/block_allocator_interface.h"
 #include "cache_manager/block_allocator/block_allocator_manager.h"
+#include "configure/environment.h"
 #include "executor/global_cache_put_worker.h"
 #include "global_cache_connector/global_cache_connector_interface.h"
 #include "loguru.hpp"
 #include "runtime/executor_infer_request.h"
 #include "runtime/infer_stage.h"
 #include "utils/ret_code.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 namespace {
@@ -233,6 +235,7 @@ class MockBlockAllocator : public BlockAllocatorInterface {
   MOCK_METHOD(Status, AllocateBlocks, (size_t, std::vector<int>&), (override));
   MOCK_METHOD(Status, FreeBlocks, (const std::vector<int>&), (override));
   MOCK_METHOD(Status, GetBlockPtrs, (const std::vector<int>&, std::vector<void*>&), (override));
+  MOCK_METHOD(Status, AppendBlockPtrs, (const std::vector<int>&, std::vector<void*>&), (override));
   MOCK_METHOD(void*, GetBlocksBasePtr, (), (override));
   MOCK_METHOD(int, GetBlocksBaseId, (), (override));
   MOCK_METHOD(size_t, GetFreeBlockNumber, (), (override));
@@ -545,6 +548,30 @@ TEST_F(PutWorkerSwaTest, NoPutWhenOffsetsSizeMismatch) {
   worker.SubmitBatchPut({req});
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   worker.Stop();
+}
+
+TEST_F(PutWorkerSwaTest, EncoderReplaySkipsPutSwaBlocks) {
+  EXPECT_CALL(*mock_connector_, PutSwaBlocks(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_,
+                                             testing::_, testing::_))
+      .Times(0);
+  EXPECT_CALL(*mock_connector_, PutGlobalCacheBlocks(testing::_, testing::_, testing::_, testing::_, testing::_,
+                                                     testing::_, testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(Status()));
+
+  auto env = Singleton<Environment>::GetInstance();
+  CacheManagerConfig old_cfg;
+  env->GetCacheManagerConfig(old_cfg);
+  CacheManagerConfig cfg = old_cfg;
+  cfg.enable_swa_encoder_replay = true;
+  env->SetCacheManagerConfig(cfg);
+
+  GlobalCachePutWorker worker(mock_connector_, bam_, 0, 0, nullptr);
+  worker.SetSwaConfig(bam_, 2, 5);
+  worker.Start();
+  worker.SubmitBatchPut({MakeSwaReq(1600, 4)});
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  worker.Stop();
+  env->SetCacheManagerConfig(old_cfg);
 }
 
 }  // namespace

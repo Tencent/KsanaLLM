@@ -8,6 +8,7 @@
 
 #include "model_loader/model_loader_utils.h"
 #include "models/base/weight_status.h"
+#include "models/weight_method/w4a8_klx_expert_names.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -21,8 +22,7 @@ bool W4A8KlxMethod::IsW4ExpertWeight(const std::string& weight_name) {
   // W4 weights are MoE routed experts (excludes shared experts which are W8).
   // Matches both original per-expert names: *.mlp.experts.{id}.{gate_proj|up_proj|down_proj}.*
   // and stacked names after LoadInt4QuantWeight: *.mlp.experts.{up_gate_proj|down_proj}.*
-  static const std::regex expert_pattern(R"(\.mlp\.experts\.(\d+\.)?(gate_proj|up_proj|down_proj|up_gate_proj)\.)");
-  return std::regex_search(weight_name, expert_pattern);
+  return IsW4A8KlxRoutedExpertName(weight_name);
 }
 
 bool W4A8KlxMethod::IsWeightScale(const std::string& weight_name) {

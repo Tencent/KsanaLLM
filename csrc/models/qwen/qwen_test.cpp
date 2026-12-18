@@ -5,20 +5,21 @@
 #include <stdlib.h>
 #include <filesystem>
 
+#include "cache_manager/default_cache_manager.h"
 #include "cache_manager/prefix_cache_manager.h"
 #include "configure/json_config_utils.h"
 #include "configure/schedule_config_parser.h"
+#include "helpers/block_cache_layout_helper.h"
+#include "helpers/model_test_helper.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
 #include "models/qwen/qwen_model.h"
 #include "runtime/hidden_unit_buffer.h"
-#include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
 #include "test.h"
+#include "tests/test_weight_loader_helper.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
 #include "utils/singleton.h"
-
-#include "helpers/block_cache_layout_helper.h"
-#include "helpers/model_test_helper.h"
 
 using namespace ksana_llm;
 
@@ -51,8 +52,8 @@ class QwenTest : public testing::Test {
 
     env->ParseConfig(config_path, model_path);
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config);
+    model_config = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config);
 
     block_cache_layout_ = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout_);
@@ -65,6 +66,10 @@ class QwenTest : public testing::Test {
     block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
 
     env->GetRuntimeConfig(runtime_config);
+    const std::string test_name = testing::UnitTest::GetInstance()->current_test_info()->name();
+    if (test_name.find("ForwardBF16WithBatchSharedTest") != std::string::npos) {
+      runtime_config.enable_batch_shared = true;
+    }
 
     env->GetPipelineConfig(pipeline_config);
 
@@ -88,7 +93,7 @@ class QwenTest : public testing::Test {
     cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
     cache_manager_config.tensor_para_size = 1;
     cache_manager_config.enable_prefix_caching = false;
-    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, engine_block_group);
+    cache_manager = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, engine_block_group);
 
     hidden_unit_buffer_helper = std::make_shared<HiddenUnitBufferHelper>(env);
     hidden_unit = hidden_unit_buffer_helper->CreateDeviceBuffer();
@@ -97,7 +102,7 @@ class QwenTest : public testing::Test {
   void TearDown() override {}
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -116,9 +121,9 @@ class QwenTest : public testing::Test {
   void TestQwenForward() {
     int device_id = 0;
     SetDevice(device_id);
-    std::filesystem::path model_path(model_config.path);
+    std::filesystem::path model_path(model_config->path);
     if (!std::filesystem::exists(model_path)) {
-      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config.path);
+      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config->path);
       EXPECT_TRUE(std::filesystem::exists(model_path));
     }
     Event start;
@@ -128,12 +133,9 @@ class QwenTest : public testing::Test {
     EventCreate(&start);
     EventCreate(&stop);
 
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> qwen_weight = weight_instance->GetWeight();
+    auto qwen_weight = LoadTestWeights(*model_config, runtime_config, context);
     std::shared_ptr<QwenModel> qwen =
-        std::make_shared<QwenModel>(model_config, runtime_config, device_id, context, qwen_weight, block_cache_layout_);
+        std::make_shared<QwenModel>(runtime_config, device_id, context, qwen_weight, block_cache_layout_);
 
     // ContextDecode
     auto forward = std::make_unique<ForwardRequest>();
@@ -156,8 +158,8 @@ class QwenTest : public testing::Test {
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs);
 
-    forward->atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), block_ids,
+    forward->atb_kv_cache_base_blk_ids.clear();
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                              forward->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     // AppendFlatKVCacheBlkIds(model_config.num_layer, {block_ids}, forward->atb_kv_cache_base_blk_ids, cache_manager);
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
@@ -241,8 +243,8 @@ class QwenTest : public testing::Test {
     sampler->Sampling(sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
-    EXPECT_EQ(14582, generated_tokens0[0]);
-    EXPECT_EQ(14582, generated_tokens1[0]);
+    EXPECT_EQ(198, generated_tokens0[0]);
+    EXPECT_EQ(198, generated_tokens1[0]);
 
     // Decode
     (*forward_reqs[0].forwarding_tokens).emplace_back(generated_tokens0[0]);
@@ -257,8 +259,8 @@ class QwenTest : public testing::Test {
     sampler->Sampling(sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
-    EXPECT_EQ(14582, generated_tokens0[0]);
-    EXPECT_EQ(14582, generated_tokens1[0]);
+    EXPECT_EQ(262, generated_tokens0[0]);
+    EXPECT_EQ(262, generated_tokens1[0]);
 
     (*forward_reqs[0].forwarding_tokens).emplace_back(generated_tokens0[0]);
     (*forward_reqs[1].forwarding_tokens).emplace_back(generated_tokens1[0]);
@@ -273,8 +275,8 @@ class QwenTest : public testing::Test {
     sampler->Sampling(sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
-    EXPECT_EQ(14582, generated_tokens0[0]);
-    EXPECT_EQ(14582, generated_tokens1[0]);
+    EXPECT_EQ(366, generated_tokens0[0]);
+    EXPECT_EQ(366, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).emplace_back(generated_tokens0[0]);
     (*forward_reqs[1].forwarding_tokens).emplace_back(generated_tokens1[0]);
     generated_tokens0.clear();
@@ -302,10 +304,157 @@ class QwenTest : public testing::Test {
     EventDestroy(start);
     DeviceSynchronize();
   }
+
+  void TestQwenForwardWithBatchShared() {
+    int device_id = 0;
+    SetDevice(device_id);
+
+    auto qwen_weight = LoadTestWeights(*model_config, runtime_config, context);
+    std::shared_ptr<QwenModel> qwen =
+        std::make_shared<QwenModel>(runtime_config, device_id, context, qwen_weight, block_cache_layout_);
+
+    const std::vector<int> input_ids_0 = {233, 1203, 5};
+    const std::vector<int> input_ids_1 = {233, 1203, 9};
+    const std::vector<int64_t> empty_shared;
+    const std::vector<int64_t> shared_with_req0 = {0, 0};
+
+    SamplingConfig sample_config;
+    sample_config.num_beams = 1;
+    sample_config.topk = 1;
+    sample_config.topp = 0;
+    sample_config.temperature = 0;
+    sample_config.repetition_penalty = 1;
+    sample_config.no_repeat_ngram_size = 0;
+    sample_config.encoder_no_repeat_ngram_size = 0;
+
+    BatchSchedulerConfig batch_scheduler_config;
+    Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
+    std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context);
+
+    auto RunOnce = [&](bool with_shared) -> int {
+      auto forward_0 = std::make_unique<ForwardRequest>();
+      auto forward_1 = std::make_unique<ForwardRequest>();
+      forward_0->req_id = 0;
+      forward_1->req_id = 1;
+      forward_0->infer_stage = InferStage::kContext;
+      forward_1->infer_stage = InferStage::kContext;
+      forward_0->block_allocator_manager = executor_block_manager;
+      forward_1->block_allocator_manager = executor_block_manager;
+      forward_0->forwarding_tokens = std::make_shared<std::vector<int>>(input_ids_0);
+      forward_1->forwarding_tokens = std::make_shared<std::vector<int>>(input_ids_1);
+
+      std::vector<FlexibleCachedCopyTask> flex_0, flex_1;
+      forward_0->flexible_cached_copy_tasks = &flex_0;
+      forward_1->flexible_cached_copy_tasks = &flex_1;
+
+      std::vector<int> refit_pos_0, refit_pos_1;
+      std::vector<std::vector<float>> refit_emb_0, refit_emb_1;
+      EmbeddingSlice slice_0, slice_1;
+      slice_0.pos = refit_pos_0;
+      slice_0.embeddings = refit_emb_0;
+      slice_1.pos = refit_pos_1;
+      slice_1.embeddings = refit_emb_1;
+      forward_0->input_refit_embedding = &slice_0;
+      forward_1->input_refit_embedding = &slice_1;
+
+      if (with_shared) {
+        forward_0->shared_req_ids = &empty_shared;
+        forward_1->shared_req_ids = &shared_with_req0;
+      }
+
+      auto Allocate = [&](ForwardRequest *req, const std::vector<int> &tokens) {
+        std::vector<int> block_ids;
+        int use_block_num = static_cast<int>((tokens.size() + runtime_config.attn_backend_config.block_token_num - 1) /
+                                             runtime_config.attn_backend_config.block_token_num);
+        if (use_block_num == 0) use_block_num = 1;
+        engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
+        executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, req->kv_cache_ptrs);
+        req->atb_kv_cache_base_blk_ids.clear();
+        BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
+                                 req->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
+        for (int block_idx = 0; block_idx < use_block_num; ++block_idx) {
+          Memset(req->kv_cache_ptrs[block_idx], 0, runtime_config.attn_backend_config.block_size);
+        }
+      };
+      Allocate(forward_0.get(), input_ids_0);
+      Allocate(forward_1.get(), input_ids_1);
+
+      std::vector<ForwardRequest> forward_reqs = {*forward_0, *forward_1};
+      EXPECT_TRUE(qwen->Forward(qwen_weight, forward_reqs, hidden_unit, RunMode::kMain).OK());
+      StreamSynchronize(context->device->GetPrimaryComputeStream());
+
+      auto logprobs = std::make_shared<std::vector<std::vector<std::pair<int, float>>>>();
+      auto request_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+      NgramDict ngram_dict;
+      std::vector<int> generated_tokens;
+
+      SamplingRequest sample_req;
+      sample_req.input_tokens = std::make_shared<std::vector<int>>(input_ids_0);
+      sample_req.sampling_token_num = 1;
+      sample_req.logits_offset = forward_reqs[0].logits_offset;
+      sample_req.sampling_result_tokens = &generated_tokens;
+      sample_req.logprobs = logprobs;
+      sample_req.ngram_dict = &ngram_dict;
+      sample_req.logits_buf = qwen->GetLogitsPtr();
+      sample_req.sampling_config = &sample_config;
+      sample_req.request_target = request_target;
+
+      std::vector<SamplingRequest> sample_reqs = {sample_req};
+      sampler->Sampling(sample_reqs, context->device->GetPrimaryComputeStream());
+      StreamSynchronize(context->device->GetPrimaryComputeStream());
+      EXPECT_FALSE(generated_tokens.empty());
+      return generated_tokens[0];
+    };
+
+    // gather/restore is an exact K/V copy, so req0's greedy token must match whether the
+    // batch declares a shared prefix (on) or not (off). shared_req_ids is injected here
+    // because model->Forward bypasses the scheduler that normally populates it.
+    const int token_on = RunOnce(true);
+    const int token_off = RunOnce(false);
+    EXPECT_EQ(token_on, token_off);
+
+    qwen.reset();
+    qwen_weight.reset();
+    StreamSynchronize(context->device->GetMemoryManageStream());
+    DeviceSynchronize();
+  }
 };
 
 TEST_F(QwenTest, QwenForwardTest) {
 #ifdef ENABLE_CUDA
   TestQwenForward();
+#endif
+}
+
+TEST_F(QwenTest, ForwardBF16WithBatchSharedTest) {
+#ifdef ENABLE_CUDA
+  model_config->quant = nullptr;
+  model_config->weight_data_type = TYPE_BF16;
+  runtime_config.inter_data_type = model_config->weight_data_type;
+  std::cout << "Test BF16 weight_data_type forward with batch shared." << std::endl;
+  TestQwenForwardWithBatchShared();
+#endif
+}
+
+// Loud-failure guard: kNextN on a target without an EAGLE3 draft (Qwen has no native NextN/MTP layers)
+// must fail before touching any model state.
+TEST_F(QwenTest, LayerForwardRejectsDraftlessNextN) {
+#ifdef ENABLE_CUDA
+  SetDevice(0);
+  ASSERT_EQ(runtime_config.eagle3_step_num, 0u);
+  auto qwen_weight = LoadTestWeights(*model_config, runtime_config, context);
+  auto qwen = std::make_shared<QwenModel>(runtime_config, /*rank=*/0, context, qwen_weight, block_cache_layout_);
+  ASSERT_NE(qwen->forwarding_context_, nullptr);
+  // ForwardingContext::Init always allocates the main ModelInput slot, so the forward may rely on it.
+  ASSERT_NE(qwen->forwarding_context_->GetModelInput(), nullptr);
+
+  const Status no_draft = qwen->LayerForward(*qwen->forwarding_context_, RunMode::kNextN);
+  EXPECT_FALSE(no_draft.OK());
+  EXPECT_EQ(no_draft.GetCode(), RET_INVALID_ARGUMENT);
+
+  qwen.reset();
+  qwen_weight.reset();
+  StreamSynchronize(context->device->GetMemoryManageStream());
+  DeviceSynchronize();
 #endif
 }

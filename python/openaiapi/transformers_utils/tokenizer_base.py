@@ -4,10 +4,7 @@
 # https://github.com/vllm-project/vllm/blob/v0.9.1/vllm/transformers_utils/tokenizer_base.py
 import importlib
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Optional, Union
-
-if TYPE_CHECKING:
-    from openaiapi.transformers_utils.chat_utils import ChatCompletionMessageParam
+from typing import Any, Optional, Union
 
 
 class TokenizerBase(ABC):
@@ -103,7 +100,7 @@ class TokenizerBase(ABC):
 
     @abstractmethod
     def apply_chat_template(self,
-                            messages: list["ChatCompletionMessageParam"],
+                            messages: list[dict[str, Any]],
                             tools: Optional[list[dict[str, Any]]] = None,
                             **kwargs) -> list[int]:
         raise NotImplementedError()

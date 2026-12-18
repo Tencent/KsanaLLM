@@ -26,6 +26,7 @@
 #include "csrc/kernels/nvidia/moe_utils/moe_utils.h"
 #include "device/device_types.h"
 #include "device/nvidia/cuda_utils.h"
+#include "kernels/nvidia/basic_kernel_wrapper.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 #include "kernels/nvidia/triton_wrapper.h"
 #include "utils/logger.h"
@@ -212,6 +213,86 @@ TEST_F(KernelWrapperTest, ScaleQuantizeFp8E4m3Test) {
 #endif
 
 #ifdef ENABLE_CUDA
+// Fused add + layernorm (mean-subtracting), in-place: FP16 correctness against a
+// host fp32 reference, covering both the normed output and the in-place residual
+// update; unsupported configs (fp32 / odd hidden size) must throw.
+TEST_F(KernelWrapperTest, InvokeFusedAddLayerNormTest) {
+  const int m = 17;
+  const int n = 512;
+  const size_t num_elements = static_cast<size_t>(m) * n;
+  const float eps = 1e-6f;
+
+  half* d_input = nullptr;
+  half* d_residual = nullptr;
+  half* d_weight = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_input, num_elements * sizeof(half)));
+  CUDA_CHECK(cudaMalloc(&d_residual, num_elements * sizeof(half)));
+  CUDA_CHECK(cudaMalloc(&d_weight, n * sizeof(half)));
+
+  std::vector<half> h_input(num_elements);
+  std::vector<half> h_residual(num_elements);
+  std::vector<half> h_weight(n);
+  std::default_random_engine eng(42);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (size_t i = 0; i < num_elements; ++i) {
+    h_input[i] = __float2half(dist(eng));
+    h_residual[i] = __float2half(dist(eng));
+  }
+  for (size_t i = 0; i < static_cast<size_t>(n); ++i) {
+    h_weight[i] = __float2half(dist(eng));
+  }
+  CUDA_CHECK(cudaMemcpyAsync(d_input, h_input.data(), num_elements * sizeof(half), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_residual, h_residual.data(), num_elements * sizeof(half), cudaMemcpyHostToDevice,
+                             stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_weight, h_weight.data(), n * sizeof(half), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  InvokeFusedAddLayerNorm<half>(d_input, d_residual, d_weight, eps, m, n, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  std::vector<half> out_normed(num_elements);
+  std::vector<half> out_residual(num_elements);
+  CUDA_CHECK(cudaMemcpyAsync(out_normed.data(), d_input, num_elements * sizeof(half), cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpyAsync(out_residual.data(), d_residual, num_elements * sizeof(half), cudaMemcpyDeviceToHost,
+                             stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  // Host fp32 reference: residual = input + residual; normed = layernorm(residual) * gamma.
+  const float atol_norm = 2e-2f;
+  const float atol_residual = 1e-2f;
+  for (int r = 0; r < m; ++r) {
+    float mean = 0.0f;
+    for (int c = 0; c < n; ++c) {
+      mean += __half2float(h_input[r * n + c]) + __half2float(h_residual[r * n + c]);
+    }
+    mean /= static_cast<float>(n);
+    float var = 0.0f;
+    for (int c = 0; c < n; ++c) {
+      const float sum = __half2float(h_input[r * n + c]) + __half2float(h_residual[r * n + c]);
+      var += (sum - mean) * (sum - mean);
+    }
+    var /= static_cast<float>(n);
+    const float rstd = 1.0f / std::sqrt(var + eps);
+    for (int c = 0; c < n; ++c) {
+      const float sum = __half2float(h_input[r * n + c]) + __half2float(h_residual[r * n + c]);
+      const float ref_normed = (sum - mean) * rstd * __half2float(h_weight[c]);
+      const int idx = r * n + c;
+      EXPECT_NEAR(__half2float(out_residual[idx]), sum, atol_residual) << "residual mismatch at [" << r << "," << c
+                                                                       << "]";
+      EXPECT_NEAR(__half2float(out_normed[idx]), ref_normed, atol_norm) << "normed mismatch at [" << r << "," << c
+                                                                        << "]";
+    }
+  }
+
+  // Unsupported configs must fail fast (throw) instead of computing wrong results.
+  EXPECT_ANY_THROW(InvokeFusedAddLayerNorm<float>(d_input, d_residual, d_weight, eps, m, n, stream));
+  EXPECT_ANY_THROW(InvokeFusedAddLayerNorm<half>(d_input, d_residual, d_weight, eps, m, /*n=*/7, stream));
+
+  CUDA_CHECK(cudaFree(d_input));
+  CUDA_CHECK(cudaFree(d_residual));
+  CUDA_CHECK(cudaFree(d_weight));
+}
+
 TEST_F(KernelWrapperTest, MulTest) {
   size_t n = 4;
   std::vector<float> host_a(n, 2);

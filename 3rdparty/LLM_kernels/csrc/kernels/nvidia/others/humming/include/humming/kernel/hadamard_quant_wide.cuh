@@ -30,19 +30,28 @@ template <
     uint32_t kGroupSize,
     uint32_t kThreadsPerTile,
     uint32_t kTilesPerThread,
-    bool kHasExtraScale>
+    bool kHasExtraScale,
+    bool kMMajor = false,
+    uint32_t kScaleStore = kScaleStoreF32,
+    bool kHasGlobalScale = false,
+    bool kUsePdl = false>
 __global__ void hadamard_quant_input_wide(
     const SourceType *__restrict__ in_ptr,
     void *__restrict__ out_ptr,
-    float *__restrict__ scales_ptr,
+    void *__restrict__ scales_ptr,
     float extra_scale,
-    uint32_t num_groups) {
+    uint32_t num_groups,
+    uint32_t shape_m = 0,
+    uint32_t groups_per_row = 0,
+    const float *__restrict__ global_scale_ptr = nullptr) {
 
   static_assert((kBlockSize & (kBlockSize - 1)) == 0);
   static_assert(kGroupSize > kBlockSize);
   static_assert(kGroupSize % kBlockSize == 0);
   static_assert(kBlockSize % kThreadsPerTile == 0);
   static_assert(kThreadsPerTile <= 32, "T_tile must be <= 32 for shuffle-only FHT");
+
+  if constexpr (kUsePdl) griddepcontrol_wait();
 
   constexpr uint32_t E_lane = kBlockSize / kThreadsPerTile;
   static_assert((E_lane & (E_lane - 1)) == 0);
@@ -58,7 +67,8 @@ __global__ void hadamard_quant_input_wide(
 
   auto constexpr_log2 = [](uint32_t v) constexpr {
     uint32_t r = 0;
-    while ((1u << r) < v) r++;
+    while ((1u << r) < v)
+      r++;
     return r;
   };
   constexpr uint32_t kLog2E = constexpr_log2(E_lane);
@@ -82,20 +92,18 @@ __global__ void hadamard_quant_input_wide(
   // When T_tile == 1, all M tiles owned by this thread are contiguous in
   // gmem; do one big vec load. Otherwise per-tile load.
   if constexpr (kThreadsPerTile == 1) {
-    const SourceType *gptr = in_ptr + group_idx * kGroupSize
-                             + tile_slot * kElemsPerThread;
+    const SourceType *gptr = in_ptr + group_idx * kGroupSize + tile_slot * kElemsPerThread;
     vec_load_to_float<SourceType, kElemsPerThread>(reg, gptr);
   } else {
     PRAGMA_UNROLL
     for (uint32_t m = 0; m < kTilesPerThread; m++) {
       uint32_t tile_in_group = tile_slot * kTilesPerThread + m;
-      const SourceType *gptr = in_ptr + group_idx * kGroupSize
-                               + tile_in_group * kBlockSize
-                               + lane_in_tile * E_lane;
+      const SourceType *gptr = in_ptr + group_idx * kGroupSize + tile_in_group * kBlockSize + lane_in_tile * E_lane;
       float tile_reg[E_lane];
       vec_load_to_float<SourceType, E_lane>(tile_reg, gptr);
       PRAGMA_UNROLL
-      for (uint32_t i = 0; i < E_lane; i++) reg[m * E_lane + i] = tile_reg[i];
+      for (uint32_t i = 0; i < E_lane; i++)
+        reg[m * E_lane + i] = tile_reg[i];
     }
   }
 
@@ -136,7 +144,12 @@ __global__ void hadamard_quant_input_wide(
   float norm = rsqrtf((float)kBlockSize);
   if constexpr (kHasExtraScale) norm *= extra_scale;
   PRAGMA_UNROLL
-  for (uint32_t i = 0; i < kElemsPerThread; i++) reg[i] *= norm;
+  for (uint32_t i = 0; i < kElemsPerThread; i++)
+    reg[i] *= norm;
+
+  if constexpr (kUsePdl) {
+    if (threadIdx.x == 0) griddepcontrol_launch_dependents();
+  }
 
   // ---- Channel-wide reduction ----
   float local_max, local_min, local_absmax;
@@ -218,9 +231,37 @@ __global__ void hadamard_quant_input_wide(
     float dtype_max = fp_target_max_value<TargetType>();
     scale = fmaxf(local_absmax / dtype_max, 1e-30f);
   }
-  float inv_scale = 1.f / scale;
 
-  if (tid == 0) scales_ptr[group_idx] = scale;
+  uint32_t scale_idx;
+  if constexpr (kMMajor) {
+    uint32_t row = group_idx / groups_per_row;
+    uint32_t group_in_row = group_idx - row * groups_per_row;
+    if constexpr (kScaleStore == kScaleStoreE8M0) {
+      scale_idx = (group_in_row / 4) * (shape_m * 4) + row * 4 + (group_in_row % 4);
+    } else {
+      scale_idx = group_in_row * shape_m + row;
+    }
+  } else {
+    scale_idx = group_idx;
+  }
+
+  float inv_scale;
+  if constexpr (kScaleStore == kScaleStoreF32 && !kHasGlobalScale) {
+    // Default path: bit-identical to the original f32-scale kernel.
+    inv_scale = 1.f / scale;
+    if (tid == 0) reinterpret_cast<float *>(scales_ptr)[scale_idx] = scale;
+  } else {
+    float gs = 1.f, inv_gs = 1.f;
+    if constexpr (kHasGlobalScale) {
+      gs = __ldg(global_scale_ptr);
+      inv_gs = 1.f / gs;
+    }
+    // Reg is already normalized in this kernel, so the effective stored scale
+    // is the full quantization divisor.
+    float eff_scale = finalize_scale<kScaleStore>(
+        scale, gs, inv_gs, scales_ptr, scale_idx, tid == 0);
+    inv_scale = 1.f / eff_scale;
+  }
 
   // ---- Quantize + store ----
   // Thread output bytes are contiguous in the group's output stream:
@@ -233,6 +274,7 @@ __global__ void hadamard_quant_input_wide(
     uint8_t bytes[kElemsPerThread];
     constexpr bool kIsFp8 =
         std::is_same<TargetType, Float8E4M3>::value ||
+        std::is_same<TargetType, Float8E3M4>::value ||
         std::is_same<TargetType, Float8E5M2>::value;
     if constexpr (kIsFp8) {
       static_assert(kElemsPerThread % 2 == 0,
@@ -254,10 +296,7 @@ __global__ void hadamard_quant_input_wide(
     // Output offset for this thread:
     //   group_idx * kGroupSize + (tile_slot * kTilesPerThread) * kBlockSize
     //     + lane_in_tile * E_lane
-    uint8_t *gptr = reinterpret_cast<uint8_t *>(out_ptr)
-                    + group_idx * kGroupSize
-                    + tile_slot * kTilesPerThread * kBlockSize
-                    + lane_in_tile * E_lane;
+    uint8_t *gptr = reinterpret_cast<uint8_t *>(out_ptr) + group_idx * kGroupSize + tile_slot * kTilesPerThread * kBlockSize + lane_in_tile * E_lane;
 
     // When T_tile == 1, all kElemsPerThread bytes are contiguous → big vec
     // store. Otherwise per-tile store.
@@ -292,7 +331,8 @@ __global__ void hadamard_quant_input_wide(
         }
       } else {
         PRAGMA_UNROLL
-        for (uint32_t i = 0; i < kElemsPerThread; i++) gptr[i] = bytes[i];
+        for (uint32_t i = 0; i < kElemsPerThread; i++)
+          gptr[i] = bytes[i];
       }
     } else {
       PRAGMA_UNROLL
@@ -318,14 +358,16 @@ __global__ void hadamard_quant_input_wide(
               *reinterpret_cast<uint16_t *>(&bytes[m * E_lane]);
         } else {
           PRAGMA_UNROLL
-          for (uint32_t i = 0; i < E_lane; i++) p[i] = bytes[m * E_lane + i];
+          for (uint32_t i = 0; i < E_lane; i++)
+            p[i] = bytes[m * E_lane + i];
         }
       }
     }
   } else if constexpr (kBits == 4) {
     // Pair adjacent elements within each tile, then write per-tile.
     static_assert(E_lane >= 2 && E_lane % 2 == 0);
-    constexpr bool kIsFp4 = std::is_same<TargetType, Float4E2M1>::value;
+    constexpr bool kIsFp4 = std::is_same<TargetType, Float4E2M1>::value ||
+                            std::is_same<TargetType, Float4E0M3>::value;
     uint8_t bytes[kElemsPerThread / 2];
     PRAGMA_UNROLL
     for (uint32_t m = 0; m < kTilesPerThread; m++) {
@@ -336,18 +378,13 @@ __global__ void hadamard_quant_input_wide(
               reg[m * E_lane + 2 * i] * inv_scale,
               reg[m * E_lane + 2 * i + 1] * inv_scale);
         } else {
-          uint32_t a = quant_one_value<TargetType>(
-              reg[m * E_lane + 2 * i], inv_scale) & 0xFu;
-          uint32_t b = quant_one_value<TargetType>(
-              reg[m * E_lane + 2 * i + 1], inv_scale) & 0xFu;
+          uint32_t a = quant_one_value<TargetType>(reg[m * E_lane + 2 * i], inv_scale) & 0xFu;
+          uint32_t b = quant_one_value<TargetType>(reg[m * E_lane + 2 * i + 1], inv_scale) & 0xFu;
           bytes[m * (E_lane / 2) + i] = static_cast<uint8_t>(a | (b << 4));
         }
       }
     }
-    uint8_t *gptr = reinterpret_cast<uint8_t *>(out_ptr)
-                    + (group_idx * kGroupSize
-                       + tile_slot * kTilesPerThread * kBlockSize) / 2
-                    + lane_in_tile * (E_lane / 2);
+    uint8_t *gptr = reinterpret_cast<uint8_t *>(out_ptr) + (group_idx * kGroupSize + tile_slot * kTilesPerThread * kBlockSize) / 2 + lane_in_tile * (E_lane / 2);
     PRAGMA_UNROLL
     for (uint32_t m = 0; m < kTilesPerThread; m++) {
       uint8_t *p = gptr + m * (kBlockSize / 2);

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -19,8 +20,7 @@ namespace ksana_llm {
 
 Status PagedAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                  std::shared_ptr<Context> context, int rank) {
-  AttentionLayer::Init(parameters, runtime_config, context, rank);
-  return Status();
+  return AttentionLayer::Init(parameters, runtime_config, context, rank);
 }
 
 Status PagedAttentionLayer::Forward(const PagedAttentionInputs& inputs, std::vector<Tensor>& output_tensors) {
@@ -33,9 +33,9 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   // Rebuild the Ascend/ATB-compatible tensor vector from the typed struct so the body below is
   // unchanged. The two QK-Norm weights are appended only when present (size() > 10 gates their use).
   std::vector<Tensor> input_tensors = {
-      *inputs.qkv_tensor,        *inputs.rotary_embedding_pos, *inputs.layers_slot_mapping,
+      *inputs.qkv_tensor,         *inputs.rotary_embedding_pos, *inputs.layers_slot_mapping,
       *inputs.layers_block_table, *inputs.k_cache_blocks_base,  *inputs.v_cache_blocks_base,
-      *inputs.seq_len_host,       *inputs.forward_shape,        *inputs.atb_attention_attr};
+      *inputs.context_len_device, *inputs.forward_shape,       *inputs.atb_attention_attr};
   if (inputs.query_layernorm_weight != nullptr && inputs.key_layernorm_weight != nullptr) {
     input_tensors.push_back(*inputs.query_layernorm_weight);
     input_tensors.push_back(*inputs.key_layernorm_weight);
@@ -47,17 +47,20 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   //   3: blocks_table shape [layer_num * batch_size * max_num_blocks_per_query], type int32_t
   //   4: k_cache shape [max_block_num, block_token_num, num_kv_heads, head_size]
   //   5: v_cache shape [max_block_num, block_token_num, num_kv_heads, head_size]
-  //   6: seq_len_host shape [batch_size], type int32_t
-  //   7: forward_shape (CUDA 13D + Kunlun [13]) — see forwarding_context.cpp.
-  //      PagedAttentionLayer reads shape[9] = dp_single_token_request_num as batch_size.
-  //   8: atb_attention_attr shape: [2], content: 0: layers_slot_mapping_dim_1; 1: max_num_blocks_per_query
+  //   6: context_len_device — DEVICE: context lengths [batch_size], int32
+  //   7: forward_shape; shape[9] = dp_single_token_request_num as batch_size
+  //   8: atb_attention_attr [2]: slot_mapping_dim_1, max_num_blocks_per_query
   // output_tensors:
   //   0: paged_attention_output
 
   int64_t batch_size = input_tensors[7].shape[9];
   int64_t hidden_units = static_cast<int64_t>(this->num_heads_) * this->head_size_;
+  // 混部：QKV 是 [prefill_tokens + decode_batch, qkv]。decode query 在尾巴
+  // （NVIDIA layout）。prefill 条数是 shape[7]，decode 条数是 shape[9]。
+  const int64_t qkv_rows = static_cast<int64_t>(input_tensors[0].shape[0]);
+  const int64_t prefill_tokens = (qkv_rows > batch_size) ? (qkv_rows - batch_size) : 0;
 
-  output_tensors[0].shape = {static_cast<uint64_t>(batch_size), static_cast<uint64_t>(hidden_units)};
+  output_tensors[0].shape = {static_cast<uint64_t>(prefill_tokens + batch_size), static_cast<uint64_t>(hidden_units)};
   output_tensors[0].dtype = input_tensors[0].dtype;
 
   namespace xpukernel = xpytorch::xpu::api;
@@ -65,24 +68,28 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   xdnn::Context* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream));
   auto* xpuctx = static_cast<xpukernel::Context*>(context_->device->ext->GetXpuKernelContext(stream));
 
-  T* qkv_ptr = input_tensors[0].GetPtr<T>();
+  int q_dim = num_heads_ * head_size_;
+  int kv_dim = num_kv_heads_ * head_size_;
+  int qkv_stride = q_dim + 2 * kv_dim;
+
+  T* qkv_ptr = input_tensors[0].GetPtr<T>() + prefill_tokens * qkv_stride;
   int64_t* positions = input_tensors[1].GetPtr<int64_t>();
   T* k_cache = input_tensors[4].GetPtr<T>();
   T* v_cache = input_tensors[5].GetPtr<T>();
-  int32_t* seq_len_host = input_tensors[6].GetPtr<int32_t>();
-  T* output = output_tensors[0].GetPtr<T>();
+  T* output = output_tensors[0].GetPtr<T>() + prefill_tokens * hidden_units;
 
   uint64_t* atb_attention_attr_ptr = input_tensors[8].GetPtr<uint64_t>();
   uint64_t slot_mapping_dim_1 = atb_attention_attr_ptr[0];
   uint64_t max_num_blocks_per_query = atb_attention_attr_ptr[1];
 
-  int32_t* slot_mapping = input_tensors[2].GetPtr<int32_t>() + this->layer_index_ * slot_mapping_dim_1;
+  // 拼接的 slot_mapping 是 [prefill 新 token ..., 每个 decode 1 个]。decode slot 在最后。
+  const uint64_t decode_slot_off =
+      (slot_mapping_dim_1 > static_cast<uint64_t>(batch_size)) ? (slot_mapping_dim_1 - batch_size) : 0;
+  int32_t* slot_mapping =
+      input_tensors[2].GetPtr<int32_t>() + this->layer_index_ * slot_mapping_dim_1 + decode_slot_off;
   int32_t* block_table =
       input_tensors[3].GetPtr<int32_t>() + this->layer_index_ * batch_size * max_num_blocks_per_query;
 
-  int q_dim = num_heads_ * head_size_;
-  int kv_dim = num_kv_heads_ * head_size_;
-  int qkv_stride = q_dim + 2 * kv_dim;
   int32_t total_token_num = static_cast<int32_t>(batch_size);  // decode: 1 token per sequence
 
   size_t q_bytes = static_cast<size_t>(batch_size) * q_dim * sizeof(T);
@@ -92,26 +99,28 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   T* k_cont = reinterpret_cast<T*>(reinterpret_cast<char*>(workspace) + q_bytes);
   T* v_cont = reinterpret_cast<T*>(reinterpret_cast<char*>(workspace) + q_bytes + kv_bytes);
 
+  const void* cos_sin_cache = rotary_embedding_klx_ ? rotary_embedding_klx_->GetCosSinCache() : nullptr;
+  const bool use_neox_cache = rotary_embedding_klx_.has_value() &&
+                              rotary_embedding_klx_->GetCosSinCacheLayout() == kunlun::CosSinCacheLayout::kNeox;
+
   // Fused path: split(QKV) + RMSNorm(Q,K) + RoPE(Q,K) in one kernel when qk_norm enabled.
   // Norm weights are kept in original dtype (T) — no fp32 cast needed.
   bool use_fused_split_norm_rope = false;
   if constexpr (std::is_same_v<T, float16> || std::is_same_v<T, bfloat16>) {
-    if ((use_qk_norm_ || enable_qk_pre_norm_before_rotary_pos_) && cos_sin_cache_neox_ptr_ != nullptr && !no_rope_ &&
-        input_tensors.size() > 10) {
+    if (!no_rope_ && use_neox_cache && input_tensors.size() > 10) {
       const T* q_norm_weight = input_tensors[9].GetPtr<T>(/*check_nullptr=*/false);
       const T* k_norm_weight = input_tensors[10].GetPtr<T>(/*check_nullptr=*/false);
       if (q_norm_weight != nullptr && k_norm_weight != nullptr) {
         int fused_ret = XpuSplitNormRopeNeox<T>(
-            xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache_neox_ptr_), q_norm_weight, k_norm_weight, positions,
-            q_cont, k_cont, v_cont, static_cast<int64_t>(total_token_num),
-            static_cast<int64_t>(max_position_embeddings_), static_cast<int64_t>(num_heads_),
-            static_cast<int64_t>(num_kv_heads_), static_cast<int64_t>(head_size_), static_cast<int64_t>(head_size_),
-            layernorm_eps_);
+            xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache), q_norm_weight, k_norm_weight, positions, q_cont,
+            k_cont, v_cont, static_cast<int64_t>(total_token_num), static_cast<int64_t>(max_position_embeddings_),
+            static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_kv_heads_), static_cast<int64_t>(head_size_),
+            static_cast<int64_t>(EffRotaryDim()), layernorm_eps_);
         if (fused_ret == 0) {
           use_fused_split_norm_rope = true;
         } else {
-          KLLM_LOG_WARNING << "PagedAttentionLayer: fused split_norm_rope_neox failed (ret=" << fused_ret
-                           << "), falling back to separate kernels";
+          return Status(RET_RUNTIME_FAILED,
+                        "PagedAttentionLayer: fused split_norm_rope_neox failed, ret=" + std::to_string(fused_ret));
         }
       }
     }
@@ -121,12 +130,13 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
     // Skipped for total_token_num == 1, where the split below is already a
     // zero-copy pointer alias and fusing would only add a QKV round-trip.
     if (!use_fused_split_norm_rope && !split_rope_fusion_failed_ && IsSplitRopeFusionEnabled() && !use_qk_norm_ &&
-        !enable_qk_pre_norm_before_rotary_pos_ && !no_rope_ && cos_sin_cache_ptr_ != nullptr && total_token_num > 1) {
-      int fused_ret = XpuSplitRopeNeox<T>(xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache_ptr_), positions,
-                                          q_cont, k_cont, v_cont, static_cast<int64_t>(total_token_num),
+        !enable_qk_pre_norm_before_rotary_pos_ && !no_rope_ && rotary_embedding_klx_.has_value() &&
+        total_token_num > 1) {
+      int fused_ret = XpuSplitRopeNeox<T>(xctx, qkv_ptr, reinterpret_cast<const T*>(cos_sin_cache), positions, q_cont,
+                                          k_cont, v_cont, static_cast<int64_t>(total_token_num),
                                           static_cast<int64_t>(max_position_embeddings_),
                                           static_cast<int64_t>(num_heads_), static_cast<int64_t>(num_kv_heads_),
-                                          static_cast<int64_t>(head_size_), static_cast<int64_t>(head_size_));
+                                          static_cast<int64_t>(head_size_), static_cast<int64_t>(EffRotaryDim()));
       if (fused_ret == 0) {
         use_fused_split_norm_rope = true;
       } else {
@@ -135,6 +145,11 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
                          << "), permanently falling back to separate kernels for this layer";
       }
     }
+  }
+
+  // The single NeoX table cannot be read by the compact-cache fallback kernel.
+  if (!use_fused_split_norm_rope && !no_rope_ && use_neox_cache) {
+    return Status(RET_RUNTIME_FAILED, "PagedAttentionLayer: NeoX cos/sin layout requires QK-norm fusion weights");
   }
 
   if (!use_fused_split_norm_rope) {
@@ -152,8 +167,7 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
     //     (modules/basic/paged_attention.cpp)，于是 QKV 那块内存降级为 scratch；
     //   - 紧接着 o_proj 直接把结果覆盖写进这块 scratch
     //     (modules/attention/common_attention.cpp)，原始 QKV 内容此后无人读取。
-    //   - XPU Graph 模式下 capture 的是整个 LayerForward（含 qkv_proj GEMM），
-    //     每次 replay 都会先重写该 buffer，就地修改对 replay 幂等。
+    //   - XPU Graph 录的是整个 LayerForward，replay 会先重写该 buffer。
     // residual 走独立的 local_residual_buffer_，与 hidden_buffer_0/1 无别名。
     if (total_token_num == 1) {
       q_cont = qkv_ptr;
@@ -188,14 +202,16 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
 
     // 2. RoPE
     if constexpr (std::is_same_v<T, float16> || std::is_same_v<T, bfloat16>) {
-      if (!no_rope_ && cos_sin_cache_ptr_ != nullptr) {
-        const int rot_dim = head_size_;
+      if (!no_rope_ && rotary_embedding_klx_.has_value() && !use_neox_cache) {
+        // rot_dim is the RoPE width, NOT head_size_ (see FlashAttentionLayer): partial-rotary
+        // models have a rotary_dim-wide cache, so head_size_ would over-read it.
+        const int rot_dim = EffRotaryDim();
         int rope_ret =
-            XpuRotaryEmbeddingNeox<T>(xctx, positions, q_cont, k_cont, reinterpret_cast<const T*>(cos_sin_cache_ptr_),
+            XpuRotaryEmbeddingNeox<T>(xctx, positions, q_cont, k_cont, reinterpret_cast<const T*>(cos_sin_cache),
                                       rot_dim, num_heads_, num_kv_heads_, head_size_, total_token_num);
 
         KLLM_CHECK_WITH_INFO(rope_ret == 0,
-            fmt::format("PagedAttentionLayer: XpuRotaryEmbeddingNeox failed, ret={}", rope_ret));
+                             fmt::format("PagedAttentionLayer: XpuRotaryEmbeddingNeox failed, ret={}", rope_ret));
       }
     }
   }  // end !use_fused_split_norm_rope
@@ -214,22 +230,15 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
 
   // 4. Paged Attention: Q vs cached K/V
   {
-    // Use block-table capacity as upper bound so the value stays valid across
-    // XPU Graph replay (where kernel args are frozen at capture time).
-    int64_t max_context_len = static_cast<int64_t>(max_num_blocks_per_query) * block_token_num_;
-
-    // seq_len may already reside on device (XPU Graph mode).
-    // Otherwise, copy from host into workspace tail on the compute stream.
-    int32_t* context_len_device =
-        reinterpret_cast<int32_t*>(reinterpret_cast<char*>(workspace) + q_bytes + 2 * kv_bytes);
-    if (input_tensors[6].location == MemoryLocation::LOCATION_HOST) {
-      MemcpyAsync(context_len_device, seq_len_host, batch_size * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
-                  context_->device->GetPrimaryComputeStream());
-    } else {
-      // XPU Graph mode: seq_len already resides on device; seq_len_host (the
-      // GetPtr result) is the device pointer here, so reuse it directly.
-      context_len_device = seq_len_host;
-    }
+    // context_len_device: DEVICE context lengths [batch_size], int32 (model_input->context_len_device,
+    // the ATB pack seq_len slot — the same buffer the MLA decode path reads). max_context_len is a
+    // tile/softmax hint only (per-seq KV length comes from context_len_device); graph capture freezes
+    // it at max_position_embeddings_. Empty columns stay 0 (Kunlun dummy ATB page 0).
+    KLLM_CHECK_WITH_INFO(input_tensors[6].location == MemoryLocation::LOCATION_DEVICE,
+                         "PagedAttentionLayer: input[6] (context_len_device) must be a DEVICE tensor.");
+    int32_t* context_len_device = input_tensors[6].GetPtr<int32_t>();
+    // TODO(zhongzhicao): 非graph时不需要冻结max_context_len
+    int64_t max_context_len = static_cast<int64_t>(max_position_embeddings_);
 
     float softmax_scale = 1.0f / std::sqrt(static_cast<float>(head_size_));
 

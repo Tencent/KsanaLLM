@@ -40,7 +40,7 @@ class GlobalCachePutTracker {
   // （SetPlanningTask 后 remaining.prefill_token_num==0；中间 split-fuse chunk 跳过）。
   void OnBatchDispatched(const std::vector<std::shared_ptr<InferRequest>>& running_reqs);
 
-  // Executor IPC 回调：某 device 上单个请求的 put 完成（可在非 scheduler 线程）。
+  // Executor IPC 或 worker 回包都会进这里。多机时卡号须已是全局编号（节点×每机卡数+本机卡号）。
   // fa_put_blocks / swa_put_blocks 为本卡本次 put 的 block 数。
   void OnDevicePutDone(int device_id, int64_t req_id, int fa_put_blocks = 0, int swa_put_blocks = 0);
 
@@ -58,6 +58,13 @@ class GlobalCachePutTracker {
   // 是否有延迟析构中的请求
   bool HasDeferredRequests() const;
 
+  // 指定 req_id 当前是否仍处于延迟析构中（即 DeferDestructionIfNeeded 返回 true 之后，
+  // TryFinishDeferred 尚未对它执行真正的 DestroyFinishedRequest）。调用方用于判断"刚才
+  // 被 SyncRecomputeRequest 延迟排队的请求，现在能否安全重新放回 waiting_queue"——
+  // 一旦不再延迟，说明真正的析构已经跑完，cache manager 侧状态已回到 kWaiting/干净，
+  // 重新入队才不会撞上 GetRequestPrefixBlockNumber 的状态守卫。
+  bool IsDeferred(int64_t req_id) const;
+
  private:
   struct PendingCompletion {
     int64_t req_id = 0;
@@ -69,6 +76,8 @@ class GlobalCachePutTracker {
 
   void TryFinishDeferred(int64_t req_id);
   void StampPutMetricsOnRequest(const PendingCompletion& completion);
+  // 记一次 SWA hold 时长（BeginSwaPutHold → EndSwaPutHold），并补一行可关联 ACCESS 的日志。
+  void ReportSwaHoldDuration(const PendingCompletion& completion, int64_t hold_begin_us);
 
   mutable std::mutex mutex_;
   int device_count_ = 1;
@@ -82,8 +91,11 @@ class GlobalCachePutTracker {
   std::unordered_map<int64_t, int64_t> deferred_start_us_;
   // 登记 put 时的 cache_manager，用于 put 完成后 EndSwaPutHold（多 DP 时各请求可能不同）。
   std::unordered_map<int64_t, std::shared_ptr<CacheManagerInterface>> pending_cache_managers_;
-  // 登记 put 时的 Request，用于完成后写 access-log 指标并唤醒 WaitGlobalCachePutDone。
+  // 登记 put 时的 Request，用于完成后写 access-log 指标并清除 pending 标记。
   std::unordered_map<int64_t, std::shared_ptr<Request>> pending_requests_;
+  // SWA put hold 起点：BeginSwaPutHold 时记录，Drain 里算完 hold_ms 后擦除。
+  // 与请求侧无关：请求路径不等待 put，这里仍然能给出块被扣住的时长。
+  std::unordered_map<int64_t, int64_t> swa_hold_begin_us_;
   // 各卡 put 计数累加（完成前）。
   std::unordered_map<int64_t, int> pending_fa_put_blocks_;
   std::unordered_map<int64_t, int> pending_swa_put_blocks_;

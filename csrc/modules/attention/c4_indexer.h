@@ -33,8 +33,13 @@ class C4Indexer {
   // Outputs:
   //   - q_indexer_tensors: qr projected by wq_b [total_tokens, n_heads, head_dim]
   //   - topk_indices: top-k block indices [total_tokens, index_topk]
+  // CP-local mode (PCP, both non-null): x/qr stay FULL-sequence for the K side (compressor's compressed
+  //   KV must be global), while cp_local_x/cp_local_qr drive the Q side (weights_proj/wq_b/top-k rows)
+  //   at THIS rank's zigzag-local token count only. dp_context_tokens (see PrepareCpLocalFlashIndexer)
+  //   is the local prefill count in this mode, so the flash branch scores local Q against global K.
   Status Forward(const Tensor& x, const Tensor& qr, const Tensor& workspace, std::vector<Tensor>& q_indexer_tensors,
-                 Tensor& topk_indices, ForwardingContext& forwarding_context);
+                 Tensor& topk_indices, ForwardingContext& forwarding_context, const Tensor* cp_local_x = nullptr,
+                 const Tensor* cp_local_qr = nullptr);
 
  private:
   const int layer_idx_;
@@ -44,8 +49,6 @@ class C4Indexer {
   size_t head_dim_;    // index head dimension (dsa_config.index_head_dim)
   size_t index_topk_;  // top-k value (dsa_config.index_topk)
   size_t block_size_;  // block size for KV cache
-
-  static constexpr size_t kC4Ratio = 4;
 
   // Linear layers
   std::unique_ptr<Linear> wq_b_;          // Query projection (q_lora_rank -> n_heads * head_dim)

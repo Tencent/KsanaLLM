@@ -4,10 +4,13 @@
 
 #include "runtime/infer_request.h"
 
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <sstream>
 #include <vector>
+
+#include "configure/environment.h"
 #include "profiler/timer.h"
 #include "runtime/infer_stage.h"
 #include "utils/memory_utils.h"
@@ -27,12 +30,14 @@ void StampOnce(std::atomic<uint64_t> &slot) {
 
 InferRequest::InferRequest(std::shared_ptr<Request> &request, const int index)
     : req_id(request->req_ids[index]),
+      internal_warmup(request->internal_warmup),
       logits_custom_length(request->logits_custom_length),
       input_tokens(request->input_tokens),
       input_refit_embedding(request->input_refit_embedding),
       output_tokens(std::get<0>(request->output_group[index])),
       logprobs(std::get<1>(request->output_group[index])),
       return_cache_stat(request->return_cache_stat),
+      clear_prefix_cache(request->clear_prefix_cache),
       cache_stat(request->cache_stat),
       request_target(request->request_target),
       response(request->response),
@@ -42,6 +47,8 @@ InferRequest::InferRequest(std::shared_ptr<Request> &request, const int index)
       abort_waiter(request->abort_waiter),
       structured_generator_config(request->structured_generator_config),
       finished(request->finisheds[index]),
+      finish_reason(request->finish_reasons[index]),
+      matched_stop(request->matched_stops[index]),
       aborted(request->aborted),
       finish_status(request->finish_status),
       output_mutex(request->output_mutex),
@@ -186,6 +193,35 @@ void InferRequest::SetKvCachedTokenNum(size_t num) {
   prefix_cache_len = num;
 }
 
+// 关开关时零开销返回。persist 全 0；prefill 阶段把 fa_cached 写成 FA 命中 token 数并在后续 chunk 沿用。
+void InferRequest::ApplySwaEncoderReplayAfterAllocate(std::shared_ptr<CacheManagerInterface> cache_manager,
+                                                      size_t shared_block_num, bool is_first_prefill_step) {
+  // 关开关时零开销返回，调用方不必先读 CacheManagerConfig。
+  if (cache_manager == nullptr) {
+    return;
+  }
+  CacheManagerConfig cfg;
+  Singleton<Environment>::GetInstance()->GetCacheManagerConfig(cfg);
+  if (!cfg.enable_swa_encoder_replay) {
+    return;
+  }
+  // persist 与 FA cached_blocks 下标对齐；只按 SWA 块数会在 hit>0 时越界回落到现网入库。
+  const size_t persist_len = std::max(kv_cache_blocks.size(), swa_kv_cache_blocks.size());
+  swa_block_persist.assign(persist_len, 0);
+  cache_manager->SetSwaBlockPersist(req_id, swa_block_persist);
+  // FA 边界对同一请求恒定：分块 prefill 的后续 chunk 起点可能仍落在 FA 前缀内（首个 chunk 推进不足一个
+  // SWA 窗口时），若这些步把 fa_cached 归零，compressor 会重写共享前缀树的 FA 行。因此 prefill 阶段沿用
+  // 首次算出的边界，离开 prefill（decode/draft）后清零，避免影响边界之外的位置。
+  if (is_first_prefill_step) {
+    fa_cached_token_num = shared_block_num * block_token_num;
+  } else if (infer_stage != InferStage::kContext) {
+    fa_cached_token_num = 0;
+  }
+  KLLM_LOG_DEBUG << "encoder replay after allocate req_id=" << req_id << " persist_len=" << persist_len
+                 << " persist_ones=0 fa_cached=" << fa_cached_token_num << " shared_blocks=" << shared_block_num
+                 << " fa_blocks=" << kv_cache_blocks.size() << " swa_blocks=" << swa_kv_cache_blocks.size();
+}
+
 void InferRequest::SetCacheHitStatus(size_t shared_token_num, bool is_first_prefill_step) {
   if (!return_cache_stat || infer_stage != InferStage::kContext || !is_first_prefill_step) {
     return;
@@ -245,9 +281,11 @@ void InferRequest::ResetPrefillingTokens() {
   infer_stage = InferStage::kContext;
   prefilling_tokens_ = output_tokens;
   kv_cached_token_num = 0;
+  fa_cached_token_num = 0;
   step = 0;
   suggested_draft_num = 0;
   prefix_cache_len = 0;
+  next_eligible_schedule_step_ = 0;
   remaining_workload_.Reset();
   remaining_workload_.prefill_token_num = prefilling_tokens_.size();
 
@@ -264,8 +302,7 @@ void InferRequest::ResetPrefillingTokens() {
 void InferRequest::AppendCachedTokens(const std::vector<int> &tokens) {
   std::lock_guard<std::mutex> guard(output_mutex);
   KLLM_LOG_DEBUG << "InferRequest::AppendCachedTokens: req_id=" << req_id << ", appending " << tokens.size()
-                 << " tokens"
-                 << ", output_tokens_before=" << output_tokens.size()
+                 << " tokens" << ", output_tokens_before=" << output_tokens.size()
                  << ", prefilling_tokens_before=" << prefilling_tokens_.size();
   for (int token : tokens) {
     output_tokens.push_back(token);
@@ -305,11 +342,13 @@ void InferRequest::SetPlanningTask() {
 void InferRequest::RetireChunkedReqs() {
   KLLM_CHECK_WITH_INFO(inflight_count_ > 0 && IsSplitPrefillStep(),
                        "RetireChunkedReqs precondition violated" + ScheduleStateToStr());
-  KLLM_CHECK(generated_tokens.empty());
+  // A previously retired middle chunk may already have staged its result;
+  // the existing skip count still owns that event.
+  KLLM_CHECK(generated_tokens.empty() || inflight_update_skip_count_ > 0);
   KLLM_CHECK(accepted_tokens.empty());
   KLLM_CHECK(draft_tokens.size() == 0);
 
-  kv_cached_token_num = forwarding_tokens.size();
+  SetKvCachedTokenNum(forwarding_tokens.size());
   remaining_workload_.generated_token_num = 0;
   remaining_workload_.draft_token_num = 0;
   planning_workload_.Reset();
@@ -345,6 +384,7 @@ bool InferRequest::UpdateAfterInflightTaskFinished() {
 
   // placeholder 回填后需清空 generated_tokens, 防止下次 LaunchPlanningTask 重复 append (见函数末尾).
   bool fast_path_placeholder_consumed = false;
+  size_t fast_path_placeholder_pos = 0;
 
   // If task is prefill task and not the last step, drop draft_tokens.
   // generated_tokens should be empty.
@@ -363,9 +403,11 @@ bool InferRequest::UpdateAfterInflightTaskFinished() {
       // Accumulate MTP/draft acceptance stats for access-log hit-rate.
       mtp_draft_token_num_ += forwarding_tokens_draft_num;
       mtp_hit_token_num_ += accepted_tokens.size();
+      ++mtp_verify_ct_;
       if (req_ctx) {
         (*req_ctx)["mtp_draft_tokens"] = std::to_string(mtp_draft_token_num_);
         (*req_ctx)["mtp_hit_tokens"] = std::to_string(mtp_hit_token_num_);
+        (*req_ctx)["mtp_verify_ct"] = std::to_string(mtp_verify_ct_);
       }
       accepted_tokens.clear();
     }
@@ -378,10 +420,16 @@ bool InferRequest::UpdateAfterInflightTaskFinished() {
       KLLM_CHECK_WITH_INFO(pos < forwarding_tokens.size(), "Placeholder pos out of range" + ScheduleStateToStr());
       forwarding_tokens[pos] = generated_tokens[0];
       fast_path_placeholder_consumed = true;
+      fast_path_placeholder_pos = pos;
     }
 
     // append new tokens to output_tokens
     output_tokens.insert(output_tokens.end(), generated_tokens.begin(), generated_tokens.end());
+    // pd_v2 Prefill finishes after this step; keep the drafts it proposed so the completion
+    // can hand them to Decode (PdV2PrefillCompletion reads them under output_mutex).
+    if (request_ptr != nullptr && request_ptr->is_pd_v2_prefill) {
+      request_ptr->pd_v2_prefill_draft_tokens = draft_tokens.mtp;
+    }
     // GenerationController makes sure eos only appears at the end of accepted_tokens + generated_tokens
     if (std::find(sampling_config.stop_token_ids.begin(), sampling_config.stop_token_ids.end(), output_tokens.back()) !=
         sampling_config.stop_token_ids.end()) {
@@ -391,8 +439,10 @@ bool InferRequest::UpdateAfterInflightTaskFinished() {
     }
     output_mutex.unlock();
   }
-  // current token has kv_cache
-  kv_cached_token_num = forwarding_tokens.size();
+  // The replacement token is the query of the newer in-flight decode step;
+  // it becomes cached only after that step executes. SetKvCachedTokenNum also
+  // keeps prefix_cache_len in sync for GetType / skip.
+  SetKvCachedTokenNum(fast_path_placeholder_consumed ? fast_path_placeholder_pos : forwarding_tokens.size());
 
   // generated token and draft token are new workload to be processed
   remaining_workload_.generated_token_num = generated_tokens.size();
@@ -434,7 +484,7 @@ void InferRequest::ResetInflightTask() {
   // pending_placeholder_positions_ 在 UpdateAfterInflightTaskFinished 中随 oldest retire 一并 pop, 此处不处理.
 }
 
-void InferRequest::LaunchPlanningTask(bool use_placeholder_for_last_token) {
+void InferRequest::LaunchPlanningTask(bool use_placeholder_for_last_token, size_t schedule_id) {
   KLLM_CHECK_WITH_INFO(!planning_task_.IsEmpty(), "No planning_task" + ScheduleStateToStr());
   // inflight 容量由 BatchScheduler 的 max_depth 约束 (slow=1, fast=2).
   // placeholder 仅当已有在飞 step: 其真实末位 token 尚未经 IPC 回到 Engine.
@@ -444,9 +494,15 @@ void InferRequest::LaunchPlanningTask(bool use_placeholder_for_last_token) {
   }
   assert(planning_task_.workload.GetTokenNum() > 0);
 
+  // A prefix replay boundary belongs to the whole prefill, not to one chunk.
+  if (planning_task_.workload.prefill_token_num == 0) {
+    fa_cached_token_num = 0;
+  }
+
   // 选取要写入的 inflight slot.
   ScheduleTask &new_inflight = inflight_tasks_[inflight_count_];
   new_inflight = planning_task_;
+  new_inflight.schedule_id = schedule_id;
   planning_task_.Reset();
   // pd_v2: when kv_from_remote == true the peer Prefill RDMA-wrote K/V
   // for the prompt and PdV2DecodeHook::OnPrefillComplete pre-populated
@@ -482,8 +538,15 @@ void InferRequest::LaunchPlanningTask(bool use_placeholder_for_last_token) {
       SetKvCachedTokenNum(new_inflight.workload.prefill_start_offset);
     }
 
-    // 末步 prefill 追加 draft; IsSplitPrefillStep 读 oldest inflight (slow path 下即本次新 push 的 task).
-    if (!IsSplitPrefillStep()) {
+    // The scheduler owns the split-fuse stage decision; do not re-derive it from a workload
+    // that prefix/recompute handling may have rewritten after admission. A zero sampling
+    // workload is the explicit bounded-replay opt-in; other models retain their existing
+    // middle-chunk draft/sampling behavior.
+    const bool suppress_middle_output = !is_last_prefill_step && new_inflight.workload.sampling_token_num == 0;
+    if (suppress_middle_output) {
+      new_inflight.workload.sampling_token_num = 0;
+      new_inflight.workload.draft_token_num = 0;
+    } else {
       const std::vector<int> &all_draft_tokens = draft_tokens.GetDraftTokens();
       const size_t draft_token_num = all_draft_tokens.size();
       forwarding_tokens.insert(forwarding_tokens.end(), all_draft_tokens.begin(), all_draft_tokens.end());
@@ -505,14 +568,12 @@ void InferRequest::LaunchPlanningTask(bool use_placeholder_for_last_token) {
       KLLM_CHECK_WITH_INFO(generated_tokens.size() <= 1,
                            "Fast path placeholder currently only supports kStepGenerateTokenNum=1, generated_tokens>1" +
                                ScheduleStateToStr());
-      if (generated_tokens.empty()) {
-        forwarding_tokens.push_back(kFastPathPlaceholderTokenId);
-        pending_placeholder_positions_.push_back(forwarding_tokens.size() - 1);
-        effective_generated_num = 1;  // workload 按 1 个 generated token 计
-      } else {
-        // 防御: 已有真实 token 时优先使用 (正常 fast path 流水线不应走到此分支).
-        forwarding_tokens.insert(forwarding_tokens.end(), generated_tokens.begin(), generated_tokens.end());
-      }
+      // The older in-flight step owns this token. Even if its host callback
+      // has staged the result, EDS must apply that event before Engine state
+      // consumes it; keep this launch as a placeholder unconditionally.
+      forwarding_tokens.push_back(kFastPathPlaceholderTokenId);
+      pending_placeholder_positions_.push_back(forwarding_tokens.size() - 1);
+      effective_generated_num = 1;
     } else {
       forwarding_tokens.insert(forwarding_tokens.end(), generated_tokens.begin(), generated_tokens.end());
     }
@@ -549,6 +610,7 @@ std::string InferRequest::ScheduleStateToStr() const {
      << ", planning_task_=" << planning_task_.workload.ToString()
      << ", remaining_workload_=" << remaining_workload_.ToString()
      << ", planning_workload_= " << planning_workload_.ToString()
+     << ", next_eligible_schedule_step=" << next_eligible_schedule_step_
      << ", forwarding_tokens.size=" << forwarding_tokens.size() << ", generated_tokens=" << Vector2Str(generated_tokens)
      << ", accepted_tokens=" << Vector2Str(accepted_tokens)
      << ", draft_tokens=" << Vector2Str(draft_tokens.GetDraftTokens())

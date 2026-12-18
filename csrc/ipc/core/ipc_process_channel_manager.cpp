@@ -15,7 +15,8 @@
 
 namespace ksana_llm {
 
-IpcProcessChannelManager::IpcProcessChannelManager(size_t executor_num, int executor_id, bool is_engine) {
+IpcProcessChannelManager::IpcProcessChannelManager(size_t executor_num, int executor_id, bool is_engine,
+                                                   int64_t write_timeout_ms) {
   if (executor_num == 0 || executor_num >= 64) {
     KLLM_THROW(fmt::format("Invalid executor_num: {}, must be in range [1, 63]", executor_num));
   }
@@ -27,6 +28,7 @@ IpcProcessChannelManager::IpcProcessChannelManager(size_t executor_num, int exec
   is_engine_ = is_engine;
   executor_id_ = executor_id;
   executor_num_ = executor_num;
+  write_timeout_ms_ = write_timeout_ms;
 
   // get shared memory name from environment if existed.
   const char* ksana_ipc_name = std::getenv("KSANA_IPC_NAME");
@@ -164,7 +166,7 @@ void IpcProcessChannelManager::InitializeIpcPtrs() {
 
 void IpcProcessChannelManager::InitializeIpcChannels() {
   broadcast_channel_ = std::make_shared<IpcProcessChannel>(broadcast_meta_ptr_, broadcast_data_ptr_, executor_num_,
-                                                           executor_id_, true, is_engine_);
+                                                           executor_id_, true, is_engine_, write_timeout_ms_);
 
   engine2executor_channels_.resize(executor_num_);
   executor2engine_channels_.resize(executor_num_);
@@ -173,19 +175,19 @@ void IpcProcessChannelManager::InitializeIpcChannels() {
     for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
       engine2executor_channels_[executor_id] = std::make_shared<IpcProcessChannel>(
           engine2executor_meta_ptrs_[executor_id], engine2executor_data_ptrs_[executor_id], executor_num_, executor_id,
-          false, is_engine_);
+          false, is_engine_, write_timeout_ms_);
       executor2engine_channels_[executor_id] = std::make_shared<IpcProcessChannel>(
           executor2engine_meta_ptrs_[executor_id], executor2engine_data_ptrs_[executor_id], executor_num_, executor_id,
-          false, is_engine_);
+          false, is_engine_, write_timeout_ms_);
     }
   } else {
     // For executor, just create channels between engine and current executor, leave nullptr for other executors.
     engine2executor_channels_[executor_id_] = std::make_shared<IpcProcessChannel>(
         engine2executor_meta_ptrs_[executor_id_], engine2executor_data_ptrs_[executor_id_], executor_num_, executor_id_,
-        false, is_engine_);
+        false, is_engine_, write_timeout_ms_);
     executor2engine_channels_[executor_id_] = std::make_shared<IpcProcessChannel>(
         executor2engine_meta_ptrs_[executor_id_], executor2engine_data_ptrs_[executor_id_], executor_num_, executor_id_,
-        false, is_engine_);
+        false, is_engine_, write_timeout_ms_);
   }
 }
 

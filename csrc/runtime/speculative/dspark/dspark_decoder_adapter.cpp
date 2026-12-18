@@ -35,8 +35,8 @@ SpecSchedulingInfo DSparkDecoderAdapter::GetSchedulingInfo() const {
 
 void DSparkDecoderAdapter::ExecuteForward(SpecContext& ctx) {
   if (!dspark_decoder_ || !ctx.reqs || !ctx.hidden_unit || !ctx.schedule_output) return;
-  dspark_decoder_->ExecuteForward(*ctx.reqs, ctx.hidden_unit, ctx.schedule_output, model_executor_, model_sampler_,
-                                  model_builder_, model_instance_);
+  STATUS_CHECK_FAILURE(dspark_decoder_->ExecuteForward(*ctx.reqs, ctx.hidden_unit, ctx.schedule_output, model_executor_,
+                                                       model_sampler_, model_builder_, model_instance_));
 }
 
 void DSparkDecoderAdapter::PreMainForward(SpecContext& ctx) {
@@ -77,15 +77,11 @@ bool DSparkDecoderAdapter::IsCombinableWith(const SpeculativeDecoderInterface* o
 }
 
 // Reverse static registration: DSpark resource estimation.
-// Parser-phase estimator: mtp_step_num proxies dspark_block_size
-// (overridden in schedule_config_parser.cpp:937-949).
-// False-positive in MTP models is harmless — the DSpark adapter
-// rejects registration at post-init time via GetDSparkBlockSize().
 namespace {
 
 SpeculativeResourceProfile DSparkEstimateProfile(const BatchSchedulerConfig& cfg) {
   SpeculativeResourceProfile profile;
-  if (cfg.mtp_step_num > 0) {
+  if (cfg.mtp_step_num > 0 && cfg.dspark_block_size > 0) {
     // cfg.mtp_step_num overrides dspark_block_size at config parse time
     // (schedule_config_parser.cpp:944-954), so it is the canonical block_size here.
     auto info = DSparkDecoder::ComputeSchedulingInfo(cfg.mtp_step_num);

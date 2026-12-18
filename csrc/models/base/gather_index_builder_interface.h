@@ -26,6 +26,10 @@ class GatherIndexBuilderInterface {
 
   // Return the gather index tensor used by AssembleTokensHiddenLayer during MTP forward.
   virtual Tensor* GetGatherTensor() = 0;
+
+  // Drop all recorded per-request positions. Called by the decoder before a fresh main forward so stale
+  // positions from a previous scheduling step cannot leak into this step's gather indices. Default no-op.
+  virtual void Clear() {}
 };
 
 }  // namespace ksana_llm

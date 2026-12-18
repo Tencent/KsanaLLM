@@ -4,6 +4,8 @@
 
 #include "models/qwen2_moe/qwen2_moe_model.h"
 
+#include "modules/basic/layernorm.h"
+
 namespace ksana_llm {
 
 Qwen2MoeDecoderLayer::Qwen2MoeDecoderLayer(int layer_idx, TensorBuffer* moe_buffer, TensorBuffer* share_gating_buffer,
@@ -30,14 +32,14 @@ Qwen2MoeDecoderLayer::Qwen2MoeDecoderLayer(int layer_idx, TensorBuffer* moe_buff
 
   // MoE related blocks
   expert_gates_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
-                                           model_creation_config.attn_config.model_config.quant_config.backend);
+                                           model_creation_config.attn_config.layer_info.quant_backend);
   moes_ = std::make_shared<MoE>(layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight",
                                 layer_prefix + ".mlp.experts.down_proj.weight", creation_context,
                                 MoeScaleNormMode::NO_NORM);
   shared_mlps_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config,
                                                  ".mlp.shared_expert.{}.weight");
   shared_expert_gates_ = std::make_shared<Linear>(layer_prefix + ".mlp.shared_expert_gate.weight", creation_context,
-                                                  model_creation_config.attn_config.model_config.quant_config.backend);
+                                                  model_creation_config.attn_config.layer_info.quant_backend);
 
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
   muls_ = std::make_shared<Mul>(creation_context);
@@ -120,21 +122,20 @@ Status Qwen2MoeDecoderLayer::ForwardMlp(std::vector<Tensor>& hidden_buffer_tenso
   return Status();
 }
 
-Status Qwen2Moe::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) {
+Status Qwen2Moe::GetModelRunConfig(ModelRunConfig& model_run_config) {
   model_run_config.position_encoding = PositionEncoding::ROPE;
   model_run_config.layernorm_position = LayerNormPosition::PRE_NORM;
   return Status();
 }
 
 Status Qwen2Moe::CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) {
-  auto& model_config = model_creation_config.attn_config.model_config;
-  DataType weight_type = model_config.weight_data_type;
+  DataType weight_type = Singleton<Environment>::GetInstance()->GetBaseModelConfig()->weight_data_type;
 
   size_t max_token_num = creation_context.runtime_config.max_step_token_num;
   share_gating_buffer_ =
       creation_context.buffer_mgr_->CreateBufferTensor("share_gating_buffer_", {max_token_num}, weight_type);
 
-  size_t moe_buffer_size = max_token_num * model_config.hidden_units;
+  size_t moe_buffer_size = max_token_num * Singleton<Environment>::GetInstance()->GetBaseModelConfig()->hidden_units;
   moe_buffer_ = creation_context.buffer_mgr_->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
@@ -158,12 +159,12 @@ Status Qwen2Moe::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext
 /* **************************************
  * Qwen2MoeModel
  */
-Qwen2MoeModel::Qwen2MoeModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                             std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+Qwen2MoeModel::Qwen2MoeModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                             std::shared_ptr<BaseWeight> base_weight,
                              std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context) {
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
-  qwen2moe_.GetModelRunConfig(model_run_config, model_config);
+  qwen2moe_.GetModelRunConfig(model_run_config);
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
 

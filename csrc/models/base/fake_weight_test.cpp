@@ -7,7 +7,6 @@
 
 #include "device/device_types.h"
 #include "models/base/fake_weight_for_test.h"
-#include "models/common/common_config.h"
 #include "utils/tensor_test_helper.h"
 
 #include "tests/test.h"
@@ -18,8 +17,14 @@ using namespace ksana_llm;
 class FakeWeightTest : public testing::Test {
  protected:
   void SetUp() override {
-    nlohmann::json config_json = nlohmann::json::parse("{}");
-    PrepareCommonModelAttributes(config_json, model_config_);
+    model_config_.head_num = 32;
+    model_config_.num_key_value_heads = 32;
+    model_config_.inter_size = 11008;
+    model_config_.vocab_size = 32000;
+    model_config_.num_layer = 32;
+    model_config_.hidden_units = 4096;
+    model_config_.size_per_head = 128;
+    model_config_.rotary_embedding = 128;
     runtime_config_.parallel_basic_config.tensor_parallel_size = 1;
     model_config_.weight_data_type = TYPE_FP16;
   }
@@ -28,7 +33,7 @@ class FakeWeightTest : public testing::Test {
 
  protected:
   int rank_ = 0;
-  ModelConfig model_config_;
+  BaseModelConfig model_config_;
   RuntimeConfig runtime_config_;
 };
 

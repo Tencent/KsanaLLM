@@ -1,0 +1,68 @@
+setting:
+  global:
+    tensor_para_size: 1
+    pipeline_para_size: 1
+    attn_data_para_size: 1
+    expert_world_size: 1
+    expert_para_size: 1
+    enable_lora_adapter: false
+    device: gpu
+    # GDN（linear attention）投影的 INT8 (W8A8) 量化，默认关。只量化
+    # linear_attn.{in_proj_qkv,in_proj_z,out_proj}；in_proj_ba 不量化（只有 32 列，且喂
+    # sigmoid/softplus+exp 的衰减门，量化只有精度风险）。conv1d 与 GDN core
+    # （conv/gating/delta rule/rms_norm_gated）没有 INT8 算子，保持 bf16 + FP32 state。
+    enable_gdn_int8: false
+    # 稠密 MLP 的 INT8 (W8A8)，默认关。量化 mlp.gate_up_proj 与 mlp.down_proj 两个权重
+    # （per-output-channel fp32 scale），forward 侧不改代码 —— MatMulLayerFactory 看到
+    # (TYPE_INT8, weight_scales) 就自动路由到 KunlunInt8MatMulLayer，激活的 per-token 量化在
+    # kernel 内做。MLP 的算子融合**不依赖这个开关**，它已经是融合态：gate+up 合并成一次 GEMM，
+    # 激活是 XpuRowBasedSiluMul 单 kernel（按行切半 + silu + 乘）。开这个开关后整条 MLP 是
+    # 「INT8 GEMM(含量化) → 融合 silu_mul → INT8 GEMM(含量化)」。
+    # 注意 W8A8 对精度的压力比 W8A16 大，且本模型只有 0.8B，建议开之前先测输出质量。
+    enable_mlp_int8: false
+    # lm_head 的 INT8 (W8A8)，默认关，与上面两个独立。量化 lm_head.weight（[vocab/tp, hidden]，
+    # per-output-channel fp32 scale）；forward 侧不改代码（lm_head 就是一个 Linear，工厂按
+    # (TYPE_INT8, weight_scales) 自动路由到 KunlunInt8MatMulLayer）。
+    # 收益：tie_word_embeddings 时它是整模型最大的单个权重（248320×1024），bf16→int8 省一半显存。
+    # ⚠ 也是三个 INT8 开关里精度风险最高的：这个 GEMM 直接产出 logits、直接决定 argmax，
+    # 建议单独开、单独看输出质量。
+    enable_lm_head_int8: false
+    # 整模型按 FP16 跑，权重在加载期统一转换（默认关）。改 weight_data_type 一处即可：
+    # inter_data_type / buffer dtype / MatMulLayer 分派 / KV cache auto dtype / loader 转换目标
+    # 全部由它派生 ⇒ 与"原生 fp16 checkpoint"不可区分。FP8 checkpoint 会被显式忽略。
+    # 注意 GDN 的 prefill delta rule **两种 dtype 都走 chunked**（xfa::gated_delta_net）；
+    # fp16 激活时其 T_AUX 也是 fp16，而 state 池恒 FP32，转换发生在 XpuGdnRecGather/Scatter
+    # （见 gdn_kernel_wrapper.h 的 GdnAuxDtype）。
+    force_fp16: false
+  batch_scheduler:
+    waiting_timeout_in_ms: 600000
+    max_waiting_queue_len: 100
+    max_step_tokens: 8192
+    max_batch_size: 128
+    max_token_len: 128
+    mtp_step_num: 0
+    # 当前暂不支持prefix cache
+    enable_auto_prefix_cache: false
+    enable_intra_batch_prefix_cache: true
+    split_fuse_token_num: 0
+  cache_manager:
+    swa_block_num_ratio: 0.5
+    mamba_block_num_ratio: 0
+  block_manager:
+    block_token_num: 16
+    reserved_device_memory_ratio: 0.05
+    lora_deivce_memory_ratio: 0.0
+    lora_host_memory_factor: 10.0
+    block_device_memory_ratio: 0.6
+    block_host_memory_factor: 0.0
+    prefix_cache_len: 0
+  profiler:
+    stat_interval_second: 5
+    stat_buffer_size: 1024
+    report_threadpool_size: 4
+  tokenization:
+    add_special_tokens: true
+    skip_special_tokens: true
+model_spec:
+  base_model:
+    model_dir: /data1/models/Qwen3.5-0.8B/

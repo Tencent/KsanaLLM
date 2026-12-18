@@ -33,8 +33,8 @@ class Waiter {
 
   Waiter() = delete;
 
-  // Wait until zero.
-  void Wait();
+  // Wait until zero. Returns false when Stop() wakes the waiter.
+  bool Wait();
 
   void Notify();
 

@@ -4,7 +4,6 @@
 #pragma once
 
 #include "configure/environment.h"
-#include "configure/model_config_parser.h"
 #include "models/common/common_model.h"
 #include "models/common/model_interface.h"
 #include "runtime/forward_request.h"
@@ -12,6 +11,7 @@
 #include "utils/utils.h"
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
+#include "layers/gather_first_dim_layer.h"
 #include "layers/matmul_base_layer.h"
 #include "models/common/simple_decoder_layer.h"
 #include "models/communicator/tp_communicator.h"
@@ -51,7 +51,7 @@ class BgeRerankerMinicpm : public ModelInterface {
   BgeRerankerMinicpm() {}
   ~BgeRerankerMinicpm() = default;
 
-  Status GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) override;
+  Status GetModelRunConfig(ModelRunConfig& model_run_config) override;
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override;
   Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) override;
 
@@ -61,8 +61,8 @@ class BgeRerankerMinicpm : public ModelInterface {
 
 class BgeRerankerMinicpmModel : public CommonModel {
  public:
-  BgeRerankerMinicpmModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                          std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+  BgeRerankerMinicpmModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                          std::shared_ptr<BaseWeight> base_weight,
                           std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
   ~BgeRerankerMinicpmModel() {}
 
@@ -84,12 +84,11 @@ class BgeRerankerMinicpmModel : public CommonModel {
   using CommonModel::rank_;
 
   using CommonModel::GetHiddenUnitBufferTensors;
-  using CommonModel::model_config_;
   using CommonModel::model_run_config_;
 
  private:
-  std::shared_ptr<BaseLayer> add_layer_;
   std::shared_ptr<MatMulBaseLayer> lm_head_proj_layer_;
+  std::unique_ptr<GatherFirstDimLayer> gather_first_dim_layer_;
   BgeRerankerMinicpm bge_reranker_minicpm_;
 };
 

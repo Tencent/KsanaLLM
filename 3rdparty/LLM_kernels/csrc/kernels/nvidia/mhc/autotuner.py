@@ -3,11 +3,16 @@
 # ==============================================================================
 import os
 import shutil
+import atexit
+import tempfile
 
-TILELANG_CACHE_DIR = "/tmp/tilelang_autotuner/cache"
-if os.path.exists(TILELANG_CACHE_DIR):
-    shutil.rmtree(TILELANG_CACHE_DIR)
-os.environ['TILELANG_CACHE_DIR'] = TILELANG_CACHE_DIR
+# The parallel launcher supplies a private directory for each child. Standalone
+# invocations also need private caches so concurrent builds cannot delete theirs.
+if 'TILELANG_CACHE_DIR' not in os.environ:
+    cache_dir = tempfile.mkdtemp(prefix="mhc-tilelang-")
+    os.environ['TILELANG_CACHE_DIR'] = cache_dir
+    atexit.register(shutil.rmtree, cache_dir, ignore_errors=True)
+TILELANG_CACHE_DIR = os.environ['TILELANG_CACHE_DIR']
 
 
 def compile_cuda(prim_func, 

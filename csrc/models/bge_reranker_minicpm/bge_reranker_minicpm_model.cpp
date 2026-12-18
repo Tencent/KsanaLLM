@@ -4,6 +4,9 @@
 
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_model.h"
 #include "layers/add_layer.h"
+#include "layers/gather_first_dim_layer.h"
+#include "layers/input_refit_layer.h"
+#include "models/bge_reranker_minicpm/bge_reranker_minicpm_config.h"
 #include "modules/basic/linear.h"
 
 namespace ksana_llm {
@@ -28,7 +31,7 @@ BgeScaledDecoderLayer::BgeScaledDecoderLayer(int layer_idx, bool is_neox, bool a
   attn_add_layer_ = std::make_shared<AddMul>(scale_depth, 1.0f, creation_context);
   mlp_add_layer_ = std::make_shared<AddMul>(scale_depth, 1.0f, creation_context);
 
-  bool use_qk_norm = model_creation_config.attn_config.use_qk_norm;
+  bool use_qk_norm = model_creation_config.attn_config.layer_info.base_cfg->use_qk_norm;
   mha_ = std::make_shared<MultiHeadAttention>(layer_idx, is_neox, add_qkv_bias, use_qk_norm, creation_context,
                                               model_creation_config);
   mlps_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config);
@@ -68,11 +71,13 @@ Status BgeScaledDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, cons
 }
 
 // Implementation of BgeRerankerMinicpm (ModelInterface layer)
-Status BgeRerankerMinicpm::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) {
+Status BgeRerankerMinicpm::GetModelRunConfig(ModelRunConfig& model_run_config) {
   model_run_config.position_encoding = PositionEncoding::ROPE;
   model_run_config.use_emb_scale = true;
-  model_run_config.emb_scale = model_config.emb_scale;
-  model_run_config.scale_depth = model_config.scale_depth / std::sqrt(model_config.num_layer);
+  const auto* bge_cfg =
+      static_cast<const BgeRerankerMinicpmConfig*>(Singleton<Environment>::GetInstance()->GetBaseModelConfig().get());
+  model_run_config.emb_scale = bge_cfg->emb_scale;
+  model_run_config.scale_depth = bge_cfg->scale_depth / std::sqrt(bge_cfg->num_layer);
   return Status();
 }
 
@@ -80,8 +85,9 @@ Status BgeRerankerMinicpm::CreateLayers(LayerCreationContext& creation_context,
                                         ModelCreationConfig& model_creation_config) {
   bool is_neox = true;
   bool add_qkv_bias = false;
-  auto& model_config = model_creation_config.attn_config.model_config;
-  float scale_depth = model_config.scale_depth / std::sqrt(model_config.num_layer);
+  const auto* bge_cfg =
+      static_cast<const BgeRerankerMinicpmConfig*>(Singleton<Environment>::GetInstance()->GetBaseModelConfig().get());
+  float scale_depth = bge_cfg->scale_depth / std::sqrt(bge_cfg->num_layer);
 
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
        layer_idx <= creation_context.pipeline_config.upper_layer_idx; layer_idx++) {
@@ -111,13 +117,13 @@ Status BgeRerankerMinicpm::Forward(std::vector<Tensor>& residual_buffer, Forward
 }
 
 // Implementation of BgeRerankerMinicpmModel (CommonModel layer)
-BgeRerankerMinicpmModel::BgeRerankerMinicpmModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                                 const int rank, std::shared_ptr<Context> context,
+BgeRerankerMinicpmModel::BgeRerankerMinicpmModel(const RuntimeConfig& runtime_config, const int rank,
+                                                 std::shared_ptr<Context> context,
                                                  std::shared_ptr<BaseWeight> base_weight,
                                                  std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context) {
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
-  bge_reranker_minicpm_.GetModelRunConfig(model_run_config, model_config);
+  bge_reranker_minicpm_.GetModelRunConfig(model_run_config);
   InitRunConfig(model_run_config, base_weight, block_cache_layout);
   KLLM_LOG_DEBUG << "BgeRerankerMinicpmModel constructor called";
 }
@@ -130,12 +136,14 @@ void BgeRerankerMinicpmModel::InitRunConfig(const ModelRunConfig& model_run_conf
   KLLM_LOG_DEBUG << "BgeRerankerMinicpmModel InitRunConfig called";
 #ifdef ENABLE_CUDA
   if (!context_->global->IsDistributedWorker() && rank_ == 0) {
-    DataType weight_type = model_config_.weight_data_type;
+    DataType weight_type = Singleton<Environment>::GetInstance()->GetBaseModelConfig()->weight_data_type;
     DataType input_type = weight_type;
     DataType output_type = weight_type;
 
     lm_head_proj_layer_ = this->layer_creation_context_.matmul_layer_factory->AutoCreateLayer(
         base_weight, "lm_head.0.linear_head.weight", weight_type, input_type, output_type, DEFAULT_LINEAR_BACKEND, {});
+    gather_first_dim_layer_ = std::make_unique<GatherFirstDimLayer>();
+    gather_first_dim_layer_->Init({}, runtime_config_, context_, rank_);
   }
 #endif
 }
@@ -178,7 +186,7 @@ bool BgeRerankerMinicpmModel::BgeRerankerUpdateResponse(std::vector<ForwardReque
       ret_tensor.shape = {output_token_num, output.shape[1]};
       ret_tensor.dtype = GetTypeString(output.dtype);
       ret_tensor.data.resize(output_token_num * chunk_size);
-      MemcpyAsync(ret_tensor.data.data(), output.GetPtr<void>() + req_offset * chunk_size,
+      MemcpyAsync(ret_tensor.data.data(), output.GetPtr<uint8_t>() + req_offset * chunk_size,
                   output_token_num * chunk_size, MEMCPY_DEVICE_TO_HOST, context_->device->GetPrimaryComputeStream());
       req_offset += output_token_num;
       continue;
@@ -193,18 +201,29 @@ Status BgeRerankerMinicpmModel::LmHead(ForwardingContext& forwarding_context,
                                        std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
   if (rank_ != 0) return Status();
 
+  const auto* bge_cfg =
+      static_cast<const BgeRerankerMinicpmConfig*>(Singleton<Environment>::GetInstance()->GetBaseModelConfig().get());
   const int cutoff_layer = forwarding_context.GetModelInput()->cutoff_layer;
-  if (cutoff_layer == 0 || cutoff_layer < model_config_.start_layer) return Status();
+  if (cutoff_layer == 0 || cutoff_layer < bge_cfg->start_layer) return Status();
 
   std::vector<Tensor>& cutoff_hidden_states = this->GetHiddenUnitBufferTensors(forwarding_context);
 
   this->lm_head_prenorm_->Forward(cutoff_hidden_states[0], cutoff_hidden_states[0]);
 
-  const int layer_idx = cutoff_layer - model_config_.start_layer;
+  const int layer_idx = cutoff_layer - bge_cfg->start_layer;
   Tensor lm_head_weight = base_weight->GetModelWeights(fmt::format("lm_head.{}.linear_head.weight", layer_idx));
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
   STATUS_CHECK_RETURN(
       lm_head_proj_layer_->Forward(&cutoff_hidden_states[0], &lm_head_weight, &hidden_buffer_tensors_0[0]));
+
+  // Restore the batch shared prefix before updating response
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
+  if (forwarding_context.GetModelInput()->IsBatchSharedActive()) {
+    STATUS_CHECK_RETURN(gather_first_dim_layer_->Forward(
+        &hidden_buffer_tensors_0[0], &forwarding_context.GetModelInput()->full_idx_from_shared_tensor,
+        &hidden_buffer_tensors_1[0]));
+    std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
+  }
 
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
   if (is_multi_token_forward) {

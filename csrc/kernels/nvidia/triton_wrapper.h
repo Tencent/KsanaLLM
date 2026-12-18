@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 #include <torch/script.h>
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -31,14 +32,40 @@ struct TritonKernel {
 
 static thread_local std::unordered_map<std::string, std::shared_ptr<TritonKernel>> kernel_map_;
 
+// Loaded once per layer; launches borrow these handles without cache lookup or ownership changes.
+struct IndexerCandidateKernels {
+  // Match the AOT metadata in dsv41_indexer/generate_indexer_candidate_scoring.py.
+  static constexpr int kCapacity = 2048;
+  static constexpr int kGroup = 8;
+  static constexpr int kMinVisibleTokens = 131072;
+
+  std::shared_ptr<TritonKernel> sort;
+  std::shared_ptr<TritonKernel> clear;
+  std::shared_ptr<TritonKernel> score;
+};
+
 class TritonWrapper {
  public:
   TritonWrapper();
+  // Build a launcher with a dedicated set of kernel specialization keys.
+  explicit TritonWrapper(std::unordered_map<std::string, std::vector<std::string>> kernel_key_map);
   ~TritonWrapper() = default;
 
   void InitKernelsDir();
 
   void SetKernelsDir(const std::string& kernels_dir);
+
+  // Returns null when the optional artifact bundle is unavailable or incompatible.
+  std::shared_ptr<const IndexerCandidateKernels> PrepareIndexerCandidateKernels(int page_size);
+  // Presence only, including incomplete bundles, without initializing CUDA.
+  bool HasAnyIndexerCandidateArtifacts() const;
+  static void SortIndexerCandidates(const IndexerCandidateKernels& kernels, int32_t* candidates,
+                                    const int32_t* row_lens, int rows, cudaStream_t stream);
+  static void ScoreIndexerCandidates(const IndexerCandidateKernels& kernels, const uint8_t* query,
+                                     const void* cache, const float* weights, const int32_t* block_table,
+                                     const int32_t* lengths, const int32_t* candidates, const int32_t* batch_ids,
+                                     float* logits, int rows, int width, int table_stride, int cache_stride,
+                                     int queries_per_request, cudaStream_t stream);
 
   // Resolve {stem}{ext} under a job subdirectory of kernels_dir_ (not the root).
   // Throws if zero or more than one match is found.
@@ -50,12 +77,19 @@ class TritonWrapper {
   // ints are not bound to allow_pdl.
   void InvokeTritonKernel(const std::string& kernel_base_name, void* args[],
                           const std::unordered_map<std::string, std::string>& map, size_t grid_x, size_t grid_y,
-                          size_t grid_z, cudaStream_t stream, bool allow_pdl = true, int block_x = -1,
-                          int block_y = -1, int block_z = -1);
+                          size_t grid_z, cudaStream_t stream, bool allow_pdl = true, int block_x = -1, int block_y = -1,
+                          int block_z = -1);
 
   // The directory chosen by InitKernelsDir() (or overridden by SetKernelsDir()).
   // Exposed primarily so the directory-resolution priority can be unit tested.
   const std::string& GetKernelsDir() const { return kernels_dir_; }
+
+  // Init/启动期探测（不抛错）：按 base_name + key map 拼完整 kernel 名，并确认
+  // .cubin 与 .json 在 kernels_dir_ 的唯一 job 子目录下成对存在。
+  // 返回 nullopt 表示当前组合没有可用 AOT kernel（base 未注册 / key 缺失 /
+  // 产物缺失 / 多目录歧义），调用方可据此 fail-fast。
+  std::optional<std::string> FindTritonKernel(const std::string& kernel_base_name,
+                                              const std::unordered_map<std::string, std::string>& map) const;
 
   template <typename T>
   void InvokeFusedMoeKernel(void* a, void* b, void* c, void* a_scale, void* b_scale, void* topk_weights,
@@ -63,7 +97,7 @@ class TritonWrapper {
                             int max_num_tokens_padded, int numel, int a_stride0, int a_stride1, int b_stride0,
                             int b_stride2, int b_stride1, int c_stride1, int c_stride2, int a_scale_stride0,
                             int a_scale_stride1, int b_scale_stride0, int b_scale_stride2, int b_scale_stride1,
-                            int block_shape0, int block_shape1, bool mul_routed_weight, int topk, bool use_fp8_w8a8,
+                            int block_shape0, int block_shape1, bool mul_routed_weight, int top_k, bool use_fp8_w8a8,
                             bool use_int8_w8a16, std::unordered_map<std::string, int> config, cudaStream_t stream);
 
   /**
@@ -140,25 +174,6 @@ class TritonWrapper {
                                    std::unordered_map<std::string, int> config, cudaStream_t stream);
 
   template <typename T>
-  void InvokeMhcPreBigFuseKernel(void* gemm_out_mul, void* gemm_out_sqrsum, void* mhc_scale, void* mhc_base,
-                                 void* residual, void* post_mix, void* comb_mix, void* layer_input, int num_tokens,
-                                 int hidden_size, float rms_eps, float mhc_pre_eps, float mhc_sinkhorn_eps,
-                                 float mhc_post_mult_value, int sinkhorn_repeat, int n_splits, int mhc_mult,
-                                 cudaStream_t stream);
-
-  template <typename T>
-  void InvokeMhcPreBigFuseWithNormKernel(void* gemm_out_mul, void* gemm_out_sqrsum, void* mhc_scale, void* mhc_base,
-                                         void* residual, void* norm_weight, void* post_mix, void* comb_mix,
-                                         void* layer_input, int num_tokens, int hidden_size, float rms_eps,
-                                         float mhc_pre_eps, float mhc_sinkhorn_eps, float mhc_post_mult_value,
-                                         int sinkhorn_repeat, int n_splits, int mhc_mult, cudaStream_t stream);
-
-  template <typename T>
-  void InvokeMhcHeadBigFuseKernel(void* gemm_out_mul, void* gemm_out_sqrsum, void* mhc_scale, void* mhc_base,
-                                  void* residual, void* layer_input, int num_tokens, int hidden_size, float rms_eps,
-                                  float mhc_pre_eps, int n_splits, int mhc_mult, cudaStream_t stream);
-
-  template <typename T>
   void InvokeHummingFp8Quant(const T* input, float* scale, void* output, int hidden_size, int num_tokens,
                              cudaStream_t stream);
 
@@ -171,20 +186,79 @@ class TritonWrapper {
   void InvokeHummingFusedSiluAndMulFp8QuantEp(const T* input, float* scale, void* output, const int32_t* topk_ids,
                                               int inter_size, int num_tokens, float swiglu_limit, cudaStream_t stream);
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // FP4 (MXFP4) entry quantization (GEMM1 input): BF16 [num_tokens, K] ->
+  // packed E2M1 [num_tokens, K/2] uint8 (even element in the low nibble) +
+  // E8M0 per-32 scales in humming's m_major mx-pack layout (the SF layout
+  // consumed by the MXMMA GEMM): sf is a (ceil(K/128), (M+3)/4*4) uint32
+  // buffer where word [gw, r] holds the 4 consecutive K-group scales of row
+  // r as exponent-only bytes.  The cubins are compiled from BF16 inputs, so
+  // non-BF16 T throws at runtime.
+  template <typename T>
+  void InvokeHummingFp4Quant(const T* input, void* sf, void* output, int hidden_size, int num_tokens,
+                             cudaStream_t stream);
+
+  // FP4 (MXFP4) fused SiluAndMul + quantization (GEMM2 input): BF16
+  // [num_tokens, inter*2] (gate||up) -> packed E2M1 [num_tokens, inter/2] +
+  // m_major E8M0 sf (same layout as InvokeHummingFp4Quant, M = num_tokens).
+  // moe_block_size: GEMM2 alignment block size; validated but currently
+  // reserved (the sf stride is the 0.1.13 (M+3)/4*4 semantics).
+  // use_ep: dispatch the EP kernel variant, which carries a dormant
+  // topk_ids-based row skip (disabled under this signature: the frozen
+  // interface has no topk_ids operand, and EP-skipped garbage rows are
+  // satfinite-clamped with dead outputs downstream).  Both variants are
+  // numerically identical today.  Non-BF16 T throws at runtime.
+  template <typename T>
+  void InvokeHummingFusedSiluAndMulFp4QuantEp(const T* input, void* sf, void* output, int inter_size, int num_tokens,
+                                              int moe_block_size, bool use_ep, cudaStream_t stream);
+
+#endif
   template <typename T>
   void InvokeAttnResKernel(void* prefix, void* delta, void* blocks, void* norm_weight, void* qk_weight,
                            void* output_norm_weight, void* output, int num_tokens, int hidden_size, int num_blocks,
                            bool write_block, cudaStream_t stream);
 
+  void InvokeCandidateBlockScoresKernel(void* logits, const int32_t* seq_lens, int rows, int width, int logits_stride,
+                                        int group, cudaStream_t stream);
+
+  void InvokeCandidateFlagsKernel(const int32_t* candidates, uint8_t* flags, int rows, int topk_blocks, int num_blocks,
+                                  int candidates_stride, int width, int group, cudaStream_t stream);
+
+  void InvokeCandidateMaskKernel(void* logits, const int32_t* ends, const uint8_t* flags, int rows, int width,
+                                 int logits_stride, int num_blocks, int group, cudaStream_t stream);
+
   template <typename T>
-  void InvokeHummingMoeFusedMulSum(const void* input, const float* topk_weights,
-                                    const void* topk_ids, void* output,
-                                    int num_tokens, int topk, int hidden_size,
-                                    bool is_ep, cudaStream_t stream);
+  void InvokeHummingMoeFusedMulSum(const void* input, const float* topk_weights, const void* topk_ids, void* output,
+                                   int num_tokens, int topk, int hidden_size, bool is_ep, cudaStream_t stream);
+
+  // Qwen4-Exp HyperConnection (Gated Residual) fused Mix — persistent
+  // 1 CTA/SM triton kernel; see moe/qwen4_exp_hc_mix/hc_mix_triton.py.
+  //   hyper_input_normed : [rows, hc * hs] contiguous (already hc_norm'd upstream)
+  //   w_down             : [lowrank, hc * hs]
+  //   w_up               : [hc * hs, lowrank]
+  //   t_raw scratch      : [rows_pad=16, lowrank] fp32 (caller-owned; kernel zeroes)
+  //   counters scratch   : [3] int32 (caller-owned; kernel self-resets)
+  //   output             : [rows, hs] same dtype as hyper_input_normed
+  // hc / hs / lowrank must match one of the AOT-compiled variants (see
+  // hc_mix_creator.py::VARIANTS). rows must be <= 16 (kernel row cap).
+  template <typename T>
+  void InvokeHcMix(const T* hyper_input_normed, const T* w_down, const T* w_up, float* t_raw,
+                   int32_t* counters, T* output, int rows, int hc, int hs, int lowrank,
+                   cudaStream_t stream);
+
+  // Qwen4-Exp PLE ngram hash (triton AOT, fixed geometry); see
+  // others/sglang/main/qwen4_exp_ple_triton/ple_ngram_hash_triton.py.
+  //   contexts     : [tokens, 3] int64 window rows [prev2, prev1, cur]
+  //   multipliers  : [3] int64   vocab_sizes / offsets : [16] int64
+  //   output       : [tokens * 16] int64 per-(token, head) table row ids
+  //   eos_token_id : EOS id used for segment reset
+  void InvokePleNgramHash(const int64_t* contexts, const int64_t* multipliers, const int64_t* vocab_sizes,
+                          const int64_t* offsets, int64_t* output, int num_outputs, int32_t eos_token_id,
+                          cudaStream_t stream);
 
  private:
   std::optional<std::string> ConstructKernelName(const std::string& kernel_base_name,
-                                                 const std::unordered_map<std::string, std::string>& map);
+                                                 const std::unordered_map<std::string, std::string>& map) const;
 
   std::optional<std::shared_ptr<TritonKernel>> LoadTritonKernelJsonFile(const std::string& file_path,
                                                                         const std::string& kernel_name);

@@ -50,6 +50,13 @@ class GlobalCacheQueryRequest : public IpcRequest {
   size_t max_cached_len = 0;
 };
 
+// master→worker 查询包：包头先写节点号和每机卡数，后面是 IPC 查询请求。
+// 按请求实际大小分配，不走固定缓冲。包头节点号只给日志核对；worker 用本机 GetNodeRank()。
+Status SerializeGlobalCachePpQuery(int pp_rank, int tp_size, const GlobalCacheQueryRequest& req,
+                                   std::vector<uint8_t>* out);
+// 先读包头节点号/每机卡数，再交给 IPC Deserialize。节点号只给日志。
+Status DeserializeGlobalCachePpQuery(const void* ptr, int* pp_rank, int* tp_size, GlobalCacheQueryRequest* req);
+
 class GlobalCacheQueryResponse : public IpcResponse {
  public:
   virtual ~GlobalCacheQueryResponse() {}

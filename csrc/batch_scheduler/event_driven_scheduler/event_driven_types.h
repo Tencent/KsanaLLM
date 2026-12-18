@@ -20,8 +20,9 @@ enum class SchedEventType {
   EventAddRequest,
   EventUpdateAfterGeneration,
   EventAsyncTaskFinished,
-  EventGetScheduleResult,  // 消费者请求下一个结果；主线程收到后才将 PlanningBatch 组织成 ScheduleResult 放入
-                           // result_queue_
+  EventGetScheduleResult,   // 消费者请求下一个结果；主线程收到后才将 PlanningBatch 组织成 ScheduleResult 放入
+                            // result_queue_
+  EventReleaseHoldCleared,  // 外部异步读取方已不再使用请求的资源，解除 release hold 并释放被推迟的资源
 };
 
 inline std::string SchedEventType2Str(SchedEventType e) {
@@ -34,6 +35,8 @@ inline std::string SchedEventType2Str(SchedEventType e) {
       return "EventAsyncTaskFinished";
     case SchedEventType::EventGetScheduleResult:
       return "EventGetScheduleResult";
+    case SchedEventType::EventReleaseHoldCleared:
+      return "EventReleaseHoldCleared";
     default:
       return "Wrong type";
   }
@@ -99,6 +102,11 @@ struct EventAsyncTaskFinishedInfo : public SchedEventInfoBase {
 
 struct EventGetScheduleResultInfo : public SchedEventInfoBase {
   SchedEventType GetType() const override { return SchedEventType::EventGetScheduleResult; }
+};
+
+struct EventReleaseHoldClearedInfo : public SchedEventInfoBase {
+  std::vector<int64_t> req_ids;
+  SchedEventType GetType() const override { return SchedEventType::EventReleaseHoldCleared; }
 };
 
 // ----- 调度事件（设计文档 3.6） -----

@@ -25,7 +25,9 @@ Status GetModelFileList(const std::string& model_dir, std::vector<std::string>& 
 
   constexpr const char* SKIP_FILE_PREFIX = ".etag.";
   // acous_trans.bin: exists in hunyuan-turbo models
-  const std::vector<std::string> SKIP_FILE_LIST = {"training_args.bin", "optimizer.bin", "acous_trans.bin"};
+  // engram_meta.bin: hash-parameter cache blob generated into the model dir
+  const std::vector<std::string> SKIP_FILE_LIST = {"training_args.bin", "optimizer.bin", "acous_trans.bin",
+                                                   "engram_meta.bin"};
 
   for (const auto& entry : std::filesystem::directory_iterator(model_dir)) {
     if (entry.is_regular_file()) {
@@ -241,8 +243,7 @@ int GetLayerIdxFromName(const std::string& weight_name) {
   //   model.layers.0.xxx
   //   layers.0.hcxxx / layers.0.attnxxx / layers.0.ffnxxx
   //   mtp.0.xxx
-  static const std::regex layer_regex(
-      "(?:model\\.)?(?:layers|mtp)\\.(\\d+)\\..+");
+  static const std::regex layer_regex("(?:model\\.)?(?:layers|mtp)\\.(\\d+)\\..+");
   std::smatch layer_idx_match;
 
   if (std::regex_match(weight_name, layer_idx_match, layer_regex)) {

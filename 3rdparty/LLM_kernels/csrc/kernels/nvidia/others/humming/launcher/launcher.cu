@@ -30,35 +30,57 @@ int32_t GetSmCount() {
 inline void* ToVoidPtr(void* ptr) { return ptr; }
 
 /// Build TMA descriptor for weight B.
-/// Matches original humming make_tma_desc_b: the repacked weight tensor is
-/// [E, K/pack_size_k, N * pack_size_k * b_num_bits / 32] as UINT32, which is
-/// flattened to [E*K/pack_size_k, N*b_num_bits*pack_size_k/32] and then
-/// reshaped to [E*K/pack_size_k, N/8, b_num_bits*pack_size_k] as UINT32.
-/// pack_size_k = 256 / a_num_bits (32 for FP8 activation).
-/// Smem box: [b_num_bits*pack_size_k, block_n/32, block_k/pack_size_k], swizzle=0.
+/// Matches humming 0.1.13 make_tma_desc_b (csrc/launcher/tensor.h).
+/// The kernel TMA B loader (g2s_loader/loader_b.cuh) issues
+/// tma_load_3d(tmap, smem, mbar, 0, col_offset, row_offset) with
+/// col_offset = n_block*(block_n*b_num_bits/32) and
+/// row_offset = expert*(K/pack) + k_block*(block_k/pack): the middle gmem dim must be in
+/// units of pack_size_k uint32 (stride pack*4 bytes) — a
+/// [E*K/pack, N/32, b_num_bits*pack] split would step n_block 4x too far and stage the tile
+/// with the wrong intra-tile arrangement.
+/// Matches humming 0.1.13 make_tma_desc_b (csrc/launcher/tensor.h): the
+/// repacked weight tensor is viewed as [E*K/pack_size_k, N*b_num_bits/32,
+/// pack_size_k] in UINT32 units (flattened first, then reshaped with
+/// pack_size_k as the innermost dimension).
+///   - pack_size_k = 256 / a_num_bits (32 for FP8, 16 for BF16 activation).
+///   - smem box (innermost-first): [pack_size_k, block_n*b_num_bits/32,
+///     block_k/pack_size_k], swizzle=0.
+/// 0.1.5 used innermost = b_num_bits*pack_size_k (=128 for FP4/FP8) with
+/// middle = block_n/32; 0.1.13 switched to a finer pack_size_k granularity
+/// (smem tile layout of B changed accordingly in g2s/s2r loaders).
 void BuildTmaB(CUtensorMap* tmap, const void* b_ptr, int64_t num_experts, int64_t size_n, int64_t size_k,
                int32_t block_n, int32_t block_k, uint32_t a_num_bits, uint32_t b_num_bits) {
-  const uint32_t pack_size_k = 256 / a_num_bits;                   // 32 for FP8
-  const uint32_t inner_dim = b_num_bits * pack_size_k;             // 128 for FP4/FP8
-  const int64_t k_packed = size_k / pack_size_k;                   // K/32
-  const int64_t n_inner = size_n * pack_size_k * b_num_bits / 32;  // 4N (in UINT32 units)
-  const int64_t middle_dim = n_inner / inner_dim;                  // N/32
+  // 0.1.13 adds use_packed_k_layout (pack_size_k=64 override, upstream
+  // csrc/launcher/tensor.h); KsanaLLM has no such field in KernelMeta and
+  // always takes this branch (use_packed_k_layout is false). Enabling it
+  // requires adding the field + adjusting pack_size_k here.
+  const uint32_t pack_size_k = 256 / a_num_bits;                        // 32 for FP8, 16 for BF16
+  // Guard against silent truncation: upstream uses torch_view_shape which
+  // errors on non-divisible shapes; integer division here would silently
+  // produce a descriptor misaligned with the repacked weight layout.
+  KLLM_KERNEL_CHECK_WITH_INFO(size_k % pack_size_k == 0,
+      "BuildTmaB: size_k=%ld not divisible by pack_size_k=%u", size_k, pack_size_k);
+  KLLM_KERNEL_CHECK_WITH_INFO((size_n * b_num_bits) % 32 == 0,
+      "BuildTmaB: size_n*b_num_bits not divisible by 32");
+  const int64_t k_packed = size_k / pack_size_k;                        // K/pack
+  const int64_t n_inner = size_n * pack_size_k * b_num_bits / 32;       // in UINT32 units
+  const int64_t middle_dim = n_inner / pack_size_k;                     // N*b_num_bits/32
 
-  // 3D dimensions (outermost first): [E * k_packed, middle_dim, inner_dim]
+  // 3D dimensions (outermost first): [E * k_packed, middle_dim, pack_size_k]
   uint64_t gmem_dims[3] = {static_cast<uint64_t>(num_experts * k_packed), static_cast<uint64_t>(middle_dim),
-                           static_cast<uint64_t>(inner_dim)};
+                           static_cast<uint64_t>(pack_size_k)};
 
   // Strides in bytes (outermost first):
-  // stride[0] = n_inner * sizeof(uint32) = 4N * 4 = 16N
-  // stride[1] = inner_dim * sizeof(uint32) = 128 * 4 = 512
-  uint64_t gmem_strides[2] = {static_cast<uint64_t>(n_inner * 4), static_cast<uint64_t>(inner_dim * 4)};
+  // stride[0] = n_inner * sizeof(uint32) = N*pack*b_bits/32 * 4
+  // stride[1] = pack_size_k * sizeof(uint32)
+  uint64_t gmem_strides[2] = {static_cast<uint64_t>(n_inner * 4), static_cast<uint64_t>(pack_size_k * 4)};
 
   // Smem box (outermost first, BuildTmaDescriptor will reverse to innermost-first):
-  // After reversal: [inner_dim, block_n/32, block_k/pack_size_k] (innermost first)
+  // After reversal: [pack_size_k, block_n*b_num_bits/32, block_k/pack_size_k] (innermost first)
   uint32_t smem_box[3] = {
-      static_cast<uint32_t>(block_k / pack_size_k),  // outermost: block_k/32
-      static_cast<uint32_t>(block_n / 32),           // middle: block_n/32
-      inner_dim                                      // innermost: 128
+      static_cast<uint32_t>(block_k / pack_size_k),              // outermost: block_k/pack
+      static_cast<uint32_t>(block_n * b_num_bits / 32),          // middle: block_n*b_bits/32
+      pack_size_k                                                 // innermost: pack_size_k
   };
 
   BuildTmaDescriptor(tmap, b_ptr, CU_TENSOR_MAP_DATA_TYPE_UINT32, 3, gmem_dims, gmem_strides, smem_box, 0);
@@ -118,6 +140,80 @@ void BuildTmaA(CUtensorMap* tmap, const void* a_ptr, int64_t size_m, int64_t siz
   BuildTmaDescriptor(tmap, a_ptr, dtype, 2, gmem_dims, gmem_strides, smem_box, 128);
 }
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// ---- TMA descriptor cache ---------------------------------------------------
+// cuTensorMapEncodeTiled is a ~1 us driver call; rebuilding the B/BS
+// descriptors on every launch_kernel adds ~4 us of host latency per MoE
+// forward (2 GEMMs x 2 descriptors), which surfaces as GPU stream bubbles
+// (+8% Total at M<=4 in the layer benchmark). A CUtensorMap encodes only
+// (data pointer, tensor geometry, box shape, dtype) — never tensor contents —
+// so a cache keyed on exactly the Build* inputs is always semantically safe:
+// same key => byte-identical descriptor. Weights are immutable per layer, so
+// in steady state every launch hits the cache. thread_local: no locking, and
+// per-thread rings stay correct if multiple host threads launch kernels.
+struct TmaBDescKey {
+  const void* ptr;
+  int64_t num_experts, size_n, size_k;
+  int32_t block_n, block_k;
+  uint32_t a_num_bits, b_num_bits;
+  bool operator==(const TmaBDescKey& o) const {
+    return ptr == o.ptr && num_experts == o.num_experts && size_n == o.size_n && size_k == o.size_k &&
+           block_n == o.block_n && block_k == o.block_k && a_num_bits == o.a_num_bits && b_num_bits == o.b_num_bits;
+  }
+};
+
+struct TmaBsDescKey {
+  const void* ptr;
+  int64_t num_experts, size_n, size_k;
+  int32_t block_n, block_k, group_size;
+  bool operator==(const TmaBsDescKey& o) const {
+    return ptr == o.ptr && num_experts == o.num_experts && size_n == o.size_n && size_k == o.size_k &&
+           block_n == o.block_n && block_k == o.block_k && group_size == o.group_size;
+  }
+};
+
+template <typename Key>
+struct TmaDescCache {
+  static constexpr int kCapacity = 64;  // ~64 layers x 4 weight descriptors
+  struct Entry {
+    Key key{};
+    CUtensorMap tmap{};
+    bool valid = false;
+    uint32_t clock = 0;
+  };
+  Entry entries[kCapacity];
+  uint32_t clock = 0;
+
+  const CUtensorMap* Lookup(const Key& key) {
+    for (Entry& e : entries) {
+      if (e.valid && e.key == key) {
+        e.clock = ++clock;
+        return &e.tmap;
+      }
+    }
+    return nullptr;
+  }
+
+  void Store(const Key& key, const CUtensorMap& tmap) {
+    Entry* victim = &entries[0];
+    for (Entry& e : entries) {
+      if (!e.valid) {
+        victim = &e;
+        break;
+      }
+      if (e.clock < victim->clock) victim = &e;
+    }
+    victim->key = key;
+    victim->tmap = tmap;
+    victim->valid = true;
+    victim->clock = ++clock;
+  }
+};
+
+thread_local TmaDescCache<TmaBDescKey> t_tma_b_cache;
+thread_local TmaDescCache<TmaBsDescKey> t_tma_bs_cache;
+
+#endif
 /// Build TMA descriptor for output C: [M, N]
 /// Used only for GROUPED_CONTIGUOUS gemm type.
 void BuildTmaC(CUtensorMap* tmap, void* c_ptr, int64_t size_m, int64_t size_n, int32_t block_m, int32_t block_n) {
@@ -151,13 +247,49 @@ void launch_kernel(const KernelMeta* meta, const void* a, const void* b, void* c
   const uint32_t num_ctas = static_cast<uint32_t>(meta->num_ctas_per_sm * sm_count);
 
   // ------- Build TMA descriptors -------
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // FP4 (MXMMA W4A4) note: only the B descriptor below is FP4-correct
+  // (pack_size_k = 256/4 = 64).  The A (packed e2m1), AS (m_major mx-pack) and
+  // BS (packed [E, K/128, N] uint32 MXMMA layout) descriptors are NOT
+  // implemented for FP4 yet — all FP4 kernel configs are generated with TMA
+  // off, and any config that turns these on fails loudly here instead of
+  // launching with a mis-built tensor map.
+  if (meta->compute_dtype == ComputeDtype::FP4 &&
+      (meta->use_tma_a || meta->use_tma_c || meta->use_tma_bs)) {
+    KLLM_KERNEL_CHECK_WITH_INFO(false,
+                                "FP4 (MXMMA) kernels do not support use_tma_a/use_tma_c/use_tma_bs yet "
+                                "(A/AS/BS TMA descriptors not implemented for the FP4 layouts); "
+                                "got tma(a=%d c=%d bs=%d)",
+                                static_cast<int>(meta->use_tma_a), static_cast<int>(meta->use_tma_c),
+                                static_cast<int>(meta->use_tma_bs));
+  }
+
+#endif
   // B (weight) uses TMA when enabled by kernel config
   CUtensorMap tensor_map_b = {};
   if (meta->use_tma_b && b != nullptr) {
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    // a_num_bits: 4 for FP4, 8 for FP8, 16 for BF16; b_num_bits: 4 for FP4
+    uint32_t a_num_bits = (meta->compute_dtype == ComputeDtype::FP8)  ? 8
+                          : (meta->compute_dtype == ComputeDtype::FP4) ? 4
+                                                                       : 16;
+#else
     // a_num_bits: 8 for FP8, 16 for BF16; b_num_bits: 4 for FP4
     uint32_t a_num_bits = (meta->compute_dtype == ComputeDtype::FP8) ? 8 : 16;
+#endif
     uint32_t b_num_bits = 4;  // FP4 weight
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    TmaBDescKey key{b, num_experts, size_n, size_k, meta->block_n, meta->block_k, a_num_bits, b_num_bits};
+    const CUtensorMap* cached = t_tma_b_cache.Lookup(key);
+    if (cached != nullptr) {
+      tensor_map_b = *cached;
+    } else {
+      BuildTmaB(&tensor_map_b, b, num_experts, size_n, size_k, meta->block_n, meta->block_k, a_num_bits, b_num_bits);
+      t_tma_b_cache.Store(key, tensor_map_b);
+    }
+#else
     BuildTmaB(&tensor_map_b, b, num_experts, size_n, size_k, meta->block_n, meta->block_k, a_num_bits, b_num_bits);
+#endif
   }
 
   // BS (weight scale) uses TMA when enabled
@@ -165,8 +297,20 @@ void launch_kernel(const KernelMeta* meta, const void* a, const void* b, void* c
   if (meta->use_tma_bs && b_scale != nullptr) {
     // weight_scale_group_size is always 32 (E8M0 group quantization)
     int32_t weight_scale_group_size = 32;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    TmaBsDescKey key{b_scale, num_experts, size_n, size_k, meta->block_n, meta->block_k, weight_scale_group_size};
+    const CUtensorMap* cached = t_tma_bs_cache.Lookup(key);
+    if (cached != nullptr) {
+      tensor_map_bs = *cached;
+    } else {
+      BuildTmaBs(&tensor_map_bs, b_scale, num_experts, size_n, size_k, meta->block_n, meta->block_k,
+                 weight_scale_group_size);
+      t_tma_bs_cache.Store(key, tensor_map_bs);
+    }
+#else
     BuildTmaBs(&tensor_map_bs, b_scale, num_experts, size_n, size_k, meta->block_n, meta->block_k,
                weight_scale_group_size);
+#endif
   }
 
   // A (activation) uses TMA only for GROUPED_CONTIGUOUS
@@ -220,11 +364,11 @@ void launch_kernel(const KernelMeta* meta, const void* a, const void* b, void* c
       meta->use_tma_a ? ToVoidPtr(&tensor_map_a) : ToVoidPtr(&a_ptr),     // 0: A
       meta->use_tma_b ? ToVoidPtr(&tensor_map_b) : ToVoidPtr(&b_ptr),     // 1: B
       meta->use_tma_c ? ToVoidPtr(&tensor_map_c) : ToVoidPtr(&c_ptr),     // 2: C
-      &as_ptr,                                                            // 3: AS (activation scale)
+      &as_ptr,  // 3: AS. 0.1.13 TMA-ified (kUseTmaAS); host packs non-TMA void* only (no use_tma_as field)
       meta->use_tma_bs ? ToVoidPtr(&tensor_map_bs) : ToVoidPtr(&bs_ptr),  // 4: BS
       ToVoidPtr(&bzp_ptr),                                                // 5: BZP
       ToVoidPtr(&bias_ptr),                                               // 6: Bias
-      &gs_ptr,                                                            // 7: GS (global scale)
+      &gs_ptr,  // 7: BS2 (0.1.5: GS/global scale; 0.1.13 renamed BS2, TMA-ified via kUseTmaBS2); host packs non-TMA void* only
       &sorted_ids_ptr,                                                    // 8: sorted_ids
       &expert_ids_ptr,                                                    // 9: expert_ids
       &num_tokens_padded_ptr,                                             // 10: num_tokens_padded

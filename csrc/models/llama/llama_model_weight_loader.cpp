@@ -164,7 +164,7 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
         slice_bytes = host_weight_tensor.GetTotalBytes() - slice_offset;
       }
 
-      MemcpyAsync(dev_tensor.GetPtr<void>(), permute_dev_tensor.GetPtr<void>() + slice_offset, slice_bytes,
+      MemcpyAsync(dev_tensor.GetPtr<void>(), permute_dev_tensor.GetPtr<uint8_t>() + slice_offset, slice_bytes,
                   MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
       StreamSynchronize(context_->device->GetMemoryManageStream());
 
@@ -194,7 +194,7 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
       }
 
       Tensor full_dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, slice_shape);
-      MemcpyAsync(full_dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>() + slice_offset, slice_bytes,
+      MemcpyAsync(full_dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<uint8_t>() + slice_offset, slice_bytes,
                   MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
       StreamSynchronize(context_->device->GetMemoryManageStream());
 
@@ -236,7 +236,7 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
         slice_bytes = host_weight_tensor.GetTotalBytes() - slice_offset;
       }
 
-      MemcpyAsync(full_dev_tensor.GetPtr<void>(), permute_dev_tensor.GetPtr<void>() + slice_offset, slice_bytes,
+      MemcpyAsync(full_dev_tensor.GetPtr<void>(), permute_dev_tensor.GetPtr<uint8_t>() + slice_offset, slice_bytes,
                   MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
       StreamSynchronize(context_->device->GetMemoryManageStream());
 
@@ -267,7 +267,7 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
         slice_bytes = host_weight_tensor.GetTotalBytes() - slice_offset;
       }
 
-      MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>() + slice_offset, slice_bytes,
+      MemcpyAsync(dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<uint8_t>() + slice_offset, slice_bytes,
                   MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
       // Cast to expected type.

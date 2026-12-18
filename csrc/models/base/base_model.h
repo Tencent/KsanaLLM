@@ -10,6 +10,7 @@
 #include "profiler/profile_event.h"
 #include "runtime/forward_request.h"
 #include "runtime/hidden_unit_buffer.h"
+#include "runtime/model_perf_tensor_saver.h"
 #include "runtime/profile_metrics.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
@@ -48,6 +49,9 @@ class BaseModel {
     return Status();
   }
 
+  // Host confidence scores in [request, draft position] order, ready after draft sampling.
+  virtual const Tensor* GetDraftScore() const { return nullptr; }
+
   // build-ahead: Preprocess 线程在 slot 对应 H2D stream 上构建 ModelInput（默认空实现）。
   virtual Status PrepareModelInputGpu(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode,
                                       size_t model_input_slot);
@@ -55,6 +59,15 @@ class BaseModel {
   // Expose the draft model (if any) for MtpDecoder creation.
   // Returns nullptr for models without MTP support.
   virtual DraftModelInterface* GetDraftModel() const { return nullptr; }
+
+  // EAGLE3/KUNLUN: stage the draft's aux/chain storage row base for the current sub-forward. On KUNLUN each
+  // main/draft step is split into a kContext then a kDecode forward; ModelExecutor sets this to the running
+  // row count of the preceding stage so the two sub-forwards do not overwrite each other at row 0. Default
+  // no-op (CUDA single-forward and non-EAGLE3 models keep row base 0).
+  virtual void SetDraftRowOffset(size_t /*row_offset*/) {}
+
+  // Packed target-model features consumed by DFlash2.
+  virtual Tensor* GetDFlashTargetHiddenStates() { return nullptr; }
 
   // Mark the next forward call as an MTP step. MtpDecoder calls this before Forward
   // to let CommonModel apply MTP-specific behavior (embedding, MHC, norm) without kNextN.
@@ -68,6 +81,9 @@ class BaseModel {
 
   // The output logits pointer on device, used by sampler to avoid memory copy.
   virtual float* GetLogitsPtr() = 0;
+  virtual DataType GetLogitsDtype() const { return TYPE_FP32; }
+  virtual float* GetPromptScoresPtr() { return nullptr; }
+  virtual size_t GetPromptScoresCapacity() const { return 0; }
 
   // Register runtime inflight resources (e.g. compressor slots) with the central manager.
   // Called once before the preprocess / execute threads start. Models that require per-request
@@ -80,6 +96,7 @@ class BaseModel {
 
   // 设置 / 清除 ForwardingContext 中的 ProfileMetrics 及当前子 metrics 指针。
   virtual void SetForwardProfileMetrics(ProfileMetrics* pm, ForwardPerfMetrics* current) {}
+  virtual void SetModelPerfTensorSaveContext(const ModelPerfTensorSaveContext& context) {}
 
   BufferManager* GetBufferManager() { return &buffer_mgr_; }
 

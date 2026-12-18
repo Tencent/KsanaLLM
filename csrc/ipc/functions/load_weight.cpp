@@ -4,6 +4,8 @@
 
 #include "ipc/functions/load_weight.h"
 
+#include <exception>
+
 #include "ipc/core/ipc_func_serialization.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
@@ -23,12 +25,21 @@ Status LoadWeightResponse::Deserialize(const void* ptr) {
   return Status();
 }
 
-void LoadWeightCallable::SetWeightInstance(std::shared_ptr<WeightInstanceInterface> model_weight) {
-  model_weight_ = model_weight;
+void LoadWeightCallable::SetWeightLoader(std::function<void()> load_fn) {
+  load_fn_ = load_fn;
 }
 
 Status LoadWeightCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
-  model_weight_->Load();
+  auto* result = static_cast<LoadWeightResponse*>(response);
+  result->result_status = Status();
+  try {
+    if (load_fn_) load_fn_();
+  } catch (const std::exception& error) {
+    result->result_status = Status(RET_RUNTIME_FAILED, error.what());
+  } catch (...) {
+    result->result_status = Status(RET_RUNTIME_FAILED, "Unknown exception during load_weight.");
+  }
+  // Return a normal response even on failure so the async callback always notifies its waiter.
   return Status();
 }
 

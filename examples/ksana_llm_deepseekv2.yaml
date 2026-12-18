@@ -4,6 +4,8 @@ setting:
     pipeline_para_size: 1
     enable_lora_adapter: false
   batch_scheduler:
+    # max_pp_batch_num 表示流水线内轮转的 schedule plan 数量，不是 GPU ModelInput 数量。
+    # EDS 缺省时按 PP stage 数 +（build-ahead 开启时 1，否则 0）自动推导；非 EDS 缺省为 1；显式填写会覆盖缺省值。
     max_pp_batch_num: 2
     waiting_timeout_in_ms: 600000
     max_waiting_queue_len: 1024

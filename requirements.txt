@@ -6,6 +6,10 @@ rouge_score==0.1.2
 aiohttp==3.11.4
 msgpack>=1.0.8
 orjson>=3.10.7
+jsonschema>=4.23.0
+referencing>=0.36.2
+msgspec>=0.19.0
+sgl-deepseek-recipe==0.2.3
 uvloop>=0.20.0
 grpcio==1.67.1
 tritonclient[grpc]==2.41.0
@@ -17,3 +21,7 @@ partial_json_parser==0.2.1.1.post6
 shortuuid==1.0.13
 codetiming==1.4.0
 ruamel.yaml>=0.18
+
+# Native encoder control and vision weights.
+pyzmq>=26.0
+safetensors>=0.4.5

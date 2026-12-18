@@ -1,4 +1,4 @@
-/* Copyright 2024 Tencent Inc.  All rights reserved.
+/* Copyright 2026 Tencent Inc.  All rights reserved.
  *
  * ==============================================================================*/
 #pragma once
@@ -32,7 +32,7 @@ namespace nvidia {
  * @param cutlass_buffer Optional CUTLASS library workspace buffer pointer
  * @param cutlass_buffer_size Size of CUTLASS workspace buffer, default is 0
  *
- * @note This function requires GPU architecture SM90 or higher, otherwise it will skip execution
+ * @note Runtime-dispatches to the SM90 or SM120 CUTLASS kernel via GetSMVersion(); throws if SM < 90
  * @note When k > 3*n and workspace buffer is provided, StreamKScheduler will be used for better performance
  * @note The function internally dispatches to appropriate CUTLASS GEMM implementation based on data type
  */
@@ -50,9 +50,9 @@ void BlockwiseGemmKernel(void* a, float* a_scales, void* b, float* b_scales, voi
  * @param m Matrix dimension: number of rows in matrix A and output matrix
  * @param k Matrix dimension: number of columns in matrix A and rows in matrix B
  * @param n Matrix dimension: number of columns in matrix B and output matrix
- * @return size_t Required workspace buffer size in bytes, returns 0 if SM version < 90 or unsupported type
+ * @return size_t Required workspace buffer size in bytes
  *
- * @note This function requires GPU architecture SM90 or higher, otherwise returns 0
+ * @note Runtime-dispatches like BlockwiseGemmKernel; throws if SM < 90 or type is float
  * @note The returned size is used to allocate workspace buffer for BlockwiseGemmKernel function
  * @note Workspace size depends on matrix dimensions and CUTLASS internal requirements
  */

@@ -3,8 +3,13 @@
 ==============================================================================*/
 #include "pd_v2/mooncake/host_stage_pool.h"
 
+#include <numa.h>
+#include <numaif.h>
+
 #include <gtest/gtest.h>
 
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <set>
 #include <string>
@@ -31,6 +36,28 @@ TEST(HostStagePoolTest, InitDerivedSizes) {
   EXPECT_EQ(p.max_peers(), kSmallPeers);
   EXPECT_EQ(p.slots_per_peer(), p.total_slots() / kSmallPeers);
   EXPECT_NE(p.base(), nullptr);
+}
+
+TEST(HostStagePoolTest, InitBindsMemoryPolicyOnMultiNumaHosts) {
+  if (numa_available() < 0 || numa_num_configured_nodes() < 2) {
+    GTEST_SKIP() << "NUMA policy check requires a multi-NUMA Linux host";
+  }
+
+  HostStagePool p;
+  ASSERT_TRUE(p.Init(kSmallPool, kSmallPeers).OK());
+
+  int mode = -1;
+  using MempolicyWord = unsigned long;  // NOLINT(runtime/int) — required by get_mempolicy(2) ABI
+  std::uint64_t nodemask = 0;
+  static_assert(sizeof(nodemask) == sizeof(MempolicyWord), "nodemask word size must match std::uint64_t");
+  const std::int64_t rc =
+      get_mempolicy(&mode, reinterpret_cast<MempolicyWord*>(&nodemask), sizeof(nodemask) * 8, p.base(), MPOL_F_ADDR);
+  if (rc != 0 && (errno == EPERM || errno == EINVAL)) {
+    GTEST_SKIP() << "get_mempolicy unavailable for this process, errno=" << errno;
+  }
+  ASSERT_EQ(rc, 0) << "get_mempolicy failed errno=" << errno;
+  EXPECT_EQ(mode, MPOL_BIND);
+  EXPECT_NE(nodemask & 1ULL, 0ULL);
 }
 
 TEST(HostStagePoolTest, RegisterPeerStaticPartition) {

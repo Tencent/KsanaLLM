@@ -3,8 +3,10 @@
 ==============================================================================*/
 #pragma once
 
-#include "configure/model_config_parser.h"
+#include <cstdint>
+
 #include "device/device_utils.h"
+#include "utils/logger.h"
 #include "utils/request.h"
 #include "utils/status.h"
 
@@ -32,24 +34,41 @@ struct SamplingDeviceParameter {
   int vocab_size_padded = 0;
   int max_topK = 0;
   int bs = 0;
+  DataType logits_dtype = TYPE_FP32;
   // The max number of input tokens logprobs of reqs.
   int max_input_top_logprobs_num = 0;
-  // Platform-specific kernel context (e.g. xdnn::Context* on Kunlun, nullptr otherwise).
+  // Platform-specific kernel context (xpytorch::xpu::api::Context* on Kunlun, nullptr otherwise).
   void* device_ctx = nullptr;
+  // xdnn::Context* used by infer_ops; only set on Kunlun, nullptr on other backends.
+  void* device_xdnn_ctx = nullptr;
 };
+
+// 将请求的 logprobs 数量 clamp 到词表大小内logprobs_num > vocab_size 会让 topk 的 k 超过词表，越界/Core。
+inline int ClampLogprobsNumToVocabSize(int logprobs_num, int vocab_size_padded, int64_t req_id) {
+  if (vocab_size_padded <= 0) {
+    KLLM_LOG_ERROR << "req_id " << req_id << ": invalid vocab_size_padded (" << vocab_size_padded
+                   << "), skip logprobs_num clamp.";
+    return logprobs_num;
+  }
+  if (logprobs_num <= vocab_size_padded) {
+    return logprobs_num;
+  }
+  KLLM_LOG_WARNING << "req_id " << req_id << ": logprobs_num (" << logprobs_num << ") exceeds vocab_size ("
+                   << vocab_size_padded << "), clamping to vocab_size.";
+  return vocab_size_padded;
+}
 
 class BaseSampling {
  public:
   BaseSampling(size_t max_batch_size, size_t max_vocab_size)
       : max_batch_size_(max_batch_size), max_vocab_size_(max_vocab_size) {}
   Status Forward(float* logits, uint32_t* output_token, const SamplingConfig* sampling_config,
-                 SamplingDeviceParameter sampling_device_parameter, const ModelConfig* model_config, Stream& stream);
+                 SamplingDeviceParameter sampling_device_parameter, Stream& stream);
   virtual ~BaseSampling() {}
 
  protected:
   virtual Status RunSampling(float* logits, uint32_t* output_token, const SamplingConfig* sampling_config,
-                             SamplingDeviceParameter sampling_device_parameter, const ModelConfig* model_config,
-                             Stream& stream) = 0;
+                             SamplingDeviceParameter sampling_device_parameter, Stream& stream) = 0;
 
   // The max batch size.
   size_t max_batch_size_ = 8;

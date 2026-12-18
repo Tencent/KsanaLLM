@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 
@@ -23,7 +24,6 @@
 #include "layers/moe_perf_stats.h"
 #include "layers/topk_softplus_sqrt_layer.h"
 #include "models/base/base_weight.h"
-#include "models/common_moe/moe_config.h"
 
 namespace ksana_llm {
 
@@ -43,7 +43,7 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
 
   virtual size_t GetWorkspaceSize() override;
 
-  virtual Status Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) override;
+  virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
 
   // eplb_map/e_score_bias/input_ids are nullptr when unused.
   virtual Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
@@ -55,26 +55,17 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
   // Non-virtual — HummingFusedWfp4A16MoeLayer owns this API directly.
   void SetPerfStats(MoePerfStats* stats) { perf_stats_ = stats; }
 
-  // Test-only: when true, Forward records profiling events but defers the
-  // cudaEventSynchronize + ElapsedMs read to a single FlushPerfStats() call after
-  // the benchmark loop. Eliminates the per-Forward sync bubble. Production callers
-  // (perf_stats_==nullptr) are unaffected; non-test callers that attach perf_stats_
-  // without setting this keep the legacy per-Forward flush.
-  void SetDeferPerfFlush(bool defer) { defer_perf_flush_ = defer; }
-
   // Read the last Forward's event markers and scale by `iterations` to populate
   // perf_stats_ as an accumulated sum (matching the legacy contract). No-op if
   // perf_stats_ is null or defer_perf_flush_ is false. Called by the test driver
   // after its own cudaEventSynchronize(end).
   void FlushPerfStats(size_t iterations);
 
-  // Expose the JIT compiler's kernel table for test/inspection (nullptr if no compiler).
-  // The table contains all JIT-compiled kernel variants for all shapes/dtypes compiled
-  // by any HummingFusedWfp4A16MoeLayer instance (compiler is the process-global singleton
-  // from humming_jit_cache.h, shared across instances).
-  static const std::vector<llm_kernels::nvidia::humming::KernelMeta>* GetJitKernelTable();
-
  private:
+#  if defined(HAS_SM120) || defined(HAS_SM120A)
+  friend struct HummingW4A16WorkspaceTestPeer;
+  static size_t AlignWorkspaceBytes(size_t numel, size_t experts, size_t block_m);
+#  endif
   template <typename T>
   Status InitT(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                std::shared_ptr<Context> context, int rank);
@@ -109,7 +100,16 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
     int32_t block_m = 0;
     int32_t required_block_m = 0;  // >0 when meta is null → block_m-based fallback search
   };
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // size_m: profiled-schedule lookup key (token units for GEMM1, pair units for
+  // GEMM2 — matches the profiling buckets; do NOT multiply by topk here).
+  // heuristic_size_m: key for the heuristic fallback (get_kernel_block_m), aligned
+  // with upstream humming's valid_shape_m (launcher.cpp: shape_m * top_k for
+  // INDEXED): tokens*topk for GEMM1, rows for GEMM2.
+  GemmMetaSelection SelectGemmMeta(int64_t size_n, int64_t size_k, int64_t size_m, int64_t heuristic_size_m) const;
+#else
   GemmMetaSelection SelectGemmMeta(int64_t size_n, int64_t size_k, int64_t size_m) const;
+#endif
 
   // --- Profiling event infrastructure ---
   // 18 markers covering the full Forward pipeline with no gaps:
@@ -208,7 +208,8 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
   // Profile all token buckets for one GEMM shape, returning size_m→KernelMeta* schedule.
   HummingMoeSearchStatus::ProfiledSchedule ProfileAllBuckets(int64_t n, int64_t k, int64_t e, int64_t top_k,
                                                              size_t warmup, size_t profile_iters,
-                                                             int64_t size_m_multiplier);
+                                                             int64_t size_m_multiplier, int shard_rank = -1,
+                                                             int shard_world_size = 1);
 
  protected:
   bool set_workspace_buffer_info_ = true;
@@ -219,17 +220,25 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
 
   // Profiling iteration count (read once from QUANT_PROFILE env in Init).
   // When 0, profiling is disabled and only heuristic kernels are compiled.
+  HummingMoeSearchStatus::Schedule search_schedules_[2];
   size_t profile_iters_ = 15;
   size_t warmup_iters_ = 5;
   size_t profile_m_thresh1_ = 512;  // rep_m above this → reduced iters (2/3 of profile_iters)
 
   // --- Workspace layout (all carved from a single contiguous workspace_buffer_) ---
   // Layout order:
+  //   [deepep.dispatch]  ← DeepEP recv buffer (only used with using_deepep_, at offset 0:
+  //                         dispatch output lands here; gating buffers must not overlap it)
   //   [gating.topk_weights] [gating.topk_ids]
   //   [align_gemm1] [align_gemm2]
   //   [cache.gemm1_output / cache.gemm2_output (shared)] [cache.silu_output]
   //   [kernel.locks] [kernel.tma_descriptors]
   //   ← softplus_sqrt slice from tail (time-safe: gating runs before ProcessTokens) →
+
+  struct DispatchWorkspace {
+    void* base = nullptr;  // [M*topk, hidden] T — DeepEP normal-dispatch recv output buffer
+    size_t size = 0;
+  };
 
   struct GatingWorkspace {
     void* topk_weights = nullptr;  // [M*topk] float
@@ -260,6 +269,7 @@ class HummingFusedWfp4A16MoeLayer : public BaseMoeLayer {
   };
 
   struct HummingWorkspace {
+    DispatchWorkspace dispatch;
     GatingWorkspace gating;
     AlignWorkspace align_gemm1;
     AlignWorkspace align_gemm2;

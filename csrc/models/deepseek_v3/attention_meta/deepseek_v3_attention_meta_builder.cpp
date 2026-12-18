@@ -16,8 +16,11 @@ DeepSeekV3FlashAttentionMetaBuilder::DeepSeekV3FlashAttentionMetaBuilder(const A
 
 void DeepSeekV3FlashAttentionMetaBuilder::OnPrepareKVCacheBlockTable(StandardAttentionMeta& meta,
                                                                      StandardSharedAttentionMeta& shared_meta) {
-  const int layer_factor = config_.model_config.use_dsa ? 1 : config_.layer_num_on_node;
-  const int kv_factor = config_.model_config.use_mla ? 1 : 2;
+  const int layer_factor =
+      config_.model_config.dsa != nullptr
+          ? 1
+          : (config_.layer_num_per_block > 0 ? config_.layer_num_per_block : config_.layer_num_on_node);
+  const int kv_factor = config_.model_config.mla != nullptr ? 1 : 2;
   PrepareKVCacheBlockTable(meta, shared_meta, config_, layer_factor, kv_factor);
 }
 
@@ -30,18 +33,18 @@ void DeepSeekV3FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Shared
 
   // MLA+DSA prefill path: PrepareFlashMla is only needed when use_dsa is also true
   // (pure-MLA prefill does not require tile_scheduler_metadata).
-  if (config_.model_config.use_mla && config_.model_config.use_dsa) {
+  if (config_.model_config.mla != nullptr && config_.model_config.dsa != nullptr) {
     PrepareFlashMla(dsv3_meta.mla, dsv3_meta.dsa, *shared_meta.GetMLA(), *shared_meta.GetDSA(), standard_meta, config_);
   }
-  if (meta.use_cache && config_.model_config.use_dsa) {
+  if (meta.use_cache && config_.model_config.dsa != nullptr) {
     PrepareStoreOutLoc(dsv3_meta.dsa, *shared_meta.GetDSA(), meta, config_);
     PrepareDSAExpandedBlockTable(dsv3_meta.dsa, *shared_meta.GetDSA(), meta, config_);
   }
   // Chunked-KV offset tensors for the MLA flash path (pure-MLA and MLA+DSA).
-  if (config_.model_config.use_mla && !meta.dp_reqs.empty()) {
+  if (config_.model_config.mla != nullptr && !meta.dp_reqs.empty()) {
     PrepareChunkKV(*shared_meta.GetMLA(), meta, config_);
   }
-  if (config_.model_config.use_dsa && !meta.dp_reqs.empty()) {
+  if (config_.model_config.dsa != nullptr && !meta.dp_reqs.empty()) {
     PrepareFlashIndexer(dsv3_meta.indexer, *shared_meta.GetIndexer(), meta, config_);
   }
 }
@@ -53,8 +56,11 @@ DeepSeekV3PagedAttentionMetaBuilder::DeepSeekV3PagedAttentionMetaBuilder(const A
 
 void DeepSeekV3PagedAttentionMetaBuilder::OnPrepareKVCacheBlockTable(StandardAttentionMeta& meta,
                                                                      StandardSharedAttentionMeta& shared_meta) {
-  const int layer_factor = config_.model_config.use_dsa ? 1 : config_.layer_num_on_node;
-  const int kv_factor = config_.model_config.use_mla ? 1 : 2;
+  const int layer_factor =
+      config_.model_config.dsa != nullptr
+          ? 1
+          : (config_.layer_num_per_block > 0 ? config_.layer_num_per_block : config_.layer_num_on_node);
+  const int kv_factor = config_.model_config.mla != nullptr ? 1 : 2;
   PrepareKVCacheBlockTable(meta, shared_meta, config_, layer_factor, kv_factor);
 }
 
@@ -64,15 +70,15 @@ void DeepSeekV3PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, Shared
   auto& dsv3_meta = static_cast<DeepSeekV3PagedAttentionMeta&>(meta);
   auto& standard_meta = static_cast<StandardAttentionMeta&>(meta);
 
-  if (config_.model_config.use_mla) {
+  if (config_.model_config.mla != nullptr) {
     // Decode path always needs tile_scheduler_metadata regardless of use_dsa.
     PrepareFlashMla(dsv3_meta.mla, dsv3_meta.dsa, *shared_meta.GetMLA(), *shared_meta.GetDSA(), standard_meta, config_);
   }
-  if (config_.model_config.use_dsa) {
+  if (config_.model_config.dsa != nullptr) {
     PrepareStoreOutLoc(dsv3_meta.dsa, *shared_meta.GetDSA(), meta, config_);
     PrepareDSAExpandedBlockTable(dsv3_meta.dsa, *shared_meta.GetDSA(), meta, config_);
   }
-  if (config_.model_config.use_dsa && !meta.dp_reqs.empty()) {
+  if (config_.model_config.dsa != nullptr && !meta.dp_reqs.empty()) {
     PreparePagedIndexer(dsv3_meta.indexer, *shared_meta.GetIndexer(), meta, config_);
   }
 }

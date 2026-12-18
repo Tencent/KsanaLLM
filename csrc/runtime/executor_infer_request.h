@@ -10,19 +10,21 @@
 
 #include "configure/environment.h"
 #include "pd_v2/public/pd_v2_types.h"
+#include "runtime/forward_request.h"
 #include "runtime/infer_stage.h"
 #include "runtime/model_instance.h"
+#include "runtime/sampling_request.h"
 #include "runtime/speculative/common/draft_tokens.h"
 #include "runtime/speculative/common/speculative_state.h"
-#include "runtime/sampling_request.h"
 #include "utils/calc_intvec_hash.h"
-#include "utils/grammar_matcher.h"
 #include "utils/request.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
 #include "utils/waiter.h"
 
 namespace ksana_llm {
+
+struct ForwardRequest;
 
 // The executor infer request, used for executor runtime only.
 class ExecutorInferRequest {
@@ -45,14 +47,34 @@ class ExecutorInferRequest {
   // Get addr ptr of blocks.
   std::vector<void *> GetBlockPtrs(int attn_dp_rank_id);
 
+  // DeepSeek-V4: get addr ptr of this request's SWA blocks (source pointers for
+  // the pd_v2 SWA RDMA write). Uses swa_block_allocator_manager + swa_kv_cache_blocks.
+  // Returns empty when SWA is disabled (swa_block_allocator_manager null).
+  std::vector<void *> GetSWABlockPtrs(int attn_dp_rank_id);
+
+  // Append new block pointers incrementally to cached forward_request_->kv_cache_ptrs.
+  // Reuses memory across steps; only newly appended blocks trigger a lookup.
+  // kv_block_group_id: the KV block allocator's own group index (node-wide, e.g. always 0 under
+  // KLLM_PCP_OPT_8CARD_DP) -- NOT this request's attn_dp_group_id routing tag, which can be a
+  // routing-only group (e.g. 0 or 1) that the block allocator was never configured with.
+  void AppendBlockPtrs(size_t kv_block_group_id, size_t attn_dp_rank_id);
+
   // Get this infer request's KV occupied devices.
   std::vector<int> GetKVOccupiedDevices();
 
   std::vector<int> GetVerifiedTokens();
 
+  // Get cached ForwardRequest, lazily creating and incrementally updating it.
+  // Pointer-based fields are set once on creation; per-step fields and kv_cache_ptrs are
+  // updated on every call. The returned pointer is owned by this ExecutorInferRequest.
+  ForwardRequest *GetForwardRequest(size_t attn_dp_group_id_local, size_t attn_dp_rank_id, uint32_t layer_num);
+
   // Get cached SamplingRequest, lazily creating and updating dynamic fields per step.
   // enable_main_layers_sampler: true for main model, false for MTP draft generation.
-  SamplingRequest *GetSamplingRequest(bool enable_main_layers_sampler = true);
+  // frozen_forward_req: optional per-forward snapshot to populate before a later
+  // preprocess pass can overwrite this shared ExecutorInferRequest.
+  SamplingRequest *GetSamplingRequest(bool enable_main_layers_sampler = true,
+                                      ForwardRequest *frozen_forward_req = nullptr);
 
   std::string PrintKVBlockIds(bool print_details = false) const;
 
@@ -63,11 +85,18 @@ class ExecutorInferRequest {
  public:
   // The req id of the user's request.
   int64_t req_id;
+  InternalWarmupType internal_warmup = InternalWarmupType::NONE;
 
   // The custom length for the logits output, allowing for a specific size of logits to be generated.
   size_t logits_custom_length = 0;
 
+  // 采样输出位置数（逻辑值）：打分请求 == logits_custom_length，普通生成 == kStepGenerateTokenNum+draft。
+  // 供 finish/结果 token、调度预规划语义使用，永不被 BatchShared 去重收缩（否则全复用请求会掉到 0）。
   size_t sampling_token_num = kStepGenerateTokenNum;
+
+  // BatchShared 去重后本请求在 lm_head/softmax logits buffer 中实际占用的「自有行数」（物理值）。
+  // logits_offset 按它累加，所有直接按行索引 logits/device/host buffer 的地方都用它，而不是 sampling_token_num。
+  size_t own_logits_row_num = kStepGenerateTokenNum;
 
   // Record the number of tokens sampled in the previous step.
   size_t last_step_token_num = sampling_token_num;
@@ -135,9 +164,6 @@ class ExecutorInferRequest {
   // Protect parallel access for output token.
   std::mutex output_mutex;
 
-  // grammar matcher (持久化，在 Executor 侧维护)
-  std::shared_ptr<GrammarMatcherWrapper> grammar_matcher;
-
   // Structured generator config for creating generator
   StructuredGeneratorConfig structured_generator_config;
 
@@ -154,8 +180,23 @@ class ExecutorInferRequest {
 
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager = nullptr;
 
+  // EAGLE3 draft KV pool (nullptr when Eagle3 is disabled). Set by
+  // ModelBuilder::BuildForwardRequests; used to fill draft_block_base_addr /
+  // draft_pool_block_num / eagle3_draft_kv_page_ids on the cached ForwardRequest.
+  std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager = nullptr;
+
+  // DeepSeek-V4 SWA block allocator manager (nullptr when SWA disabled). Set by
+  // ModelBuilder::BuildForwardRequests alongside block_allocator_manager; used
+  // by GetSWABlockPtrs for the pd_v2 SWA transfer source pointers.
+  std::shared_ptr<BlockAllocatorManager> swa_block_allocator_manager = nullptr;
+
   // data parallel id of this request.
   uint32_t attn_dp_group_id = 0;
+
+  // add-card decode DP grouping: KV/SWA block allocator stays node-wide (one shared group), so every
+  // rank appends every request's blocks. False in other configs, where each rank only appends its own
+  // dp group's blocks (filtered by attn_dp_group_id). Set by ModelBuilder::BuildForwardRequests.
+  bool dp_grouping_active = false;
 
   // This key for kv transformer group.
   std::string kv_comm_group_key;
@@ -164,9 +205,7 @@ class ExecutorInferRequest {
   // RDMA write. Mirrored from engine InferRequest via ScheduleOutput on
   // first transmission only. Empty = non-pd_v2 request, KV-write hook
   // is a no-op for this req.
-  std::vector<pd_v2::DecodeTargetLite> pd_v2_decode_targets;
-  std::string pd_v2_decode_engine_inference_addr;
-  uint32_t pd_v2_decode_attn_dp_group_id = 0;
+  pd_v2::DecodeTopologyLite pd_v2_decode_topology;
 
   /*******************************************************************
    * State info used in generation
@@ -203,6 +242,9 @@ class ExecutorInferRequest {
   // The number of tokens for which kv caches have been generated.
   size_t kv_cached_token_num = 0;
 
+  // compressor/indexer write_plan 过滤下限；decode 步必须为 0。
+  size_t fa_cached_token_num = 0;
+
   // The kv cache blocks this request used, shared across devices.
   // The key and value are stored in same blocks.
   std::vector<int> kv_cache_blocks;
@@ -211,8 +253,8 @@ class ExecutorInferRequest {
   // Mirrors InferRequest::swa_kv_cache_blocks.
   std::vector<int> swa_kv_cache_blocks;
 
-  // Per-block FA global index: swa_kv_cache_block_idx_offsets[i] is the FA block
-  // global index corresponding to swa_kv_cache_blocks[i].
+  // Per-block virtual SWA index: swa_kv_cache_block_idx_offsets[i] is the DCP-scaled virtual SWA
+  // index corresponding to swa_kv_cache_blocks[i].
   // Mirrors InferRequest::swa_kv_cache_block_idx_offsets.
   std::vector<size_t> swa_kv_cache_block_idx_offsets;
 
@@ -226,6 +268,21 @@ class ExecutorInferRequest {
 
   // The prefix cache tokens number
   int prefix_cache_len = 0;
+
+  // See InferRequest::nextn_boundary_src_block. The private page is copied once.
+  int nextn_boundary_src_block = -1;
+  bool nextn_boundary_copied = false;
+  // 命中那一刻冻结下来的私有 boundary 页。命中后继续分块 prefill 会让
+  // prefix_cache_len 继续增长，若每步重算目标页，目标会挪到请求自己刚写好的块上
+  // （随后 int8 sidecar 会把共享页的内容覆盖到新 KV 上）。
+  int nextn_boundary_dst_block = -1;
+
+  // INT8 sidecar 私有页是否已拷过（每请求每池一次；随请求对象销毁自然失效）。
+  bool nextn_sidecar_copied_main = false;
+  bool nextn_sidecar_copied_draft = false;
+
+  // A list of other request ids in the same batch that share a prefix with the request.
+  std::vector<int64_t> shared_req_ids;
 
   // A vector containing pointers to FlexibleCachedCopyTask objects, which represent tasks that involve copying data
   // flexibly between different memory regions.
@@ -242,6 +299,29 @@ class ExecutorInferRequest {
   // Pointer-based fields point into this ExecutorInferRequest, so the cache is
   // tied to this object's lifetime.
   std::unique_ptr<SamplingRequest> sampling_request_;
+
+  // Cached ForwardRequest, lazily initialized by GetForwardRequest().
+  // Pointer-based fields point into this ExecutorInferRequest, so the cache is invalidated
+  // when this object is destroyed.
+  std::unique_ptr<ForwardRequest> forward_request_;
+
+  // The prefix of kv_cache_blocks already synced into forward_request_.
+  std::vector<int> synced_kv_block_ids_;
+
+  // Incrementally build ATB KV cache block ids for the cached forward request.
+  // kv_block_group_id: see AppendBlockPtrs's doc comment.
+  void AppendFlatKVCacheBlkIds(size_t kv_block_group_id, uint32_t layer_num, size_t attn_dp_rank_id);
+
+  // Populate EAGLE3 draft pool geometry once, then append draft page ids for
+  // newly allocated Target blocks. No-op when draft_block_allocator_manager is null.
+  // kv_block_group_id: see AppendBlockPtrs's doc comment.
+  void UpdateDraftFields(size_t kv_block_group_id, size_t attn_dp_rank_id);
+
+  // Populate SWA fields on the cached ForwardRequest. Static parts (pool base addr,
+  // pool block num) are fetched once; dynamic parts (block list and FA offsets) are copied
+  // only when their sizes/contents actually change.
+  // kv_block_group_id: see AppendBlockPtrs's doc comment.
+  void UpdateSwaFields(size_t kv_block_group_id, size_t attn_dp_rank_id);
 };
 
 // The incremental patch for infer request.
@@ -262,12 +342,18 @@ class InferRequestPatch {
   // The number of tokens for which kv caches have been generated.
   size_t kv_cached_token_num = 0;
 
+  // compressor/indexer write_plan 过滤下限；0 表示不额外过滤。
+  size_t fa_cached_token_num = 0;
+
   // pd_v2: mirrors InferRequest::kv_from_remote on the patch side so
   // executor_request_manager applies the flag. See InferRequest.
   bool kv_from_remote = false;
 
   // The prefix cache tokens number
   int prefix_cache_len = 0;
+
+  // A list of other request ids in the same batch that share a prefix with the request.
+  std::vector<int64_t> shared_req_ids;
 
   // The kv cache blocks this request used, shared across devices.
   std::vector<int> delta_kv_cache_blocks;
@@ -277,8 +363,8 @@ class InferRequestPatch {
   // Always carries the complete block list (not incremental).
   std::vector<int> swa_kv_cache_blocks;
 
-  // Per-block FA global index: swa_kv_cache_block_idx_offsets[i] is the FA block
-  // global index corresponding to swa_kv_cache_blocks[i].
+  // Per-block virtual SWA index: swa_kv_cache_block_idx_offsets[i] is the DCP-scaled virtual SWA
+  // index corresponding to swa_kv_cache_blocks[i].
   // Mirrors InferRequest::swa_kv_cache_block_idx_offsets.
   std::vector<size_t> swa_kv_cache_block_idx_offsets;
 

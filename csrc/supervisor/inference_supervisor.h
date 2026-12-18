@@ -4,6 +4,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "configure/environment.h"
 #include "executor/inference_executor.h"
@@ -16,14 +17,17 @@ namespace ksana_llm {
 class InferenceSupervisor {
  public:
   InferenceSupervisor(const std::string& config_file, bool is_engine, int executor_id,
-                      const std::string& json_model_override_args = "");
+                      const std::string& json_model_override_args = "", const std::string& model_perf_config = "",
+                      const std::string& model_perf_output_dir = "");
   ~InferenceSupervisor();
 
   // Initialize ipc resources.
   Status InitIpc();
 
   // Initialize the inference service.
-  Status InitService(const EndpointConfig& endpoint_config, int think_end_token_id = -1);
+  Status InitService(const EndpointConfig& endpoint_config, const std::vector<int>& think_end_token_ids,
+                     std::shared_ptr<EmbeddingStore> embedding_store = nullptr,
+                     bool initialize_embedding_store = false, bool unlink_embedding_store = true);
 
   // Initialize the inference excutor.
   Status InitExecutor();
@@ -41,6 +45,8 @@ class InferenceSupervisor {
 
  private:
   std::string config_file_;
+  std::string model_perf_config_;
+  std::string model_perf_output_dir_;
   bool is_engine_ = false;
   int executor_id_ = -1;
 

@@ -11,6 +11,8 @@
 #include "ipc/functions/add_executor.h"
 #ifdef ENABLE_CUDA
 #  include "ipc/functions/connect_nccl_data_channel.h"
+#elif defined(ENABLE_DCU)
+#  include "device/hygon/rccl_utils.h"
 #endif
 #include "ipc/functions/connect_tcp_data_channel.h"
 #include "ipc/functions/create_block_manager.h"
@@ -33,10 +35,12 @@
 #ifdef ENABLE_CUDA
 #  include "ipc/functions/nccl_operations.h"
 #endif
+#include "ipc/functions/pd_v2_compressor_slot.h"
 #include "ipc/functions/report_layer_progress.h"
 #include "ipc/functions/report_sampling_output.h"
 #include "ipc/functions/reset_pipeline_config.h"
 #include "ipc/functions/set_ep_communication_config.h"
+#include "ipc/functions/sync_cost_table.h"
 #include "profiler/profile_event.h"
 #include "profiler/timer.h"
 #include "utils/random_generator.h"
@@ -45,12 +49,17 @@
 namespace ksana_llm {
 
 IpcFuncWrapper::IpcFuncWrapper(size_t executor_num, bool is_engine, int executor_id, bool initialize_device,
-                               size_t long_task_thread_num) {
+                               size_t long_task_thread_num, bool initialize_ipc, int64_t ipc_write_timeout_ms) {
   executor_id_ = executor_id;
   executor_num_ = executor_num;
-  ipc_func_proxy_ =
-      std::make_shared<IpcFuncProxy>(executor_num, is_engine, executor_id, initialize_device, long_task_thread_num);
+  // 先注册 func info 再启动 ipc 收包线程，避免收包线程取到尚未注册的 func id。
+  ipc_func_proxy_ = std::make_shared<IpcFuncProxy>(executor_num, is_engine, executor_id, initialize_device,
+                                                   long_task_thread_num, /*initialize_ipc=*/false,
+                                                   ipc_write_timeout_ms);
   SetIpcFunctions();
+  if (initialize_ipc) {
+    ipc_func_proxy_->Initialize();
+  }
 }
 
 IpcFuncWrapper::~IpcFuncWrapper() {
@@ -170,6 +179,10 @@ void IpcFuncWrapper::SetIpcFunctions() {
                                SetEPCommunicationConfigResponse, SetEPCommunicationConfigCallback>(
       IPC_FUNC_SET_EP_COMMUNICATION_CONFIG);
 
+  // pd_v2 (DeepSeek-V4): engine → executor reserve/release compressor slot (M1).
+  ipc_func_proxy_->SetFuncInfo<PdV2CompressorSlotCallable, PdV2CompressorSlotRequest, PdV2CompressorSlotResponse,
+                               PdV2CompressorSlotCallback>(IPC_FUNC_PD_V2_COMPRESSOR_SLOT);
+
 #ifdef ENABLE_CUDA
   // Connector NCCL operations
   ipc_func_proxy_->SetFuncInfo<ConnectorInitNcclCommGroupCallable, ConnectorInitNcclCommGroupRequest,
@@ -196,12 +209,29 @@ void IpcFuncWrapper::SetIpcFunctions() {
                                ConnectorGetNcclCommInfoResponse, ConnectorGetNcclCommInfoCallback>(
       IPC_FUNC_CONNECTOR_GET_NCCL_COMM_INFO);
 #endif
+  ipc_func_proxy_
+      ->SetFuncInfo<SyncCostTableCallable, SyncCostTableRequest, SyncCostTableResponse, SyncCostTableCallback>(
+          IPC_FUNC_SYNC_COST_TABLE);
 }
 
 void IpcFuncWrapper::Shutdown() {
   if (ipc_func_proxy_) {
     ipc_func_proxy_->Destroy();
   }
+}
+
+Status IpcFuncWrapper::SyncCostTable(const CostTable& cost_table) {
+  auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<SyncCostTableCallback>(IPC_FUNC_SYNC_COST_TABLE);
+  callback->Reset(executor_num_);
+  auto ipc_context = CreateBroadcastContext(IPC_FUNC_SYNC_COST_TABLE, true, false, true, true);
+  auto request = std::make_shared<SyncCostTableRequest>();
+  for (const auto& entry : cost_table.Values()) {
+    request->keys.push_back(entry.first);
+    request->values.push_back(entry.second);
+  }
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  callback->Wait();
+  return Status();
 }
 
 Status IpcFuncWrapper::WaitAllExecutorsReady(std::vector<int64_t>& executor_pids) {
@@ -233,7 +263,7 @@ Status IpcFuncWrapper::SetDeviceCommunicationContext(std::shared_ptr<Context> co
   return Status();
 }
 
-Status IpcFuncWrapper::InitDeviceCommunication() {
+Status IpcFuncWrapper::InitDeviceCommunication(int attn_tp_size, int cp_size) {
 #ifdef ENABLE_KUNLUN
   // bkcl_get_unique_id() blocks waiting for RDMA network rendezvous even on
   // single-card setups, which hangs indefinitely. Skip collective-comm init
@@ -246,6 +276,7 @@ Status IpcFuncWrapper::InitDeviceCommunication() {
 
   auto callback =
       ipc_func_proxy_->GetSharedIpcFuncCallback<InitDeviceCommunicationCallback>(IPC_FUNC_INIT_DEVICE_COMMUNICATION);
+  callback->init_status = Status();
   callback->Reset(executor_num_);
 
   std::shared_ptr<IpcContext> ipc_context =
@@ -253,13 +284,30 @@ Status IpcFuncWrapper::InitDeviceCommunication() {
   std::shared_ptr<InitDeviceCommunicationRequest> request = std::make_shared<InitDeviceCommunicationRequest>();
 #ifdef ENABLE_CUDA
   request->nccl_uid = GenerateNCCLUniqueID();
+#elif defined(ENABLE_DCU)
+  request->nccl_uid = GenerateNCCLUniqueID();
 #elif defined(ENABLE_KUNLUN)
   request->bkcl_uid = GenerateBKCLUniqueID();
+  // BKCL has no ncclCommSplit equivalent (confirmed against <bkcl.h>: no split/color/key API), so
+  // unlike the CUDA path -- which derives every CP/ATTN_TP sub-communicator from nccl_uid alone,
+  // inside InitNcclParam, via one collective ncclCommSplit call per sub-group -- here the master must
+  // generate one independent uid per distinct color group up front and fan the whole list out over
+  // this same broadcast. Each executor later indexes into its own group's entry
+  // (KunlunDeviceContextExtension::InitBkclParam); reusing a single uid across multiple disjoint
+  // groups of the same role would wrongly let BKCL's rendezvous conflate them.
+  if (cp_size > 1) {
+    // attn_tp_size distinct cp_color groups (see ComputeCpGroupTopology), each of size cp_size.
+    request->cp_uids.resize(attn_tp_size);
+    for (auto& uid : request->cp_uids) uid = GenerateBKCLUniqueID();
+    // cp_size distinct cp_key groups (attn_tp_comm, the complement of cp_comm), each of size attn_tp_size.
+    request->attn_tp_uids.resize(cp_size);
+    for (auto& uid : request->attn_tp_uids) uid = GenerateBKCLUniqueID();
+  }
 #endif
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();
-  return Status();
+  return callback->init_status;
 }
 
 Status IpcFuncWrapper::SetCustomCommunicationContext(std::shared_ptr<Context> context) {
@@ -270,14 +318,18 @@ Status IpcFuncWrapper::SetCustomCommunicationContext(std::shared_ptr<Context> co
 }
 
 Status IpcFuncWrapper::InitCustomCommunication() {
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   auto callback =
       ipc_func_proxy_->GetSharedIpcFuncCallback<InitCustomCommunicationCallback>(IPC_FUNC_INIT_CUSTOM_COMMUNICATION);
-  std::array<std::vector<cudaIpcMemHandle_t>, kCustomIpcHandleCount> ipc_handles;
+  std::array<std::vector<CustomIpcMemHandle>, kCustomIpcHandleCount> ipc_handles;
   for (auto& ipc_handle : ipc_handles) {
     ipc_handle.resize(executor_num_);
   }
   callback->SetCustomCommunicationIpcHandles(ipc_handles.data());
+#  ifdef ENABLE_CUDA
+  std::vector<size_t> signal_sizes(executor_num_, 0);
+  callback->SetCustomCommunicationSignalSizes(&signal_sizes);
+#  endif
 
   std::shared_ptr<IpcContext> ipc_context =
       CreateBroadcastContext(IPC_FUNC_INIT_CUSTOM_COMMUNICATION, true, false, true, true);
@@ -289,8 +341,14 @@ Status IpcFuncWrapper::InitCustomCommunication() {
   callback->Wait();
 
   // Second call: the engine sends all IPC handles to each executor
+#  ifdef ENABLE_CUDA
+  callback->SetCustomCommunicationSignalSizes(nullptr);
+#  endif
   callback->Reset(executor_num_);
   request->ipc_handles = std::move(ipc_handles);
+#  ifdef ENABLE_CUDA
+  request->signal_buffer_bytes = std::move(signal_sizes);
+#  endif
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
   callback->Wait();
 #endif
@@ -364,8 +422,16 @@ Status IpcFuncWrapper::GetDeviceMemory(size_t* device_free, size_t* device_total
   return Status();
 }
 
-Status IpcFuncWrapper::PdV2GetKvPoolBaseVa(int rank, uint64_t* kv_pool_base_va, uint64_t* total_bytes,
-                                           uint64_t* block_size, uint64_t* num_blocks, uint64_t* num_layers) {
+Status IpcFuncWrapper::PdV2GetKvPoolBaseVa(int rank, uint32_t pool_type, uint64_t* kv_pool_base_va,
+                                           uint64_t* total_bytes, uint64_t* block_size, uint64_t* num_blocks,
+                                           uint64_t* num_layers) {
+  return PdV2GetKvPoolBaseVa(rank, pool_type, kv_pool_base_va, total_bytes, block_size, num_blocks, num_layers,
+                             /*layer_offsets=*/nullptr);
+}
+
+Status IpcFuncWrapper::PdV2GetKvPoolBaseVa(int rank, uint32_t pool_type, uint64_t* kv_pool_base_va,
+                                           uint64_t* total_bytes, uint64_t* block_size, uint64_t* num_blocks,
+                                           uint64_t* num_layers, std::vector<uint64_t>* layer_offsets) {
   // share_callable=true: SetPdV2KvPoolQueryFn binds query_fn_ on the
   // shared (executor_id=-1) callable, so IPC dispatch must look it up
   // there too. Without this, the per-executor callable runs with an
@@ -375,38 +441,78 @@ Status IpcFuncWrapper::PdV2GetKvPoolBaseVa(int rank, uint64_t* kv_pool_base_va, 
       CreateEngine2ExecutorContext(IPC_FUNC_PD_V2_GET_KV_POOL_BASE_VA, rank, /*is_async=*/false, /*is_oneway=*/false,
                                    /*share_callable=*/true, /*share_callback=*/false);
   auto request = std::make_shared<GetKvPoolBaseVaRequest>();
+  request->pool_type = pool_type;
   auto response = std::make_shared<GetKvPoolBaseVaResponse>();
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), response.get(), ipc_context.get()));
   if (!response->registered) {
-    return Status(RET_RUNTIME_FAILED, "pd_v2 executor[" + std::to_string(rank) + "] has not RegisterKvPool yet");
+    return Status(RET_RUNTIME_FAILED, "pd_v2 executor[" + std::to_string(rank) +
+                                          "] pool_type=" + std::to_string(pool_type) + " not registered yet");
   }
   if (kv_pool_base_va) *kv_pool_base_va = response->kv_pool_base_va;
   if (total_bytes) *total_bytes = response->total_bytes;
   if (block_size) *block_size = response->block_size;
   if (num_blocks) *num_blocks = response->num_blocks;
   if (num_layers) *num_layers = response->num_layers;
+  // Non-uniform per-layer offset table (main KV only). Empty is normal — uniform
+  // model, or an executor that publishes no table — so it is NOT an error here.
+  if (layer_offsets) *layer_offsets = response->layer_offsets;
   return Status();
 }
 
-void IpcFuncWrapper::SetPdV2KvPoolQueryFn(
-    std::function<bool(uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t*)> fn) {
+void IpcFuncWrapper::SetPdV2KvPoolQueryFn(GetKvPoolBaseVaQueryFn fn) {
   auto callable =
       ipc_func_proxy_->GetSharedIpcFuncCallable<GetKvPoolBaseVaCallable>(IPC_FUNC_PD_V2_GET_KV_POOL_BASE_VA);
   callable->SetQueryFn(std::move(fn));
 }
 
-Status IpcFuncWrapper::ReportPdV2BarrierDone(int64_t req_id, uint8_t status) {
+Status IpcFuncWrapper::PdV2ReserveCompressorSlot(int rank, uint64_t req_id, int64_t* out_slot_id) {
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateEngine2ExecutorContext(IPC_FUNC_PD_V2_COMPRESSOR_SLOT, rank, /*is_async=*/false, /*is_oneway=*/false,
+                                   /*share_callable=*/true, /*share_callback=*/false);
+  auto request = std::make_shared<PdV2CompressorSlotRequest>();
+  request->op = 0;  // reserve
+  request->req_id = req_id;
+  auto response = std::make_shared<PdV2CompressorSlotResponse>();
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), response.get(), ipc_context.get()));
+  if (!response->finished) {
+    return Status(RET_RUNTIME_FAILED, "pd_v2 executor[" + std::to_string(rank) +
+                                          "] reserve compressor slot failed (slot pool exhausted, or no "
+                                          "compressor_slot resource registered) — see the executor log for which");
+  }
+  if (out_slot_id) *out_slot_id = response->slot_id;
+  return Status();
+}
+
+Status IpcFuncWrapper::PdV2ReleaseCompressorSlot(int rank, uint64_t req_id) {
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateEngine2ExecutorContext(IPC_FUNC_PD_V2_COMPRESSOR_SLOT, rank, /*is_async=*/false, /*is_oneway=*/false,
+                                   /*share_callable=*/true, /*share_callback=*/false);
+  auto request = std::make_shared<PdV2CompressorSlotRequest>();
+  request->op = 1;  // release
+  request->req_id = req_id;
+  auto response = std::make_shared<PdV2CompressorSlotResponse>();
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), response.get(), ipc_context.get()));
+  return Status();
+}
+
+void IpcFuncWrapper::SetPdV2CompressorSlotFn(std::function<bool(uint32_t, uint64_t, int64_t*)> fn) {
+  auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<PdV2CompressorSlotCallable>(IPC_FUNC_PD_V2_COMPRESSOR_SLOT);
+  callable->SetSlotFn(std::move(fn));
+}
+
+Status IpcFuncWrapper::ReportPdV2BarrierDone(int64_t req_id, uint8_t status, uint32_t expected_local_barrier_reports) {
   std::shared_ptr<IpcContext> ipc_context =
       CreateExecutor2EngineContext(IPC_FUNC_PD_V2_BARRIER_DONE, executor_id_, /*is_async=*/true, /*is_oneway=*/true,
                                    /*share_callable=*/false, /*share_callback=*/false);
   auto request = std::make_shared<PdV2BarrierDoneRequest>();
   request->req_id = req_id;
   request->status = status;
+  request->expected_local_barrier_reports = expected_local_barrier_reports;
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
   return Status();
 }
 
-void IpcFuncWrapper::SetPdV2BarrierDoneCallback(std::function<void(int64_t, uint8_t)> cb) {
+void IpcFuncWrapper::SetPdV2BarrierDoneCallback(std::function<void(int64_t, uint8_t, uint32_t)> cb) {
   for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
     auto callable =
         ipc_func_proxy_->GetIpcFuncCallable<PdV2BarrierDoneCallable>(IPC_FUNC_PD_V2_BARRIER_DONE, executor_id);
@@ -563,16 +669,25 @@ void IpcFuncWrapper::SetBlockCacheLayout(std::shared_ptr<BaseModelCacheLayout> b
   auto pipeline_callable =
       ipc_func_proxy_->GetSharedIpcFuncCallable<ResetPipelineConfigCallable>(IPC_FUNC_RESET_PIPELINE_CONFIG);
   pipeline_callable->SetBlockCacheLayout(block_cache_layout);
+
+  // Also inject into CreateBlockManager: pd_v2 reads the per-layer KV offset table
+  // off this layout right after RegisterKvPool. Same object on purpose —
+  // ResetPipelineConfig re-Initializes it (replacing the per-type block layouts)
+  // before CreateBlockManager runs, so the table matches the pool being registered.
+  auto block_mgr_callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<CreateBlockManagerCallable>(IPC_FUNC_CREATE_BLOCK_ALLOCATOR);
+  block_mgr_callable->SetBlockCacheLayout(block_cache_layout);
 }
 
-Status IpcFuncWrapper::SetWeightInstance(std::shared_ptr<WeightInstanceInterface> model_weight) {
+Status IpcFuncWrapper::SetWeightLoader(std::function<void()> load_fn) {
   auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<LoadWeightCallable>(IPC_FUNC_LOAD_WEIGHT);
-  callable->SetWeightInstance(model_weight);
+  callable->SetWeightLoader(load_fn);
   return Status();
 }
 
 Status IpcFuncWrapper::LoadWeight() {
   auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<LoadWeightCallback>(IPC_FUNC_LOAD_WEIGHT);
+  callback->load_status = Status();
   callback->Reset(executor_num_);
 
   std::shared_ptr<IpcContext> ipc_context = CreateBroadcastContext(IPC_FUNC_LOAD_WEIGHT, true, false, true, true);
@@ -614,12 +729,18 @@ Status IpcFuncWrapper::SetEnvironment(std::shared_ptr<Environment> env) {
   return Status();
 }
 
+void IpcFuncWrapper::SetEmbeddingStore(const EmbeddingReference& embedding_store) {
+  embedding_store_ = embedding_store;
+}
+
 Status IpcFuncWrapper::LoadModel() {
   auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<LoadModelCallback>(IPC_FUNC_LOAD_MODEL);
+  callback->load_status = Status();
   callback->Reset(executor_num_);
 
   std::shared_ptr<IpcContext> ipc_context = CreateBroadcastContext(IPC_FUNC_LOAD_MODEL, true, false, true, true);
   std::shared_ptr<LoadModelRequest> request = std::make_shared<LoadModelRequest>();
+  request->embedding_store = embedding_store_;
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();
@@ -632,6 +753,14 @@ Status IpcFuncWrapper::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorMa
       ipc_func_proxy_->GetSharedIpcFuncCallable<CreateBlockManagerCallable>(IPC_FUNC_CREATE_BLOCK_ALLOCATOR);
   block_mgr_callable->SetBlockAllocatorManager(block_allocator_manager);
 
+  return Status();
+}
+
+Status IpcFuncWrapper::SetDraftBlockAllocatorManager(
+    std::shared_ptr<BlockAllocatorManagerInterface> draft_block_allocator_manager) {
+  auto block_mgr_callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<CreateBlockManagerCallable>(IPC_FUNC_CREATE_BLOCK_ALLOCATOR);
+  block_mgr_callable->SetDraftBlockAllocatorManager(draft_block_allocator_manager);
   return Status();
 }
 
@@ -653,6 +782,7 @@ Status IpcFuncWrapper::SetMambaBlockAllocatorManager(
 
 Status IpcFuncWrapper::CreateBlockAllocatorManager(
     const BlockAllocatorManagerConfig& block_allocator_manager_config,
+    const BlockAllocatorManagerConfig& draft_block_allocator_manager_config,
     const BlockAllocatorManagerConfig& swa_block_allocator_manager_config,
     const BlockAllocatorManagerConfig& mamba_block_allocator_manager_config) {
   auto callback =
@@ -663,6 +793,7 @@ Status IpcFuncWrapper::CreateBlockAllocatorManager(
       CreateBroadcastContext(IPC_FUNC_CREATE_BLOCK_ALLOCATOR, true, false, true, true);
   std::shared_ptr<CreateBlockManagerRequest> request = std::make_shared<CreateBlockManagerRequest>();
   request->block_allocator_manager_config = block_allocator_manager_config;
+  request->draft_block_allocator_manager_config = draft_block_allocator_manager_config;
   request->swa_block_allocator_manager_config = swa_block_allocator_manager_config;
   request->mamba_block_allocator_manager_config = mamba_block_allocator_manager_config;
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
@@ -701,10 +832,11 @@ Status IpcFuncWrapper::CreateExecutorRuntime(const VocabInfo& vocab_info) {
 }
 
 Status IpcFuncWrapper::SetScheduleOutputRecvQueue(
-    std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue) {
+    std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue,
+    std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> token_handoff_queue) {
   auto callable =
       ipc_func_proxy_->GetSharedIpcFuncCallable<DispatchScheduleOutputCallable>(IPC_FUNC_DISPATCH_SCHEDULE_OUTPUT);
-  callable->SetRecvQueue(schedule_output_queue);
+  callable->SetRecvQueues(schedule_output_queue, token_handoff_queue);
   return Status();
 }
 
@@ -974,11 +1106,26 @@ void IpcFuncWrapper::SetGlobalCacheQueryCallableDeps(
   callable->SetGlobalCacheRole(role, timeout_ms);
 }
 
+void IpcFuncWrapper::SetGlobalCacheQuerySwaBlockAllocatorManager(
+    int device_id, std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager) {
+  auto callable = ipc_func_proxy_->GetIpcFuncCallable<GlobalCacheQueryCallable>(IPC_FUNC_GLOBAL_CACHE_QUERY, device_id);
+  callable->SetSwaBlockAllocatorManager(swa_block_allocator_manager);
+}
+
 void IpcFuncWrapper::SetGlobalCacheQueryDoneCallableFetcher(std::shared_ptr<GlobalCacheFetcher> fetcher) {
   for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
     auto callable = ipc_func_proxy_->GetIpcFuncCallable<GlobalCacheQueryDoneCallable>(IPC_FUNC_GLOBAL_CACHE_QUERY_DONE,
                                                                                       executor_id);
     callable->SetGlobalCacheFetcher(fetcher);
+  }
+}
+
+// worker engine：查询完成不进 Fetcher，只进 collector。
+void IpcFuncWrapper::SetGlobalCacheQueryDoneCallableCollector(std::shared_ptr<GlobalCacheQueryCollector> collector) {
+  for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
+    auto callable = ipc_func_proxy_->GetIpcFuncCallable<GlobalCacheQueryDoneCallable>(IPC_FUNC_GLOBAL_CACHE_QUERY_DONE,
+                                                                                      executor_id);
+    callable->SetGlobalCacheQueryCollector(collector);
   }
 }
 
@@ -1001,6 +1148,15 @@ void IpcFuncWrapper::SetGlobalCachePutDoneCallableTracker(std::shared_ptr<Global
     auto callable =
         ipc_func_proxy_->GetIpcFuncCallable<GlobalCachePutDoneCallable>(IPC_FUNC_GLOBAL_CACHE_PUT_DONE, executor_id);
     callable->SetGlobalCachePutTracker(tracker);
+  }
+}
+
+// worker 没有 tracker 时转到 master。
+void IpcFuncWrapper::SetGlobalCachePutDoneForwarder(GlobalCachePutDoneForwarder forwarder) {
+  for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
+    auto callable =
+        ipc_func_proxy_->GetIpcFuncCallable<GlobalCachePutDoneCallable>(IPC_FUNC_GLOBAL_CACHE_PUT_DONE, executor_id);
+    callable->SetPutDoneForwarder(forwarder);
   }
 }
 

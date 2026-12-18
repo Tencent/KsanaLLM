@@ -3,16 +3,18 @@
 ==============================================================================*/
 
 #pragma once
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-#include "configure/model_config_parser.h"
 #include "configure/schedule_config_parser.h"
 #include "configure/yaml_reader.h"
 #include "connector/config.h"
 #include "device/device_types.h"
 #include "global_cache_connector/global_cache_connector_types.h"
+#include "models/base/base_model_config.h"
 #include "utils/logger.h"
 #include "utils/search_path.h"
 #include "utils/status.h"
@@ -24,6 +26,16 @@ constexpr size_t kStepGenerateTokenNum = 1;  // The number of tokens that the mo
 // Threshold for determining decode vs prefill requests
 // `input_ids_len <= decode_token_num_threshold` will regard as decode (use page attention), default is 1
 size_t GetDecodeTokenNumThreshold();
+
+// Derive max_training_seq_len from BaseModelConfig (matching the legacy ParseModelMaxLength logic).
+// Exposed for unit testing; used by Environment::ParseModelAndScheduleConfig.
+size_t DeriveMaxTrainingSeqLen(const BaseModelConfig &cfg);
+
+// Detect embedding model and populate is_embedding_model / pooling_type / normalize_embedding
+// from 1_Pooling/config.json and modules.json under abs_model_dir.
+// Exposed for unit testing; used by Environment::ParseModelAndScheduleConfig.
+void DetectEmbeddingConfig(BaseModelConfig &cfg, bool yaml_is_embedding, const std::string &abs_model_dir);
+
 // Vocabulary information for structured output generation
 struct VocabInfo {
   std::vector<std::string> vocab;
@@ -35,14 +47,49 @@ struct VocabInfo {
   int vocab_type = 0;  // 0: RAW, 1: BYTE_FALLBACK, 2: BYTE_LEVEL
   bool add_prefix_space = false;
 
-  // Reasoning configuration
-  int think_end_token_id = -1;  // Token ID that marks the end of reasoning phase
+  // Reasoning configuration: canonical token sequence that ends thinking.
+  // An empty sequence disables the reasoning wrapper.
+  std::vector<int> think_end_token_ids;
 };
 
 // The endpoint type.
 enum class EndpointType { LOCAL, RPC };
 
+// The config of the KsanaLLM gRPC request plane (ksana.engine.KsanaEngine), served by the optional
+// libgrpc_endpoint.so plugin next to the Python HTTP service (independent of endpoint_type).
+// yaml: setting.grpc_endpoint.{enable, host, port, max_open_requests, max_message_bytes, ...}
+struct GrpcEndpointConfig {
+  bool enable = false;
+  std::string host = "127.0.0.1";
+  // 0 binds an ephemeral port; the bound port is published in request_plane.grpc_port.
+  uint32_t port = 0;
+  uint32_t max_open_requests = 288;
+  uint64_t max_message_bytes = 32ULL << 20;
+  // Optional served model id advertised in GetServerInfo; empty means the model directory name.
+  std::string model_id;
+  // Tokenizer contract: tokenizer_dir defaults to the engine tokenizer path.
+  std::string tokenizer_dir;
+  bool tokenizer_skip_special_tokens = true;
+  // Threads converting engine output into gRPC messages (event driven, never blocked on the engine).
+  uint32_t output_threads = 2;
+  // Grace period for in-flight streams when the endpoint stops.
+  uint64_t shutdown_grace_ms = 5000;
+  // HTTP (OpenAI) port of the same process, advertised in request_plane.http_port so the
+  // Router can send sampled RequestCheck shadows; filled by InferenceService, not yaml.
+  uint32_t http_port = 0;
+};
+
 // The config of endpoint.
+// Parses setting.grpc_endpoint plus the KLLM_GRPC_ENDPOINT_PORT / _HOST overrides
+// that serving_server.py --grpc_port / --grpc_host export.
+Status ParseGrpcEndpointConfig(YamlReader &yaml_reader, GrpcEndpointConfig &config);
+
+struct CacheEventConfig {
+  std::string directory;
+  std::string request_host;
+  uint32_t ready_timeout_ms = 30000;
+};
+
 struct EndpointConfig {
   // The endpoint service type.
   EndpointType type = EndpointType::LOCAL;
@@ -59,6 +106,9 @@ struct EndpointConfig {
 
   // Whether to enable the endpoint access log.
   bool access_log = true;
+
+  // The gRPC request plane, filled from setting.grpc_endpoint for the gRPC plugin only.
+  GrpcEndpointConfig grpc_endpoint;
 };
 
 // The config of profiler.
@@ -78,18 +128,24 @@ struct ProfilerConfig {
 class Environment {
  public:
   Environment();
+  ~Environment();  // Defined in .cpp.
 
   void InitializeAttentionBackend();
 
   // Parse environment from YAML config file.
   // model_dir_override is used to override model_dir and tokenizer_dir in config_file.
-  // json_model_override_args: optional JSON string to override ModelConfig fields after parsing.
+  // json_model_override_args: optional JSON string to override config fields after parsing.
   Status ParseConfig(const std::string &config_file, const std::string &model_dir_override = "",
                      const std::string &model_config_filename = "config.json",
                      const std::string &json_model_override_args = "");
 
-  // Get the model config
-  Status GetModelConfig(ModelConfig &model_config);
+  // Get the new unified model config (BaseModelConfig subclass).
+  // Returns nullptr if base_model_config_ hasn't been initialized yet.
+  const std::shared_ptr<BaseModelConfig> &GetBaseModelConfig() const { return base_model_config_; }
+
+  // Set the new unified model config (BaseModelConfig subclass).
+  // Used by tests to inject a custom config.
+  void SetBaseModelConfig(std::shared_ptr<BaseModelConfig> base_model_config);
 
   // Get the config of batch manager.
   Status GetBatchSchedulerConfig(BatchSchedulerConfig &batch_manager_config);
@@ -104,7 +160,6 @@ class Environment {
   // Get the config of block manager.
   Status GetBlockManagerConfig(BlockManagerConfig &block_manager_config);
 
-  // TODO(yancyliu): remove from here later.
   Status CalculateBlockNumber(size_t device_free, size_t deivce_total);
   Status ResetPipelineBlockNumber();
   size_t GetTotalDeviceBlockNum();
@@ -113,6 +168,10 @@ class Environment {
 
   // Get the config of profiler.
   Status GetProfilerConfig(ProfilerConfig &profiler_config);
+
+  // Get the config of the gRPC request plane.
+  const GrpcEndpointConfig &GetGrpcEndpointConfig() const { return grpc_endpoint_config_; }
+  const CacheEventConfig &GetCacheEventConfig() const { return cache_event_config_; }
 
   const std::string &GetYamlGptqBackend() const { return yaml_gptq_backend_; }
 
@@ -135,19 +194,15 @@ class Environment {
   }
 
   // Calculate block size via model configs.
-  Status InitializeBlockManagerConfig(std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
-    return schedule_config_parser_.InitializeBlockManagerConfig(model_config_, block_cache_layout);
-  }
+  Status InitializeBlockManagerConfig(std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
   // Init Expert-Parallel Config from env.
   void InitializeExpertParallelConfig() { schedule_config_parser_.InitializeExpertParallelConfig(); }
 
  public:  // Used for test.
   // Update model config after batch scheduler config is updated.
-  // TODO(robertyuan): remove later.
   Status UpdateModelConfig();
 
-  void SetModelConfig(ModelConfig &model_config) { model_config_ = model_config; }
   void SetBatchSchedulerConfig(BatchSchedulerConfig &batch_manager_config) {
     schedule_config_parser_.SetBatchSchedulerConfig(batch_manager_config);
   }
@@ -157,6 +212,10 @@ class Environment {
 
   void SetTensorParallelSize(size_t tensor_parallel_size) {
     schedule_config_parser_.SetTensorParallelSize(tensor_parallel_size);
+  }
+
+  void SetRuntimeConfig(const RuntimeConfig &runtime_config) {
+    schedule_config_parser_.SetRuntimeConfig(runtime_config);
   }
 
   void SetExpertParallelConfig(const ExpertParallelConfig &expert_parallel_config) {
@@ -183,6 +242,9 @@ class Environment {
   }
 
   int GetLongTaskThreadNum() const { return schedule_config_parser_.GetLongTaskThreadNum(); }
+
+  // IPC 写通道等待超时（ms，setting.ipc.write_timeout_ms），<= 0 表示无限等待。
+  int64_t GetIpcWriteTimeoutMs() const { return schedule_config_parser_.GetIpcWriteTimeoutMs(); }
 
   // pd_v2 runtime config (process-internal). Returns RET_CONFIG_NOT_FOUND
   // unless setting.connector.backend == "v2". See
@@ -225,17 +287,14 @@ class Environment {
 
   void SetVocabInfo(const VocabInfo &vocab_info) { vocab_info_ = vocab_info; }
 
-  // Set think_end_token_id for reasoning mode
-  void SetThinkEndTokenId(int think_end_token_id) {
-    vocab_info_.think_end_token_id = think_end_token_id;
-    KLLM_LOG_INFO << "Set think_end_token_id to " << think_end_token_id << " in Environment";
+  void SetThinkEndTokenIds(const std::vector<int>& think_end_token_ids) {
+    vocab_info_.think_end_token_ids = think_end_token_ids;
   }
 
-  // Get think_end_token_id
-  int GetThinkEndTokenId() const { return vocab_info_.think_end_token_id; }
+  const std::vector<int>& GetThinkEndTokenIds() const { return vocab_info_.think_end_token_ids; }
 
   // Get vocab size from model config
-  size_t GetVocabSize() const { return model_config_.vocab_size; }
+  size_t GetVocabSize() const;
 
  private:
   void Reset();
@@ -247,7 +306,9 @@ class Environment {
 
  private:
   bool model_config_initialized_;
-  ModelConfig model_config_;
+  // Unified model config (BaseModelConfig subclass), created during ParseConfig.
+  // Each model's ConfigParser creates the appropriate subclass.
+  std::shared_ptr<BaseModelConfig> base_model_config_;
 
   // The backend of gptq/awq quantization.
   std::string yaml_gptq_backend_;
@@ -257,6 +318,10 @@ class Environment {
 
   // The config of profiler.
   ProfilerConfig profiler_config_;
+
+  // The gRPC request plane config.
+  GrpcEndpointConfig grpc_endpoint_config_;
+  CacheEventConfig cache_event_config_;
 
   bool is_version_report_ = true;
 

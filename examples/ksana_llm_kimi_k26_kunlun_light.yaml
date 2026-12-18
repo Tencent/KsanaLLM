@@ -1,20 +1,23 @@
-# Kimi-K2.6-klx-w4a8-gptq 单卡 light 配置 — 昆仑芯 P800(仅供 module_mla_test 单元测试使用)
-# 与生产用的 ksana_llm_kimi_k26_kunlun.yaml(8卡)不同:这里 tensor_para_size=1、
-# expert_para_size=1,便于用 XPU_VISIBLE_DEVICES 把测试钉在单卡上运行,而不会在
-# ParseConfig 阶段触发 schedule_config_parser.cpp 的
-# "tensor_parallel_size should not bigger than devices num" 守卫。
-# 单测里 MLA 的分片形状(head_per_tp)由 attn_tensor_parallel_size 单独控制,不依赖此处的 tp。
+# Kimi-K2.6-klx-w4a8-gptq 2层 light 模型单卡配置 — 昆仑芯 P800
 
 setting:
   global:
-    tensor_para_size: 1
+    tensor_para_size: 4
     pipeline_para_size: 1
     attn_data_para_size: 1
     expert_world_size: 1
-    expert_para_size: 1
+    expert_para_size: 4
     embed_tokens_use_cpu: false
     enable_cuda_graph: false
     enable_full_shared_expert: false
+    # 昆仑 MLA attention 快速 bf16(xbfloat16)路径开关。开启后 q/k/v 与 KV cache 走 xbfloat16,
+    # 换取更高吞吐;关闭走标准 bfloat16。仅昆仑后端消费,其它后端设置此项为 no-op。
+    # 在模型初始化时固定,决定 KV cache 存储 dtype,运行中不可切换。
+    enable_fast_xbfp16_attn: true
+    # 昆仑前向组织方式开关(默认 true): true 时 kContext/kDecode 合并为一次 mixed Forward
+    # (与 CUDA 对齐); false 时回退为 kContext -> kDecode 两次子 Forward 并分阶段传递
+    # draft row 基址(即 ACL 布局)。仅昆仑后端消费,其它后端 no-op。
+    enable_kunlun_mixed_forward: true
 
   batch_scheduler:
     scheduler_type: 0
@@ -63,5 +66,5 @@ setting:
 
 model_spec:
   base_model:
-    model_dir: /data1/klx/Kimi-K2.6-klx-w4a8-gptq
+    model_dir: /data1/models/Kimi-K2.6-klx-w4a8-gptq-Light-30490
     is_embedding_model: false

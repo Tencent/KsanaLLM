@@ -45,6 +45,14 @@ namespace ksana_llm {
     }                                                                                                       \
   } while (0)
 
+// A sub-communicator derived from the node communicator via ncclCommSplit.
+// comm == nullptr (world_size == 1) means the corresponding parallelism is disabled.
+struct NCCLSubComm {
+  int rank{0};
+  int world_size{1};
+  ncclComm_t comm{nullptr};
+};
+
 struct NCCLParam {
   int rank{0};
   int world_size{1};
@@ -52,10 +60,27 @@ struct NCCLParam {
   ncclUniqueId nccl_uid;
   ncclComm_t nccl_comm{nullptr};
 
+  // CP: ranks across ATTN_TP groups that share one sequence (prefill token sharding).
+  // Stays identity-sized (world_size 1, comm nullptr) while CP is disabled.
+  NCCLSubComm cp_comm;
+
+  // ATTN_TP: the complement of cp_comm -- ranks that share the same cp_rank (hold the same local
+  // zigzag token subset under CP) but different ATTN_TP position (different head/o_proj/kv_b_proj
+  // shard). This is the group attention-weight collectives (o_proj's ReduceSum, kv_b_proj's implicit
+  // head sharding) must run over under CP; the node-wide nccl_comm spans multiple cp_ranks' different
+  // tokens and would silently mix them. Identity-sized (world_size 1, comm nullptr) while CP is
+  // disabled, same as cp_comm.
+  NCCLSubComm attn_tp_comm;
+
   NCCLParam() : rank(0), world_size(1), nccl_comm(nullptr) {}
   NCCLParam(int rank, int world_size) : rank(rank), world_size(world_size) {}
   NCCLParam(NCCLParam const& param)
-      : rank(param.rank), world_size(param.world_size), nccl_uid(param.nccl_uid), nccl_comm(param.nccl_comm) {}
+      : rank(param.rank),
+        world_size(param.world_size),
+        nccl_uid(param.nccl_uid),
+        nccl_comm(param.nccl_comm),
+        cp_comm(param.cp_comm),
+        attn_tp_comm(param.attn_tp_comm) {}
   std::string toString() {
     return fmt::format("NCCLParam: rank={}, world_size=%{}, nccl_comm={}", rank, world_size,
                        reinterpret_cast<uintptr_t>(nccl_comm));

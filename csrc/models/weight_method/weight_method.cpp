@@ -13,7 +13,8 @@ WeightMethod::WeightMethod(std::shared_ptr<CommonModelWeightLoader> common_weigh
       w4a8_klx_method_(std::make_shared<W4A8KlxMethod>(common_weight_loader, tp)),
       gptq_method_(nullptr),
       rtn_method_(std::make_shared<RtnMethod>(common_weight_loader, tp)),
-      fp8_e4m3_method_(nullptr) {}
+      fp8_e4m3_method_(nullptr),
+      w8a8_klx_method_(std::make_shared<W8A8KlxMethod>(common_weight_loader, tp)) {}
 
 WeightMethod::WeightMethod(std::shared_ptr<CommonModelWeightLoader> common_weight_loader, int tp,
                            const QuantConfig& quant_config)
@@ -23,6 +24,7 @@ WeightMethod::WeightMethod(std::shared_ptr<CommonModelWeightLoader> common_weigh
       w4a8_klx_method_(std::make_shared<W4A8KlxMethod>(common_weight_loader, tp)),
       gptq_method_(std::make_shared<GptqMethod>(common_weight_loader, tp, quant_config)),
       rtn_method_(std::make_shared<RtnMethod>(common_weight_loader, tp)),
-      fp8_e4m3_method_(std::make_shared<Fp8E4m3Method>(common_weight_loader, tp, quant_config)) {}
+      fp8_e4m3_method_(std::make_shared<Fp8E4m3Method>(common_weight_loader, tp, quant_config)),
+      w8a8_klx_method_(std::make_shared<W8A8KlxMethod>(common_weight_loader, tp)) {}
 
 }  // namespace ksana_llm

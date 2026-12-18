@@ -23,11 +23,14 @@ static const std::unordered_map<std::string, ModelArchitecture> model_type_to_ar
     {"qwen", ModelArchitecture::ARCH_QWEN},
     {"qwen2", ModelArchitecture::ARCH_QWEN},
     {"qwen3", ModelArchitecture::ARCH_QWEN},
+    {"qwen3_vl", ModelArchitecture::ARCH_QWEN},
     {"chatglm", ModelArchitecture::ARCH_CHATGLM},
     {"gpt_moe", ModelArchitecture::ARCH_GPT_MOE},
     {"minicpm", ModelArchitecture::ARCH_MINICPM},
     {"mixtral", ModelArchitecture::ARCH_MIXTRAL},
     {"qwen3_moe", ModelArchitecture::ARCH_QWEN3_MOE},
+    {"qwen3_5_moe", ModelArchitecture::ARCH_QWEN3_5_MOE},
+    {"qwen3_5", ModelArchitecture::ARCH_QWEN3_5},
     {"deepseek_v2", ModelArchitecture::ARCH_DEEPSEEK},
     {"deepseek_v3", ModelArchitecture::ARCH_DEEPSEEK},
     {"deepseek_v32", ModelArchitecture::ARCH_DEEPSEEK},
@@ -41,7 +44,13 @@ static const std::unordered_map<std::string, ModelArchitecture> model_type_to_ar
     {"glm4_moe", ModelArchitecture::ARCH_GLM4_MOE},
     {"hy_v3", ModelArchitecture::ARCH_HY_V3},
     {"deepseek_v4", ModelArchitecture::ARCH_DEEPSEEK_V4},
-    {"kimi_k3", ModelArchitecture::ARCH_KIMI_K3}};
+    {"deepseek_v41", ModelArchitecture::ARCH_DEEPSEEK_V41},
+    {"kimi_k3", ModelArchitecture::ARCH_KIMI_K3},
+    {"kimi_linear", ModelArchitecture::ARCH_KIMI_LINEAR},
+    {"glm5_next", ModelArchitecture::ARCH_GLM5_NEXT},
+    {"qwen4_exp", ModelArchitecture::ARCH_QWEN4_EXP},
+    {"qwen4_exp_text", ModelArchitecture::ARCH_QWEN4_EXP},
+};
 
 static const std::unordered_map<ModelArchitecture, std::string> arch_to_model_type = {
     {ModelArchitecture::ARCH_LLAMA, "llama"},
@@ -53,6 +62,8 @@ static const std::unordered_map<ModelArchitecture, std::string> arch_to_model_ty
     {ModelArchitecture::ARCH_MINICPM, "minicpm"},
     {ModelArchitecture::ARCH_MIXTRAL, "mixtral"},
     {ModelArchitecture::ARCH_QWEN3_MOE, "qwen3_moe"},
+    {ModelArchitecture::ARCH_QWEN3_5_MOE, "qwen3_5_moe"},
+    {ModelArchitecture::ARCH_QWEN3_5, "qwen3_5"},
     {ModelArchitecture::ARCH_DEEPSEEK, "deepseek_v3"},
     {ModelArchitecture::ARCH_INTERNLM2, "internlm2"},
     {ModelArchitecture::ARCH_INTERNLMXCOMPOSER2, "internlmxcomposer2"},
@@ -61,7 +72,12 @@ static const std::unordered_map<ModelArchitecture, std::string> arch_to_model_ty
     {ModelArchitecture::ARCH_GLM4_MOE, "glm4_moe"},
     {ModelArchitecture::ARCH_HY_V3, "hy_v3"},
     {ModelArchitecture::ARCH_DEEPSEEK_V4, "deepseek_v4"},
-    {ModelArchitecture::ARCH_KIMI_K3, "kimi_k3"}};
+    {ModelArchitecture::ARCH_DEEPSEEK_V41, "deepseek_v41"},
+    {ModelArchitecture::ARCH_KIMI_K3, "kimi_k3"},
+    {ModelArchitecture::ARCH_KIMI_LINEAR, "kimi_linear"},
+    {ModelArchitecture::ARCH_GLM5_NEXT, "glm5_next"},
+    {ModelArchitecture::ARCH_QWEN4_EXP, "qwen4_exp"},
+};
 
 Status GetModelArchitectureFromString(const std::string& model_type, ModelArchitecture& model_arch,
                                       const std::vector<std::string>& architectures) {

@@ -80,8 +80,8 @@ class ModelInputCurPairsTest : public testing::Test {
     context_->device = std::make_shared<DeviceContext>(1);
     context_->device->ext->InitNcclParam(nccl_uid);
 
-    env->GetModelConfig(model_config_);
-    InitPipelineConfigForTest(env, model_config_);
+    model_config_ = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config_);
 
     auto block_cache_layout = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout);
@@ -93,8 +93,7 @@ class ModelInputCurPairsTest : public testing::Test {
     env->SetBlockManagerConfig(block_manager_config);
 
     env->GetRuntimeConfig(runtime_config_);
-    model_input_ =
-        std::make_unique<ModelInput>(model_config_, runtime_config_, /*rank=*/0, context_, block_cache_layout);
+    model_input_ = std::make_unique<ModelInput>(runtime_config_, /*rank=*/0, context_, block_cache_layout);
 
     FastPathController::GetInstance().ResetForTesting();
   }
@@ -107,12 +106,12 @@ class ModelInputCurPairsTest : public testing::Test {
 
   void ReinitFastPathGate(const BatchSchedulerConfig& bsc) {
     FastPathController::GetInstance().ResetForTesting();
-    FastPathController::GetInstance().InitializeAtStartup(bsc, runtime_config_, model_config_);
+    FastPathController::GetInstance().InitializeAtStartup(bsc, runtime_config_, model_config_->type);
   }
 
   std::filesystem::path temp_model_dir_;
   std::shared_ptr<Context> context_;
-  ModelConfig model_config_;
+  std::shared_ptr<BaseModelConfig> model_config_;
   RuntimeConfig runtime_config_;
   std::unique_ptr<ModelInput> model_input_;
 };
@@ -130,11 +129,13 @@ ForwardRequest MakeDecodeForwardRequest(int64_t req_id, const std::vector<int>& 
 
 // PrepareInputIds 由 ParseFromRequests 调用时会先累加 total_sampling_token_num_；
 // 单测直调时需手动设置，否则 logits_idx_list 长度为 0 会越界。
+// 字段拆分后（logits 布局按 own_logits_row_num 行去重），与生产 ParseFromRequests 一致按
+// own_logits_row_num 累加；普通生成 own == sampling_token_num。
 void InvokePrepareInputIds(ModelInput* model_input, const std::vector<ForwardRequest>& forward_reqs,
                            RunMode run_mode = RunMode::kMain) {
   size_t total_sampling = 0;
   for (const auto& req : forward_reqs) {
-    total_sampling += req.sampling_token_num;
+    total_sampling += req.own_logits_row_num;
   }
   // 测试目标带 -fno-access-control，可直写 ParseFromRequests 才会设置的字段。
   model_input->total_sampling_token_num_ = total_sampling;
@@ -159,7 +160,7 @@ TEST_F(ModelInputCurPairsTest, PrepareInputIdsFillsCurBatchPairsWhenBuildAheadEn
   runtime_config_.enable_prefix_caching = false;
   runtime_config_.enable_flexible_caching = false;
   runtime_config_.separate_prefill_decode = false;
-  runtime_config_.max_pp_batch_num = 1;
+  runtime_config_.max_pp_batch_num = 2;
   ReinitFastPathGate(bsc);
   ASSERT_TRUE(FastPathController::GetInstance().IsEnabledAtStartup());
 
@@ -209,7 +210,7 @@ TEST_F(ModelInputCurPairsTest, PrepareInputIdsSkipsCurBatchPairsWhenBuildAheadDi
   ReinitFastPathGate(bsc);
 }
 
-TEST_F(ModelInputCurPairsTest, PrepareInputIdsSkipsZeroLenDecodeInCurBatchPairs) {
+TEST_F(ModelInputCurPairsTest, PrepareInputIdsSkipsUnsampledAndZeroLenRequestsInCurBatchPairs) {
   const auto& env = Singleton<Environment>::GetInstance();
   BatchSchedulerConfig bsc;
   env->GetBatchSchedulerConfig(bsc);
@@ -224,17 +225,25 @@ TEST_F(ModelInputCurPairsTest, PrepareInputIdsSkipsZeroLenDecodeInCurBatchPairs)
   runtime_config_.enable_prefix_caching = false;
   runtime_config_.enable_flexible_caching = false;
   runtime_config_.separate_prefill_decode = false;
-  runtime_config_.max_pp_batch_num = 1;
+  runtime_config_.max_pp_batch_num = 2;
   ReinitFastPathGate(bsc);
   ASSERT_TRUE(FastPathController::GetInstance().IsEnabledAtStartup());
 
-  // kv_cached == token 数 → input_ids_len=0，不应写入 cur_batch_pairs。
+  // kv_cached == token count → input_ids_len=0, so it must not be written to cur_batch_pairs.
+  // A zero-length request has no sampling position; own_logits_row_num must stay 0, otherwise a
+  // non-existent logits row would be registered (PrepareInputIds rejects it on bounds check).
   auto zero_len = MakeDecodeForwardRequest(404, {9, 10, 11}, /*kv_cached=*/3);
+  zero_len.own_logits_row_num = 0;
+  auto middle_chunk = MakeDecodeForwardRequest(454, {1, 2, 3, 6}, /*kv_cached=*/3);
+  middle_chunk.sampling_token_num = 0;
+  // 未采样请求 own_logits_row_num==0（不占 logits 输出行），须从 cur_batch_pairs 排除。
+  middle_chunk.own_logits_row_num = 0;
   auto normal = MakeDecodeForwardRequest(505, {1, 2, 3, 7}, /*kv_cached=*/3);
-  InvokePrepareInputIds(model_input_.get(), {zero_len, normal});
+  InvokePrepareInputIds(model_input_.get(), {zero_len, middle_chunk, normal});
 
-  ASSERT_EQ(model_input_->input_ids_cpu.size(), 1u);
-  EXPECT_EQ(model_input_->input_ids_cpu[0], 7);
+  ASSERT_EQ(model_input_->input_ids_cpu.size(), 2u);
+  EXPECT_EQ(model_input_->input_ids_cpu[0], 6);
+  EXPECT_EQ(model_input_->input_ids_cpu[1], 7);
   ASSERT_EQ(model_input_->cur_batch_pairs_tensor.shape.size(), 1u);
   EXPECT_EQ(model_input_->cur_batch_pairs_tensor.shape[0], 2u);
 
@@ -243,7 +252,7 @@ TEST_F(ModelInputCurPairsTest, PrepareInputIdsSkipsZeroLenDecodeInCurBatchPairs)
               pairs_host.size() * sizeof(int64_t), MEMCPY_DEVICE_TO_HOST, context_->device->GetH2DStream());
   StreamSynchronize(context_->device->GetH2DStream());
   EXPECT_EQ(pairs_host[0], 505);
-  EXPECT_EQ(pairs_host[1], 0);
+  EXPECT_EQ(pairs_host[1], 1);
 
   bsc.enable_executor_build_ahead = orig_flag;
   bsc.enable_xgrammar = orig_xgrammar;
@@ -363,8 +372,10 @@ TEST_F(ModelInputCurPairsTest, PrepareInputIdsTransposesDsparkLogitsIdx) {
   // Step-major after transpose:   [0, 3, 1, 4, 2, 5]
   auto req0 = MakeDecodeForwardRequest(701, {10, 20, 30, 40, 50}, /*kv_cached=*/2);
   req0.sampling_token_num = 3;
+  req0.own_logits_row_num = 3;
   auto req1 = MakeDecodeForwardRequest(702, {11, 22, 33, 44, 55, 66}, /*kv_cached=*/3);
   req1.sampling_token_num = 3;
+  req1.own_logits_row_num = 3;
 
   InvokePrepareInputIds(model_input_.get(), {req0, req1}, RunMode::kDSpark);
   StreamSynchronize(context_->device->GetH2DStream());

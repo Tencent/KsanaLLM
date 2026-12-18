@@ -81,7 +81,7 @@ void ExpectSamplingConfigEq(const SamplingConfigWire& a, const SamplingConfigWir
 
 }  // namespace
 
-TEST(PrefillRequestWireTest, RoundTripPrefillRequestMultiTarget) {
+TEST(PrefillRequestWireTest, RoundTripPrefillRequestMultiStageTopology) {
   PrefillRequest req;
   req.decode_engine_inference_addr = "ksana-prod/decode-host-7/engine";
   req.req_id = 42;
@@ -89,19 +89,35 @@ TEST(PrefillRequestWireTest, RoundTripPrefillRequestMultiTarget) {
   req.stage_n_slots = 3;
   req.stage_payload_bytes = 1024 * 130;  // ~32K tokens, 3 64KB slots
   req.sampling_config = MakeSamplingConfig();
-  // Decode attn_DP=4, this request lands on group 2.
-  req.decode_attn_dp_group_id = 2;
+  req.decode_topology.attn_tp_decode = 2;
+  req.decode_topology.attn_dp_group_id = 2;
+  req.decode_topology.element_size = 128;
+  req.decode_topology.cached_block_count = 1;
+  req.decode_topology.decode_prefix_cache_offset = 4;
 
-  DecodeTarget t0;
-  t0.decode_attn_tp_rank_in_group = 0;
-  t0.kv_pool_base_va = 100;
-  // kv_block_ids not serialized on wire — carried in PrefillStagePayload
-  req.decode_targets.push_back(t0);
+  DecodeStagePlacement s0;
+  s0.stage_idx = 0;
+  s0.layer_lo = 0;
+  s0.layer_hi = 5;
+  s0.nextn_lo = 1;
+  s0.nextn_hi = 0;
+  s0.node_layer_num = 6;
+  s0.inference_addr = "decode-pp0";
+  s0.block_size = 768;
+  s0.kv_pool_base_va = {100, 101};
+  req.decode_topology.stages.push_back(s0);
 
-  DecodeTarget t1;
-  t1.decode_attn_tp_rank_in_group = 1;
-  t1.kv_pool_base_va = 101;
-  req.decode_targets.push_back(t1);
+  DecodeStagePlacement s1;
+  s1.stage_idx = 1;
+  s1.layer_lo = 6;
+  s1.layer_hi = 11;
+  s1.nextn_lo = 12;
+  s1.nextn_hi = 13;
+  s1.node_layer_num = 8;
+  s1.inference_addr = "decode-pp1";
+  s1.block_size = 1024;
+  s1.kv_pool_base_va = {200, 201};
+  req.decode_topology.stages.push_back(s1);
 
   std::vector<uint8_t> buf;
   SerializePrefillRequest(req, &buf);
@@ -117,13 +133,203 @@ TEST(PrefillRequestWireTest, RoundTripPrefillRequestMultiTarget) {
   EXPECT_EQ(out.stage_n_slots, req.stage_n_slots);
   EXPECT_EQ(out.stage_payload_bytes, req.stage_payload_bytes);
   ExpectSamplingConfigEq(out.sampling_config, req.sampling_config);
-  EXPECT_EQ(out.decode_attn_dp_group_id, 2u);
-  ASSERT_EQ(out.decode_targets.size(), 2u);
-  EXPECT_EQ(out.decode_targets[0].decode_attn_tp_rank_in_group, 0u);
-  EXPECT_EQ(out.decode_targets[0].kv_pool_base_va, 100u);
-  EXPECT_TRUE(out.decode_targets[0].kv_block_ids.empty());
-  EXPECT_EQ(out.decode_targets[1].decode_attn_tp_rank_in_group, 1u);
-  EXPECT_TRUE(out.decode_targets[1].kv_block_ids.empty());
+  EXPECT_EQ(out.decode_topology.attn_tp_decode, 2u);
+  EXPECT_EQ(out.decode_topology.attn_dp_group_id, 2u);
+  EXPECT_EQ(out.decode_topology.element_size, 128u);
+  EXPECT_EQ(out.decode_topology.cached_block_count, 1u);
+  EXPECT_EQ(out.decode_topology.decode_prefix_cache_offset, 4u);
+  ASSERT_EQ(out.decode_topology.stages.size(), 2u);
+  EXPECT_EQ(out.decode_topology.stages[0].layer_hi, 5u);
+  EXPECT_EQ(out.decode_topology.stages[0].nextn_lo, 1u);
+  EXPECT_GT(out.decode_topology.stages[0].nextn_lo, out.decode_topology.stages[0].nextn_hi);
+  EXPECT_EQ(out.decode_topology.stages[0].kv_pool_base_va, (std::vector<uint64_t>{100, 101}));
+  EXPECT_EQ(out.decode_topology.stages[1].nextn_lo, 12u);
+  EXPECT_EQ(out.decode_topology.stages[1].nextn_hi, 13u);
+  EXPECT_EQ(out.decode_topology.stages[1].node_layer_num, 8u);
+  EXPECT_EQ(out.decode_topology.stages[1].inference_addr, "decode-pp1");
+  EXPECT_EQ(out.decode_topology.stages[1].block_size, 1024u);
+}
+
+// DeepSeek-V4: each decode rank's SWA pool base + c128/c4/c4-indexer compressor
+// state targets ride DecodeRankStateTarget inside the topology's per-stage
+// state_targets (index parallel to kv_pool_base_va). Verify msgpack round-trip
+// through the full PrefillRequest and that ToLite() mirrors them.
+TEST(PrefillRequestWireTest, RoundTripDecodeRankStateTargetSwaC128Fields) {
+  PrefillRequest req;
+  req.decode_engine_inference_addr = "dec";
+  req.req_id = 7;
+  req.sampling_config = MakeSamplingConfig();
+
+  DecodeStagePlacement stage;
+  stage.inference_addr = "dec-pp0";
+  stage.kv_pool_base_va = {0x1000};
+  DecodeRankStateTarget t;
+  t.swa_kv_pool_base_va = 0x2000;
+  t.c128_state_base_va = 0x3000;
+  t.decode_compressor_slot_id = 5;
+  t.c128_slot_stride_bytes = 4096;
+  t.c4_state_base_va = 0x4000;
+  t.c4_slot_stride_bytes = 2048;
+  t.c4_indexer_state_base_va = 0x5000;
+  t.c4_indexer_slot_stride_bytes = 1024;
+  stage.state_targets.push_back(t);
+  req.decode_topology.stages.push_back(stage);
+
+  std::vector<uint8_t> buf;
+  SerializePrefillRequest(req, &buf);
+  PrefillRequest out;
+  ASSERT_EQ(DeserializePrefillRequest(buf.data(), buf.size(), &out), buf.size());
+  ASSERT_EQ(out.decode_topology.stages.size(), 1u);
+  ASSERT_EQ(out.decode_topology.stages[0].state_targets.size(), 1u);
+  const auto& ot = out.decode_topology.stages[0].state_targets[0];
+  EXPECT_EQ(ot.swa_kv_pool_base_va, 0x2000u);
+  EXPECT_EQ(ot.c128_state_base_va, 0x3000u);
+  EXPECT_EQ(ot.decode_compressor_slot_id, 5);
+  EXPECT_EQ(ot.c128_slot_stride_bytes, 4096u);
+  EXPECT_EQ(ot.c4_state_base_va, 0x4000u);
+  EXPECT_EQ(ot.c4_slot_stride_bytes, 2048u);
+  EXPECT_EQ(ot.c4_indexer_state_base_va, 0x5000u);
+  EXPECT_EQ(ot.c4_indexer_slot_stride_bytes, 1024u);
+
+  DecodeRankStateTargetLite lite = ot.ToLite();
+  EXPECT_EQ(lite.swa_kv_pool_base_va, 0x2000u);
+  EXPECT_EQ(lite.c128_state_base_va, 0x3000u);
+  EXPECT_EQ(lite.decode_compressor_slot_id, 5);
+  EXPECT_EQ(lite.c128_slot_stride_bytes, 4096u);
+  EXPECT_EQ(lite.c4_state_base_va, 0x4000u);
+  EXPECT_EQ(lite.c4_slot_stride_bytes, 2048u);
+  EXPECT_EQ(lite.c4_indexer_state_base_va, 0x5000u);
+  EXPECT_EQ(lite.c4_indexer_slot_stride_bytes, 1024u);
+}
+
+// DeepSeek-V4: swa_kv_block_ids ride the PrefillStagePayload (like kv_block_ids)
+// to stay under the 64 KB notify limit. Verify round-trip.
+TEST(PrefillRequestWireTest, RoundTripStagePayloadSwaBlockIds) {
+  PrefillStagePayload payload;
+  payload.input_tokens = {1, 2, 3, 4};
+  payload.kv_block_ids = {10, 11, 12};
+  payload.swa_kv_block_ids = {20, 21};
+  // 与 swa_kv_block_ids 一一对应的 FA 全局索引：Prefill 靠它按索引相等配对本地 SWA block。
+  payload.swa_block_idx_offsets = {10, 11};
+
+  std::vector<uint8_t> buf;
+  SerializePrefillStagePayload(payload, &buf);
+  PrefillStagePayload out;
+  ASSERT_GT(DeserializePrefillStagePayload(buf.data(), buf.size(), &out), 0u);
+  EXPECT_EQ(out.input_tokens, payload.input_tokens);
+  EXPECT_EQ(out.kv_block_ids, payload.kv_block_ids);
+  EXPECT_EQ(out.swa_kv_block_ids, payload.swa_kv_block_ids);
+  EXPECT_EQ(out.swa_block_idx_offsets, payload.swa_block_idx_offsets);
+}
+
+// DeepSeek-V4: the per-layer KV offset table rides each DecodeStagePlacement.
+// Non-uniform models set topology element_size = 0 and address every layer
+// through this table, so losing it on the wire would leave the Prefill side with
+// no stride at all. Verify the full PrefillRequest round-trip and both Lite
+// directions.
+TEST(PrefillRequestWireTest, RoundTripDecodeStageLayerOffsets) {
+  PrefillRequest req;
+  req.decode_engine_inference_addr = "dec";
+  req.req_id = 11;
+  req.sampling_config = MakeSamplingConfig();
+  // Table present → no scalar stride exists, sender zeroes element_size.
+  req.decode_topology.element_size = 0;
+
+  DecodeStagePlacement s0;
+  s0.stage_idx = 0;
+  s0.layer_lo = 0;
+  s0.layer_hi = 3;
+  s0.node_layer_num = 4;
+  s0.inference_addr = "dec-pp0";
+  s0.block_size = 83456;
+  s0.kv_pool_base_va = {0x1000};
+  // A zero-byte layer (compress_ratio == 0), then 41216 / 1024 / 41216 B.
+  s0.layer_offsets = {0, 0, 41216, 42240, 83456};
+  req.decode_topology.stages.push_back(s0);
+
+  DecodeStagePlacement s1;
+  s1.stage_idx = 1;
+  s1.layer_lo = 4;
+  s1.layer_hi = 5;
+  s1.nextn_lo = 6;
+  s1.nextn_hi = 6;
+  s1.node_layer_num = 3;
+  s1.inference_addr = "dec-pp1";
+  s1.block_size = 42240;
+  s1.kv_pool_base_va = {0x2000};
+  s1.layer_offsets = {0, 41216, 42240, 42240};
+  req.decode_topology.stages.push_back(s1);
+
+  std::vector<uint8_t> buf;
+  SerializePrefillRequest(req, &buf);
+  PrefillRequest out;
+  ASSERT_EQ(DeserializePrefillRequest(buf.data(), buf.size(), &out), buf.size());
+  ASSERT_EQ(out.decode_topology.stages.size(), 2u);
+  EXPECT_EQ(out.decode_topology.element_size, 0u);
+  EXPECT_EQ(out.decode_topology.stages[0].layer_offsets, s0.layer_offsets);
+  EXPECT_EQ(out.decode_topology.stages[1].layer_offsets, s1.layer_offsets);
+
+  const DecodeTopologyLite lite = out.decode_topology.ToLite();
+  ASSERT_EQ(lite.stages.size(), 2u);
+  EXPECT_EQ(lite.stages[0].layer_offsets, s0.layer_offsets);
+  EXPECT_EQ(lite.stages[1].layer_offsets, s1.layer_offsets);
+
+  const DecodeTopology back = DecodeTopology::FromLite(lite);
+  ASSERT_EQ(back.stages.size(), 2u);
+  EXPECT_EQ(back.stages[0].layer_offsets, s0.layer_offsets);
+  EXPECT_EQ(back.stages[1].layer_offsets, s1.layer_offsets);
+}
+
+// Schema-evolution safety: a DecodeStagePlacement MAP packed by a peer that
+// predates layer_offsets still deserializes; the table defaults to empty, which
+// is exactly the "uniform model → use element_size" fallback. MSGPACK_DEFINE_MAP
+// makes the field additive in both directions.
+TEST(PrefillRequestWireTest, SchemaEvolutionDecodeStageMissingLayerOffsets) {
+  msgpack::sbuffer sbuf;
+  msgpack::packer<msgpack::sbuffer> pk(&sbuf);
+  pk.pack_map(3);
+  pk.pack(std::string("node_layer_num"));
+  pk.pack(static_cast<uint32_t>(6));
+  pk.pack(std::string("block_size"));
+  pk.pack(static_cast<uint64_t>(768));
+  pk.pack(std::string("inference_addr"));
+  pk.pack(std::string("old-dec-pp0"));
+
+  // Fresh destination, as every Deserialize* entry point uses: msgpack's MAP
+  // unpack leaves members whose key is absent untouched, so "defaults to empty"
+  // means the struct's own default, not a reset of whatever was there.
+  DecodeStagePlacement out;
+  msgpack::object_handle h = msgpack::unpack(sbuf.data(), sbuf.size());
+  h.get().convert(out);
+  EXPECT_EQ(out.node_layer_num, 6u);
+  EXPECT_EQ(out.block_size, 768u);
+  EXPECT_EQ(out.inference_addr, "old-dec-pp0");
+  EXPECT_TRUE(out.layer_offsets.empty());
+  EXPECT_TRUE(out.ToLite().layer_offsets.empty());
+}
+
+// Schema-evolution safety: a DecodeRankStateTarget MAP omitting keys (e.g. a
+// non-v4 peer that only packs the ones it knows) still deserializes, with the
+// missing SWA/c128 fields defaulting to 0/-1.
+TEST(PrefillRequestWireTest, SchemaEvolutionDecodeRankStateTargetMissingKeys) {
+  // Hand-pack a DecodeRankStateTarget MAP carrying only one key.
+  msgpack::sbuffer sbuf;
+  msgpack::packer<msgpack::sbuffer> pk(&sbuf);
+  pk.pack_map(1);
+  pk.pack(std::string("swa_kv_pool_base_va"));
+  pk.pack(static_cast<uint64_t>(0x2000));
+
+  DecodeRankStateTarget out;
+  msgpack::object_handle h = msgpack::unpack(sbuf.data(), sbuf.size());
+  h.get().convert(out);
+  EXPECT_EQ(out.swa_kv_pool_base_va, 0x2000u);
+  EXPECT_EQ(out.c128_state_base_va, 0u);
+  EXPECT_EQ(out.decode_compressor_slot_id, -1);
+  EXPECT_EQ(out.c128_slot_stride_bytes, 0u);
+  EXPECT_EQ(out.c4_state_base_va, 0u);
+  EXPECT_EQ(out.c4_slot_stride_bytes, 0u);
+  EXPECT_EQ(out.c4_indexer_state_base_va, 0u);
+  EXPECT_EQ(out.c4_indexer_slot_stride_bytes, 0u);
 }
 
 TEST(PrefillRequestWireTest, RoundTripPrefillStagePayloadLargeTokens) {
@@ -187,7 +393,7 @@ TEST(PrefillRequestWireTest, RoundTripCompleteWithTokens) {
   msg.req_id = 1234;
   msg.status = PdCompleteStatus::kOk;
   msg.snapshot = MakeSnapshot();
-  msg.generated_tokens = {2024, 7, 8, 9};  // 1 main + 3 drafts
+  msg.generated_tokens = {2024, 7, 8, 9};  // several sampled tokens (peer without max_new_tokens = 1)
 
   std::vector<uint8_t> buf;
   SerializePrefillRequestComplete(msg, &buf);
@@ -198,6 +404,59 @@ TEST(PrefillRequestWireTest, RoundTripCompleteWithTokens) {
   EXPECT_EQ(out.status, PdCompleteStatus::kOk);
   ExpectPeerHealthEq(out.snapshot, msg.snapshot);
   EXPECT_EQ(out.generated_tokens, msg.generated_tokens);
+}
+
+TEST(PrefillRequestWireTest, RoundTripCompleteWithDraftTokens) {
+  PrefillRequestComplete msg;
+  msg.req_id = 4321;
+  msg.status = PdCompleteStatus::kOk;
+  msg.snapshot = MakeSnapshot();
+  msg.generated_tokens = {2024};
+  msg.draft_tokens = {7, 8, 9};
+
+  std::vector<uint8_t> buf;
+  SerializePrefillRequestComplete(msg, &buf);
+
+  PrefillRequestComplete out;
+  EXPECT_GT(DeserializePrefillRequestComplete(buf.data(), buf.size(), &out), 0u);
+  EXPECT_EQ(out.generated_tokens, msg.generated_tokens);
+  EXPECT_EQ(out.draft_tokens, msg.draft_tokens);
+}
+
+// The completion as sent by a Prefill peer built before draft_tokens existed.
+struct LegacyPrefillRequestComplete {
+  uint64_t req_id = 0;
+  PdCompleteStatus status = PdCompleteStatus::kOk;
+  PeerHealth snapshot;
+  std::vector<int> generated_tokens;
+  int32_t pf_prefix_cache_hit_tokens = 0;
+  uint64_t pf_queue_us = 0;
+  uint64_t pf_compute_us = 0;
+  uint64_t pf_send_us = 0;
+  MSGPACK_DEFINE_MAP(req_id, status, snapshot, generated_tokens, pf_prefix_cache_hit_tokens, pf_queue_us, pf_compute_us,
+                     pf_send_us);
+};
+
+// Rolling upgrade: a map without the draft_tokens key still decodes, with no drafts.
+TEST(PrefillRequestWireTest, CompleteFromPeerWithoutDraftTokensDecodes) {
+  LegacyPrefillRequestComplete legacy;
+  legacy.req_id = 99;
+  legacy.snapshot = MakeSnapshot();
+  legacy.generated_tokens = {2024};
+
+  std::vector<uint8_t> buf;
+  SerializeMsg(legacy, &buf);
+
+  // A fresh output object per message is what the connector does
+  // (mooncake_engine_connector_decode.cpp builds one per completion), and it is the only usage
+  // this asserts: a peer without the key must leave no drafts behind. msgpack leaves missing
+  // keys untouched rather than clearing them, so a REUSED output object would carry the
+  // previous message's drafts into this one — do not reuse one.
+  PrefillRequestComplete out;
+  EXPECT_GT(DeserializePrefillRequestComplete(buf.data(), buf.size(), &out), 0u);
+  EXPECT_EQ(out.req_id, 99u);
+  EXPECT_EQ(out.generated_tokens, legacy.generated_tokens);
+  EXPECT_TRUE(out.draft_tokens.empty()) << "a peer that predates the field must yield no drafts";
 }
 
 TEST(PrefillRequestWireTest, RoundTripCompleteFailedHasEmptyTokens) {
@@ -379,15 +638,18 @@ TEST(PrefillRequestWireTest, NotifyBodyFitsUnder64KBWith8Targets) {
   req.stage_n_slots = 6;
   req.stage_payload_bytes = 360000;
   req.sampling_config = MakeSamplingConfig();
-  req.decode_attn_dp_group_id = 0;
+  req.decode_topology.attn_tp_decode = 8;
+  req.decode_topology.attn_dp_group_id = 0;
+  DecodeStagePlacement st;
+  st.stage_idx = 0;
+  st.layer_hi = 27;
+  st.node_layer_num = 28;
+  st.inference_addr = "10.0.0.2:8089";
+  st.block_size = 28 * 128;
   for (uint32_t r = 0; r < 8; ++r) {
-    DecodeTarget t;
-    t.decode_attn_tp_rank_in_group = r;
-    t.kv_pool_base_va = 0x7ef7ae000000ULL + r * 0x100000000ULL;
-    t.cached_block_count = 0;
-    t.decode_prefix_cache_offset = 0;
-    req.decode_targets.push_back(t);
+    st.kv_pool_base_va.push_back(0x7ef7ae000000ULL + r * 0x100000000ULL);
   }
+  req.decode_topology.stages.push_back(st);
   std::vector<uint8_t> buf;
   SerializePrefillRequest(req, &buf);
   // After base64 the body must stay under 64 KB.

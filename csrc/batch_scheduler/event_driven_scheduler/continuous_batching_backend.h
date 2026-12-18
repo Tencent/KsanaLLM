@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 #include <unordered_set>
 
 #include "batch_scheduler/event_driven_scheduler/event_driven_state.h"
@@ -17,7 +18,8 @@ namespace ksana_llm {
 
 class ContinuousBatchingBackend : public ScheduleBackendInterface {
  public:
-  explicit ContinuousBatchingBackend(const BatchSchedulerConfig& batch_scheduler_config = {});
+  explicit ContinuousBatchingBackend(const BatchSchedulerConfig& batch_scheduler_config,
+                                     const RuntimeConfig& runtime_config);
   ~ContinuousBatchingBackend() override = default;
   void Schedule(const ScheduleContext& context, std::vector<std::shared_ptr<PlanningBatch>>& planning_batches,
                 std::vector<ScheduleBackendEvent>& events) override;
@@ -36,6 +38,15 @@ class ContinuousBatchingBackend : public ScheduleBackendInterface {
                               std::vector<ScheduleBackendEvent>& events,
                               std::unordered_set<uint64_t>& emitted_event_keys);
 
+  // prefill_decode_interval：admit 过 prefill 的 step 之后，接下来 interval 个 step 只调度 decode。
+  // 窗口以 ScheduleContext::GetScheduleStep() 计数；同一 step 可能多次进入 Schedule()，不按调用次数计。
+  // interval_blocked_dps 为本函数独立产出的拦截集合（不读取 ProcessDecodingQueue 的集合）。
+  void BlockPrefillInDecodeInterval(const ScheduleContext& context, const PlanningBatch& planning_batch,
+                                    std::unordered_set<size_t>& interval_blocked_dps);
+  // 只有 interval_held == false（本 step 没有任何 DP 被窗口拦截）时才重新武装窗口。
+  void ArmPrefillDecodeInterval(const ScheduleContext& context, const PlanningBatch& planning_batch,
+                                bool interval_held);
+
   // pd_v2 下，preprocessing_reqs 可能包含正在等待对端 PrefillComplete 的请求。
   // 这类请求被客户端取消时，只标记 pending_stop，不立即发 kStopRequest，避免 RDMA 尚未完成时释放 KV。
   // PdV2DecodeHook 收到 OnPrefillComplete 后再统一 FailAndEnd。
@@ -49,7 +60,11 @@ class ContinuousBatchingBackend : public ScheduleBackendInterface {
   SpecSchedulingInfo GetAggregatedSchedulingInfo() const;
 
  private:
+  RuntimeConfig runtime_config_;
+  const SpecSchedulingInfo scheduling_info_;
   std::atomic<bool> stopped_{false};
+  // 最近一次 admit 了 prefill 的 schedule step；为空表示当前不处于 prefill_decode_interval 窗口内。
+  std::optional<size_t> last_prefill_schedule_step_;
 };
 
 }  // namespace ksana_llm

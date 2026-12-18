@@ -13,9 +13,9 @@ namespace ksana_llm {
 class ExecutorInferRequest;
 
 // RAII guard that saves and restores per-request state modified during MTP forward.
-// Saves 4 fields on construction: forwarding_tokens, kv_cached_token_num,
-// prefix_cache_len, forwarding_tokens_draft_num.
-// Restores all 4 fields on destruction (noexcept) — guaranteeing recovery even if
+// Saves 5 fields on construction: forwarding_tokens, kv_cached_token_num,
+// prefix_cache_len, forwarding_tokens_draft_num, sampling_token_num.
+// Restores all 5 fields on destruction (noexcept) — guaranteeing recovery even if
 // an exception is thrown during the MTP forward loop.
 //
 // Usage:
@@ -37,18 +37,25 @@ class MtpStateGuard {
   MtpStateGuard(MtpStateGuard&&) = delete;
   MtpStateGuard& operator=(MtpStateGuard&&) = delete;
 
+  // Preserve the completed draft sampling state while still restoring the
+  // target forwarding/KV state on destruction.
+  void MarkComplete() noexcept { complete_ = true; }
+
  private:
   struct SavedState {
     std::vector<int> forwarding_tokens;
     size_t kv_cached_token_num = 0;
     size_t prefix_cache_len = 0;
     size_t forwarding_tokens_draft_num = 0;
+    size_t sampling_token_num = 0;
+    std::vector<int> sampling_result_tokens;
   };
 
   // req_id -> saved state
   std::unordered_map<int64_t, SavedState> saved_states_;
   // Pointer to the reqs vector for restoration (non-owning)
   std::vector<std::shared_ptr<ExecutorInferRequest>>* reqs_;
+  bool complete_ = false;
 };
 
 }  // namespace ksana_llm

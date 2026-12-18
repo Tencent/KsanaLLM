@@ -127,15 +127,23 @@ void InvokeLayerNorm(const void* input, const void* weight, const void* bias, fl
 template <typename T>
 void InvokeRMSNorm(void* input, void* weight, float layernorm_eps, int m, int n, void* output, cudaStream_t stream);
 
+// untransposed_weight selects how B is laid out:
+//   * false (default, transposed): the loader ran Permute2D, B is [k, n], GEMM uses CUBLAS_OP_N with lda = n.
+//   * true (KLLM_FC_TRANS_B, untransposed): B stays [n, k], GEMM uses CUBLAS_OP_T with lda = k, skipping the
+//     load-time transpose.
+// Measured (Qwen3-VL-8B / L20 / bf16): untransposed down_proj + lm_head with cuBLASLt workspace gave p50
+// TPOT -9.1% and p50 TTFT -5.1% versus the all-transposed baseline.
+// TODO(zezhao): tn 布局目前只在 Qwen3-VL-8B / L20 上验证过；其他模型/卡型验证充分后再评估默认值。
 template <typename T>
 void InvokeMatMul(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,
                   const void* a_ptr, const void* b_ptr, void* c_ptr, cudaStream_t& stream, void* workspace_ptr,
-                  cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size = 0);
+                  cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size = 0, bool untransposed_weight = false);
 
 template <typename T>
 void InvokeMatMulFp32Out(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,
                          const void* a_ptr, const void* b_ptr, void* c_ptr, cudaStream_t& stream, void* workspace_ptr,
-                         cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size = 0);
+                         cublasLtMatmulAlgo_t* cublaslt_algo, size_t workspace_size = 0,
+                         bool untransposed_weight = false);
 
 template <typename T>
 void InvokeBatchedMatMul(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int batch_size, int m, int n,
@@ -204,7 +212,7 @@ void InvokeQKRmsNorm(void* qkv_ptr, const void* q_gamma, const void* k_gamma, co
                      const int32_t head_size, const int64_t* mask, cudaStream_t stream);
 
 void CustomAllReduceInit(void** ptr, void* rank_data, size_t rank_data_sz, int cur_rank, int total_ranks,
-                         bool is_full_nvlink, uint32_t root_rank);
+                         bool is_full_nvlink, uint32_t root_rank, size_t max_push_message_bytes = 0);
 
 void CustomAllReduceRegisterSignalBuffer(void* ptr, void** signals);
 
@@ -212,6 +220,10 @@ void CustomAllReduceRegisterBuffer(void* ptr, void** input_handles, cudaStream_t
 
 template <typename T>
 void CustomAllReduceRun(void* ptr, void* input, void* result, int data_size, cudaStream_t& stream);
+
+// Input and output must be 16-byte aligned and must not overlap.
+void CustomAllGatherRun(void* ptr, DataType dtype, const void* input, void* output, size_t bytes, int blocks,
+                        cudaStream_t stream, size_t row_bytes = 0);
 
 void AllocTrtAllReduceWorkspace(const int rank, const int max_buffer_size, std::vector<void*>& buffer_d_ptrs,
                                 std::vector<void*>& flag_d_ptrs, std::vector<void*>& workspace_d_ptrs,
@@ -323,7 +335,7 @@ size_t InvokeGetBlockGemmWorkspaceSize(int m, int k, int n);
 
 struct PerTokenGroupQuantFusionParams {
   bool fuse_silu_mul{false};  // apply silu-mul to the input first, the shape of input should be `[m, 2*n]`
-  bool scale_ue8m0{false};    // Use UE8M0 (uint8 exponential) format for scales
+  bool scale_ue8m0{false};    // Round scales to powers of two, stored as FP32 (row- or column-major)
   float swiglu_limit{0.0f};   // > 0 时在 fuse_silu_mul 前 clamp
 };
 template <typename T>
@@ -333,6 +345,14 @@ void InvokePerTokenGroupQuantFp8E4m3(const void* input, void* output_q, void* ou
 
 template <typename T>
 void InvokeFusedAddRmsNorm(void* input, void* residual, void* weight, double eps, int m, int n, cudaStream_t stream);
+
+// Fused add + layernorm (mean-subtracting), in-place:
+//   residual[i] += input[i]; input[i] = layernorm(input + residual) * weight[i]
+// LayerNorm counterpart of InvokeFusedAddRmsNorm, aligned with the legacy
+// gpt_moe-branch fused add-layernorm kernel.
+template <typename T>
+void InvokeFusedAddLayerNorm(void* input, void* residual, void* weight, float layernorm_eps, int m, int n,
+                             cudaStream_t stream);
 
 template <typename T>
 void InvokeSplit(const T* __restrict__ input, const std::vector<T*>& output_ptrs, std::vector<int>& col_offsets,

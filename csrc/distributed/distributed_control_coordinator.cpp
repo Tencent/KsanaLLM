@@ -4,10 +4,15 @@
 
 #include "distributed/distributed_control_coordinator.h"
 
+#include <algorithm>
 #include <stdexcept>
+#include <vector>
 
 #include "fmt/core.h"
+#include "ipc/functions/global_cache_query.h"
+#include "profiler/timer.h"
 #include "utils/logger.h"
+#include "utils/ret_code.h"
 
 namespace ksana_llm {
 
@@ -133,12 +138,111 @@ void DistributedControlCoordinator::Frozen() {
 
 Status DistributedControlCoordinator::Barrier() { return control_channel_->Barrier(); }
 
+Status DistributedControlCoordinator::ReportPdV2KvDone(uint64_t req_id, uint8_t status) {
+  return control_channel_->ReportPdV2KvDone(req_id, status);
+}
+
+void DistributedControlCoordinator::SetPdV2KvDoneCallback(
+    std::function<void(uint64_t req_id, uint32_t node_rank, uint8_t status)> cb) {
+  control_channel_->SetPdV2KvDoneCallback(std::move(cb));
+}
+
+Status DistributedControlCoordinator::SynchronizeDecodeTopology(const char* local_payload, size_t local_size,
+                                                                std::string* aggregated_payload) {
+  return control_channel_->SynchronizeDecodeTopology(local_payload, local_size, aggregated_payload);
+}
+
 void DistributedControlCoordinator::DestroyCluster() {
+  if (control_channel_) {
+    // 关连接前先唤醒 Query 阻塞 Get。
+    control_channel_->StopGlobalCacheQueryRecv();
+  }
   if (!context_->global->IsDistributedWorker()) {
     control_channel_->Close();
   } else {
     control_channel_->Disconnect();
   }
+}
+
+// 转发给 ControlChannel；channel 为空时 no-op。
+void DistributedControlCoordinator::SetGlobalCacheFetcher(std::shared_ptr<GlobalCacheFetcher> fetcher) {
+  if (control_channel_) {
+    control_channel_->SetGlobalCacheFetcher(std::move(fetcher));
+  }
+}
+
+// 转发给 ControlChannel；channel 为空时 no-op。
+void DistributedControlCoordinator::SetGlobalCachePutTracker(std::shared_ptr<GlobalCachePutTracker> tracker) {
+  if (control_channel_) {
+    control_channel_->SetGlobalCachePutTracker(std::move(tracker));
+  }
+}
+
+// 序列化后广播。包内节点号只给日志，worker 以本机 GetNodeRank() 为准。block id 原样下发。
+// sent_node_ranks 透传给 channel，记录已成功发出的 worker 节点。
+Status DistributedControlCoordinator::BroadcastGlobalCacheQuery(int64_t req_id, const std::vector<int>& token_ids,
+                                                                size_t local_cached_len, int block_size,
+                                                                const std::vector<int>& kv_cache_block_ids,
+                                                                const std::vector<int>& swa_kv_cache_block_ids,
+                                                                const std::vector<size_t>& swa_block_idx_offsets,
+                                                                size_t swa_window_block_num, size_t max_cached_len,
+                                                                std::vector<int>* sent_node_ranks) {
+  if (!control_channel_) {
+    return Status(RET_RUNTIME_FAILED, "BroadcastGlobalCacheQuery control channel is null");
+  }
+  GlobalCacheQueryRequest query;
+  query.req_id = req_id;
+  query.token_ids = token_ids;
+  query.local_cached_len = local_cached_len;
+  query.block_size = block_size;
+  query.kv_cache_block_ids = kv_cache_block_ids;
+  query.enqueue_wall_us = ProfileTimer::GetCurrentTimeInUs();
+  query.swa_kv_cache_block_ids = swa_kv_cache_block_ids;
+  query.swa_block_idx_offsets = swa_block_idx_offsets;
+  query.swa_window_block_num = swa_window_block_num;
+  query.max_cached_len = max_cached_len;
+
+  const int tp_size = static_cast<int>(std::max<size_t>(1, context_->global->GetAttentionTensorParallelSize()));
+  // worker 以本机 GetNodeRank() 为准；包内节点号只给日志核对。
+  const int pp_rank = static_cast<int>(context_->global->GetNodeRank());
+  std::vector<uint8_t> body;
+  Status st = SerializeGlobalCachePpQuery(pp_rank, tp_size, query, &body);
+  if (!st.OK()) {
+    return st;
+  }
+  return control_channel_->BroadcastGlobalCacheQuery(body, sent_node_ranks);
+}
+
+// worker → master：卡号已换成全局编号的各卡结果。
+Status DistributedControlCoordinator::SendGlobalCacheQueryResponse(const std::vector<uint8_t>& body) {
+  if (!control_channel_) {
+    return Status(RET_RUNTIME_FAILED, "SendGlobalCacheQueryResponse control channel is null");
+  }
+  return control_channel_->SendGlobalCacheQueryResponse(body);
+}
+
+// 阻塞取 Query 请求；channel 为空返回 nullptr。
+Packet* DistributedControlCoordinator::GetRecvGlobalCacheQueryPacket() {
+  if (!control_channel_) {
+    return nullptr;
+  }
+  return control_channel_->GetRecvGlobalCacheQueryPacket();
+}
+
+// 转给 channel 停队列；channel 为空则 no-op。
+void DistributedControlCoordinator::StopGlobalCacheQueryRecv() {
+  if (control_channel_) {
+    control_channel_->StopGlobalCacheQueryRecv();
+  }
+}
+
+// 转发本机卡号；master 收包后再换成全局卡号。
+Status DistributedControlCoordinator::ReportGlobalCachePutDone(int node_rank, int local_device_id, int64_t req_id,
+                                                               int fa_put_blocks, int swa_put_blocks) {
+  if (!control_channel_) {
+    return Status(RET_RUNTIME_FAILED, "ReportGlobalCachePutDone control channel is null");
+  }
+  return control_channel_->ReportGlobalCachePutDone(node_rank, local_device_id, req_id, fa_put_blocks, swa_put_blocks);
 }
 
 }  // namespace ksana_llm

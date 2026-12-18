@@ -30,6 +30,14 @@ class DeepSeekV3WeightLoader : public BaseModelWeightLoader {
                                          int dev_rank) override;
 
  protected:
+  // Narrow extension points for architectures that reuse the DeepSeek weight
+  // envelope but own a subset of tensors. Existing DeepSeek behavior remains
+  // unchanged when a derived loader does not claim a tensor.
+  virtual bool TryProcessCustomWeight(const std::string& /*name*/, const Tensor& /*host_tensor*/, int /*dev_rank*/,
+                                      std::unordered_map<std::string, Tensor>& /*device_weights*/) {
+    return false;
+  }
+
   Status InitWeightLoaderImpl(DataType weight_data_type);
 
   // Load EPLB mapping configuration from JSON file

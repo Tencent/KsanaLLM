@@ -5,6 +5,7 @@
 
 #include "ipc/core/ipc_func_types.h"
 #include "ipc/core/ipc_func_utils.h"
+#include "multimodal/embedding_store.h"
 #include "runtime/model_instance.h"
 #include "utils/waiter.h"
 
@@ -13,6 +14,11 @@ namespace ksana_llm {
 class LoadModelRequest : public IpcRequest {
  public:
   virtual ~LoadModelRequest() {}
+  virtual Status Serialize(void* ptr, size_t* bytes) const override;
+  virtual Status Deserialize(const void* ptr) override;
+
+  // Empty for text-only services. Otherwise describes this Worker's entire pool.
+  EmbeddingReference embedding_store;
 };
 
 class LoadModelResponse : public IpcResponse {
@@ -34,6 +40,7 @@ class LoadModelCallable : public IpcCallable {
 
  private:
   std::shared_ptr<ModelInstance> model_instance_ = nullptr;
+  EmbeddingStore::MappingCache embedding_mappings_;
 };
 
 class LoadModelCallback : public IpcCallback, public IpcWaiter {

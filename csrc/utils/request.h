@@ -4,17 +4,20 @@
 #pragma once
 
 #include <sys/stat.h>
+
 #include <atomic>
-#include <condition_variable>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include "pd_v2/public/pd_v2_types.h"
 #include "pybind11/pybind11.h"
 #include "runtime/structured_generation/structured_generator_interface.h"
-#include "utils/grammar_matcher.h"
 #include "utils/id_generator.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
@@ -23,6 +26,11 @@
 namespace py = pybind11;
 
 namespace ksana_llm {
+
+// Internal startup work uses explicit metadata, independent of external request IDs.
+enum class InternalWarmupType : uint8_t { NONE = 0, GRAPH_WARMUP = 1, GRAPH_CAPTURE = 2 };
+
+using MatchedStop = std::variant<std::monostate, int, std::string>;
 
 struct SamplingConfig {
   int topk = 1;
@@ -63,6 +71,10 @@ struct SamplingConfig {
   // In generation phasse, when stop strings are meet, the request will be stopped and truncated
   std::vector<std::string> stop_strings;
 
+  // When true, matched stop tokens and stop strings are retained in output.
+  bool no_stop_trim = false;
+  bool include_stop_str_in_output = false;
+
   // Structured output constraints. At most one may be set for a request.
   std::string json_schema;
   std::string regex;
@@ -80,6 +92,33 @@ struct SamplingConfig {
   // Check and adjust sampling config arguments.
   Status VerifyArgs();
 };
+
+// BF16 values may bypass FP32 logits processing only for an unmodified greedy request.
+inline bool IsPlainGreedySamplingConfig(const SamplingConfig* config) {
+  return config != nullptr && config->topk == 1 && config->num_beams == 1 && config->num_return_sequences == 1 &&
+         config->topp == 1.0f && config->temperature == 1.0f && config->repetition_penalty == 1.0f &&
+         config->logprobs_num == 0 && config->no_repeat_ngram_size == 0 && config->encoder_no_repeat_ngram_size == 0 &&
+         config->decoder_no_repeat_ngram_size == 0 && !config->enable_structured_output &&
+         config->json_schema.empty() && config->regex.empty() && config->grammar.empty() &&
+         config->structural_tag.empty();
+}
+
+// The producer and sampler share the same row/greedy contract.
+template <typename Request>
+std::optional<size_t> GetContiguousGreedyLogitsRows(const std::vector<Request>& requests) {
+  if (requests.empty()) return std::nullopt;
+  size_t rows = 0;
+  for (const auto& req : requests) {
+    if (!IsPlainGreedySamplingConfig(req.sampling_config) || req.logits_custom_length != 0 ||
+        req.sampling_token_num == 0 || req.logits_offset != rows ||
+        (req.request_target != nullptr && !req.request_target->empty()) ||
+        req.sampling_token_num > std::numeric_limits<size_t>::max() - rows) {
+      return std::nullopt;
+    }
+    rows += req.sampling_token_num;
+  }
+  return rows;
+}
 
 typedef std::tuple<std::vector<int>, std::vector<std::vector<std::pair<int, float>>>, float> OutputTuple;
 
@@ -143,6 +182,10 @@ struct KsanaPythonInput {
   // If return cache hit status
   bool return_cache_stat = false;
 
+  // 内部清理标记（仅 /clear_cache 路由置 true）。正常流量的 Python 层不会从请求体读取该字段，
+  // 因此客户端无法设置它；调度器看到 clear=true 时才清理前缀 cache。
+  bool clear = false;
+
   // The tokens of this request.
   std::vector<int> input_tokens;
 
@@ -158,6 +201,9 @@ struct KsanaPythonInput {
 
   // User-provided draft tokens
   std::vector<int> draft_tokens;
+
+  // The number of multimodal embeddings that hit EmbeddingStore cache.
+  int embedding_cache_hit_count = 0;
 
   // Verifiy that the above `request_target` describes valid targets.
   // This function also converts negative `slice_pos` parameters to their corresponding positive values, if exist.
@@ -221,6 +267,8 @@ class Request {
   // The input tokens of this request.
   std::vector<int> input_tokens;
 
+  InternalWarmupType internal_warmup = InternalWarmupType::NONE;
+
   // The custom length for the logits output, allowing for a specific size of logits to be generated.
   size_t logits_custom_length = 0;
 
@@ -232,6 +280,13 @@ class Request {
 
   // TODO(zakwang): Replace output_tokens
   std::vector<OutputTuple> output_group;
+
+  // 每个 choice 的终止原因；空表示仍在生成，stop 表示自然结束，length 表示达到长度上限。
+  // 写入和流式快照读取均由 output_mutex 保护；写入后再通知输出线程。
+  std::vector<std::string> finish_reasons;
+
+  // Per-choice matched stop token_id (int) or stop_string (std::string); monostate if unmatched.
+  std::vector<MatchedStop> matched_stops;
 
   // The intermediate result of beam_search
   std::vector<OutputTuple> beam_search_group;
@@ -247,6 +302,8 @@ class Request {
   // Flexible cache v1: (prefix_len, prefix_len + flexible_len), hit [prefix_len, prefix_len + flexible_len)
   // Flexible cache v2: (start1, end1), (start2, end2), ..., hit [start1, end1), [start2, end2), ...
   bool return_cache_stat;
+  // 内部清理标记，由 KsanaPythonInput::clear 拷贝而来；调度器据此执行前缀 cache 清理。
+  bool clear_prefix_cache = false;
   std::vector<std::pair<size_t, size_t>> cache_stat;
 
   // The config of sampling.
@@ -273,6 +330,9 @@ class Request {
   // The hits nums of prefix caching.
   int prefix_cache_hit_tokens = 0;
 
+  // The number of multimodal embeddings that hit EmbeddingStore cache.
+  int embedding_cache_hit_count = 0;
+
   // Global cache access-log metrics (written by fetcher / put-tracker, read at access-log time).
   std::atomic<int> global_cache_ext_tokens{0};     // tokens extended beyond local prefix by global get
   std::atomic<int64_t> global_cache_get_us{0};     // submit → all devices done (us)
@@ -280,10 +340,6 @@ class Request {
   std::atomic<int> global_cache_put_swa_blocks{0};  // SWA：远端 miss 且 BatchPut 成功的 block 数（跨卡求和）
   std::atomic<uint64_t> global_cache_put_done_time_us{0};  // all-device put done; 0 = no put / unknown
   std::atomic<bool> global_cache_put_pending{false};       // true while put registered and not finished
-
-  // Wait until put completes (or timeout). Used by access-log snapshot so put_after_finish_ms is accurate.
-  void WaitGlobalCachePutDone(int timeout_ms = 30000) const;
-  void NotifyGlobalCachePutDone();
 
   // The finish status of this request.
   Status finish_status;
@@ -330,16 +386,17 @@ class Request {
 
   // pd_v2 Prefill admission (PdV2PrefillEndpoint → ModelDriver::Enqueue).
   bool is_pd_v2_prefill = false;
-  std::vector<pd_v2::DecodeTargetLite> pd_v2_decode_targets;
-  std::string pd_v2_decode_peer_addr;
-  uint32_t pd_v2_decode_attn_dp_group_id = 0;
+  pd_v2::DecodeTopologyLite pd_v2_decode_topology;
+  // pd_v2 Prefill: MTP / DSpark draft tokens of the finishing step, shipped to Decode with the
+  // completion (PdPrefillMetrics::draft_tokens). Guarded by output_mutex: every access must hold
+  // it. Today there are exactly two, the write in InferRequest::UpdateAfterInflightTaskFinished
+  // and the copy in PdV2PrefillCompletion::DoSendPrefillComplete; the completion sends the copy,
+  // never this member.
+  std::vector<int> pd_v2_prefill_draft_tokens;
   std::function<void()> pd_v2_on_destroy;
 
   // Whether the request contains stop strings
   bool has_stop_strings = false;
-
-  // grammar matcher
-  std::shared_ptr<GrammarMatcherWrapper> grammar_matcher = nullptr;
 
   // Structured generator configuration for structured output
   StructuredGeneratorConfig structured_generator_config;
@@ -356,8 +413,6 @@ class Request {
 
  private:
   // Protects Wait/Notify for global_cache_put_pending.
-  mutable std::mutex global_cache_put_mu_;
-  mutable std::condition_variable global_cache_put_cv_;
 
   // The id generator
   inline static IdGenerator id_generator_;
@@ -372,11 +427,20 @@ struct KsanaPythonOutput {
   // The input tokens of this request.
   std::vector<int> input_tokens;
 
+  // 与 output_tokens 按 choice 对齐；空字符串表示该 choice 仍在生成。
+  std::vector<std::string> finish_reasons;
+
+  // Per-choice matched stop token_id (int), stop_string (std::string), or None (monostate).
+  std::vector<MatchedStop> matched_stop;
+
   // The output tokens of this request.
   std::vector<std::vector<int>> output_tokens;
 
   // The hits nums of prefix caching.
   int prefix_cache_hit_tokens = 0;
+
+  // The number of multimodal embeddings that hit EmbeddingStore cache.
+  int embedding_cache_hit_count = 0;
 
   // Global cache metrics for ACCESS log (copied from Request).
   int global_cache_ext_tokens = 0;
@@ -387,9 +451,16 @@ struct KsanaPythonOutput {
   // (or no put); -1 if put still pending after wait timeout.
   double global_cache_put_after_finish_ms = 0.0;
 
+  // Prefix-cache clear metrics. Filled only for the internal /clear_cache trigger, from the
+  // req_ctx values the scheduler writes when the clear request finishes.
+  int64_t clear_cache_freed_fa_blocks = 0;
+  int64_t clear_cache_freed_swa_blocks = 0;
+  int64_t clear_cache_skipped_active_swa_blocks = 0;
+
   // Cumulative draft acceptance stats over the request lifetime, for access-log hit-rate.
   int draft_hit_tokens = 0;  // accepted draft tokens
   int draft_tokens = 0;      // proposed draft tokens
+  int draft_verify_ct = 0;   // target verification steps
 
   // Store token and their corresponding float probability values.
   std::vector<std::vector<std::vector<std::pair<int, float>>>> logprobs;

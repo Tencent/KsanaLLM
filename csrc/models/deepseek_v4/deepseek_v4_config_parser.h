@@ -16,6 +16,14 @@ class DeepSeekV4ConfigParser : public BaseModelConfigParser {
                                   const ParallelismBasicConfig &parallel_basic_config, const std::string &model_dir,
                                   std::shared_ptr<BaseModelConfig> &model_config) override;
 
+ protected:
+  // Parse the DeepSeek-V4 shared fields (common / MoE / MLA / DSA / DSv4-attn / MHC / DSpark /
+  // quantization) into an already-created config object.
+  // Derived parsers (e.g. deepseek_v41) call this on their own config subclass and then
+  // add the fields that are specific to them, so the shared V4 layout stays in one place.
+  Status ParseV4Config(const nlohmann::json &config_json, const ParallelismBasicConfig &parallel_basic_config,
+                       const std::string &model_dir, std::shared_ptr<DeepSeekV4Config> deepseek_v4_config);
+
  private:
   // Parse quant config
   Status ParseQuantConfig(const nlohmann::json &quant_config_json, std::shared_ptr<DeepSeekV4Config> deepseek_v4_config,

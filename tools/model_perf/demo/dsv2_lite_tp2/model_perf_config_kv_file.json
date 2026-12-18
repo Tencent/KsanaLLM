@@ -1,0 +1,12 @@
+{
+  "output_file": "model_perf_result.json",
+  "output_level": "detail",
+  "metrics_granularity": "batch",
+  "input_token_generator": "file",
+  "input_token_file": "input_tokens.txt",
+  "generate_input_token_kv_cache": true,
+  "sync_ops": true,
+  "profile_tool": "none",
+  "capture_stat_range": false,
+  "batch_config": "batch_config_kv_file.json"
+}

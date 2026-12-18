@@ -4,6 +4,8 @@
 
 #include "layers/trt_all_reduce_sum_layer.h"
 
+#include <algorithm>
+
 #include "kernels/nvidia/basic_kernel_wrapper.h"
 
 namespace ksana_llm {
@@ -42,39 +44,38 @@ void TrtAllReduceSumLayer::Clear() {
     FreeTrtAllReduceWorkspace(rank_, context_->device->ext->GetTrtAllReduceBuffers(),
                               context_->device->ext->GetTrtAllReduceFlags(),
                               context_->device->ext->GetTrtAllReduceWorkspaces());
+    is_init_ = false;
   }
 }
 
 template <typename T>
 Status TrtAllReduceSumLayer::ForwardT(const Tensor& input, Tensor& output) {
-  cudaStream_t* stream;
-  if (context_->global->IsRunContextDecodeAndDecodeSerially()) {
-    stream = &(context_->device->GetPrimaryComputeStream().Get());
-  } else {
-    stream = &(context_->device->GetCommStream().Get());
-  }
+  cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
   if (context_->global->GetTensorParallelSize() > 1) {
     void* inp = input.GetPtr<void>();
     void* result = output.GetPtr<void>();
     // Initialize the workspace on the first forward
-    if (!is_init_) {
-      InitTrtAllReduceWorkspace(rank_, context_->device->ext->GetTrtAllReduceBuffers(),
-                                context_->device->ext->GetTrtAllReduceFlags(),
-                                context_->device->ext->GetTrtAllReduceWorkspaces(), *stream);
-      is_init_ = true;
+    {
+      std::lock_guard<std::mutex> lock(init_mutex_);
+      if (!is_init_) {
+        InitTrtAllReduceWorkspace(rank_, context_->device->ext->GetTrtAllReduceBuffers(),
+                                  context_->device->ext->GetTrtAllReduceFlags(),
+                                  context_->device->ext->GetTrtAllReduceWorkspaces(), stream);
+        is_init_ = true;
+      }
     }
     const size_t token_num = input.shape[0];
     const size_t hidden_dim = input.shape[1];
     RunTrtAllReduce<T>(inp, rank_, token_num, hidden_dim, context_->device->ext->GetTrtAllReduceWorkspaces(), result,
-                       *stream);
+                       stream);
     // To avoid getting stuck during TrtAllReduce.
     if (need_sync_) {
-      CUDA_CHECK(cudaStreamSynchronize(*stream));
+      CUDA_CHECK(cudaStreamSynchronize(stream));
     }
   } else {
     void* src = input.GetPtr<void>();
     void* dst = output.GetPtr<void>();
-    CUDA_CHECK(cudaMemcpyAsync(dst, src, input.GetTotalBytes(), cudaMemcpyDeviceToDevice, *stream));
+    CUDA_CHECK(cudaMemcpyAsync(dst, src, input.GetTotalBytes(), cudaMemcpyDeviceToDevice, stream));
   }
   output.shape = input.shape;
   output.dtype = input.dtype;

@@ -48,9 +48,8 @@ class NcclDataChannelTest : public testing::Test {
     Singleton<Environment>::GetInstance()->ParseConfig(config_path);
     env_ = Singleton<Environment>::GetInstance();
 
-    ModelConfig model_config;
-    env_->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env_, model_config);
+    auto model_config = env_->GetBaseModelConfig();
+    InitPipelineConfigForTest(env_, *model_config);
 
     // Set block manager.
     auto block_cache_layout = GetTestModelCacheLayout(env_);

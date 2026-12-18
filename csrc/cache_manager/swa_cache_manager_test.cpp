@@ -48,6 +48,15 @@ class SWACacheManagerTest : public testing::Test {
     manager_ = std::make_unique<SWACacheManager>(allocator_group_, sliding_window_size_, block_token_num_);
   }
 
+  // Kunlun request-private mode reserves physical SWA block 0 as the bounded-replay zero row.
+  static size_t ReplayPoolSize(size_t request_blocks) {
+#ifdef ENABLE_KUNLUN
+    return request_blocks + 1;
+#else
+    return request_blocks;
+#endif
+  }
+
   // Convenience: free block count in the underlying allocator.
   size_t FreeBlocks() const { return allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber(); }
 
@@ -65,6 +74,24 @@ class SWACacheManagerTest : public testing::Test {
 // AllocateSWABlock
 // ===========================================================================
 
+#ifdef ENABLE_KUNLUN
+TEST_F(SWACacheManagerTest, ReplayPrivateModeReservesAndReleasesPhysicalZeroBlock) {
+  SetUp(2);
+  EXPECT_EQ(FreeBlocks(), 2u);
+
+  manager_->ReserveReplayZeroBlock();
+  manager_->SetRequestPrivateMode(true);
+  EXPECT_EQ(FreeBlocks(), 1u);
+  const int request_block = manager_->AllocateSWABlock(1, 7, 0);
+  EXPECT_EQ(request_block, 1);
+  manager_->FreeRequestBlocks(1);
+  EXPECT_EQ(FreeBlocks(), 1u);
+
+  manager_.reset();
+  EXPECT_EQ(FreeBlocks(), 2u);
+}
+#endif
+
 // Basic allocation: returns a valid memory_block_id and consumes one free block.
 TEST_F(SWACacheManagerTest, AllocateSWABlock_Basic) {
   SetUp(/*swa_block_num=*/4);
@@ -72,6 +99,47 @@ TEST_F(SWACacheManagerTest, AllocateSWABlock_Basic) {
   int mem_id = manager_->AllocateSWABlock(/*req_id=*/1001, /*fa_block_id=*/1, /*prefix_fa_block_num=*/0);
   EXPECT_GE(mem_id, 0);
   EXPECT_EQ(FreeBlocks(), 3u);
+}
+
+TEST_F(SWACacheManagerTest, ReplayPrivateSlotsAreIsolatedAndSurviveFaMerge) {
+  SetUp(4);
+  manager_->SetRequestPrivateMode(true);
+  const int a = manager_->AllocateSWABlock(1001, 7, 0);
+  const int b = manager_->AllocateSWABlock(1002, 7, 0);
+  ASSERT_GE(a, 0);
+  ASSERT_GE(b, 0);
+  EXPECT_NE(a, b);
+  EXPECT_EQ(manager_->AllocateSWABlock(1001, 7, 0), a);
+  EXPECT_EQ(FreeBlocks(), 2u);
+  EXPECT_EQ(manager_->GetSWAMemoryBlockId(7), -1);
+  manager_->SetSWABlockContentFixed(7);
+  EXPECT_FALSE(manager_->IsSWABlockValid(7));
+  EXPECT_TRUE(manager_->Transfer(1001, 7, 9, 0));
+  EXPECT_EQ(manager_->GetSWAMemoryBlockId(1001, 9), a);
+  EXPECT_EQ(manager_->GetSWAMemoryBlockId(1002, 7), b);
+  manager_->SetReclaimable(1001, 9);
+  EXPECT_EQ(FreeBlocks(), 3u);
+  EXPECT_EQ(manager_->GetSWAMemoryBlockId(1002, 7), b);
+  manager_->FreeRequestBlocks(1002);
+  EXPECT_EQ(FreeBlocks(), 4u);
+}
+
+TEST_F(SWACacheManagerTest, ReplayPrivateAllocationFailureLeavesExistingRequestIntact) {
+  SetUp(2);
+  manager_->SetRequestPrivateMode(true);
+  const int a = manager_->AllocateSWABlock(1, 7, 0);
+  ASSERT_GE(a, 0);
+  // A reclaimable shared block must not be evicted to satisfy request-private replay.
+  std::vector<int> occupied;
+  ASSERT_TRUE(allocator_group_->GetDeviceBlockAllocator(0)->AllocateBlocks(1, occupied).OK());
+  ASSERT_EQ(occupied.size(), 1u);
+  const int shared = occupied.front();
+  EXPECT_EQ(manager_->AllocateSWABlock(2, 7, 0), -1);
+  EXPECT_EQ(manager_->GetSWAMemoryBlockId(1, 7), a);
+  EXPECT_EQ(manager_->GetSWAMemoryBlockId(2, 7), -1);
+  allocator_group_->GetDeviceBlockAllocator(0)->FreeBlocks({shared});
+  EXPECT_EQ(manager_->FreeAllBlocks(), 1u);
+  EXPECT_EQ(FreeBlocks(), 2u);
 }
 
 // Newly allocated block is NOT content-fixed.
@@ -842,4 +910,46 @@ TEST_F(SWACacheManagerTest, GetAvailableBlockCount_Reserved_BugScenario_SwaWindo
 
   // free(1) + reclaimable(2) = 3; reserved = {10, 20} → available = 1 ≥ 1 → passes.
   EXPECT_EQ(manager_->GetAvailableBlockCount(swa_window_fa_block_ids), 1u);
+}
+
+// ===========================================================================
+// FreeAllReclaimableBlocks / FreeAllBlocks
+// ===========================================================================
+
+// 兜底清理必须只回收「没有在途请求持有」的块，并把跳过的数量回传；
+// FreeAllBlocks 则是「全部释放」语义（在途持有的也放掉）。
+TEST_F(SWACacheManagerTest, FreeAllReclaimableBlocksFreesReclaimableAndSkipsActive) {
+  SetUp(/*swa_block_num=*/4);
+  ASSERT_GE(manager_->AllocateSWABlock(/*req_id=*/1001, /*fa_block_id=*/1, /*prefix_fa_block_num=*/0), 0);
+  ASSERT_GE(manager_->AllocateSWABlock(/*req_id=*/1002, /*fa_block_id=*/2, /*prefix_fa_block_num=*/0), 0);
+  // AllocateSWABlock 会把块绑给请求（active）；把 1 号块标成可回收，模拟请求结束后的残留。
+  manager_->SetReclaimable(/*req_id=*/1001, /*fa_block_id=*/1);
+
+  size_t skipped = 0;
+  const size_t freed = manager_->FreeAllReclaimableBlocks(skipped);
+  EXPECT_EQ(freed, 1u);    // fa_block 1 可回收
+  EXPECT_EQ(skipped, 1u);  // fa_block 2 仍被 1002 持有
+
+  // 再清一次：可回收的已经没了，只剩被持有的那个。
+  size_t skipped2 = 0;
+  EXPECT_EQ(manager_->FreeAllReclaimableBlocks(skipped2), 0u);
+  EXPECT_EQ(skipped2, 1u);
+
+  // FreeAllBlocks 会把在途持有的块也释放掉。
+  EXPECT_EQ(manager_->FreeAllBlocks(), 1u);
+}
+
+// 私有模式下块按请求持有，FreeAllReclaimableBlocks 与 FreeAllBlocks 一致地全部释放。
+TEST_F(SWACacheManagerTest, FreeAllReclaimableBlocksPrivateModeFreesOwnedBlocks) {
+  SetUp(/*swa_block_num=*/4);
+  manager_->SetRequestPrivateMode(true);
+  ASSERT_GE(manager_->AllocateSWABlock(/*req_id=*/11, /*fa_block_id=*/1, /*prefix_fa_block_num=*/0), 0);
+  ASSERT_GE(manager_->AllocateSWABlock(/*req_id=*/11, /*fa_block_id=*/2, /*prefix_fa_block_num=*/0), 0);
+
+  size_t skipped = 0;
+  EXPECT_EQ(manager_->FreeAllReclaimableBlocks(skipped), 2u);
+  EXPECT_EQ(skipped, 0u);
+
+  // 释放后可以重新分配。
+  EXPECT_GE(manager_->AllocateSWABlock(/*req_id=*/12, /*fa_block_id=*/3, /*prefix_fa_block_num=*/0), 0);
 }

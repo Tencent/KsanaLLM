@@ -5,6 +5,7 @@
 
 #include <memory>
 
+#include "layers/norm_type.h"
 #include "models/base/layer_creation_context.h"
 #include "models/communicator/tp_communicator.h"
 #include "modules/basic/fuse_post_attention_add_norm.h"
@@ -23,7 +24,8 @@ enum class ReduceFuseType { kPreAttn, kPostAttn };
  */
 class FusedAllReduceNormAdd {
  public:
-  FusedAllReduceNormAdd(const std::string& weight_name, float norm_eps, const LayerCreationContext& creation_context);
+  FusedAllReduceNormAdd(const std::string& weight_name, float norm_eps, const LayerCreationContext& creation_context,
+                        const std::string& norm_type_str = "rmsnorm");
 
   ~FusedAllReduceNormAdd();
 
@@ -39,6 +41,7 @@ class FusedAllReduceNormAdd {
   std::shared_ptr<FusePreAttentionAddNorm> pre_attention_add_norm_;
   std::shared_ptr<FusePostAttentionAddNorm> post_attention_add_norm_;
   ReduceFuseType reduce_fuse_type_ = ReduceFuseType::kPostAttn;
+  NormType norm_type_ = NormType::RMSNORM;
 
   // Message size below this threshold is tested to have good performance gain
   const size_t kAllReduceFusionThreshold = 128 * 7168 * 2;

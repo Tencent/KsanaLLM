@@ -67,176 +67,6 @@ TEST(KimiK3ConfigTest, IsKdaLayer_AllKdaLayers) {
   EXPECT_FALSE(config.IsKdaLayer(5));  // 5+1=6∉{1,2,3,4,5}
 }
 
-// --- PrepareKimiK3Attributes ---
-
-TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_FullConfig) {
-  nlohmann::json config_json = R"({
-    "hidden_size": 7168,
-    "num_hidden_layers": 93,
-    "num_attention_heads": 96,
-    "vocab_size": 200000,
-    "rms_norm_eps": 1e-6,
-    "max_position_embeddings": 262144,
-    "hidden_act": "situ",
-    "activation_situ_beta": 4.0,
-    "activation_situ_linear_beta": 25.0,
-    "q_lora_rank": 1536,
-    "kv_lora_rank": 512,
-    "qk_nope_head_dim": 128,
-    "qk_rope_head_dim": 64,
-    "v_head_dim": 128,
-    "mla_use_nope": true,
-    "mla_use_output_gate": true,
-    "num_experts": 896,
-    "num_shared_experts": 2,
-    "moe_intermediate_size": 3072,
-    "num_experts_per_token": 16,
-    "first_k_dense_replace": 1,
-    "num_expert_group": 1,
-    "topk_group": 1,
-    "moe_router_activation_func": "sigmoid",
-    "topk_method": "noaux_tc",
-    "moe_renormalize": true,
-    "routed_scaling_factor": 2.5,
-    "routed_expert_hidden_size": 3584,
-    "latent_moe_use_norm": true,
-    "linear_attn_config": {
-      "kda_layers": [2, 3, 5, 7, 9, 10, 11, 13, 14, 15],
-      "num_heads": 96,
-      "head_dim": 128,
-      "short_conv_kernel_size": 4,
-      "gate_lower_bound": -5.0,
-      "use_full_rank_gate": true
-    },
-    "attn_res_block_size": 128
-  })"_json;
-
-  ModelConfig model_config;
-  PrepareKimiK3Attributes(config_json, model_config);
-
-  // Common attributes.
-  EXPECT_EQ(model_config.hidden_units, 7168u);
-  EXPECT_EQ(model_config.num_layer, 93u);
-  EXPECT_EQ(model_config.vocab_size, 200000u);
-  EXPECT_FLOAT_EQ(model_config.layernorm_eps, 1e-6f);
-
-  // Activation.
-  EXPECT_EQ(model_config.activation_function, "situ");
-  EXPECT_FLOAT_EQ(model_config.situ_beta, 4.0f);
-  EXPECT_FLOAT_EQ(model_config.situ_linear_beta, 25.0f);
-
-  // MLA config.
-  EXPECT_TRUE(model_config.use_mla);
-  EXPECT_EQ(model_config.mla_config.q_lora_rank, 1536u);
-  EXPECT_EQ(model_config.mla_config.kv_lora_rank, 512u);
-  EXPECT_EQ(model_config.mla_config.qk_nope_head_dim, 128u);
-  EXPECT_EQ(model_config.mla_config.qk_rope_head_dim, 64u);
-  EXPECT_EQ(model_config.mla_config.v_head_dim, 128u);
-  EXPECT_TRUE(model_config.mla_config.mla_use_nope);
-  EXPECT_TRUE(model_config.mla_config.mla_use_output_gate);
-  EXPECT_EQ(model_config.size_per_head, 192u);  // 128 + 64
-  EXPECT_EQ(model_config.rotary_embedding, 64u);
-
-  // MoE config.
-  EXPECT_TRUE(model_config.is_moe);
-  EXPECT_TRUE(model_config.moe_config.use_vllm_moe);
-  EXPECT_EQ(model_config.moe_config.num_experts, 896u);
-  EXPECT_EQ(model_config.moe_config.moe_inter_size, 3072u);
-  EXPECT_EQ(model_config.moe_config.experts_topk, 16u);
-  EXPECT_EQ(model_config.moe_config.first_k_dense_replace, 1u);
-  EXPECT_EQ(model_config.moe_config.num_expert_group, 1u);
-  EXPECT_EQ(model_config.moe_config.expert_groups_topk, 1u);
-  EXPECT_EQ(model_config.moe_config.scoring_func, "sigmoid");
-  EXPECT_EQ(model_config.moe_config.topk_method, "noaux_tc");
-  EXPECT_TRUE(model_config.moe_config.norm_topk_prob);
-  EXPECT_FLOAT_EQ(model_config.moe_config.routed_scaling_factor, 2.5f);
-  EXPECT_TRUE(model_config.moe_config.use_e_score_correction_bias);
-  EXPECT_EQ(model_config.moe_config.num_shared_experts, 2u);
-  EXPECT_TRUE(model_config.has_shared_experts);
-  EXPECT_EQ(model_config.moe_config.shared_expert_inter_size, 6144u);  // 2 * 3072
-  EXPECT_EQ(model_config.moe_config.routed_expert_hidden_size, 3584u);
-  EXPECT_TRUE(model_config.moe_config.latent_moe_use_norm);
-
-  // Kimi Linear (KDA) config.
-  EXPECT_TRUE(model_config.use_linear_attn);
-  EXPECT_EQ(model_config.kimi_linear_config.kda_layers.size(), 10u);
-  EXPECT_EQ(model_config.kimi_linear_config.short_conv_kernel_size, 4u);
-  EXPECT_EQ(model_config.kimi_linear_config.head_dim, 128u);
-  EXPECT_FLOAT_EQ(model_config.kimi_linear_config.gate_lower_bound, -5.0f);
-  EXPECT_TRUE(model_config.kimi_linear_config.use_full_rank_gate);
-
-  // Attn res config.
-  EXPECT_EQ(model_config.attn_res_config.attn_res_block_size, 128u);
-}
-
-TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_Defaults) {
-  nlohmann::json config_json = R"({
-    "hidden_size": 7168,
-    "num_hidden_layers": 93,
-    "vocab_size": 200000
-  })"_json;
-
-  ModelConfig model_config;
-  PrepareKimiK3Attributes(config_json, model_config);
-
-  // Defaults should be applied.
-  EXPECT_EQ(model_config.activation_function, "situ");
-  EXPECT_FLOAT_EQ(model_config.situ_beta, 4.0f);
-  EXPECT_FLOAT_EQ(model_config.situ_linear_beta, 25.0f);
-  EXPECT_EQ(model_config.mla_config.q_lora_rank, 0u);  // q_lora_rank not present
-  EXPECT_EQ(model_config.mla_config.kv_lora_rank, 512u);
-  EXPECT_EQ(model_config.moe_config.num_experts, 896u);
-  EXPECT_FALSE(model_config.use_linear_attn);  // No linear_attn_config
-  EXPECT_EQ(model_config.attn_res_config.attn_res_block_size, 0u);
-}
-
-TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_NoQLoraRank) {
-  nlohmann::json config_json = R"({
-    "hidden_size": 7168,
-    "num_hidden_layers": 93,
-    "vocab_size": 200000,
-    "kv_lora_rank": 512
-  })"_json;
-
-  ModelConfig model_config;
-  PrepareKimiK3Attributes(config_json, model_config);
-  // q_lora_rank not present → should be 0.
-  EXPECT_EQ(model_config.mla_config.q_lora_rank, 0u);
-}
-
-TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_NoMoe) {
-  nlohmann::json config_json = R"({
-    "hidden_size": 7168,
-    "num_hidden_layers": 93,
-    "vocab_size": 200000,
-    "num_experts": 1,
-    "num_shared_experts": 0
-  })"_json;
-
-  ModelConfig model_config;
-  PrepareKimiK3Attributes(config_json, model_config);
-  // num_experts <= 1 → not MoE.
-  EXPECT_FALSE(model_config.is_moe);
-  EXPECT_FALSE(model_config.moe_config.use_vllm_moe);
-  EXPECT_FALSE(model_config.has_shared_experts);
-  EXPECT_EQ(model_config.moe_config.shared_expert_inter_size, 0u);
-}
-
-TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_MoeNotNoauxTc) {
-  nlohmann::json config_json = R"({
-    "hidden_size": 7168,
-    "num_hidden_layers": 93,
-    "vocab_size": 200000,
-    "num_experts": 8,
-    "topk_method": "greedy"
-  })"_json;
-
-  ModelConfig model_config;
-  PrepareKimiK3Attributes(config_json, model_config);
-  // topk_method != "noaux_tc" → use_e_score_correction_bias = false.
-  EXPECT_FALSE(model_config.moe_config.use_e_score_correction_bias);
-}
-
 // --- KimiK3Config struct defaults ---
 
 TEST(KimiK3ConfigTest, StructDefaults) {
@@ -601,13 +431,13 @@ TEST(KimiK3PostProcessTest, QuantWeightSkip) {
 // Test subclass to expose protected members for testing.
 class TestKimiK3WeightLoader : public KimiK3WeightLoader {
  public:
-  using KimiK3WeightLoader::KimiK3WeightLoader;
+  using BaseModelWeightLoader::context_;
   using KimiK3WeightLoader::kimi_k3_config_;
+  using KimiK3WeightLoader::KimiK3WeightLoader;
   using KimiK3WeightLoader::pipeline_config_;
   using KimiK3WeightLoader::runtime_config_;
   using KimiK3WeightLoader::weight_impl_;
   using KimiK3WeightLoader::weights_to_permute_;
-  using BaseModelWeightLoader::context_;
 };
 
 class KimiK3WeightLoaderIntegrationTest : public testing::Test {
@@ -634,9 +464,9 @@ class KimiK3WeightLoaderIntegrationTest : public testing::Test {
     config_->num_key_value_heads = 2;
     config_->vocab_size = 100;
     config_->weight_data_type = TYPE_BF16;
-    config_->is_quant = false;
+    config_->quant = nullptr;
     config_->is_compressed_tensors = false;
-    config_->use_mla = true;
+    config_->mla = &config_->mla_config;
     config_->mla_config.q_lora_rank = 32;
     config_->mla_config.kv_lora_rank = 16;
     config_->mla_config.qk_nope_head_dim = 32;
@@ -645,7 +475,7 @@ class KimiK3WeightLoaderIntegrationTest : public testing::Test {
     config_->mla_config.mla_use_nope = true;
     config_->mla_config.mla_use_output_gate = true;
     config_->kimi_linear_config.kda_layers = {2, 3};
-    config_->is_moe = true;
+    config_->moe = &config_->moe_config;
     config_->moe_config.num_experts = 2;
     config_->moe_config.moe_inter_size = 64;
     config_->moe_config.shared_expert_inter_size = 128;
@@ -995,8 +825,7 @@ TEST_F(KimiK3WeightLoaderIntegrationTest, MoeExpert_GateProjScaleInv) {
   auto loader = MakeLoader();
   // weight_scale_inv variant of gate_proj.
   Tensor s = MakeHostTensor(TYPE_BF16, {64, 8});
-  std::unordered_map<std::string, Tensor> host = {
-      {"model.layers.1.mlp.experts.0.gate_proj.weight_scale_inv", s}};
+  std::unordered_map<std::string, Tensor> host = {{"model.layers.1.mlp.experts.0.gate_proj.weight_scale_inv", s}};
   std::unordered_map<std::string, Tensor> dev, left;
   EXPECT_TRUE(loader->ProcessModelWeights(host, 0, dev, left).OK());
   // gate_up_proj.weight_scale_inv: [2, 128, 8]
@@ -1007,8 +836,7 @@ TEST_F(KimiK3WeightLoaderIntegrationTest, MoeExpert_DownProjScaleInv) {
   auto loader = MakeLoader();
   // weight_scale_inv variant of down_proj.
   Tensor s = MakeHostTensor(TYPE_BF16, {64, 8});
-  std::unordered_map<std::string, Tensor> host = {
-      {"model.layers.1.mlp.experts.0.down_proj.weight_scale_inv", s}};
+  std::unordered_map<std::string, Tensor> host = {{"model.layers.1.mlp.experts.0.down_proj.weight_scale_inv", s}};
   std::unordered_map<std::string, Tensor> dev, left;
   EXPECT_TRUE(loader->ProcessModelWeights(host, 0, dev, left).OK());
   // down_proj.weight_scale_inv: [2, 64, 8]
@@ -1073,8 +901,7 @@ TEST_F(KimiK3WeightLoaderIntegrationTest, LmHead) {
 
 TEST_F(KimiK3WeightLoaderIntegrationTest, PostProcess_EScoreCorrectionBiasCastToFp32) {
   auto loader = MakeLoader();
-  Tensor bias(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {2}, nullptr,
-              &(context_->device->GetMemoryManageStream()));
+  Tensor bias(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {2}, nullptr, &(context_->device->GetMemoryManageStream()));
   std::unordered_map<std::string, Tensor> dev = {{"model.layers.1.mlp.gate.e_score_correction_bias", bias}};
   EXPECT_TRUE(loader->PostProcessModelWeights(dev, 0).OK());
   EXPECT_EQ(dev["model.layers.1.mlp.gate.e_score_correction_bias"].dtype, TYPE_FP32);
@@ -1082,8 +909,7 @@ TEST_F(KimiK3WeightLoaderIntegrationTest, PostProcess_EScoreCorrectionBiasCastTo
 
 TEST_F(KimiK3WeightLoaderIntegrationTest, PostProcess_NormalWeightCastToTargetDtype) {
   auto loader = MakeLoader();
-  Tensor n(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {64}, nullptr,
-           &(context_->device->GetMemoryManageStream()));
+  Tensor n(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {64}, nullptr, &(context_->device->GetMemoryManageStream()));
   std::unordered_map<std::string, Tensor> dev = {{"model.layers.0.input_layernorm.weight", n}};
   EXPECT_TRUE(loader->PostProcessModelWeights(dev, 0).OK());
   EXPECT_EQ(dev["model.layers.0.input_layernorm.weight"].dtype, TYPE_BF16);

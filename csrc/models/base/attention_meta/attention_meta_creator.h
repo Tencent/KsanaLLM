@@ -10,6 +10,7 @@
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "models/base/attention_meta/flash_attention_meta_builder.h"
 #include "models/base/attention_meta/paged_attention_meta_builder.h"
+#include "models/base/base_model_config.h"
 #include "runtime/forward_request.h"
 
 namespace ksana_llm {
@@ -28,9 +29,11 @@ class AttentionMetaCreator {
  public:
   // All parameters needed to allocate shared / flash / paged attention meta tensors.
   struct Config {
-    const ModelConfig& model_config;
+    const BaseModelConfig& model_config;
     const RuntimeConfig& runtime_config;
     int layer_num_on_node;
+    // Batch-wide dense block-reference preallocation budget for KV pointer lists (kv_list),
+    // which may be physically clipped by available device memory.
     size_t max_table_block_num;
     size_t max_token_num;
     size_t decode_token_num_threshold;
@@ -44,6 +47,10 @@ class AttentionMetaCreator {
     // Execution context; used by model-specific creators that need it in BuildAttentionMetas
     // (e.g. DeepSeekV4 for PrepareCompressor).
     std::shared_ptr<Context> context = nullptr;
+    // True for the speculative-draft ModelInput slot (MTP / DSpark). Draft layers have
+    // compress_ratio == 0 and never consume the compressor c4/c128 state, so the
+    // compressor tail-read must not run on this slot.
+    bool is_speculative_draft = false;
   };
 
   // Per-batch routing result returned by BuildAttentionMetas.
@@ -77,6 +84,14 @@ class AttentionMetaCreator {
   // to return their own derived builders (e.g. DeepSeekV3FlashAttentionMetaBuilder).
   virtual std::unique_ptr<FlashAttentionMetaBuilder> CreateFlashBuilder(const AttentionBuilderConfig& config);
   virtual std::unique_ptr<PagedAttentionMetaBuilder> CreatePagedBuilder(const AttentionBuilderConfig& config);
+  void ConfigureBuilder(AttentionBuilderConfig& config);
+
+  // Optional second query layout, prepared only after all full flash/paged builders finish.
+  virtual void PrepareLateLayerTailMetadata(const FlashAttentionMeta& /*flash_meta*/,
+                                           SharedAttentionMeta& /*shared_meta*/,
+                                           const AttentionBuilderConfig& /*builder_config*/,
+                                           const std::vector<std::unique_ptr<PagedAttentionMeta>>& /*page_metas*/,
+                                           const std::vector<ForwardRequest>& /*forward_reqs*/) {}
 
   // Expose the stored configuration so derived creators or ModelInput can access it.
   const Config& GetConfig() const { return config_; }
@@ -92,6 +107,12 @@ class AttentionMetaCreator {
 
   // Decide whether the flash requests should populate kv-cache tensors.
   virtual bool ShouldFlashUseCache(const FlashAttentionMeta& flash_meta) const;
+
+  // Apply the shared request-lifetime rules to the selected attention layout.
+  // Some layouts require blocked prefill to write KV; cache-free layouts can
+  // additionally require a complete one-shot prompt before skipping that write.
+  bool ShouldFlashUseCacheForLayout(const FlashAttentionMeta& flash_meta, bool blocked_forward_requires_cache,
+                                    bool requires_complete_prefill) const;
 
   Config config_;
 };

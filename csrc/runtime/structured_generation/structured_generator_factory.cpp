@@ -32,8 +32,8 @@ std::shared_ptr<StructuredGeneratorInterface> StructuredGeneratorFactory::Create
   if (IsReasoningModeEnabled() && inner_generator &&
       config.constraint_type != StructuredConstraintType::STRUCTURAL_TAG) {
     KLLM_LOG_DEBUG << "Structured generator enable thinking: " << enable_thinking
-                   << ", think_end_token_id: " << vocab_info_.think_end_token_id;
-    return std::make_shared<ReasoningStructuredGenerator>(inner_generator, vocab_info_.think_end_token_id,
+                   << ", think_end_token_ids size: " << vocab_info_.think_end_token_ids.size();
+    return std::make_shared<ReasoningStructuredGenerator>(inner_generator, vocab_info_.think_end_token_ids,
                                                           enable_thinking);
   }
 

@@ -25,6 +25,10 @@ class BatchedMatMulLayer : public MatMulBaseLayer {
 #endif
 
  private:
+  // Single-type dispatch (via DISPATCH_BY_3_DTYPE on inter_data_type_). Also handles the Kunlun
+  // fast-bf16 mixed-dtype INT8 path internally when a.dtype != output.dtype (one side xbf16): it
+  // routes to XpuBatchedMatMulInt8Mixed<T,xbfloat16_t> / <xbfloat16_t,T> instead of the same-type
+  // XpuBatchedMatMulInt8<T>. The two differ only by whether the reserved RoPE tail is copy2d'd.
   template <typename T>
   Status ForwardT(const Tensor& a, const Tensor& b, Tensor& output, const LayerExecContext& exec_ctx);
 };

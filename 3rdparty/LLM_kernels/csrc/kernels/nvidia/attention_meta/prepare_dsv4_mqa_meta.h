@@ -50,8 +50,18 @@ void InvokePrepareDsv4MqaMeta(const int32_t* cu_extend_lens, const int32_t* cu_p
                               const int32_t* raw_out_loc, const int32_t* swa_prefix_tail_block_indices, int batch_size,
                               int block_token_num, int block_table_stride, int max_extend_len,
                               int32_t* swa_block_indices, int32_t* c128_block_indices, int32_t* c128_topk_lengths,
-                              int swa_size, int c128_block_indices_stride, bool fill_topk_with_stride, bool noncausal,
-                              cudaStream_t stream);
+                              int32_t* c128_global_positions, int swa_size, int c128_block_indices_stride,
+                              bool fill_topk_with_stride, bool noncausal, cudaStream_t stream);
+
+// DCP-aware overload: dcp_size > 1 means the c128 path must localize a global token position by
+// dcp_size before indexing block_table (one block-id spans block_token_num * dcp_size global
+// tokens). The SWA path is unaffected (its indices come from the host-side raw_out_loc).
+void InvokePrepareDsv4MqaMeta(const int32_t* cu_extend_lens, const int32_t* cu_prefix_lens, const int32_t* block_table,
+                              const int32_t* raw_out_loc, const int32_t* swa_prefix_tail_block_indices, int batch_size,
+                              int block_token_num, int block_table_stride, int max_extend_len,
+                              int32_t* swa_block_indices, int32_t* c128_block_indices, int32_t* c128_topk_lengths,
+                              int32_t* c128_global_positions, int swa_size, int c128_block_indices_stride,
+                              bool fill_topk_with_stride, bool noncausal, int dcp_size, cudaStream_t stream);
 
 }  // namespace nvidia
 }  // namespace llm_kernels

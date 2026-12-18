@@ -125,6 +125,15 @@ struct HeartbeatResponse {
   size_t node_rank;
 };
 
+// worker → master：本机某张卡 Put 完成。这里报的是本机卡号，master 再换成全局卡号。
+struct GlobalCachePutDoneControl {
+  int node_rank = 0;
+  int local_device_id = -1;
+  int64_t req_id = -1;
+  int fa_put_blocks = 0;
+  int swa_put_blocks = 0;
+};
+
 // for EP communicator config communications.
 struct EPCommunicationConfigRequest {
   size_t node_rank;
@@ -140,6 +149,29 @@ struct EPCommunicationConfigResponse {
 
   // Aggregated EP communicator config from all nodes
   char aggregated_ep_comm_configs[kMaxEPConfigPayloadSize];
+};
+
+// pd_v2: worker-stage KV-done report, keyed by req_id (not epoch_id). node_rank
+// identifies the reporting PP stage so the entry can de-duplicate per stage
+// instead of counting raw messages.
+struct PdV2KvDoneRequest {
+  uint64_t req_id = 0;
+  uint32_t node_rank = 0;
+  uint8_t status = 0;
+};
+
+// pd_v2: one decode PP stage placement blob (msgpack body in payload).
+constexpr int kMaxPdV2TopologyPayloadSize = 8192;
+struct PdV2DecodeTopologyRequest {
+  size_t node_rank = 0;
+  size_t data_size = 0;
+  char payload[kMaxPdV2TopologyPayloadSize];
+};
+
+struct PdV2DecodeTopologyResponse {
+  size_t node_rank = 0;
+  size_t data_size = 0;
+  char payload[kMaxPdV2TopologyPayloadSize];
 };
 
 }  // namespace ksana_llm

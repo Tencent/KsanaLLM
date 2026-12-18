@@ -36,6 +36,15 @@ setting:
     # scatter是scatter模式，当node0推理完前面任务时，node0上device0发送数据给node1上device0，device1，device2等等。
     pipeline_para_comm_type: "default"
 
+  # 上下文并行（CP）部署配置
+  context_parallel:
+    # Prefill Attention 上下文并行（PCP）数，>1 时启用 PCP：prefill 序列切分到多个 rank，默认 1
+    attn_cp_size: 1
+    # 部署模式：0 = squeeze（挤卡，单模型，PCP 组做序列分片），1 = add_card（加卡，PCP 组是独立副本）
+    deployment_mode: 0
+    # decode DP 分组：0 = off，1 = on（仅 add_card 模式有效，启用 decode 阶段的 DP 分组 X-1）
+    decode_grouping: 0
+
   # 日志配置
   log:
     # 日志目录路径
@@ -48,11 +57,12 @@ setting:
 
   # 调度相关配置
   batch_scheduler:
-    # 多batch并行（设置流水线并行时启用），大幅提升吞吐性能，默认为1。
+    # max_pp_batch_num 表示流水线内轮转的 schedule plan 数量，不是 GPU ModelInput 数量。
+    # EDS 缺省时按 PP stage 数 +（build-ahead 开启时 1，否则 0）自动推导；非 EDS 缺省为 1；显式填写会覆盖缺省值。
     max_pp_batch_num: 1
-    # 多batch并行负载均衡策略
+    # 旧 PP 请求分桶与桶间负载均衡策略
     pp_multibatch_wb_strategy:
-      # 是否启用多batch并行负载均衡
+      # 是否启用固定请求分桶，默认关闭；与 enable_executor_build_ahead 互斥
       enable: false
       # 在请求计算量未达标时最多hold的迭代次数，超过后强制commit
       prefill_hold_iters: 30
@@ -79,6 +89,11 @@ setting:
     launch_block_threshold: 2.0
     # 是否开启自动前缀匹配
     enable_auto_prefix_cache: true
+    # SWA encoder replay：prefix 不对齐仍命中 FA，末窗本地重建 SWA。默认关。
+    enable_swa_encoder_replay: false
+    # 是否开启同一批次内的前缀匹配，用于减少相同前缀的重复计算
+    # 可与prefix cache、split fuse一起使用，不可与flexible cache、mla一起使用
+    enable_intra_batch_prefix_cache: false
     # split_fuse_token_num用于控制在单轮推理过程中，模型处理的最大token数量。
     # 设置为256意味着在执行推理时，每个处理步骤（或“分割”）将处理最多256个token。
     # 如果设置为0，则表示不对处理的token数量进行限制，模型将尝试一次性处理整个输入。
@@ -90,8 +105,12 @@ setting:
     min_flexible_cache_num: 0
     # 是否开启投机解码。开启后每个Step将生成一定数量的draft_tokens，成功预测的情况下可提高处理速度
     enable_speculative_decoding: false
-    # 投机解码方法，支持trie（默认）/asr custom
-    speculative_method: trie
+    # 投机解码方法，支持trie（默认）/ dflash2 / asr custom
+    speculative_method: trie  # trie | dflash2
+    speculative_config:
+      draft_model_dir: # qwen3.6/Ocyx-DFlash2-Qwen3.6-35B-A3B-v260907-BWHG-INT8
+      draft_quantization: # w8a8_int8
+      block_size: 8
     # MTP层数。如果模型中只有1层MTP但mtp_step_num大于1，将复用第一层的参数
     mtp_step_num: 1
     # 是否使用Xgrammar作为约束解码后端，开启后则进行特定格式的约束解码
@@ -110,13 +129,28 @@ setting:
       max_waiting_time_in_ms: 1000
     # 是否开启async模块，开启后将使用异步调度减少GPU空泡
     enable_async: false
-    # 是否启用 Executor 端 build-ahead + device 侧 token 替换（默认关闭）。
-    # 需 enable_async=true 且 FastPathController 启动期硬条件全部满足才真正启用；
-    # 否则透明降级到原异步深度 1 路径。
+    # Prompt-score异步流水线，默认 false，目前仅Hygon DCU 有实现，面向 GATHER_TOKEN_ID 评分请求。
+    # 需单机 TP1/DP1/CP1、scheduler_type=0、enable_async=true，且关闭 executor build-ahead
+    # enable_prompt_score_pipeline: false
+    # 上述Prompt-score流水线启用后，额外等待合批的时间（微秒，非负整数）,默认 0 表示不额外等待
+    prompt_score_late_freeze_wait_us: 0
+    # 是否额外增加一个 Executor build-ahead step（默认关闭）。
+    # 流水线环深度由实际 PP stage 数派生：关闭时为 P，开启时为 P+1。
+    # 显式开启后若与 scheduler/async/MTP/xgrammar/分桶等配置冲突，启动日志会打印 WARNING 并禁用 FastPath。
+    # 当前示例推荐配套 scheduler_type: 1、mtp_step_num: 0、enable_xgrammar: false；不要只改此开关。
+    # 最终以启动日志中的 [FastPath] enabled/disabled 为准。
     enable_executor_build_ahead: false
+    # decode 优先窗口长度 N：某个 step admit 了 prefill 后，接下来 N 个逻辑 step 只调度 decode，
+    # 用来避免长 prefill chunk 拉长 decode 间隔（降低 TPOT，代价是 TTFT 上升）。0 表示关闭。
+    # 仅 scheduler_type: 1（EVENT_DRIVEN）支持，且与 pp_multibatch_wb_strategy 互斥（启动报错）。
+    prefill_decode_interval: 0
+    # 窗口生效所需的最少 decode 请求数，按本 step 规划的 decode 数判定。
+    # 0 表示不设门槛；本 step 规划的 decode 数为 0（或不足该值）时窗口立即失效、prefill 放行。
+    prefill_decode_interval_min_bs: 0
   # 显存块相关配置
   block_manager:
     # 单个block可处理的最大token个数
+    # 注意：attn_backend.flash_attn_impl 选择 hpc（含 auto 自动命中）时只支持 32 或 64
     block_token_num: 16
     # 保留的显存占比，单位为百分比。
     reserved_device_memory_ratio: 0.05
@@ -126,8 +160,6 @@ setting:
     block_host_memory_factor: 1.0
     # 动态可复用内存，占全量预分配时内存开销的最大比例
     dynamic_reusable_memory_ratio: 0.5
-    # host内存池大小（单位GB），0表示不启用内存池
-    host_pool_size_gb: 0
 
   # 全局 KV cache（Mooncake）。未配置 service_endpoint 时不启用。
   # 启用时需 scheduler_type=1，并设置 ENV ENABLE_GLOBAL_CACHE_HOOK=1；
@@ -139,10 +171,39 @@ setting:
   #   backend_type: "mooncake"           # 或 mooncake-mock
   #   protocol: "tcp"                    # tcp | rdma
   #   rdma_devices: ""                   # 默认空；RDMA 时写如 mlx5_0
-  #   global_segment_size: 107374182400  # 默认 100GiB；小内存节点请显式下调
+  #   # serving 不持段（纯 requester，不再有 global_segment_size）。
+  #   # KV 段只由独立 mooncake_client 提供，容量用 MOONCAKE_CLIENT_SEGMENT_SIZE_GB（单位 GB）设置。
+  #   # 注意：client 的 metadata 方式必须与这里的 service_endpoint 一致，否则传输会全部 TRANSFER_FAIL。
   #   local_buffer_size: 67108864        # 默认 64MiB
-  #   fetch_thread_num: 4
-  #   timeout_ms: 5000
+  #   fetch_thread_num: 8                # 测试值
+  #   # 单次 get 操作（QueryAndFetch）的**硬上限**：到点停止，已拿到的部分命中照常使用
+  #   # 实际生效预算按工作量动态推导（见下面的 budget_*），本项只防大 batch 算出天文数字
+  #   # 测试标定值 1500ms，上浮 30% 作为默认
+  #   timeout_ms: 2000
+  #   # 单次 put 操作（KV/SWA/first-token）的**硬上限**：到点停止，已成功的 block 照常计数
+  #   put_timeout_ms: 2000
+  #   # 单次 master RPC 超时；实际生效值会被 clamp 到不超过上面两个上限
+  #   rpc_timeout_ms: 3000
+  #   rpc_connect_timeout_ms: 1000
+  #   # 超时预算模型（按实际工作量推导，缺省值为 H20/TCP 实测标定值）：
+  #   #   budget = budget_fixed_overhead_ms
+  #   #          + keys * budget_per_key_us / 1000
+  #   #          + bytes / budget_*_bandwidth_mb_per_ms        (MB/ms，数值等于 GB/s)
+  #   # 换机器 / 换协议 / 改 block 大小时应重新标定（标定方法见 iWiki 部署指南）
+  #   budget_fixed_overhead_ms: 50
+  #   budget_per_key_us: 2
+  #   budget_get_bandwidth_mb_per_ms: 4.0
+  #   budget_put_bandwidth_mb_per_ms: 2.0
+  #   budget_safety_factor: 1.5
+  #   budget_min_ms: 200
+  #   # 熔断（get/put 各一份）：失败/超时立即打开，指数退避 base→max，到期单飞探活，成功即复位
+  #   breaker_enabled: true
+  #   breaker_backoff_base_ms: 200
+  #   breaker_backoff_max_ms: 30000
+  #   breaker_fast_fail_ms: 250
+  #   breaker_probe_lease_ms: 10000
+  #   # key 取证日志（[GCKEY-PUT]/[GCKEY-GET]），排障时打开；默认关闭
+  #   debug_key_log: false
   #   # Put 热 key 门控：同 key 在窗口内第二次才上传；0=关闭
   #   put_hotkey_window_sec: 0
   #   # SWA 稀疏上传：尾部 N 密存 + 前段等分中位点稀存（非 SWA 模型可省略）
@@ -152,21 +213,50 @@ setting:
 
   # IPC heavy long-task 出队并行度（与 global_cache_connector 解耦）。
   # 启动时若与 fetch_thread_num 不一致，两侧都会抬到 max，避免 H2D stream 1:1 绑定失败。
+  # write_timeout_ms: 写通道等待可写槽位的超时（ms）。worker 僵死时 engine 不再永久阻塞。
+  #   取值约束：应 >= 单次最长 IPC 耗时的 3 倍（长 prefill / LoadModel / GlobalCache 首次建连都可能远超 30s），
+  #     取值过小会把"worker 健康但处理慢"误判为失联；误判时服务只会打 ERROR 日志、不会退出。
+  #   生效范围：engine 与 executor 两侧的写通道都受该超时约束；只有 engine 侧在确认目标 worker 进程
+  #     真的失联（死亡/僵尸/消失）时才退出服务（_exit），executor 侧超时会把自身退出交由 engine 统一收敛。
+  #   <= 0 表示保持无限等待的旧语义（默认 1800000，即 30 分钟）。
   # ipc:
   #   long_task_thread_num: 4
+  #   write_timeout_ms: 1800000
 
   # 选择attention计算中的backend
   attn_backend:
+    # Hygon DCU 专用 prefill 布局：prefix_varlen（默认）/ dense_varlen(单次 prefill 的评分场景)，与图模式分别配置。
+    # prefill_attention_mode: prefix_varlen
     enable_blocked_multi_token_forwarding_kv: false
     # Flash Attention 实现选择配置
     # 可选值说明：
-    #   auto          - 自动选择最优实现（推荐）：系统会根据GPU架构和可用库自动选择
-    #   fa3           - Flash Attention 3：适用于Hopper架构（SM >= 9.0），性能最优
+    #   auto          - 自动选择最优实现（推荐）：系统会根据GPU架构和可用库自动选择，
+    #                   优先级为 fa3（Hopper）> vllm_v26 > flashattn_v26 > flashattn_v25 > fa4（兜底）；
+    #                   在 Hopper 上若模型落在 hpc-ops 的支持范围内（GQA、head_dim=128、非MLA/DSA、
+    #                   开启 enable_blocked_multi_token_forwarding_kv、block_token_num 为 32/64 等），
+    #                   则优先选择 hpc，具体判据与落选原因见启动日志的 flash_attn_impl=auto 一行。
+    #                   注意 block_token_num 的默认值 16 不在 hpc 的支持范围内，此时 auto 不会选中 hpc
+    #   fa3           - Flash Attention 3：仅适用于Hopper架构（SM90/90a），性能最优；
+    #                   依赖 wgmma 指令，在 SM100/SM120 上不可执行
     #   vllm_v26      - VLLM Flash Attention 2.6+：兼容性好，支持更多特性
     #   flashattn_v26 - 官方Flash Attention 2.6+：标准实现
     #   flashattn_v25 - 官方Flash Attention 2.5+：较老版本，兼容性最好
-    #   hpc           - hpc-ops 自研Attention实现：需编译时启用hpc-ops，仅在确认配置受支持时手动开启，
-    #                   auto不会自动选择该实现
+    #   hpc           - hpc-ops 自研Attention实现（仅 sm90a）：强制开启，跳过 auto 对 sm 版本 /
+    #                   head_dim / GQA group 等"适不适合"的判据，由部署方自行负责；
+    #                   但下面这些"跑不了"的硬性条件仍然校验，不满足则启动即报错：
+    #                     * enable_blocked_multi_token_forwarding_kv 必须为 true
+    #                       （prefill/decode 均通过 block table 读取 paged KV）
+    #                     * block_token_num 必须为 32 或 64（bf16 与 fp8_e4m3 都是这两个值）
+    #                     * 不支持 fp8_e5m2 KV cache
+    #                     * decode q_seq_len = 1 + mtp_step_num 有上限：bf16 为 3，fp8_e4m3 为 4
+    #                   之所以是硬性校验：hpc-ops 的 kernel 遇到不支持的配置不会报错，而是直接不
+    #                   launch、输出张量保持原样，表现为结果错误而不是崩溃
+    #                   支持 bf16 与 fp8_e4m3 KV cache（auto 与显式 hpc 的约束完全一致）
+    #   fa4           - Flash Attention 4（flash_attn.cute）：Python/JIT 实现，支持 SM80+，
+    #                   是 auto 链的最终兜底；SM120（消费级Blackwell，如Pro 5000）上唯一可用的实现。
+    #                   注意：SM120 上 fa4 不支持 paged KV cache，需同时设置
+    #                   enable_blocked_multi_token_forwarding_kv: false（因此 SM120 暂不支持MTP）；
+    #                   首次推理有 JIT 编译延迟，建议预热覆盖
     # 重要编译说明：
     #   - 如果选择 flashattn_v25，需要在编译时禁用 WITH_FLASH_ATTN_CACHE 选项：
     #     cmake -DWITH_FLASH_ATTN_CACHE=OFF ...
@@ -220,6 +310,65 @@ setting:
       # fp8_e4m3 表示推理使用fp8_e4m3(fp8的一种格式)精度
       # auto 是默认值，表示推理使用模型默认精度
       quant_method: auto
+
+  # 环境变量注入配置
+  # 框架为各平台注入已验证最优性能的环境变量默认值（例： docs/kunlun/env_vars.md）。
+  # enable_env_setup: true 时，YAML 未配置的变量注入默认值，YAML 配置了的变量注入 YAML 值。
+  # enable_env_setup: false 时，框架不注入任何环境变量，用户需自行 export 所有变量。
+  # 优先级：shell export > YAML 配置值 > 框架默认值（已验证最优性能）。
+  environment_variable_config:
+    # 是否启用框架环境变量注入（含 YAML 覆盖和平台默认值）。
+    # 设为 false 时框架完全不注入任何环境变量，用户需自行 export 所有变量。
+    # 默认 true。
+    enable_env_setup: true
+    # 公共环境变量（所有平台，Python 侧在 import torch 前注入）
+    common:
+      # PyTorch CUDA 内存分配器配置
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+      # 设备排序方式（Kunlun: OAM_ID, NVIDIA: 默认）
+      CUDA_DEVICE_ORDER: "OAM_ID"
+    # Kunlun 平台环境变量（C++ 侧在 ParseScheduleConfig 中注入）
+    # 仅在 Kunlun XPU 平台生效，详见 docs/kunlun/env_vars.md
+    kunlun:
+      # XMLIR 编译器：启用 FC 融合优化
+      XMLIR_ENABLE_FAST_FC: "true"
+      # XPUAPI: BF16 舍入模式（0=ROUND_NEAREST_CARRY, 3=ROUND_TOWARD_ZERO）
+      XPUAPI_SDNN_BF16_ROUND_MODE: "3"
+      # BKCL 通信库：树形算法阈值，小于阈值使用环形算法
+      BKCL_TREE_THRESHOLD: "1048576"
+      # XInfer 量化：使用 sdnn 为硬件单元，代替 cluster
+      XINFER_QUANT_SDNN: "1"
+      # XInfer sigmoid: MoE topk 分数相同时选取顺序无需保证顺序不变
+      XINFER_SIGMOID_GROUP_TOPK_UNSTABLE: "1"
+      # xflash-attention decoder: 负载均衡分区，按照分区大小切分kv序列
+      XPU_FLASH_ATTENTION_DECODER_USE_BALANCE: "1"
+      # xflash-attention decoder: 动态分区模式，面向小batch动态调整分区大小
+      XPU_FLASH_ATTENTION_DECODER_DYNAMIC_PARTITION: "1"
+      # 以下变量仅在 enable_cuda_graph=true 时注入
+      XMLIR_FORCE_USE_XPU_GRAPH: "1"
+      XMLIR_DIST_SINGLETON_STREAM: "true"
+      DIST_MULTI_STREAM: "true"
+      XPU_USE_DEFAULT_CTX: "1"
+    # Hygon DCU 图执行配置；仍需 setting.global.enable_cuda_graph=true 才会启用。
+    # 优先级同上：shell export > 本节配置 > 默认值。其他设备不读取本节。
+    # hygon:
+    #   # decode: disabled / piecewise / full；Qwen MTP verify 使用 full，draft 使用 piecewise。
+    #   KSANA_DCU_GRAPH_DECODE_MODE: "disabled"
+    #   # prefill: disabled / piecewise；Qwen 当前使用 disabled，GPT-MoE 可使用 piecewise。
+    #   KSANA_DCU_GRAPH_PREFILL_MODE: "disabled"
+    #   # 捕获时机：startup / lazy；Qwen decode 使用 lazy。
+    #   KSANA_DCU_GRAPH_CAPTURE_POLICY: "startup"
+    #   # 捕获模式：global / thread_local（别名 stream）/ relaxed。
+    #   KSANA_DCU_GRAPH_CAPTURE_MODE: "global"
+    #   # 不配置时跟随 batch_scheduler.max_batch_size；启用 decode 图时必须大于 0。
+    #   # KSANA_DCU_GRAPH_MAX_DECODE_BATCH_SIZE: "8"
+    #   # 启动时预捕获的 prefill token 数，逗号分隔的正整数；空串沿用自动选择。
+    #   KSANA_DCU_GRAPH_STARTUP_PREFILL_TOKEN_SIZES: ""
+    #   KSANA_DCU_GRAPH_MAX_PREFILL_TOKENS: "2048"
+    #   # 预热次数允许为 0；缓存图数量必须大于 0。
+    #   KSANA_DCU_GRAPH_WARMUP_STEPS: "1"
+    #   KSANA_DCU_GRAPH_MAX_CACHED_PROGRAMS: "256"
+
   # 性能统计相关配置
   profiler:
     # metrics_export_url: "http://example.com/v1/metrics"
@@ -229,6 +378,16 @@ setting:
       instance: "1.1.1.1"
       container_name: "container_name_001"
       version: "1.1"
+  # EP 专家负载监控（仅 NVIDIA，多卡 EP 场景，含 DeepEP）。
+  # 目前只接入 MoeLayer 与 HummingFusedWfp4Afp8MoeLayer；其它 MoE 后端与非 CUDA 构建会忽略该开关。
+  expert_load_monitor:
+    enable: false
+    # 上报间隔，单位 ms，最小 100
+    report_interval_ms: 1000
+    # 负载倾斜指标统计最热的 top_n 个逻辑专家；超过该层专家数时自动截断
+    top_n: 32
+    # 是否额外上报逐层明细（ep_layer_max_rank_share_<layer>）；默认 false 只报全局和单卡指标
+    report_layer_details: false
   # 服务端类型，支持python（默认）或自定义的rpc框架（如trpc/grpc）
   # 自定义的rpc框架需要在src/ksana_llm/endpoints/wrapper 目录下实现服务代码，编译
   # 为共享库f"lib{endpoint_type}_endpoint.so"，由ksana_llm查找和启动
@@ -237,6 +396,10 @@ setting:
   tokenization:
     add_special_tokens: true
     skip_special_tokens: true
+  multimodal:
+    # EmbeddingStore 总容量，单位 GB（1024³ 字节）；编码输出、在途请求和缓存共用。
+    cache_size_gb: 1.0
+    enable_cache: true
 # 模型配置
 model_spec:
   # 基础模型配置，只能有一个
@@ -252,5 +415,3 @@ model_spec:
     enable_tensorrt: true
     # encoder分离下每个多模态encoder的处理线程数，默认为4。非分离情况会自动修改为1
     num_threads_per_encoder: 4
-    # 用于多模态embedding cache的空间，默认为-1不开启缓存，值单位为GB
-    multimodal_cache_size: -1

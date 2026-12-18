@@ -7,41 +7,46 @@
 #include <humming/memory/g2s_loader/loader_b.cuh>
 #include <humming/memory/g2s_loader/loader_bias.cuh>
 #include <humming/memory/g2s_loader/loader_bs.cuh>
+#include <humming/memory/g2s_loader/loader_bs2.cuh>
 #include <humming/memory/g2s_loader/loader_bzp.cuh>
+#include <humming/utils/all.cuh>
 
 
-template <
-    class SharedStorage,
-    class ProblemShape, class BlockShape, class PadShape,
-    class ElementA, class ElementB, class ElementBS,
-    class LayerConfig, class ComputeConfig, class TuningConfig>
+template <class Ctx>
 class ProducerPipeline {
 private:
-  static constexpr uint32_t kNumThreads = TuningConfig::kNumThreads;
-  static constexpr uint32_t kNumLoadThreads = TuningConfig::kNumLoadThreads;
-  static constexpr uint32_t kNumMathThreads = TuningConfig::kNumMathThreads;
-  static constexpr uint32_t kLoadThreadOffset = kNumThreads - kNumLoadThreads;
+  using SharedStorage = typename Ctx::SharedStorage;
+  using ElementA = typename Ctx::ElementA;
 
-  static constexpr bool kUseMBarrier = TuningConfig::kUseMBarrier;
-  static constexpr bool kUseCpAsync = TuningConfig::kUseCpAsync;
-  static constexpr bool kUseTma = TuningConfig::kUseTma;
-  static constexpr bool kUseTmaA = TuningConfig::kUseTmaA;
-  static constexpr bool kUseTmaB = TuningConfig::kUseTmaB;
-  static constexpr bool kUseTmaBS = TuningConfig::kUseTmaBS;
-  static constexpr bool kUseTmaBZP = TuningConfig::kUseTmaBZP;
-  static constexpr bool kUseTmaBias = TuningConfig::kUseTmaBias;
+  static constexpr uint32_t kNumThreads = Ctx::kNumThreads;
+  static constexpr uint32_t kNumLoadThreads = Ctx::kNumLoadThreads;
+  static constexpr uint32_t kNumMathThreads = Ctx::kNumMathThreads;
+
+  static constexpr bool kUseMBarrier = Ctx::kUseMBarrier;
+  static constexpr bool kUseCpAsync = Ctx::kUseCpAsync;
+  static constexpr bool kUseWarpSpec = Ctx::kUseWarpSpec;
+  static constexpr bool kUseTma = Ctx::kUseTma;
+  static constexpr bool kUseTmaA = Ctx::kUseTmaA;
+  static constexpr bool kUseTmaAS = Ctx::kUseTmaAS && !Ctx::kIsIndexedGemm;
+  static constexpr bool kUseTmaB = Ctx::kUseTmaB;
+  static constexpr bool kUseTmaBS = Ctx::kUseTmaBS;
+  static constexpr bool kUseTmaBS2 = Ctx::kUseTmaBS2;
+  static constexpr bool kUseTmaBZP = Ctx::kUseTmaBZP;
+  static constexpr bool kUseTmaBias = Ctx::kUseTmaBias;
 
   static constexpr bool kHasInputScale = ElementA::kBits != 16;
-  static constexpr bool kIsChannelInputScale = kHasInputScale && LayerConfig::kInputScaleGroupSize == 0;
-  static constexpr bool kIsGroupInputScale = kHasInputScale && LayerConfig::kInputScaleGroupSize > 0;
-  static constexpr bool kIsChannelWeightScale = LayerConfig::kIsChannelWeightScale;
-  static constexpr bool kIsGroupWeightScale = LayerConfig::kIsGroupWeightScale;
-  static constexpr bool kIsBlockWeightScale = LayerConfig::kIsBlockWeightScale;
-  static constexpr bool kHasZeroPoint = LayerConfig::kHasZeroPoint;
-  static constexpr bool kHasBias = LayerConfig::kHasBias;
-  static constexpr bool kHasChannelData = kIsChannelInputScale || kIsChannelWeightScale || kHasBias;
+  static constexpr bool kIsChannelInputScale = kHasInputScale && Ctx::kInputScaleGroupSize == 0;
+  static constexpr bool kIsGroupInputScale = kHasInputScale && Ctx::kInputScaleGroupSize > 0;
+  static constexpr bool kIsChannelWeightScale = Ctx::kIsChannelWeightScale;
+  static constexpr bool kIsChannelWeightScale2 = Ctx::kIsChannelWeightScale2;
+  static constexpr bool kIsGroupWeightScale = Ctx::kIsGroupWeightScale;
+  static constexpr bool kIsBlockWeightScale = Ctx::kIsBlockWeightScale;
+  static constexpr bool kHasZeroPoint = Ctx::kHasZeroPoint;
+  static constexpr bool kHasBias = Ctx::kHasBias;
+  static constexpr bool kHasChannelData = kIsChannelInputScale || kIsChannelWeightScale || kIsChannelWeightScale2 || kHasBias;
 
-  static constexpr uint32_t kNumStages = TuningConfig::kNumStages;
+  static constexpr uint32_t kNumStages = Ctx::kNumStages;
+  static constexpr bool kUseTwoStageReduceBarrier = SharedStorage::kUseTwoStageReduceBarrier;
 
   template <bool kIsFirst = false>
   static constexpr uint2 get_stage_load_bytes() {
@@ -55,7 +60,8 @@ private:
     else legacy_load_bytes += SharedStorage::kStageBytesB;
 
     if constexpr (kIsGroupInputScale) {
-      legacy_load_bytes += SharedStorage::kStageBytesAS;
+      if constexpr (kUseTmaAS) tma_load_bytes += SharedStorage::kStageBytesAS;
+      else legacy_load_bytes += SharedStorage::kStageBytesAS;
     }
 
     if constexpr (kIsGroupWeightScale || kIsBlockWeightScale) {
@@ -64,8 +70,9 @@ private:
     }
 
     if constexpr (kHasZeroPoint && (kIsGroupWeightScale || kIsFirst)) {
-      if constexpr (kUseTmaBZP) tma_load_bytes += SharedStorage::kStageBytesBZP;
-      else legacy_load_bytes += SharedStorage::kStageBytesBZP;
+      constexpr uint32_t zero_point_bytes = kIsChannelWeightScale ? SharedStorage::kChannelBytesBZP : SharedStorage::kStageBytesBZP;
+      if constexpr (kUseTmaBZP) tma_load_bytes += zero_point_bytes;
+      else legacy_load_bytes += zero_point_bytes;
     }
 
     return {tma_load_bytes, legacy_load_bytes};
@@ -76,12 +83,18 @@ private:
     uint32_t legacy_load_bytes = 0;
 
     if constexpr (kIsChannelInputScale) {
-      legacy_load_bytes += SharedStorage::kChannelBytesAS;
+      if constexpr (kUseTmaAS) tma_load_bytes += SharedStorage::kChannelBytesAS;
+      else legacy_load_bytes += SharedStorage::kChannelBytesAS;
     }
 
     if constexpr (kIsChannelWeightScale) {
       if constexpr (kUseTmaBS) tma_load_bytes += SharedStorage::kChannelBytesBS;
       else legacy_load_bytes += SharedStorage::kChannelBytesBS;
+    }
+
+    if constexpr (kIsChannelWeightScale2) {
+      if constexpr (kUseTmaBS2) tma_load_bytes += SharedStorage::kChannelBytesBS2;
+      else legacy_load_bytes += SharedStorage::kChannelBytesBS2;
     }
 
     if constexpr (kHasBias) {
@@ -99,58 +112,57 @@ public:
   static constexpr bool kHasStageCpAsyncMBarrier = get_stage_load_bytes().y > 0;
   static constexpr bool kHasChannelTmaMBarrier = get_channel_load_bytes().x > 0;
   static constexpr bool kHasChannelCpAsyncMBarrier = get_channel_load_bytes().y > 0;
-  static constexpr uint32_t kMultiCastSizeA = TuningConfig::kMultiCastSizeA;
-  static constexpr uint32_t kMultiCastSizeB = TuningConfig::kMultiCastSizeB;
+  static constexpr uint32_t kMultiCastSizeA = Ctx::kMultiCastSizeA;
+  static constexpr uint32_t kMultiCastSizeB = Ctx::kMultiCastSizeB;
   static constexpr uint32_t kMultiCastSize = kMultiCastSizeA * kMultiCastSizeB;
 
-  using LoaderA = G2SMemoryLoaderA<SharedStorage, ProblemShape, BlockShape, PadShape, ElementA, ComputeConfig, TuningConfig>;
-  using LoaderB = G2SMemoryLoaderB<ProblemShape, BlockShape, ElementA, ElementB, ComputeConfig, TuningConfig>;
-  using LoaderAS = G2SMemoryLoaderAS<SharedStorage, ProblemShape, BlockShape, PadShape, ElementA, LayerConfig, ComputeConfig, TuningConfig>;
-  using LoaderBS = G2SMemoryLoaderBS<ProblemShape, BlockShape, ElementBS, LayerConfig, TuningConfig>;
-  using LoaderBZP = G2SMemoryLoaderBZP<ProblemShape, BlockShape, ElementB, LayerConfig, TuningConfig>;
-  using LoaderBias = G2SMemoryLoaderBias<ProblemShape, BlockShape, TuningConfig>;
+  using LoaderA = G2SMemoryLoaderA<Ctx>;
+  using LoaderB = G2SMemoryLoaderB<Ctx>;
+  using LoaderAS = G2SMemoryLoaderAS<Ctx>;
+  using LoaderBS = G2SMemoryLoaderBS<Ctx>;
+  using LoaderBS2 = G2SMemoryLoaderBS2<Ctx>;
+  using LoaderBZP = G2SMemoryLoaderBZP<Ctx>;
+  using LoaderBias = G2SMemoryLoaderBias<Ctx>;
 
-  SharedStorage &smem;
+  Ctx &ctx;
   LoaderA loader_a;
   LoaderB loader_b;
   LoaderAS loader_as;
   LoaderBS loader_bs;
+  LoaderBS2 loader_bs2;
   LoaderBZP loader_bzp;
   LoaderBias loader_bias;
-  uint32_t phases[TuningConfig::kNumStages + 1] = {0};
-  const uint32_t thread_id = threadIdx.x - kLoadThreadOffset;
-  uint32_t cluster_rank = blockIdx.x % kMultiCastSize;
+  uint32_t phases[SharedStorage::kNumMathMbarriers] = {0};
 
   CUDA_INLINE
-  ProducerPipeline(
-      SharedStorage &smem,
-      const void *void_ptr_a,
-      const void *void_ptr_b,
-      const void *void_ptr_as,
-      const void *void_ptr_bs,
-      const void *void_ptr_bzp,
-      const void *void_ptr_bias,
-      uint32_t shape_m)
-      : smem(smem),
-        loader_a(void_ptr_a, smem, shape_m),
-        loader_b(void_ptr_b),
-        loader_as(void_ptr_as, smem, shape_m),
-        loader_bs(void_ptr_bs),
-        loader_bzp(void_ptr_bzp),
-        loader_bias(void_ptr_bias) {
-
-    if (thread_id == 0) {
-      if constexpr (kUseTmaA) prefetch_tensor_map(void_ptr_a);
-      if constexpr (kUseTmaB) prefetch_tensor_map(void_ptr_b);
-      if constexpr (kUseTmaBS) prefetch_tensor_map(void_ptr_bs);
-      if constexpr (kUseTmaBZP) prefetch_tensor_map(void_ptr_bzp);
-      if constexpr (kUseTmaBias) prefetch_tensor_map(void_ptr_bias);
+  ProducerPipeline(Ctx &ctx)
+      : ctx(ctx),
+        loader_a(ctx),
+        loader_b(ctx),
+        loader_as(ctx),
+        loader_bs(ctx),
+        loader_bs2(ctx),
+        loader_bzp(ctx),
+        loader_bias(ctx) {
+    if constexpr (!kUseWarpSpec) {
+      if (ctx.load_thread_id() == 0) {
+        if constexpr (kUseTmaA) prefetch_tensor_map(ctx.params.a);
+        if constexpr (kUseTmaAS) prefetch_tensor_map(ctx.params.as);
+        if constexpr (kUseTmaB) prefetch_tensor_map(ctx.params.b);
+        if constexpr (kUseTmaBS) prefetch_tensor_map(ctx.params.bs);
+        if constexpr (kUseTmaBS2) prefetch_tensor_map(ctx.params.bs2);
+        if constexpr (kUseTmaBZP) prefetch_tensor_map(ctx.params.bzp);
+        if constexpr (kUseTmaBias) prefetch_tensor_map(ctx.params.bias);
+      }
+      __syncwarp();
     }
-    __syncwarp();
   }
 
-  CUDA_INLINE void init_mbarrier() {
+  CUDA_INLINE static void init_mbarrier(Ctx &ctx) {
     if constexpr (kUseMBarrier) {
+      uint32_t thread_id = ctx.load_thread_id();
+      uint32_t cluster_rank = ctx.cluster_rank();
+      auto &smem = ctx.smem;
       uint32_t count;
       if (thread_id < kNumStages) {
         constexpr uint32_t cp_async_thread_count = kHasStageCpAsyncMBarrier ? kNumLoadThreads : 0;
@@ -167,67 +179,98 @@ public:
       }
 
       if (thread_id < kNumStages + 2) __mbarrier_init(&smem.load_mbar[thread_id], count);
-      uint32_t factor = (kMultiCastSize > 1 && cluster_rank == 0 && thread_id < kNumStages) ? kMultiCastSize : 1;
-      if constexpr (TuningConfig::kUseWarpSpec) {
-        if (thread_id < kNumStages + 1) __mbarrier_init(&smem.math_mbar[thread_id], TuningConfig::kNumMathThreads * factor / 32);
+      uint32_t factor = (kMultiCastSize > 1 && cluster_rank == 0 && thread_id < SharedStorage::kNumMathMbarriers) ? kMultiCastSize : 1;
+      if constexpr (Ctx::kUseWarpSpec) {
+        if (thread_id < SharedStorage::kNumMathMbarriers) {
+          __mbarrier_init(&smem.math_mbar[thread_id], kNumMathThreads * factor);
+        }
       }
     }
+  }
+
+  CUDA_INLINE void init_mbarrier() {
+    init_mbarrier(ctx);
   }
 
   template <bool kShouldAdvance = true, bool kIsFirst = false>
   CUDA_INLINE void load_stage(uint32_t stage_id, bool pred = true) {
     stage_id = stage_id % kNumStages;
+    auto &smem = ctx.smem;
 
     uint32_t mbar_index = kIsFirst ? kNumStages : stage_id;
+    constexpr uint2 load_bytes = get_stage_load_bytes<kIsFirst>();
+    constexpr bool kHasTmaMBarrier = kIsFirst ? kHasFirstStageTmaMBarrier : kHasStageTmaMBarrier;
 
-    uint2 load_bytes;
+    uint64_t *mbar_ptr = nullptr;
+    if constexpr (kUseMBarrier) mbar_ptr = &smem.load_mbar[mbar_index];
     if (pred) {
-      uint64_t *mbar_ptr = nullptr;
-      if constexpr (kUseMBarrier) mbar_ptr = &smem.load_mbar[mbar_index];
-      loader_a.template load<kShouldAdvance>(smem.a[stage_id], mbar_ptr);
-      loader_b.template load<kShouldAdvance>(smem.b[stage_id], mbar_ptr);
+      loader_a.template load<kShouldAdvance>(smem.stages[stage_id].a, mbar_ptr, stage_id);
+      loader_b.template load<kShouldAdvance>(smem.stages[stage_id].b, mbar_ptr);
       if constexpr (kIsGroupInputScale) {
-        loader_as.template load<kShouldAdvance>(smem.as[stage_id], mbar_ptr);
+        loader_as.template load<kShouldAdvance>(smem.stages[stage_id].as, mbar_ptr);
       };
       if constexpr (kIsGroupWeightScale || kIsBlockWeightScale) {
-        loader_bs.template load<kShouldAdvance>(smem.bs[stage_id], mbar_ptr);
+        loader_bs.template load<kShouldAdvance>(smem.stages[stage_id].bs, mbar_ptr);
       };
       if constexpr (kHasZeroPoint && (kIsGroupWeightScale || kIsFirst)) {
-        loader_bzp.template load<kShouldAdvance>(smem.bzp[stage_id], mbar_ptr);
+        if constexpr (kIsChannelWeightScale)
+          loader_bzp.template load<kShouldAdvance>(smem.bzp_c, mbar_ptr);
+        else
+          loader_bzp.template load<kShouldAdvance>(smem.stages[stage_id].bzp, mbar_ptr);
       }
-      load_bytes = get_stage_load_bytes<kIsFirst>();
     }
 
     if constexpr (kIsFirst) {
-      commit_load<kHasFirstStageCpAsyncMBarrier, kHasFirstStageTmaMBarrier>(mbar_index, load_bytes, pred);
+      commit_cp_async_load<kHasFirstStageCpAsyncMBarrier>(mbar_index, pred);
     } else {
-      commit_load<kHasStageCpAsyncMBarrier, kHasStageTmaMBarrier>(mbar_index, load_bytes, pred);
+      commit_cp_async_load<kHasStageCpAsyncMBarrier>(mbar_index, pred);
     }
+    if (pred) expect_tma_load<kHasTmaMBarrier>(mbar_ptr, load_bytes.x);
   }
 
   CUDA_INLINE void load_channel() {
+    auto &smem = ctx.smem;
     uint64_t *channel_mbar_ptr = nullptr;
+    constexpr uint2 load_bytes = get_channel_load_bytes();
     if constexpr (kUseMBarrier) channel_mbar_ptr = &smem.load_mbar[kNumStages + 1];
     if constexpr (kIsChannelInputScale) loader_as.load(smem.as_c, channel_mbar_ptr);
     if constexpr (kIsChannelWeightScale) loader_bs.load(smem.bs_c, channel_mbar_ptr);
+    if constexpr (kIsChannelWeightScale2) loader_bs2.load(smem.bs2_c, channel_mbar_ptr);
     if constexpr (kHasBias) loader_bias.load(smem.bias, channel_mbar_ptr);
 
-    constexpr uint2 load_bytes = get_channel_load_bytes();
     if constexpr (load_bytes.x > 0 || load_bytes.y > 0) {
-      commit_load<kHasChannelCpAsyncMBarrier, kHasChannelTmaMBarrier>(kNumStages + 1, load_bytes);
+      commit_cp_async_load<kHasChannelCpAsyncMBarrier>(kNumStages + 1);
+    }
+    expect_tma_load<kHasChannelTmaMBarrier>(channel_mbar_ptr, load_bytes.x);
+  }
+
+  CUDA_INLINE void prefetch_stage() {
+    loader_a.prefetch_tma();
+    loader_b.prefetch_tma();
+    loader_as.prefetch_tma();
+    loader_bs.prefetch_tma();
+    loader_bs2.prefetch_tma();
+    loader_bzp.prefetch_tma();
+    loader_bias.prefetch_tma();
+  }
+
+  template <bool kHasTmaMBarrier>
+  CUDA_INLINE void expect_tma_load(uint64_t *mbar_ptr, uint32_t bytes) {
+    if constexpr (kUseMBarrier && kHasTmaMBarrier) {
+      if (ctx.load_thread_id() == 0) {
+        tma_expect_tx(mbar_ptr, bytes);
+      }
     }
   }
 
-  template <bool kHasCpAsyncMBarrier, bool kHasTmaMBarrier>
-  CUDA_INLINE void commit_load(uint32_t stage_id, uint2 load_bytes, bool pred = true) {
+  template <bool kHasCpAsyncMBarrier>
+  CUDA_INLINE void commit_cp_async_load(uint32_t stage_id, bool pred = true) {
+    auto &smem = ctx.smem;
     if constexpr (kUseMBarrier) {
       if (!pred) return;
       if constexpr (kHasCpAsyncMBarrier) {
-        cp_async_commit_mbarrier(&smem.load_mbar[stage_id]);
-      }
-      if constexpr (kHasTmaMBarrier) {
-        if (thread_id == 0) tma_commit_mbarrier(&smem.load_mbar[stage_id], load_bytes.x);
-        __syncwarp();
+        if constexpr (kUseCpAsync) cp_async_commit_mbarrier(&smem.load_mbar[stage_id]);
+        else mbarrier_arrive(&smem.load_mbar[stage_id]);
       }
     } else if constexpr (kUseCpAsync) {
       cp_async_commit_group();
@@ -235,20 +278,32 @@ public:
   }
 
   CUDA_INLINE void wait_stage(uint32_t stage_id) {
-    mbarrier_wait(&smem.math_mbar[stage_id], phases[stage_id]);
+    mbarrier_wait(&ctx.smem.math_mbar[stage_id], phases[stage_id], "Humming producer waiting for math stage");
+    if constexpr (Ctx::kUseWarpSpec) ctx.sync_load_threads();
     phases[stage_id] ^= 1;
   }
 
   CUDA_INLINE void wait_channel() {
     if constexpr (kHasChannelData && kUseMBarrier) {
-      mbarrier_wait(&smem.math_mbar[kNumStages], phases[kNumStages]);
+      mbarrier_wait(&ctx.smem.math_mbar[kNumStages], phases[kNumStages], "Humming producer waiting for channel consumer");
+      if constexpr (Ctx::kUseWarpSpec) ctx.sync_load_threads();
       phases[kNumStages] ^= 1;
     }
   }
 
   CUDA_INLINE void wait_math_epilogue() {
-    mbarrier_wait(&smem.math_mbar[kNumStages], phases[kNumStages]);
+    mbarrier_wait(&ctx.smem.math_mbar[kNumStages], phases[kNumStages], "Humming producer waiting for epilogue");
+    if constexpr (Ctx::kUseWarpSpec) ctx.sync_load_threads();
     phases[kNumStages] ^= 1;
+  }
+
+  CUDA_INLINE void wait_reduce_epilogue() {
+    if constexpr (kUseTwoStageReduceBarrier) {
+      constexpr uint32_t kBarrierId = kNumStages + 1;
+      mbarrier_wait(&ctx.smem.math_mbar[kBarrierId], phases[kBarrierId], "Humming producer waiting to reuse reduce storage");
+      if constexpr (Ctx::kUseWarpSpec) ctx.sync_load_threads();
+      phases[kBarrierId] ^= 1;
+    }
   }
 
   CUDA_INLINE void seek(
@@ -256,55 +311,52 @@ public:
       uint32_t current_shape_m, uint32_t m_offset) {
     loader_a.seek(m_block_id, k_block_id, current_shape_m, m_offset);
     loader_b.seek(expert_id, n_block_id, k_block_id);
-    loader_as.seek(m_block_id, k_block_id, current_shape_m, m_offset);
+    loader_as.seek(expert_id, m_block_id, k_block_id, current_shape_m, m_offset);
     loader_bs.seek(expert_id, n_block_id, k_block_id);
+    loader_bs2.seek(expert_id, n_block_id);
     loader_bzp.seek(expert_id, n_block_id, k_block_id);
     loader_bias.seek(expert_id, n_block_id);
   }
 };
 
 
-template <
-    class SharedStorage, class ElementA,
-    class LayerConfig, class TuningConfig>
+template <class Ctx>
 class ConsumerPipeline {
 private:
-  static constexpr uint32_t kNumThreads = TuningConfig::kNumThreads;
-  static constexpr uint32_t kNumMathThreads = TuningConfig::kNumMathThreads;
+  using SharedStorage = typename Ctx::SharedStorage;
+  using ElementA = typename Ctx::ElementA;
 
-  static constexpr bool kUseMBarrier = TuningConfig::kUseMBarrier;
-  static constexpr bool kUseCpAsync = TuningConfig::kUseCpAsync;
+  static constexpr uint32_t kNumThreads = Ctx::kNumThreads;
+  static constexpr uint32_t kNumMathThreads = Ctx::kNumMathThreads;
+
+  static constexpr bool kUseMBarrier = Ctx::kUseMBarrier;
+  static constexpr bool kUseCpAsync = Ctx::kUseCpAsync;
 
   static constexpr bool kHasInputScale = ElementA::kBits != 16;
-  static constexpr bool kIsChannelInputScale = kHasInputScale && LayerConfig::kInputScaleGroupSize == 0;
-  static constexpr bool kIsChannelWeightScale = LayerConfig::kIsChannelWeightScale;
-  static constexpr bool kHasBias = LayerConfig::kHasBias;
-  static constexpr bool kHasChannelData = kIsChannelInputScale || kIsChannelWeightScale || kHasBias;
+  static constexpr bool kIsChannelInputScale = kHasInputScale && Ctx::kInputScaleGroupSize == 0;
+  static constexpr bool kIsChannelWeightScale = Ctx::kIsChannelWeightScale;
+  static constexpr bool kIsChannelWeightScale2 = Ctx::kIsChannelWeightScale2;
+  static constexpr bool kHasBias = Ctx::kHasBias;
+  static constexpr bool kHasChannelData = kIsChannelInputScale || kIsChannelWeightScale || kIsChannelWeightScale2 || kHasBias;
 
-  static constexpr uint32_t kNumStages = TuningConfig::kNumStages;
-  static constexpr uint32_t kMultiCastSizeA = TuningConfig::kMultiCastSizeA;
-  static constexpr uint32_t kMultiCastSizeB = TuningConfig::kMultiCastSizeB;
+  static constexpr uint32_t kNumStages = Ctx::kNumStages;
+  static constexpr uint32_t kMultiCastSizeA = Ctx::kMultiCastSizeA;
+  static constexpr uint32_t kMultiCastSizeB = Ctx::kMultiCastSizeB;
   static constexpr uint32_t kMultiCastSize = kMultiCastSizeA * kMultiCastSizeB;
 
 public:
-  SharedStorage &smem;
-  uint32_t phases[TuningConfig::kNumStages + 2] = {0};
-  uint32_t cluster_rank = blockIdx.x % kMultiCastSize;
-  const uint32_t lane_id = threadIdx.x % 32;
+  Ctx &ctx;
+  uint32_t phases[Ctx::kNumStages + 2] = {0};
 
   CUDA_INLINE
-  ConsumerPipeline(SharedStorage &smem)
-      : smem(smem) {
-  }
-
-  CUDA_INLINE void init_mbarrier() {
+  ConsumerPipeline(Ctx &ctx) : ctx(ctx) {
   }
 
   template <bool kIsFirst = false>
   CUDA_INLINE void wait_stage(uint32_t stage_id) {
     stage_id = kIsFirst ? kNumStages : (stage_id % kNumStages);
     if constexpr (kUseMBarrier) {
-      mbarrier_wait(&smem.load_mbar[stage_id], phases[stage_id]);
+      mbarrier_wait(&ctx.smem.load_mbar[stage_id], phases[stage_id], "Humming consumer waiting for load stage");
       phases[stage_id] ^= 1;
     } else if constexpr (kUseCpAsync) {
       cp_async_wait_group<kNumStages - 2>();
@@ -317,7 +369,7 @@ public:
   CUDA_INLINE void wait_channel() {
     if constexpr (kHasChannelData) {
       if constexpr (kUseMBarrier) {
-        mbarrier_wait(&smem.load_mbar[kNumStages + 1], phases[kNumStages + 1]);
+        mbarrier_wait(&ctx.smem.load_mbar[kNumStages + 1], phases[kNumStages + 1], "Humming consumer waiting for channel data");
         phases[kNumStages + 1] ^= 1;
       } else if constexpr (kUseCpAsync) {
         cp_async_wait_group<0>();
@@ -329,15 +381,13 @@ public:
   }
 
   CUDA_INLINE void arrive(uint32_t stage_id) {
-    if (lane_id == 0) {
-      mbarrier_arrive(&smem.math_mbar[stage_id]);
-      if constexpr (kMultiCastSize > 1) {
-        if (cluster_rank >= 1 && stage_id < kNumStages) {
-          void *aa = __cluster_map_shared_rank(&smem.math_mbar[stage_id], 0);
-          mbarrier_arrive<true>(aa);
-        }
+    auto &smem = ctx.smem;
+    mbarrier_arrive(&smem.math_mbar[stage_id]);
+    if constexpr (kMultiCastSize > 1) {
+      if (ctx.cluster_rank() >= 1 && stage_id < SharedStorage::kNumMathMbarriers) {
+        void *aa = __cluster_map_shared_rank(&smem.math_mbar[stage_id], 0);
+        mbarrier_arrive<true>(aa);
       }
     }
-    __syncwarp();
   }
 };

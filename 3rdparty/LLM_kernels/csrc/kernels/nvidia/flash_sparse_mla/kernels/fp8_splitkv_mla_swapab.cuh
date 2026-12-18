@@ -102,6 +102,7 @@ __device__ __forceinline__ void warp_group_col_reduce(float* r, int idx_in_warpg
       if (my_warp != w) r[c] = Op()(wksp(w, thr_col * NUM_LOCAL_COLS + c), r[c]);
     }
   }
+  NamedBarrier::arrive_and_wait(128, 7);
 }
 
 __forceinline__ __device__ int get_col_idx(int local_col_idx, int idx_in_warpgroup) {
@@ -375,8 +376,12 @@ __device__ void KernelTemplateSwapAB<MODEL_TYPE, NUM_HEADS, BLOCK_SIZE_N>::devfu
           CUTE_UNROLL
           for (int r = 0; r < 2; ++r) {
             int m = (idx_in_warpgroup / 32) * 16 + (idx_in_warpgroup % 32 / 4) + r * 8;
+            // SmemTransposeFp8_64x64 permutes each 16-col block of V as:
+            //   kk = (b2, b1, b3, b0) for m = (b3, b2, b1, b0), matching permute_Cregs_fp8.
+            // Store S at sS(n, kk) so SS_TN gemm(sV, sS) contracts matching K indices.
+            int kk = (m & ~15) | ((m & 6) << 1) | ((m & 8) >> 2) | (m & 1);
             int i = c / 2 * 4 + r * 2 + c % 2;
-            sS(n, m) = rS(i);
+            sS(n, kk) = rS(i);
           }
         }
         fence_view_async_shared();
@@ -384,6 +389,7 @@ __device__ void KernelTemplateSwapAB<MODEL_TYPE, NUM_HEADS, BLOCK_SIZE_N>::devfu
         gemm<false, -1>(tiled_mma_PV, thr_mma_PV.partition_fragment_A(sV), thr_mma_PV.partition_fragment_B(sS), rO);
 
         NamedBarrier::arrive(256, NamedBarriers::sScale_and_sS_ready);
+        cute::warpgroup_wait<0>();
 
         plan.bar_k_avail[buf_idx].arrive();
       }

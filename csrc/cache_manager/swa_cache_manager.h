@@ -57,6 +57,7 @@ class SWACacheManager {
   //   when false, only the trailing minimum_swa_block_num blocks per allocation are bound.
   SWACacheManager(std::shared_ptr<BlockAllocatorGroupInterface> swa_block_allocator_group, size_t sliding_window_size,
                   size_t block_token_num, bool is_contiguous_swa_mode = true);
+  ~SWACacheManager();
 
   // Allocate a new SWA block for the given FA block and register req_id as its first holder.
   // If the FA block already has an associated SWA block that is reclaimable (no active
@@ -184,6 +185,21 @@ class SWACacheManager {
   void AcquireSWABlock(int64_t req_id, size_t fa_block_id);
 
   size_t FreeAllBlocks();
+  void ReserveReplayZeroBlock();
+  void SetRequestPrivateMode(bool enabled) { request_private_mode_ = enabled; }
+  bool IsRequestPrivateMode() const { return request_private_mode_; }
+  int GetSWAMemoryBlockId(int64_t req_id, size_t fa_block_id) const;
+  bool Transfer(int64_t req_id, size_t src_fa_block_id, size_t dst_fa_block_id, size_t dst_prefix_fa_block_num);
+  void FreeRequestBlock(int64_t req_id, size_t fa_block_id);
+  void FreeRequestBlocks(int64_t req_id);
+
+  // Frees every SWA block that no in-flight request holds (active_req_ids empty). Blocks still
+  // bound to running requests are kept and counted in `skipped_active_block_num`: dropping them
+  // broke the FA->SWA mapping of those requests ("Failed to get SWA memory block id") and could
+  // corrupt their output. A kept block is released later by the normal per-request teardown.
+  // Private-mode blocks (request_private_mode_) are owned per request and released as master's
+  // FreeAllBlocks does. Returns the number of freed blocks.
+  size_t FreeAllReclaimableBlocks(size_t& skipped_active_block_num);
 
  private:
   // Evict one reclaimable SWA block according to the LFU + prefix_fa_block_num policy.
@@ -206,6 +222,11 @@ class SWACacheManager {
 
   // fa_block_id -> SWACachedBlock
   std::unordered_map<size_t, std::unique_ptr<SWACachedBlock>> swa_blocks_;
+  bool request_private_mode_ = false;
+  // Kunlun bounded replay maps every below-floor window slot to physical SWA block 0 / row 0.
+  // Keep the block allocated for the manager's lifetime so no request can overwrite that row.
+  std::vector<int> reserved_zero_blocks_;
+  std::unordered_map<int64_t, std::unordered_map<size_t, int>> private_blocks_;
 
   // Reclaimable non-content-fixed SWA blocks (highest eviction priority).
   // These blocks have is_content_fixed=false and active_req_ids is empty.

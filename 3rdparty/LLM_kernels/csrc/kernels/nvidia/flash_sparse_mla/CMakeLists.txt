@@ -29,7 +29,7 @@ set(CUSTOM_CUDA_FLAGS
 -U__CUDA_NO_HALF_OPERATORS__ -U__CUDA_NO_HALF_CONVERSIONS__ \
 -U__CUDA_NO_HALF2_OPERATORS__ -U__CUDA_NO_BFLOAT16_CONVERSIONS__ \
 --expt-relaxed-constexpr --expt-extended-lambda --use_fast_math \
---ptxas-options=-v,--register-usage-level=10 \
+--ptxas-options=--register-usage-level=10 \
 ${CUDA_FLASH_MLA_FLAGS} --threads 16")
 
 # Convert the string to a list of arguments
@@ -46,16 +46,23 @@ target_include_directories(llm_kernels_nvidia_kernel_flash_sparse_mla PRIVATE
 
 target_link_libraries(llm_kernels_nvidia_kernel_flash_sparse_mla PUBLIC -lcublas -lcudart -lcublasLt
   llm_kernels_nvidia_utils)
-target_link_libraries(llm_kernels_nvidia_kernel_flash_sparse_mla PRIVATE cutlass_c3x ${TORCH_LIBRARIES})
+target_link_libraries(llm_kernels_nvidia_kernel_flash_sparse_mla PRIVATE cutlass_c3x ${TORCH_LIBRARIES}
+  llm_kernels_nvidia_kernel_flashinfer_sparse_mla_v2)
 
 # for test
+# On 120a builds (ENABLE_FLASH_MLA off) the test still links: the sm120 path
+# inside InvokeFlashSparseMlaWithKVCache serves the call, exercised against the
+# same CPU golden reference. sm90a-only test source (perf harness includes
+# FlashMLA headers) is guarded by ENABLE_FLASH_MLA inside the test files.
 file(GLOB_RECURSE FLASH_SPARSE_MLA_TEST_SRCS *test.cu)
-if(FLASH_SPARSE_MLA_TEST_SRCS AND (ENABLE_FLASH_MLA STREQUAL "TRUE"))
+if(FLASH_SPARSE_MLA_TEST_SRCS AND ((ENABLE_FLASH_MLA STREQUAL "TRUE") OR HAS_SM120A))
   cc_test(llm_kernels_nvidia_kernel_flash_sparse_mla_test SRCS ${FLASH_SPARSE_MLA_TEST_SRCS} DEPS
-    llm_kernels_nvidia_kernel_flash_sparse_mla torch c10 LINKS -Wl,--allow-shlib-undefined)
+    llm_kernels_nvidia_kernel_flash_sparse_mla llm_kernels_nvidia_kernel_flashinfer_sparse_mla_v2
+    torch c10 LINKS -Wl,--allow-shlib-undefined)
   if(WITH_TESTING)
     target_include_directories(llm_kernels_nvidia_kernel_flash_sparse_mla_test PRIVATE
       ${CUTLASS_INCLUDE_DIRS}
+      ${PROJECT_SOURCE_DIR}/csrc/kernels/nvidia/others/flashinfer/main/v2/include
       ${DEEPSEEK_FLASH_MLA_INCLUDES})
   endif()
 endif()

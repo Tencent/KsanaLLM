@@ -3,6 +3,8 @@
 ==============================================================================*/
 #include "layers/humming_fused_wfp4a16_moe_layer.h"
 #include "layers/nvidia/humming_jit_cache.h"
+#include "layers/nvidia/humming_search_cache.h"
+#include "layers/nvidia/humming_search_schedule.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/torch.h>
@@ -22,26 +24,30 @@
 #include "csrc/kernels/nvidia/others/humming/ops/wrapper.h"
 #include "csrc/kernels/nvidia/others/humming/preprocess/humming_preprocess.h"
 #include "csrc/utils/nvidia/cuda_utils.h"
+#include "device/device_utils.h"
 #include "device/nvidia/cuda_utils.h"
 #include "kernels/nvidia/triton_wrapper.h"
 #include "layers/topk_softplus_sqrt_layer.h"
+#include "models/base/forwarding_context.h"
+#include "modules/ffn/shared_expert_layer.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
 #include "utils/utils.h"
 
 namespace ksana_llm {
 
-const std::vector<llm_kernels::nvidia::humming::KernelMeta>* HummingFusedWfp4A16MoeLayer::GetJitKernelTable() {
-  auto& compiler = GetHummingFp4JitCompiler();
-  if (!compiler) return nullptr;
-  return &compiler->GetKernelTable();
-}
-
 // Minimum moe_block_size for workspace pre-allocation (fallback when no JIT kernels compiled).
 // The actual max block_m is determined at runtime by iterating the JIT kernel table in
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+// GetWorkspaceSizeT(). 0.1.13 heuristics cap block_m at 176 (H200 generic Sm90; H20 64,
+// sm120 128) and humming_tool's large-tile injection adds 200/224/256 candidates when the
+// heuristic reaches >=152, so the align buffer must be sized for the actual max block_m
+// rather than a hardcoded constant.
+#else
 // GetWorkspaceSizeT(). On H200 the generic Sm90 heuristic may produce block_m up to 176
 // (vs 64 on H20 where Sm90H20Heuristics is used), so the align buffer must be sized for
 // the actual max block_m rather than a hardcoded constant.
+#endif
 static constexpr int64_t kHummingMoeMaxBlockSize = 8;
 
 Status HummingFusedWfp4A16MoeLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -55,6 +61,7 @@ Status HummingFusedWfp4A16MoeLayer::InitT(const std::vector<std::any>& parameter
                                           std::shared_ptr<Context> context, int rank) {
   context_ = context;
   rank_ = rank;
+  dp_size_ = runtime_config.parallel_basic_config.attn_data_parallel_size;
 
   params_ = std::any_cast<MoeLayerParameters>(parameters.front());
 
@@ -64,10 +71,8 @@ Status HummingFusedWfp4A16MoeLayer::InitT(const std::vector<std::any>& parameter
   global_expert_para_size_ = runtime_config.parallel_basic_config.expert_parallel_size *
                              runtime_config.parallel_basic_config.expert_world_size;
 
-  // Multi-node + DP + EP enables deepep
-  using_deepep_ = runtime_config.parallel_basic_config.expert_world_size > 1 &&
-                  runtime_config.parallel_basic_config.attn_data_parallel_size > 1 &&
-                  runtime_config.parallel_basic_config.expert_parallel_size > 1;
+  using_deepep_ = (runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_NORMAL ||
+                   runtime_config.moe_all_to_all_mode == MoeAllToAllMode::DEEPEP_LOW_LATENCY);
 
   KLLM_CHECK_WITH_INFO(
       params_.scoring_func == "sqrtsoftplus",
@@ -85,6 +90,8 @@ Status HummingFusedWfp4A16MoeLayer::InitT(const std::vector<std::any>& parameter
   // EPLB acceleration or EP requires expert_map
   enable_load_eplb_config_ = runtime_config.enable_load_eplb_config;
   if (enable_load_eplb_config_ || !using_deepep_) {
+    // ExpertMap maps global expert ids to this rank's local slot range, keyed by the GLOBAL expert
+    // rank (node_rank*ep + rank) so multi-node EP lands each rank on its own shard.
     size_t global_expert_para_rank = context_->global->GetExpertParallelExpertNodeRank() *
                                          runtime_config.parallel_basic_config.expert_parallel_size +
                                      rank_;
@@ -153,27 +160,74 @@ void HummingFusedWfp4A16MoeLayer::SetExpertParallelManager(
 
 size_t HummingFusedWfp4A16MoeLayer::GetWorkspaceSize() { DISPATCH_BY_3_DTYPE(inter_data_type_, GetWorkspaceSizeT); }
 
+#if defined(HAS_SM120) || defined(HAS_SM120A)
+size_t HummingFusedWfp4A16MoeLayer::AlignWorkspaceBytes(size_t numel, size_t experts, size_t block_m) {
+  KLLM_CHECK_WITH_INFO(block_m > 0, "Humming indexed block_m must be positive");
+  const size_t padded = numel + experts * (block_m - 1);
+  const size_t blocks = (padded + block_m - 1) / block_m;
+  return RoundUp((SGL_MOE_ALIGN_BLOCK_VEC_SIZE + padded + blocks + 1 + experts + 1) * sizeof(int32_t), 256);
+}
+#endif
+
 template <typename T>
 size_t HummingFusedWfp4A16MoeLayer::GetWorkspaceSizeT() {
   size_t m = params_.max_token_num;
 
-  ws_.gating.topk_weights_size = RoundUp(params_.max_token_num * params_.expert_topk * sizeof(float), 256);
-  ws_.gating.topk_ids_size = RoundUp(params_.max_token_num * params_.expert_topk * sizeof(int32_t), 256);
+  // DeepEP: experts process recv rows, so m must cover worst_recv_tokens, not just max_token_num.
+  if (using_deepep_) {
+    const size_t comm_tp = context_->global->GetTensorParallelSize();
+    const size_t send_tokens =
+        IsTokenParallelMoeEnabled() ? ((params_.max_token_num + comm_tp - 1) / comm_tp) : params_.max_token_num;
+    const size_t worst_recv_tokens = global_expert_para_size_ * send_tokens;
+    m = std::max(m, worst_recv_tokens);
+  }
+
+  // DeepEP dispatch recv buffer at workspace offset 0: up to m * expert_topk (token, expert) rows.
+  ws_.dispatch.size = RoundUp(m * params_.expert_topk * params_.expert_hidden_size * sizeof(T), 256);
+  dispatch_recv_capacity_rows_ = ws_.dispatch.size / (params_.expert_hidden_size * sizeof(T));
+
+  ws_.gating.topk_weights_size = RoundUp(m * params_.expert_topk * sizeof(float), 256);
+  ws_.gating.topk_ids_size = RoundUp(m * params_.expert_topk * sizeof(int32_t), 256);
 
   // fused_id_buffer: fill_info_vec(4) + sorted_ids + expert_ids + num_tokens_post_pad + cumsum
   size_t numel = m * params_.expert_topk;
 
   // Determine the max BLOCK_SHAPE_M from compiled JIT kernels.
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // 0.1.13 heuristics cap block_m at 176 (H200 generic Sm90; H20 64, sm120 128), and
+  // humming_tool's large-tile injection adds 200/224/256 candidates when the heuristic
+  // reaches >=152 — so the table may contain block_m up to 256.  The align buffer must
+  // be sized for the worst-case block_m, otherwise InvokeAlignBlockSize /
+  // InvokeSglMoeAlignBlockSize will overflow the pre-allocated buffer at runtime,
+  // causing an illegal memory access.
+#else
   // The heuristic may produce block_m values larger than kHummingMoeMaxBlockSize (e.g. up to
   // 176 on H200 with the generic Sm90 heuristic).  The align buffer must be sized for the
   // worst-case block_m, otherwise InvokeAlignBlockSize / InvokeSglMoeAlignBlockSize will
   // overflow the pre-allocated buffer at runtime, causing an illegal memory access.
+#endif
   int64_t max_block_m = kHummingMoeMaxBlockSize;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // Padding grows with block_m, but the expert-id array shrinks. The complete
+  // layout is not monotonic in block_m; cover each compiled candidate instead.
+  auto align_bytes = [&](size_t block_m) { return AlignWorkspaceBytes(numel, params_.expert_num_per_node, block_m); };
+  size_t max_align_bytes = 0;
+  // Raw-table scan via GetJitKernelTable() (intentionally NOT filtered by n/k): the
+  // buffer must cover the worst case across ALL compiled shapes — see
+  // GetHummingKernelCandidates note in humming_jit_cache.h.
+  if (const auto* table = GetJitKernelTable(); table != nullptr) {
+    for (const auto& meta : *table) {
+#else
   auto& jit_compiler = GetHummingFp4JitCompiler();
   if (jit_compiler) {
     for (const auto& meta : jit_compiler->GetKernelTable()) {
+#endif
       if (meta.compute_dtype != humming_compute_dtype_) continue;
       if (meta.gemm_type != llm_kernels::nvidia::humming::GemmType::INDEXED) continue;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      KLLM_CHECK_WITH_INFO(meta.block_m > 0, "Humming indexed block_m must be positive");
+      max_align_bytes = std::max(max_align_bytes, align_bytes(meta.block_m));
+#endif
       max_block_m = std::max(max_block_m, static_cast<int64_t>(meta.block_m));
     }
   }
@@ -186,6 +240,9 @@ size_t HummingFusedWfp4A16MoeLayer::GetWorkspaceSizeT() {
       (SGL_MOE_ALIGN_BLOCK_VEC_SIZE + max_num_tokens_padded + max_num_m_blocks + 1 + params_.expert_num_per_node + 1) *
           sizeof(int32_t),
       256);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  ws_.align_gemm1.total_size = max_align_bytes > 0 ? max_align_bytes : align_bytes(kHummingMoeMaxBlockSize);
+#endif
 
   // GEMM2 fused_id_buffer: same sizing as GEMM1 (max_block_m covers both GEMMs)
   ws_.align_gemm2.total_size = ws_.align_gemm1.total_size;
@@ -203,19 +260,25 @@ size_t HummingFusedWfp4A16MoeLayer::GetWorkspaceSizeT() {
   // Humming workspace: sized for the larger of the two GEMMs
   int64_t max_n = std::max(params_.expert_inter_size * 2, params_.expert_hidden_size);
   int64_t max_k = std::max(params_.expert_hidden_size, params_.expert_inter_size);
-  ws_.kernel.locks_size =
-      RoundUp(llm_kernels::nvidia::humming::get_locks_size(params_.max_token_num * params_.expert_topk, max_n, max_k,
-                                                           humming_compute_dtype_) *
-                  sizeof(int32_t),
-              256);
+  ws_.kernel.locks_size = RoundUp(llm_kernels::nvidia::humming::get_locks_size(numel, max_n, max_k,
+                                                                               humming_compute_dtype_) *
+                                      sizeof(int32_t),
+                                  256);
 
   // Compute workspace size based on actual max num_ctas_per_sm from compiled kernels.
   // The humming heuristic may produce kernels with num_ctas_per_sm > 3 (e.g. 4 for
   // small-K, large-N MoE GEMMs), which the hardcoded get_workspace_size() doesn't account for.
   // Locks buffer has 4x over-provision so it's safe, but the TMA descriptor buffer is exact-sized.
   int max_ctas_per_sm = 2;  // BF16
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // Raw-table scan via GetJitKernelTable() (intentionally NOT filtered by n/k): worst
+  // case across ALL compiled shapes — see GetHummingKernelCandidates note.
+  if (const auto* table = GetJitKernelTable(); table != nullptr) {
+    for (const auto& meta : *table) {
+#else
   if (jit_compiler) {
     for (const auto& meta : jit_compiler->GetKernelTable()) {
+#endif
       if (meta.compute_dtype != humming_compute_dtype_) continue;
       if (meta.gemm_type != llm_kernels::nvidia::humming::GemmType::INDEXED) continue;
       max_ctas_per_sm = std::max(max_ctas_per_sm, meta.num_ctas_per_sm);
@@ -229,15 +292,15 @@ size_t HummingFusedWfp4A16MoeLayer::GetWorkspaceSizeT() {
 
   // Total workspace: cache1 is shared with cache3, so we use max(cache1, cache3) instead of sum
   size_t cache13_size = std::max(ws_.cache.gemm1_size, ws_.cache.gemm2_size);
-  ws_.total_size = ws_.gating.topk_weights_size + ws_.gating.topk_ids_size + ws_.align_gemm1.total_size +
-                   ws_.align_gemm2.total_size + cache13_size + ws_.cache.silu_size + ws_.kernel.locks_size +
-                   ws_.kernel.tma_size + ws_.softplus_sqrt_size;
+  ws_.total_size = ws_.dispatch.size + ws_.gating.topk_weights_size + ws_.gating.topk_ids_size +
+                   ws_.align_gemm1.total_size + ws_.align_gemm2.total_size + cache13_size + ws_.cache.silu_size +
+                   ws_.kernel.locks_size + ws_.kernel.tma_size + ws_.softplus_sqrt_size;
 
   KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for HummingFusedWfp4A16MoeLayer", rank_, ws_.total_size);
   return ws_.total_size;
 }
 
-Status HummingFusedWfp4A16MoeLayer::Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
+Status HummingFusedWfp4A16MoeLayer::Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
   // Reuse profile_iters_/warmup_iters_ read in Init() to avoid inconsistent reads of QUANT_PROFILE.
   if (profile_iters_ == 0) {
     KLLM_LOG_DEBUG << "QUANT_PROFILE==0, skipping humming profiling";
@@ -247,33 +310,43 @@ Status HummingFusedWfp4A16MoeLayer::Preprocess(const ModelConfig& model_config, 
   static std::mutex g_mtx;  // process-level serialization, mirrors cutlass
   std::lock_guard<std::mutex> guard(g_mtx);
 
-  int dt = static_cast<int>(humming_compute_dtype_);
-  int gt = static_cast<int>(llm_kernels::nvidia::humming::GemmType::INDEXED);
-  size_t E = params_.expert_num_per_node;
-
-  // GEMM1: N=inter*2, K=hidden, top_k=expert_topk, size_m=tokens
-  int64_t n1 = static_cast<int64_t>(params_.expert_inter_size * 2);
-  int64_t k1 = static_cast<int64_t>(params_.expert_hidden_size);
-  if (!Singleton<HummingMoeSearchStatus>::GetInstance()->IsProfiled(n1, k1, E, dt, gt)) {
-    auto schedule =
-        ProfileAllBuckets(n1, k1, E, params_.expert_topk, warmup_iters_, profile_iters_, /*size_m_multiplier=*/1);
-    Singleton<HummingMoeSearchStatus>::GetInstance()->AddProfiledSchedule(n1, k1, E, dt, gt, schedule);
-    KLLM_LOG_INFO << fmt::format("Rank[{}] HummingFusedWfp4A16MoeLayer GEMM1 profiled (N={},K={})", rank_, n1, k1);
-  } else {
-    KLLM_LOG_INFO << fmt::format("Rank[{}] Reusing profiled GEMM1 (N={},K={})", rank_, n1, k1);
-  }
-
-  // GEMM2: N=hidden, K=inter, top_k=1, size_m=tokens*topk
-  int64_t n2 = static_cast<int64_t>(params_.expert_hidden_size);
-  int64_t k2 = static_cast<int64_t>(params_.expert_inter_size);
-  if (!Singleton<HummingMoeSearchStatus>::GetInstance()->IsProfiled(n2, k2, E, dt, gt)) {
-    auto schedule = ProfileAllBuckets(n2, k2, E, /*top_k=*/1, warmup_iters_, profile_iters_,
-                                      /*size_m_multiplier=*/params_.expert_topk);
-    Singleton<HummingMoeSearchStatus>::GetInstance()->AddProfiledSchedule(n2, k2, E, dt, gt, schedule);
-    KLLM_LOG_INFO << fmt::format("Rank[{}] HummingFusedWfp4A16MoeLayer GEMM2 profiled (N={},K={})", rank_, n2, k2);
-  } else {
-    KLLM_LOG_INFO << fmt::format("Rank[{}] Reusing profiled GEMM2 (N={},K={})", rank_, n2, k2);
-  }
+  const int dt = static_cast<int>(humming_compute_dtype_);
+  const int gt = static_cast<int>(llm_kernels::nvidia::humming::GemmType::INDEXED);
+  const int64_t E = params_.expert_num_per_node;
+  HummingMoeSearchCache file_cache;
+  auto search_or_load = [&](int index, int64_t n, int64_t k, int64_t top_k, int64_t mult, const char* tag) {
+    const auto candidates =
+        GetHummingKernelCandidates(n, k, humming_compute_dtype_, llm_kernels::nvidia::humming::GemmType::INDEXED, E);
+    const HummingSearchIdentity identity{
+        .n = n,
+        .k = k,
+        .e = E,
+        .dt = dt,
+        .gt = gt,
+        .top_k = top_k,
+        .size_m_multiplier = mult,
+        .ep_size = static_cast<int64_t>(global_expert_para_size_),
+        .using_deepep = using_deepep_,
+        .gpu_name = context_->device->ext->GetDeviceName(),
+        .sm_count = context_->device->ext->GetSmCount(),
+        .measurement_policy = "indexed-w4a16-v1",
+        .profile_iters = profile_iters_,
+        .warmup_iters = warmup_iters_,
+        .m_thresh1 = profile_m_thresh1_,
+        .rank = rank_,
+        .cc = fmt::format("{}", context_->device->ext->GetComputeCapacity()),
+        .parallel_group_key = context_->device->ext->GetNCCLGroupKey(),
+    };
+    auto profile = [&](int shard_rank, int shard_world_size) {
+      return ProfileAllBuckets(n, k, E, top_k, warmup_iters_, profile_iters_, mult, shard_rank, shard_world_size);
+    };
+    search_schedules_[index] = humming_search_internal::LoadHummingSearchSchedule(
+        *Singleton<HummingMoeSearchStatus>::GetInstance(), file_cache, identity, candidates,
+        static_cast<int>(context_->global->GetTensorParallelSize()), humming_search_internal::GetMultirankSearchWait(),
+        profile, tag);
+  };
+  search_or_load(0, params_.expert_inter_size * 2, params_.expert_hidden_size, params_.expert_topk, 1, "GEMM1");
+  search_or_load(1, params_.expert_hidden_size, params_.expert_inter_size, 1, params_.expert_topk, "GEMM2");
   return Status();
 }
 
@@ -344,22 +417,38 @@ HummingFusedWfp4A16MoeLayer::ProfWeights HummingFusedWfp4A16MoeLayer::PrepareDum
 
 // --- Deduplicated helpers ---
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+HummingFusedWfp4A16MoeLayer::GemmMetaSelection HummingFusedWfp4A16MoeLayer::SelectGemmMeta(
+    int64_t size_n, int64_t size_k, int64_t size_m, int64_t heuristic_size_m) const {
+#else
 HummingFusedWfp4A16MoeLayer::GemmMetaSelection HummingFusedWfp4A16MoeLayer::SelectGemmMeta(int64_t size_n,
                                                                                            int64_t size_k,
                                                                                            int64_t size_m) const {
+#endif
   GemmMetaSelection sel;
-  sel.meta = Singleton<HummingMoeSearchStatus>::GetInstance()->GetProfiledMeta(
-      size_n, size_k, params_.expert_num_per_node, static_cast<int>(humming_compute_dtype_),
-      static_cast<int>(llm_kernels::nvidia::humming::GemmType::INDEXED), size_m);
+  const int index = size_n == static_cast<int64_t>(params_.expert_inter_size * 2) &&
+                            size_k == static_cast<int64_t>(params_.expert_hidden_size)
+                        ? 0
+                        : 1;
+  sel.meta = HummingMoeSearchStatus::GetProfiledMeta(search_schedules_[index], size_m);
 
   if (sel.meta != nullptr) {
     sel.block_m = sel.meta->block_m;
     sel.required_block_m = 0;
   } else {
+    // Heuristic fallback keyed by heuristic_size_m (upstream valid_shape_m semantics,
+    // NOT the profiled bucket key) — the heuristic's min/max_shape_m ranges are
+    // calibrated against valid_shape_m = shape_m * top_k for INDEXED gemms.
     const llm_kernels::nvidia::humming::KernelMeta* heuristic_meta = nullptr;
-    sel.block_m = llm_kernels::nvidia::humming::get_kernel_block_m(size_m, size_n, size_k,
-                                                                   llm_kernels::nvidia::humming::GemmType::INDEXED,
-                                                                   humming_compute_dtype_, &heuristic_meta);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    sel.block_m = llm_kernels::nvidia::humming::get_kernel_block_m(
+        heuristic_size_m, size_n, size_k, llm_kernels::nvidia::humming::GemmType::INDEXED, humming_compute_dtype_,
+        &heuristic_meta, params_.expert_num_per_node);
+#else
+    sel.block_m = llm_kernels::nvidia::humming::get_kernel_block_m(
+        size_m, size_n, size_k, llm_kernels::nvidia::humming::GemmType::INDEXED, humming_compute_dtype_,
+        &heuristic_meta, params_.expert_num_per_node);
+#endif
     sel.meta = heuristic_meta;
     // When SelectKernel returned no meta (all kernels range-based, size_m outside ranges),
     // fall back to required_block_m search in humming_moe_gemm (block_m-based loop lookup).
@@ -407,6 +496,18 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4A16MoeLayer::Pro
     size_t profile_iters, cudaStream_t stream, const ProfWeights& weights) {
   using namespace llm_kernels::nvidia::humming;
 
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+  // 1. Candidates for this problem come pre-filtered by (N, K, gemm_type, dtype)
+  // from GetHummingKernelCandidates. Additionally skip candidates whose
+  // max_shape_m < size_m: this prevents small-M kernels (e.g. block_m=8 with
+  // range [1,384]) from being selected at large M where they're suboptimal,
+  // even if profiling noise makes them appear faster.
+  std::vector<const KernelMeta*> candidates =
+      GetHummingKernelCandidates(size_n, size_k, humming_compute_dtype_, GemmType::INDEXED, num_experts);
+  candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                                  [size_m](const KernelMeta* m) { return m->max_shape_m < size_m; }),
+                   candidates.end());
+#else
   // 1. Filter candidates by (N, K, gemm_type, dtype)
   // Also filter by heuristic M range: skip candidates whose max_shape_m < size_m.
   // This prevents small-M kernels (e.g. block_m=8 with range [1,384]) from being
@@ -421,6 +522,7 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4A16MoeLayer::Pro
     if (meta.max_shape_m < size_m) continue;
     candidates.push_back(&meta);
   }
+#endif
   if (candidates.empty()) return nullptr;
 
   if (profile_iters <= 0 || num_experts <= 0 || size_m <= 0 || size_n <= 0 || size_k <= 0) {
@@ -472,9 +574,9 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4A16MoeLayer::Pro
   // 4. Prepare align buffers per distinct block_m
   // EP -1 modeling: mirror Forward's EP routing behavior so the profile's
   // num_tokens_post_pad matches the real workload (see MakeDummyTopkIds docs).
-  const bool use_ep = (global_expert_para_size_ > 1 && !using_deepep_);
-  torch::Tensor topk_ids_buf =
-      MakeDummyTopkIds(size_m, top_k, num_experts, static_cast<int64_t>(global_expert_para_size_));
+  const bool use_ep = (global_expert_para_size_ > 1);
+  torch::Tensor topk_ids_buf = MakeDummyTopkIds(
+      size_m, top_k, num_experts, use_ep ? static_cast<int64_t>(global_expert_para_size_) : 1);
 
   std::map<int, std::unique_ptr<ProfAlignBuffers>> align_map;
   for (int block_m : distinct_block_ms) {
@@ -546,10 +648,9 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4A16MoeLayer::Pro
   return best_meta;
 }
 
-HummingMoeSearchStatus::ProfiledSchedule HummingFusedWfp4A16MoeLayer::ProfileAllBuckets(int64_t n, int64_t k, int64_t e,
-                                                                                        int64_t top_k, size_t warmup,
-                                                                                        size_t profile_iters,
-                                                                                        int64_t size_m_multiplier) {
+HummingMoeSearchStatus::ProfiledSchedule HummingFusedWfp4A16MoeLayer::ProfileAllBuckets(
+    int64_t n, int64_t k, int64_t e, int64_t top_k, size_t warmup, size_t profile_iters, int64_t size_m_multiplier,
+    int shard_rank, int shard_world_size) {
   using llm_kernels::nvidia::humming::FormatKernelMeta;
   HummingMoeSearchStatus::ProfiledSchedule result;
   cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
@@ -559,9 +660,7 @@ HummingMoeSearchStatus::ProfiledSchedule HummingFusedWfp4A16MoeLayer::ProfileAll
   // midpoints (192, 384, 768, 1536, 3072, 6144) halve the right-align gap.
   // Extended buckets (10240, 12288, 14336, 16384) cover 8K–16K token range for
   // accurate config selection at large batch sizes.
-  static constexpr std::array<int64_t, 30> kBuckets = {1,    2,    3,    4,    6,    8,    12,    16,    24,    32,
-                                                       48,   64,   96,   128,  192,  256,  384,   512,   768,   1024,
-                                                       1536, 2048, 3072, 4096, 6144, 8192, 10240, 12288, 14336, 16384};
+  const auto& kBuckets = humming_search_internal::kSearchBuckets;
   int num_buckets = static_cast<int>(kBuckets.size());
 
   KLLM_LOG_INFO << fmt::format("Rank[{}] HummingFusedWfp4A16MoeLayer profiling {} buckets for N={} K={}", rank_,
@@ -570,7 +669,12 @@ HummingMoeSearchStatus::ProfiledSchedule HummingFusedWfp4A16MoeLayer::ProfileAll
   // Prepare dummy weights once — repack/process is expensive and only depends on (N, K, E, dtype).
   ProfWeights weights = PrepareDummyWeights(n, k, e, stream);
 
-  for (int64_t bucket : kBuckets) {
+  for (int bucket_index = 0; bucket_index < num_buckets; ++bucket_index) {
+    if (shard_rank >= 0 &&
+        humming_search_internal::GetBucketOwner(bucket_index, num_buckets, shard_world_size) != shard_rank)
+      continue;
+    const int64_t bucket = kBuckets[bucket_index];
+    result.attempted_buckets.push_back(bucket);
     int64_t rep_m = bucket * size_m_multiplier;
 
     // Tiered profile iters: full iters for small rep_m, reduced for large rep_m
@@ -635,6 +739,9 @@ Status HummingFusedWfp4A16MoeLayer::ForwardT(const Tensor* hidden_states, const 
     set_workspace_buffer_info_ = false;
     uint8_t* p = reinterpret_cast<uint8_t*>(workspace_buffer_->GetPtr<void>());
 
+    // DeepEP dispatch recv output lands at the workspace base, so ws_.dispatch starts at offset 0.
+    ws_.dispatch.base = p;
+    p += ws_.dispatch.size;
     ws_.gating.topk_weights = p;
     p += ws_.gating.topk_weights_size;
     ws_.gating.topk_ids = p;
@@ -677,6 +784,17 @@ Status HummingFusedWfp4A16MoeLayer::ForwardT(const Tensor* hidden_states, const 
     RecordEvent(Evt::GateEnd, stream);
   }
 
+  // ─── SBO: Dispatch-Overlap launch point ─────────────────────────────────────
+  // At this point, when using_deepep_=true, the Dispatch (all-to-all) kernels have
+  // already been enqueued onto comm_stream by ExecuteTopkSoftplusSqrt. The primary
+  // stream is about to stall on stream_wait(compute, comm) before ProcessTokens.
+  // Launching SharedExpert on secondary stream NOW lets it run in parallel with
+  // the Dispatch comm window — without ever contending for SMs against the
+  // upcoming GEMMs on primary.
+  if (using_deepep_ && shared_expert_for_overlap_ != nullptr && overlap_forwarding_context_ != nullptr) {
+    DispatchOverlapLaunchSharedExpert();
+  }
+
   // Get weight pointers
   void* w1_ptr = w1->GetPtr<void>();
   void* w2_ptr = w2->GetPtr<void>();
@@ -685,7 +803,8 @@ Status HummingFusedWfp4A16MoeLayer::ForwardT(const Tensor* hidden_states, const 
 
   auto ProcessTokens = [&](void* hidden_states_ptr, void* output_ptr, size_t total_tokens) {
     cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
-    const bool use_expert_parallel = (global_expert_para_size_ > 1 && !using_deepep_);
+    // DeepEP recv topk_ids contain -1 for non-local experts; the EP template skips them.
+    const bool use_expert_parallel = (global_expert_para_size_ > 1);
 
     // No chunking needed — humming uses stream-K internally, process all tokens at once
     void* curr_topk_ids = ws_.gating.topk_ids;
@@ -696,7 +815,14 @@ Status HummingFusedWfp4A16MoeLayer::ForwardT(const Tensor* hidden_states, const 
     int64_t size_k_w1 = static_cast<int64_t>(hidden_size);
 
     // Profiled kernel selection: right-align lookup (smallest profiled size_m >= actual).
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    // Profiled key stays in token units (self-consistent with the GEMM1 buckets); the
+    // heuristic fallback key is tokens*topk (upstream valid_shape_m for INDEXED).
+    auto sel1 = SelectGemmMeta(size_n_w1, size_k_w1, static_cast<int64_t>(total_tokens),
+                                static_cast<int64_t>(total_tokens) * params_.expert_topk);
+#else
     auto sel1 = SelectGemmMeta(size_n_w1, size_k_w1, static_cast<int64_t>(total_tokens));
+#endif
     int32_t moe_block_size_i32 = sel1.block_m;
     int64_t moe_block_size = static_cast<int64_t>(moe_block_size_i32);
 
@@ -704,7 +830,11 @@ Status HummingFusedWfp4A16MoeLayer::ForwardT(const Tensor* hidden_states, const 
     int64_t size_n_w2 = static_cast<int64_t>(hidden_size);
     int64_t size_k_w2 = static_cast<int64_t>(params_.expert_inter_size);
     int64_t size_m_gemm2 = static_cast<int64_t>(total_tokens * params_.expert_topk);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    auto sel2 = SelectGemmMeta(size_n_w2, size_k_w2, size_m_gemm2, size_m_gemm2);
+#else
     auto sel2 = SelectGemmMeta(size_n_w2, size_k_w2, size_m_gemm2);
+#endif
     int32_t moe_block_size_gemm2 = sel2.block_m;
     if (do_profile) {
       perf_stats_->last_moe_block_size_1 = moe_block_size_i32;
@@ -779,9 +909,17 @@ Status HummingFusedWfp4A16MoeLayer::ForwardT(const Tensor* hidden_states, const 
                            static_cast<size_t>(numel), static_cast<int32_t>(moe_block_size), use_expert_parallel,
                            stream);
       if (do_profile) RecordEvent(Evt::Align1End, stream);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      // GEMM2 reuses GEMM1's align buffers (block_m equal — see GEMM2 alignment below)
+#else
       // GEMM2 align will be done later if block_m differs
+#endif
       sorted_ids_gemm2 = sorted_ids_ptr;
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      expert_ids_gemm2 = nullptr;  // set in the GEMM2 alignment block below
+#else
       expert_ids_gemm2 = nullptr;  // will be set in deferred align
+#endif
       num_tokens_post_pad_gemm2 = nullptr;
     }
 
@@ -860,9 +998,22 @@ Status HummingFusedWfp4A16MoeLayer::ForwardT(const Tensor* hidden_states, const 
     // size_k_w2, size_n_w2, size_m_gemm2, sel2, moe_block_size_gemm2 already computed above
 
     // GEMM2 alignment: if merged align was used, buffers are already set.
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+    // Otherwise the block_m values are equal (use_merged_align is exactly the
+    // block_m difference), so GEMM2 reuses GEMM1's align buffers.
+#else
     // If not merged and block_m differs, do deferred align now.
+#endif
     if (!use_merged_align) {
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      KLLM_CHECK(moe_block_size_gemm2 == moe_block_size_i32);
+#endif
       if (do_profile) RecordEvent(Evt::Align2Start, stream);
+#if (defined(HAS_SM120) || defined(HAS_SM120A))
+      sorted_ids_gemm2 = sorted_ids_ptr;
+      expert_ids_gemm2 = expert_ids_ptr;
+      num_tokens_post_pad_gemm2 = num_tokens_post_pad_ptr;
+#else
       if (moe_block_size_gemm2 != moe_block_size_i32) {
         int64_t numel_g2 = static_cast<int64_t>(total_tokens * params_.expert_topk);
         int64_t max_num_tokens_padded_g2_def = numel_g2 + params_.expert_num_per_node * (moe_block_size_gemm2 - 1);
@@ -893,6 +1044,7 @@ Status HummingFusedWfp4A16MoeLayer::ForwardT(const Tensor* hidden_states, const 
         expert_ids_gemm2 = expert_ids_ptr;
         num_tokens_post_pad_gemm2 = num_tokens_post_pad_ptr;
       }
+#endif
       if (do_profile) RecordEvent(Evt::Align2End, stream);
     }
 
@@ -972,10 +1124,8 @@ Status HummingFusedWfp4A16MoeLayer::ForwardT(const Tensor* hidden_states, const 
     // LCOV_EXCL_START
     const size_t dispatch_num_tokens = workspace->shape[0];
     if (dispatch_num_tokens > 0) {
-      expert_map_->InvokeExpertMapInverseInplace(static_cast<int32_t*>(ws_.gating.topk_ids),
-                                                 dispatch_num_tokens * params_.expert_topk,
-                                                 context_->device->GetPrimaryComputeStream().Get());
-      ProcessTokens(workspace->GetPtr<void>(), workspace->GetPtr<void>(), dispatch_num_tokens);
+      // DeepEP dispatch already returns local expert IDs, no need for inverse mapping.
+      ProcessTokens(ws_.dispatch.base, workspace->GetPtr<void>(), dispatch_num_tokens);
     }
     std::vector<Tensor> combine_outputs = {*output};
     Combine({*workspace}, combine_outputs);
@@ -1041,11 +1191,16 @@ Status HummingFusedWfp4A16MoeLayer::ExecuteTopkSoftplusSqrt(const Tensor* hidden
   if (using_deepep_) {
     // LCOV_EXCL_START
     std::vector<Tensor> deepep_input_tensors = {*hidden_states, topk_ids_tensor, topk_weights_tensor};
-    std::vector<Tensor> deepep_output_tensors = {*workspace};
+    // Dispatch writes recv output to output_tensors[1]; pass two so the slot exists.
+    Tensor dispatch_tensor(
+        workspace_buffer_->location, inter_data_type_,
+        {ws_.dispatch.size / (params_.expert_hidden_size * sizeof(T)), params_.expert_hidden_size}, ws_.dispatch.base);
+    std::vector<Tensor> deepep_output_tensors = {dispatch_tensor, dispatch_tensor};
     Dispatch(deepep_input_tensors, deepep_output_tensors);
-    topk_ids_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-    topk_weights_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-    workspace->shape = deepep_output_tensors[0].shape;
+    STATUS_CHECK_RETURN(CheckDispatchRecvRows(deepep_output_tensors[1].shape[0], params_.layer_idx));
+    topk_ids_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+    topk_weights_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+    workspace->shape = deepep_output_tensors[1].shape;
     // LCOV_EXCL_STOP
   }
 
@@ -1070,11 +1225,36 @@ Status HummingFusedWfp4A16MoeLayer::DumpEplbData(Tensor& topk_ids) {
 }
 
 Status HummingFusedWfp4A16MoeLayer::Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1,
-                                            const Tensor* w2, const Tensor* eplb_map, Tensor* output, Tensor* workspace,
-                                            const Tensor* e_score_bias, const Tensor* input_ids,
-                                            const LayerExecContext& exec_ctx) {
-  DISPATCH_BY_3_DTYPE(inter_data_type_, ForwardT, hidden_states, gating_output, w1, w2, eplb_map, output, workspace,
-                      e_score_bias, input_ids);
+                                           const Tensor* w2, const Tensor* eplb_map, Tensor* output, Tensor* workspace,
+                                           const Tensor* e_score_bias, const Tensor* input_ids,
+                                           const LayerExecContext& exec_ctx) {
+  TokenParallelMoeScope split_scope(this, hidden_states, gating_output);
+
+  Status status;
+  switch (inter_data_type_) {
+    case DataType::TYPE_FP16:
+      status = ForwardT<float16>(hidden_states, gating_output, w1, w2, eplb_map, output, workspace, e_score_bias,
+                                 input_ids);
+      break;
+    case DataType::TYPE_BF16:
+      status = ForwardT<bfloat16>(hidden_states, gating_output, w1, w2, eplb_map, output, workspace, e_score_bias,
+                                  input_ids);
+      break;
+    case DataType::TYPE_FP32:
+      status =
+          ForwardT<float>(hidden_states, gating_output, w1, w2, eplb_map, output, workspace, e_score_bias, input_ids);
+      break;
+    default:
+      KLLM_THROW(fmt::format("{}: Unsupported Dtype type: {}.", __PRETTY_FUNCTION__, inter_data_type_));
+  }
+  if (!status.OK()) {
+    return status;
+  }
+
+  if (split_scope.IsActive()) {
+    return GatherMoEOutput(output, workspace);
+  }
+  return Status();
 }
 
 }  // namespace ksana_llm

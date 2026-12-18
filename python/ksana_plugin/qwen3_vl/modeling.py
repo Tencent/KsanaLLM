@@ -66,6 +66,318 @@ else:
         print("[I] sgl_kernel not found, will use transformers attention dispatch.")
 
 
+# ---------------------------------------------------------------------------
+# Opt-in ViT micro-optimisations (KSAN-237).
+#
+# Every switch below is independent and defaults to off; with all switches off
+# the data path is unchanged bit-for-bit.  Naming: KSANA_VIT_OPT_<NAME>=1.
+# ---------------------------------------------------------------------------
+def _env_opt_int(name: str, default: int, allowed: tuple[int, ...]) -> int:
+    """Read an integer opt-in switch without ever failing the plugin import.
+
+    A typo in the deployment environment must not take the whole plugin (and
+    with it every request) down, so an unparsable or out-of-range value warns
+    and falls back to the default instead of raising.
+    """
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        print(f"[W] {name}={raw!r} is not an integer; using {default}.")
+        return default
+    if value not in allowed:
+        print(f"[W] {name}={value} is not one of {allowed}; using {default}.")
+        return default
+    return value
+
+
+_VIT_OPT_PATCH_LINEAR = os.environ.get("KSANA_VIT_OPT_PATCH_LINEAR", "0") == "1"
+# QKV split: 0 = three per-slice .contiguous() (baseline), 1 = one
+# (3, seq, dim) transpose-copy, 2 = zero copy (strided slices straight into
+# RoPE / FA3).
+_VIT_OPT_QKV_SPLIT = _env_opt_int(
+    "KSANA_VIT_OPT_QKV_SPLIT", default=0, allowed=(0, 1, 2)
+)
+_VIT_OPT_POS_EMBED_FUSED = os.environ.get("KSANA_VIT_OPT_POS_EMBED_FUSED", "0") == "1"
+_VIT_OPT_VARLEN_ONCE = os.environ.get("KSANA_VIT_OPT_VARLEN_ONCE", "0") == "1"
+
+if _VIT_OPT_PATCH_LINEAR or _VIT_OPT_QKV_SPLIT or _VIT_OPT_POS_EMBED_FUSED or _VIT_OPT_VARLEN_ONCE:
+    print(
+        "[I] ViT opt switches: "
+        f"PATCH_LINEAR={int(_VIT_OPT_PATCH_LINEAR)} "
+        f"QKV_SPLIT={_VIT_OPT_QKV_SPLIT} "
+        f"POS_EMBED_FUSED={int(_VIT_OPT_POS_EMBED_FUSED)} "
+        f"VARLEN_ONCE={int(_VIT_OPT_VARLEN_ONCE)}"
+    )
+
+if _VIT_OPT_POS_EMBED_FUSED:
+    try:
+        import triton
+        import triton.language as tl
+
+        _HAS_TRITON = True
+    except ImportError:
+        _HAS_TRITON = False
+        print(
+            "[W] KSANA_VIT_OPT_POS_EMBED_FUSED=1 but triton is unavailable; "
+            "falling back to the torch position-embedding loop."
+        )
+else:
+    _HAS_TRITON = False
+
+
+if _HAS_TRITON:
+    # Ported from vLLM 0.28 `vllm/model_executor/models/qwen3_vl.py`
+    # (Apache-2.0), lines 176-291: fused bilinear position-embedding
+    # interpolation with the spatial-merge reorder baked into the index math.
+    # The argument names are snake_case to satisfy this repo's pylint config;
+    # upstream uses uppercase (H, W, NUM_GRID, ...) for the same parameters.
+
+    @triton.jit
+    def _bilinear_pos_embed_kernel(
+        embed_ptr,
+        output_ptr,
+        height,
+        width,
+        height_scale,
+        width_scale,
+        num_grid: tl.constexpr,
+        m_size: tl.constexpr,
+        hidden_dim: tl.constexpr,
+        block_d: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        total_spatial = height * width
+        spatial_idx = pid % total_spatial
+
+        num_blocks_w = width // m_size
+        block_idx = spatial_idx // (m_size * m_size)
+        local_idx = spatial_idx % (m_size * m_size)
+        br = block_idx // num_blocks_w
+        bc = block_idx % num_blocks_w
+        lr = local_idx // m_size
+        lc = local_idx % m_size
+        row = br * m_size + lr
+        col = bc * m_size + lc
+
+        h_frac = row.to(tl.float32) * height_scale
+        w_frac = col.to(tl.float32) * width_scale
+
+        hf = tl.math.floor(h_frac).to(tl.int32)
+        wf = tl.math.floor(w_frac).to(tl.int32)
+        hc = tl.minimum(hf + 1, num_grid - 1)
+        wc = tl.minimum(wf + 1, num_grid - 1)
+
+        dh = h_frac - hf.to(tl.float32)
+        dw = w_frac - wf.to(tl.float32)
+        w11 = dh * dw
+        w10 = dh - w11
+        w01 = dw - w11
+        w00 = 1.0 - dh - w01
+
+        off00 = (hf * num_grid + wf) * hidden_dim
+        off01 = (hf * num_grid + wc) * hidden_dim
+        off10 = (hc * num_grid + wf) * hidden_dim
+        off11 = (hc * num_grid + wc) * hidden_dim
+        out_off = pid * hidden_dim
+
+        # Cast weights to output dtype so the multiply-accumulate stays in the
+        # same precision as the native PyTorch implementation.
+        out_dtype = output_ptr.dtype.element_ty
+        w00_c = w00.to(out_dtype)
+        w01_c = w01.to(out_dtype)
+        w10_c = w10.to(out_dtype)
+        w11_c = w11.to(out_dtype)
+
+        for d in tl.range(0, hidden_dim, block_d):
+            cols = d + tl.arange(0, block_d)
+            mask = cols < hidden_dim
+
+            e00 = tl.load(embed_ptr + off00 + cols, mask=mask)
+            e01 = tl.load(embed_ptr + off01 + cols, mask=mask)
+            e10 = tl.load(embed_ptr + off10 + cols, mask=mask)
+            e11 = tl.load(embed_ptr + off11 + cols, mask=mask)
+
+            val = w00_c * e00 + w01_c * e01 + w10_c * e10 + w11_c * e11
+
+            tl.store(output_ptr + out_off + cols, val, mask=mask)
+
+    def _triton_pos_embed_interpolate(
+        embed_weight: torch.Tensor,
+        t: int,
+        h: int,
+        w: int,
+        num_grid_per_side: int,
+        m_size: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """One fused launch for one (t, h, w) image; returns (t*h*w, hidden)."""
+        assert h % m_size == 0 and w % m_size == 0, (
+            f"h={h} and w={w} must be divisible by m_size={m_size}"
+        )
+        hidden_dim = embed_weight.shape[1]
+        total_out = t * h * w
+        output = torch.empty(
+            total_out, hidden_dim, device=embed_weight.device, dtype=dtype
+        )
+
+        height_scale = float(num_grid_per_side - 1) / float(h - 1) if h > 1 else 0.0
+        width_scale = float(num_grid_per_side - 1) / float(w - 1) if w > 1 else 0.0
+        block_d = triton.next_power_of_2(hidden_dim)
+
+        _bilinear_pos_embed_kernel[(total_out,)](
+            embed_weight,
+            output,
+            h,
+            w,
+            height_scale,
+            width_scale,
+            num_grid_per_side,
+            m_size,
+            hidden_dim,
+            block_d,
+        )
+        return output
+
+
+# flash_attn_interface (FA3) private entry points, resolved lazily.  The public
+# flash_attn_varlen_func wrapper does not expose `scheduler_metadata`, so the
+# VARLEN_ONCE path calls `_flash_attn_forward` directly.
+_FA3_RAW = None  # None = not probed yet, False = unavailable
+
+
+def _get_fa3_raw():
+    global _FA3_RAW
+    if _FA3_RAW is None:
+        try:
+            import flash_attn_interface as _fi
+
+            if hasattr(_fi, "_flash_attn_forward") and hasattr(
+                _fi, "flash_attn_3_cuda"
+            ):
+                _FA3_RAW = _fi
+            else:
+                _FA3_RAW = False
+        except ImportError:
+            _FA3_RAW = False
+    return _FA3_RAW or None
+
+
+def _build_fa3_scheduler_metadata(
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    num_heads: int,
+    head_dim: int,
+    dtype: torch.dtype,
+):
+    """Precompute the FA3 tile-scheduling metadata once per image.
+
+    flash_attn_varlen_func recomputes it inside every layer (the
+    `prepare_varlen_num_blocks_kernel`, grid(1,1,1), ~1.5 us each).  The
+    metadata only depends on the per-sequence lengths, so one call per image
+    can be reused by all layers.
+    """
+    fi = _get_fa3_raw()
+    if fi is None:
+        return None
+    lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int32)
+    try:
+        return fi.flash_attn_3_cuda.get_scheduler_metadata(
+            int(lengths.numel()),
+            int(max_seqlen),
+            int(max_seqlen),
+            int(num_heads),
+            int(num_heads),
+            int(head_dim),
+            int(head_dim),
+            dtype,
+            lengths,
+            cu_seqlens,
+            cu_seqlens,
+            None,  # cu_seqlens_k_new
+            None,  # seqused_q
+            None,  # leftpad_k
+            None,  # page_size
+            0,  # max_seqlen_k_new
+            False,  # is_causal
+            -1,  # window_size_left
+            -1,  # window_size_right
+            0,  # attention_chunk
+            False,  # has_softcap
+            1,  # num_splits (FlashAttnVarlenFunc default)
+            None,  # pack_gqa
+            0,  # sm_margin
+        )
+    except (AttributeError, TypeError, RuntimeError) as exc:  # pragma: no cover
+        # FA3 builds differ: an older binding may lack get_scheduler_metadata
+        # (AttributeError), a newer/older one may reject this argument list
+        # (TypeError), and the call itself may fail at runtime (RuntimeError).
+        print(
+            f"[W] FA3 scheduler metadata unavailable ({exc}); "
+            "falling back to per-layer preparation."
+        )
+        return None
+
+
+def _ensure_fa_last_dim_stride_one(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Give FA3 q/k/v with stride(-1) == 1, the only layout it accepts.
+
+    The KSANA_VIT_OPT_QKV_SPLIT=2 slices already satisfy this (their row stride
+    is 3 * num_heads * head_dim, which FA handles), so on the fast path this is
+    a no-op.  It only forces a copy if a future refactor hands FA a transposed
+    view, which would otherwise be read as interleaved memory.
+    """
+    return tuple(t if t.stride(-1) == 1 else t.contiguous() for t in (q, k, v))
+
+
+def _vit_fa3_varlen_precomputed(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    scaling: float,
+    scheduler_metadata: torch.Tensor,
+) -> torch.Tensor:
+    """Same FA3 call the transformers dispatch makes, with reused metadata."""
+    fi = _get_fa3_raw()
+    q, k, v = _ensure_fa_last_dim_stride_one(q, k, v)
+    out, _softmax_lse, *_rest = fi._flash_attn_forward(
+        q,
+        k,
+        v,
+        None,  # k_new
+        None,  # v_new
+        None,  # qv
+        None,  # out
+        cu_seqlens,  # cu_seqlens_q
+        cu_seqlens,  # cu_seqlens_k
+        None,  # cu_seqlens_k_new
+        None,  # seqused_q
+        None,  # seqused_k
+        max_seqlen,  # max_seqlen_q
+        max_seqlen,  # max_seqlen_k
+        None,  # page_table
+        None,  # kv_batch_idx
+        None,  # leftpad_k
+        None,  # rotary_cos
+        None,  # rotary_sin
+        None,  # seqlens_rotary
+        None,  # q_descale
+        None,  # k_descale
+        None,  # v_descale
+        scaling,
+        False,  # causal
+        scheduler_metadata=scheduler_metadata,
+        num_splits=1,
+    )
+    return out
+
+
 @dataclass
 class BaseModelOutputWithDeepstackFeatures(BaseModelOutputWithPooling):
     deepstack_features: list[torch.FloatTensor] | None = None
@@ -103,6 +415,15 @@ class Qwen3VLVisionPatchEmbed(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         target_dtype = self.proj.weight.dtype
+        if _VIT_OPT_PATCH_LINEAR:
+            # kernel_size == stride and no padding, so the Conv3d is a plain
+            # GEMM over the flattened patch vector [N, C*T*P*P].  cuDNN's
+            # implicit-GEMM path is ~20x slower for this shape.
+            return F.linear(
+                hidden_states.to(dtype=target_dtype),
+                self.proj.weight.view(self.embed_dim, -1),
+                self.proj.bias,
+            )
         hidden_states = hidden_states.view(
             -1,
             self.in_channels,
@@ -230,17 +551,41 @@ class Qwen3VLVisionAttention(nn.Module):
         rotary_pos_emb: torch.Tensor | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         max_seqlen: int | None = None,  # pre-computed, avoids per-layer sync
+        fa_scheduler_metadata: torch.Tensor | None = None,  # pre-computed FA3 metadata
         **kwargs,
     ) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
 
-        # Contiguous split ensures FA uses aligned memory (CatArrayBatchedCopy).
-        qkv = self.qkv(hidden_states).reshape(
-            seq_length, 3, self.num_heads, self.head_dim
-        )
-        query_states = qkv[:, 0].contiguous()
-        key_states = qkv[:, 1].contiguous()
-        value_states = qkv[:, 2].contiguous()
+        if _VIT_OPT_QKV_SPLIT == 2:
+            # Zero copy: every slice has stride(-1) == 1, which is all FA3
+            # requires (its Python wrapper only forces a copy when the last
+            # dim is not contiguous), and RoPE reads the strided view
+            # directly.  The qkv GEMM output is the only buffer touched.
+            qkv = self.qkv(hidden_states).view(
+                seq_length, 3, self.num_heads, self.head_dim
+            )
+            query_states = qkv[:, 0]
+            key_states = qkv[:, 1]
+            value_states = qkv[:, 2]
+        elif _VIT_OPT_QKV_SPLIT == 1:
+            # One (3, seq, dim) transpose-copy instead of three slice copies.
+            qkv = (
+                self.qkv(hidden_states)
+                .view(seq_length, 3, self.dim)
+                .transpose(0, 1)
+                .contiguous()
+            )
+            query_states = qkv[0].view(seq_length, self.num_heads, self.head_dim)
+            key_states = qkv[1].view(seq_length, self.num_heads, self.head_dim)
+            value_states = qkv[2].view(seq_length, self.num_heads, self.head_dim)
+        else:
+            # Contiguous split ensures FA uses aligned memory (CatArrayBatchedCopy).
+            qkv = self.qkv(hidden_states).reshape(
+                seq_length, 3, self.num_heads, self.head_dim
+            )
+            query_states = qkv[:, 0].contiguous()
+            key_states = qkv[:, 1].contiguous()
+            value_states = qkv[:, 2].contiguous()
 
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb_vision(
@@ -251,6 +596,9 @@ class Qwen3VLVisionAttention(nn.Module):
             # sgl_kernel FA3: bypass transformers dispatch, q/k/v are [seq_len, num_heads, head_dim].
             if max_seqlen is None:
                 max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+            query_states, key_states, value_states = _ensure_fa_last_dim_stride_one(
+                query_states, key_states, value_states
+            )
 
             attn_output = _vit_fa3_varlen(
                 query_states,
@@ -266,6 +614,39 @@ class Qwen3VLVisionAttention(nn.Module):
             # transformers FA3/FA2 dispatch.
             if max_seqlen is None:
                 max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+
+            if (
+                fa_scheduler_metadata is not None
+                and getattr(self.config, "_attn_implementation", None)
+                == "flash_attention_3"
+                and _get_fa3_raw() is not None
+            ):
+                # Identical to the transformers FA3 dispatch below, except the
+                # per-image scheduler metadata is reused instead of being
+                # rebuilt by prepare_varlen_num_blocks_kernel every layer.
+                # `_flash_attn_forward` is private, so its argument list varies
+                # between flash-attn builds; on any such failure fall through to
+                # the public transformers dispatch instead of failing the run.
+                try:
+                    attn_output = _vit_fa3_varlen_precomputed(
+                        query_states,
+                        key_states,
+                        value_states,
+                        cu_seqlens,
+                        max_seqlen,
+                        self.scaling,
+                        fa_scheduler_metadata,
+                    )
+                except (AttributeError, TypeError, RuntimeError) as exc:
+                    global _FA3_RAW
+                    _FA3_RAW = False
+                    print(
+                        f"[W] FA3 precomputed-metadata path unavailable ({exc}); "
+                        "using the transformers attention dispatch."
+                    )
+                else:
+                    attn_output = attn_output.reshape(seq_length, -1).contiguous()
+                    return self.proj(attn_output)
 
             query_states = query_states.transpose(0, 1).unsqueeze(0)
             key_states = key_states.transpose(0, 1).unsqueeze(0)
@@ -455,8 +836,26 @@ class KsanaQwen3VLVisionModel(PreTrainedModel):
         embeddings = embeddings.flatten(1)
         return embeddings
 
+    def _fast_pos_embed_interpolate_triton(self, grid_thw):
+        """One fused Triton launch per image (O3); same layout as the torch path."""
+        grid_thw_list = grid_thw.tolist()
+        side = self.num_grid_per_side
+        merge_size = self.spatial_merge_size
+        weight = self.pos_embed.weight
+        dtype = weight.dtype
+
+        outputs = [
+            _triton_pos_embed_interpolate(
+                weight, int(t), int(h), int(w), side, merge_size, dtype
+            )
+            for t, h, w in grid_thw_list
+        ]
+        return torch.cat(outputs, dim=0)
+
     def fast_pos_embed_interpolate(self, grid_thw):
         """Bilinear interpolation of position embeddings on GPU (avoids CPU/H2D overhead)."""
+        if _HAS_TRITON:
+            return self._fast_pos_embed_interpolate_triton(grid_thw)
         grid_thw_list = grid_thw.tolist()
         side = self.num_grid_per_side
         merge_size = self.spatial_merge_size
@@ -555,6 +954,25 @@ class KsanaQwen3VLVisionModel(PreTrainedModel):
         # Pre-compute max_seqlen once as Python int to avoid per-layer GPU sync.
         max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
 
+        # O4: pre-compute the FA3 tile-scheduling metadata once per image and
+        # reuse it in every layer (otherwise prepare_varlen_num_blocks_kernel
+        # runs once per layer).  Only the transformers FA3 dispatch path can
+        # consume it; the sgl_kernel wrapper does not expose scheduler_metadata.
+        fa_scheduler_metadata = None
+        if (
+            _VIT_OPT_VARLEN_ONCE
+            and not _HAS_VIT_FA3
+            and getattr(self.config, "_attn_implementation", None)
+            == "flash_attention_3"
+        ):
+            fa_scheduler_metadata = _build_fa3_scheduler_metadata(
+                cu_seqlens,
+                max_seqlen,
+                self.config.num_heads,
+                self.config.hidden_size // self.config.num_heads,
+                hidden_states.dtype,
+            )
+
         # Async D2H for deepstack features on a dedicated stream,
         # overlapping transfers with subsequent layer computation.
         if self.deepstack_visual_indexes:
@@ -573,6 +991,7 @@ class KsanaQwen3VLVisionModel(PreTrainedModel):
                 cu_seqlens=cu_seqlens,
                 position_embeddings=position_embeddings,
                 max_seqlen=max_seqlen,
+                fa_scheduler_metadata=fa_scheduler_metadata,
             )
             if layer_num in self.deepstack_visual_indexes:
                 ds_idx = self.deepstack_visual_indexes.index(layer_num)

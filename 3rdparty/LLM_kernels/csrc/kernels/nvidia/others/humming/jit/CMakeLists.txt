@@ -21,6 +21,17 @@ target_link_libraries(llm_kernels_nvidia_kernel_humming_jit PUBLIC
   -lcuda llm_kernels_nvidia_utils)
 
 # for test
-cc_test(llm_kernels_nvidia_kernel_humming_jit_test
-  SRCS process_utils_test.cpp humming_jit_compiler_test.cpp
-  DEPS llm_kernels_nvidia_kernel_humming_jit)
+if((HAS_SM120 OR HAS_SM120A) AND TARGET llm_kernels_cc_test_runtime)
+  # The production DSO already embeds this archive. Embedding it again in the
+  # executable makes ELF preemption run two destructors on the same mutex map.
+  cc_test(llm_kernels_nvidia_kernel_humming_jit_test
+    SRCS process_utils_test.cpp humming_jit_compiler_test.cpp
+    DEPS llm_kernels_cc_test_runtime)
+  if(WITH_TESTING)
+    target_link_libraries(llm_kernels_nvidia_kernel_humming_jit_test PRIVATE -lcuda)
+  endif()
+else()
+  cc_test(llm_kernels_nvidia_kernel_humming_jit_test
+    SRCS process_utils_test.cpp humming_jit_compiler_test.cpp
+    DEPS llm_kernels_nvidia_kernel_humming_jit)
+endif()

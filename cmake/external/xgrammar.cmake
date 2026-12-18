@@ -8,7 +8,7 @@ include(FetchContent)
 set(XGRAMMAR_SOURCE_DIR ${THIRD_PARTY_PATH}/xgrammar)
 FetchContent_Declare(xgrammar
     GIT_REPOSITORY https://github.com/mlc-ai/xgrammar.git
-    GIT_TAG v0.2.5
+    GIT_TAG v0.2.8
     GIT_SHALLOW TRUE
     SOURCE_DIR ${XGRAMMAR_SOURCE_DIR}
 )
@@ -30,6 +30,7 @@ set(PICOJSON_INCLUDE_DIR ${XGRAMMAR_SOURCE_DIR}/3rdparty/picojson)
 file(GLOB XGRAMMAR_SOURCES 
     "${XGRAMMAR_SOURCE_DIR}/cpp/*.cc"
     "${XGRAMMAR_SOURCE_DIR}/cpp/support/*.cc"
+    "${XGRAMMAR_SOURCE_DIR}/cpp/converter_ext/*.cc"
 )
 
 # Create static library

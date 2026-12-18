@@ -4,15 +4,13 @@
 #pragma once
 
 #include "layers/base_layer.h"
+#include "layers/norm_type.h"
 #ifdef ENABLE_ACL
 #  include "3rdparty/LLM_kernels/csrc/utils/ascend/atb_executor.h"
 #  include "3rdparty/LLM_kernels/csrc/utils/ascend/common.h"
 #endif
 
 namespace ksana_llm {
-
-// The layernorm type.
-enum class NormType { LAYERNORM = 0, RMSNORM = 1 };
 
 class LayernormLayer : public BaseLayer {
  public:
@@ -28,6 +26,12 @@ class LayernormLayer : public BaseLayer {
   Status Forward(const Tensor* input1, const Tensor* weight1, const Tensor* input2, const Tensor* weight2,
                  Tensor* output1, Tensor* output2, int stride1 = 0, int stride2 = 0,
                  const LayerExecContext& exec_ctx = {});
+
+#ifdef ENABLE_KUNLUN
+  // Weighted RMSNorm with per-token INT8 quantization. Outputs are caller-owned views.
+  Status ForwardQuantized(const Tensor* input, const Tensor* weight, Tensor* quantized, Tensor* scales,
+                          const LayerExecContext& exec_ctx = {});
+#endif
 
  private:
   template <typename T>

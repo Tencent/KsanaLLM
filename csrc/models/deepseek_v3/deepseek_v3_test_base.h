@@ -6,19 +6,23 @@
 #include <stdlib.h>
 #include <filesystem>
 
+#include "attention_backend_test_helper.h"
 #include "cache_manager/prefix_cache_manager.h"
+#include "cache_manager/default_cache_manager.h"
 #include "configure/schedule_config_parser.h"
+#include "helpers/block_cache_layout_helper.h"
+#include "helpers/model_test_helper.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
+#include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/deepseek_v3/deepseek_v3_model.h"
 #include "runtime/hidden_unit_buffer.h"
-#include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
+#include "test.h"
+#include "tests/scoped_env.h"
+#include "tests/test_weight_loader_helper.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
 #include "utils/singleton.h"
-
-#include "helpers/block_cache_layout_helper.h"
-#include "helpers/model_test_helper.h"
-#include "test.h"
 
 namespace ksana_llm {
 
@@ -26,6 +30,7 @@ class DeepSeekV3Test : public testing::Test {
  protected:
   void SetUp() override {
     setenv("W4AFP8_MOE_BACKEND", "0", 1);
+    setenv("SHARED_EXPERT_DISPATCH_OVERLAP", "1", 1);
     InitLoguru();
     const auto *test_info = ::testing::UnitTest::GetInstance()->current_test_info();
     const std::string test_name = test_info->name();
@@ -43,6 +48,8 @@ class DeepSeekV3Test : public testing::Test {
     } else {
       if (test_name.find("ForwardW4AFP8Test") != std::string::npos) {
         model_path = "/model/DeepSeek-R1-0528-W4AFP8-mtpbfp8-venus-fix";
+        // Default 15-iteration tactic sweep costs ~361s of this test's 404s; 1 iteration picks the same tactics.
+        setenv("QUANT_PROFILE", "1", 1);
       }
       // kNextN path migrated to draft_model_->ForwardLayer() changes binary layout,
       // causing minor FP8 precision shift on MTP token output.
@@ -58,13 +65,13 @@ class DeepSeekV3Test : public testing::Test {
       GTEST_SKIP() << "Model path " << model_path << " not found, skipping test.";
     }
 
-    // 解析 config.json,初始化 ModelConfig 以及 BlockManager
+    // 解析 config.json,初始化配置以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / yaml_path;
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
 
-    AttentionBackendManager::GetInstance()->Initialize();
+    EnsureAttentionBackendInitialized();
     const auto &env = Singleton<Environment>::GetInstance();
     context = std::make_shared<Context>();
     context->global.reset(new GlobalContext(1, 1, 1, env));
@@ -77,23 +84,23 @@ class DeepSeekV3Test : public testing::Test {
     env->ParseConfig(config_path, model_path);
     // TODO(robertyuan): bad style, remove later
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
+    model_config = std::dynamic_pointer_cast<DeepSeekV3Config>(env->GetBaseModelConfig());
     BatchSchedulerConfig batch_scheduler_config;
     env->GetBatchSchedulerConfig(batch_scheduler_config);
-    batch_scheduler_config.mtp_step_num = model_config.num_nextn_predict_layers;
+    batch_scheduler_config.mtp_step_num = model_config->num_nextn_predict_layers;
     batch_scheduler_config.enable_xgrammar = true;
     env->SetBatchSchedulerConfig(batch_scheduler_config);
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
+    model_config = std::dynamic_pointer_cast<DeepSeekV3Config>(env->GetBaseModelConfig());
 
-    KLLM_LOG_INFO << "model_config.quant_config.method: " << model_config.quant_config.method;
+    KLLM_LOG_INFO << "model_config.quant_config.method: " << model_config->quant_config.method;
     AttnBackendConfig attn_backend_config;
     env->GetAttnBackendConfig(attn_backend_config);
     attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
     env->SetAttnBackendConfig(attn_backend_config);
     BlockManagerConfig block_manager_config;
 
-    InitPipelineConfigForTest(env, model_config);
+    InitPipelineConfigForTest(env, *model_config);
 
     block_cache_layout_ = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout_);
@@ -130,7 +137,7 @@ class DeepSeekV3Test : public testing::Test {
     cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
     cache_manager_config.tensor_para_size = 1;
     cache_manager_config.enable_prefix_caching = true;
-    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, engine_block_group);
+    cache_manager = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, engine_block_group);
 
     hidden_unit_buffer_helper = std::make_shared<HiddenUnitBufferHelper>(env);
     hidden_unit = hidden_unit_buffer_helper->CreateDeviceBuffer();
@@ -138,11 +145,14 @@ class DeepSeekV3Test : public testing::Test {
 
   void TearDown() override {
     unsetenv("W4AFP8_MOE_BACKEND");
+    unsetenv("SHARED_EXPERT_DISPATCH_OVERLAP");
     std::cout << "TearDown" << std::endl;
   }
 
  protected:
-  ModelConfig model_config;
+  // QUANT_PROFILE is process-wide (tests/test.cpp pins 3); this test overrides it per case.
+  ScopedEnv quant_profile_{"QUANT_PROFILE"};
+  std::shared_ptr<DeepSeekV3Config> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -164,13 +174,13 @@ class DeepSeekV3Test : public testing::Test {
 #ifdef ENABLE_FP8
     // fp8 is not supported
 #endif
-    std::filesystem::path model_path(model_config.path);
+    std::filesystem::path model_path(model_config->path);
     if (!std::filesystem::exists(model_path)) {
       const char *skip_env = std::getenv("SKIP_TEST_IF_MODEL_NOT_FOUND");
       if (skip_env != nullptr && std::string(skip_env) == "1") {
-        GTEST_SKIP() << "Model path " << model_config.path << " not found, skipping test.";
+        GTEST_SKIP() << "Model path " << model_config->path << " not found, skipping test.";
       }
-      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config.path);
+      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config->path);
       EXPECT_TRUE(std::filesystem::exists(model_path));
       return;
     }
@@ -180,12 +190,9 @@ class DeepSeekV3Test : public testing::Test {
     constexpr int rounds = 10;
     EventCreate(&start);
     EventCreate(&stop);
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> deepseek_v3_weight = weight_instance->GetWeight();
-    std::shared_ptr<DeepSeekV3Model> deepseek_v3 = std::make_shared<DeepSeekV3Model>(
-        model_config, runtime_config, device_id, context, deepseek_v3_weight, block_cache_layout_);
+    auto deepseek_v3_weight = LoadTestWeights(*model_config, runtime_config, context);
+    std::shared_ptr<DeepSeekV3Model> deepseek_v3 =
+        std::make_shared<DeepSeekV3Model>(runtime_config, device_id, context, deepseek_v3_weight, block_cache_layout_);
 
     // ContextDecode
     auto forward = std::make_unique<ForwardRequest>();
@@ -220,8 +227,8 @@ class DeepSeekV3Test : public testing::Test {
                         runtime_config.attn_backend_config.block_token_num;
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs);
-    forward->atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), block_ids,
+    forward->atb_kv_cache_base_blk_ids.clear();
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                              forward->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
       Memset(forward->kv_cache_ptrs[block_idx], 0, runtime_config.attn_backend_config.block_size);
@@ -259,7 +266,7 @@ class DeepSeekV3Test : public testing::Test {
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "ContextDecode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
 
-    if (model_config.quant_config.method == QUANT_BLOCK_FP8_E4M3 && !model_config.quant_config.enable_moe_int4) {
+    if (model_config->quant_config.method == QUANT_BLOCK_FP8_E4M3 && !model_config->quant_config.enable_moe_int4) {
       EXPECT_TRUE((milliseconds / rounds) < 20);
     }
 
@@ -272,6 +279,7 @@ class DeepSeekV3Test : public testing::Test {
     auto request_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
     sample_req.input_tokens = std::make_shared<std::vector<int>>(input_ids);
     sample_req.sampling_token_num = 1;
+    sample_req.own_logits_row_num = 1;
     sample_req.logits_offset = forward_reqs[0].logits_offset;
     sample_req.sampling_result_tokens = &generated_tokens0;
     sample_req.logprobs = logprobs;

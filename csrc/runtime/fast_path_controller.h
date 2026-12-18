@@ -8,23 +8,24 @@
 #include <cstddef>
 #include <string>
 
-#include "configure/model_config.h"
 #include "configure/schedule_config_parser.h"
 
 namespace ksana_llm {
 
 // =============================================================================
-// FastPathController — build-ahead 启动期 gate
+// FastPathController — executor build-ahead 启动期 gate
 // -----------------------------------------------------------------------------
-// Executor 端提前构建 + device 侧 token 替换的总开关判定。
+// Executor 端 ModelInput 提前准备与 token 替换的总开关判定。
 // Engine 进程配置加载完成后一次性做硬条件 check，缓存全局是否启用：
-//   启用 → max_depth=2，所有 batch 走 build-ahead；Replace/WriteRing kernel 每步无条件 enqueue，
-//         kernel 自检 placeholder / ring count=0 自动 no-op，行为幂等。
-//   禁用 → 退化到原 enable_async 深度 1 路径。
+//   启用 → 可用 placeholder 提前发送下一个 decode，并提前准备 ModelInput。
+//         单 stage 流水线使用本地 device ring；多 stage 流水线使用紧凑 Host 消息，
+//         把 sampled token 从末 stage 交给首 stage。
+//   禁用 → 调度器按原有结果可见性运行，不使用 placeholder。
 //
 // 不做 batch-level / per-req 运行时拒绝：schema 差异、req 缺席、混合 batch 等由 device kernel 自检处理；
-// swap / MTP / draft 等安全约束在 InitializeAtStartup 启动期排除。
-// TP>1 时 rank 0 WriteRing 后经 NCCL 将 ring slot 广播到组内各卡，下一步各卡本地 Replace。
+// swap / speculative decoding / graph mode compatibility is checked at startup in InitializeAtStartup.
+// 单 stage 流水线且 TP>1 时，rank 0 WriteRing 后经既有 TP collective 广播。
+// PP hidden payload 仍走相邻 stage NCCL。
 //
 // Engine 与 Executor 均在配置加载后调用 InitializeAtStartup；运行时统一读 IsEnabledAtStartup()。
 // =============================================================================
@@ -36,7 +37,7 @@ class FastPathController {
   // 启动期 check，依据各项配置硬性筛选；任一不满足则禁用并写入 disable_reason。
   // 重复调用会覆盖之前的结果（一般只在 Engine 启动时调一次）。
   void InitializeAtStartup(const BatchSchedulerConfig& sched_cfg, const RuntimeConfig& runtime_cfg,
-                           const ModelConfig& model_cfg);
+                           const std::string& model_type);
 
   // 启动期 check 是否通过（所有硬条件均满足）。
   bool IsEnabledAtStartup() const { return enabled_at_startup_.load(std::memory_order_relaxed); }

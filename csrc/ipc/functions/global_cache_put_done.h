@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 #include "ipc/core/ipc_func_types.h"
@@ -11,6 +12,10 @@
 namespace ksana_llm {
 
 class GlobalCachePutTracker;
+
+// worker 没有 tracker 时转到 master；这里的卡号仍是本机卡号。
+using GlobalCachePutDoneForwarder =
+    std::function<void(int device_id, int64_t req_id, int fa_put_blocks, int swa_put_blocks)>;
 
 // Executor → Engine: 报告某个设备上单个请求的 KV cache put 完成。
 class GlobalCachePutDoneRequest : public IpcRequest {
@@ -30,16 +35,19 @@ class GlobalCachePutDoneResponse : public IpcResponse {
   virtual ~GlobalCachePutDoneResponse() {}
 };
 
-// Engine 端的 callable：接收 executor 的 put 完成通知，转发给 GlobalCachePutTracker。
+// master 有 tracker 优先；worker 无 tracker 时走 forwarder 回 master。
 class GlobalCachePutDoneCallable : public IpcCallable {
  public:
   virtual ~GlobalCachePutDoneCallable() {}
   virtual Status Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) override;
 
   void SetGlobalCachePutTracker(std::shared_ptr<GlobalCachePutTracker> tracker);
+  // worker 没有 tracker 时注入；卡号仍是本机卡号。
+  void SetPutDoneForwarder(GlobalCachePutDoneForwarder forwarder);
 
  private:
   std::shared_ptr<GlobalCachePutTracker> tracker_;
+  GlobalCachePutDoneForwarder forwarder_;
 };
 
 class GlobalCachePutDoneCallback : public IpcCallback {

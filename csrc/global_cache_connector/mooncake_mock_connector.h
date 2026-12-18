@@ -22,9 +22,9 @@ namespace ksana_llm {
  * Exist 对外统一走 StoreBatchIsExist（与真机 BatchIsExist 同形）；MockStore 仅有单 key
  * API，默认实现在内部展开。测试子类可重写 StoreBatchIsExist 做统计 / 注入。
  *
- * 存储 key 格式: "kv_{prefix_hash}_tp{tp_rank}_l{layer_index}_b{block_idx}"
+ * 存储 key 格式: "kv2_{prefix_hash}_tp{tp_rank}_pp{pp_rank}_l{layer_index}_b{block_idx}"
  * 其中 prefix_hash 是 token_ids[0..(block_idx+1)*block_size] 的哈希值，
- * 保证相同前缀的请求共享相同的缓存条目。
+ * 保证相同前缀的请求共享相同的缓存条目；pp_rank 隔离不同 PP stage。
  */
 class MooncakeMockConnector : public GlobalCacheConnectorInterface {
  public:
@@ -60,6 +60,13 @@ class MooncakeMockConnector : public GlobalCacheConnectorInterface {
   // 与真机 BatchIsExist 对齐的统一 Exist 入口；默认对 MockStore 逐 key 展开。
   virtual std::vector<bool> StoreBatchIsExist(const std::vector<std::string>& keys);
 
+  // 可在测试子类中重写，以构造 key/digest 不同源的异常样本验证写前语义自检。
+  virtual void TransformPutBlockMetaForTest(int block_idx, std::string& key, GcDigest& digest) {
+    (void)block_idx;
+    (void)key;
+    (void)digest;
+  }
+
   // 单 key 便捷封装，内部仍走 StoreBatchIsExist。
   bool StoreIsExist(const std::string& key);
 
@@ -68,10 +75,16 @@ class MooncakeMockConnector : public GlobalCacheConnectorInterface {
   int AlignHitBoundaryBySwa(const std::vector<int>& token_ids, int tp_rank, int layer_index, int block_size,
                             int start_block, int fa_contig_end, const GlobalCacheSwaContext& swa_ctx,
                             GlobalCacheSwaResult* swa_result, const std::vector<std::string>& block_hashes,
-                            int hash_start_block);
+                            const std::vector<GcDigest>& block_digests, int hash_start_block);
 
   std::unique_ptr<mooncake::MockStore> store_;
   bool initialized_ = false;
+  // 与真机 connector 相同：key 带节点号，blob 仍按本机打包。
+  int pp_rank_ = 0;
+  int pp_size_ = 1;
+  // 写入方元信息，与真机 MooncakeConnector 保持同构。
+  uint32_t local_ip_v4_ = 0;
+  int32_t executor_id_ = -1;
 };
 
 }  // namespace ksana_llm

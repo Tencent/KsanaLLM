@@ -81,13 +81,10 @@ Status GetEPCommunicationConfigCallable::Call(const IpcRequest* request, IpcResp
   size_t expert_node_rank = expert_parallel_config.expert_node_rank;
 
   // Get model config from environment
-  ModelConfig model_config;
-  Status model_config_status = env_->GetModelConfig(model_config);
-  if (!model_config_status.OK()) {
-    KLLM_LOG_ERROR << "Failed to get ModelConfig: " << model_config_status.GetMessage();
-    return model_config_status;
-  }
-  size_t num_experts = model_config.moe_config.num_experts;
+  auto base_cfg = env_->GetBaseModelConfig();
+  if (!base_cfg) return Status(RET_MODEL_INVALID, "base_model_config not initialized");
+  size_t num_experts = base_cfg->moe ? base_cfg->moe->num_experts : 1;
+  size_t hidden_units = base_cfg->hidden_units;
 
   // Get runtime config from environment
   RuntimeConfig runtime_config;
@@ -104,9 +101,12 @@ Status GetEPCommunicationConfigCallable::Call(const IpcRequest* request, IpcResp
                              : runtime_config.max_step_token_num;
 
   // Create ExpertParallelManager
+  // TP shards of an expert have separate EP domains. The executor rank also
+  // contains the expert TP shard index, so it is not an EP rank when EP < TP.
+  const int local_expert_rank = rank % static_cast<int>(expert_para_size);
   Status create_status = expert_parallel_manager->Create(
-      rank, static_cast<int>(expert_para_size * expert_world_size), static_cast<int>(expert_world_size),
-      static_cast<int>(expert_node_rank), static_cast<int>(model_config.hidden_units), static_cast<int>(num_experts),
+      local_expert_rank, static_cast<int>(expert_para_size * expert_world_size), static_cast<int>(expert_world_size),
+      static_cast<int>(expert_node_rank), static_cast<int>(hidden_units), static_cast<int>(num_experts),
       static_cast<int>(max_token_num), is_low_latency);
   if (!create_status.OK()) {
     KLLM_LOG_ERROR << "Failed to create ExpertParallelManager: " << create_status.GetMessage();

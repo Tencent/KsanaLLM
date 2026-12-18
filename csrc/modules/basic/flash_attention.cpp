@@ -4,6 +4,10 @@
 
 #include "modules/basic/flash_attention.h"
 #include <algorithm>
+#ifdef ENABLE_DCU
+#  include "device/hygon/graph/graph_executor.h"
+#  include "kernels/hygon/flash_attn_hygon_wrapper.h"
+#endif
 #include "layers/flash_attention_layer.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "utils/singleton.h"
@@ -12,33 +16,44 @@ namespace ksana_llm {
 
 FlashAttention::FlashAttention(bool is_neox, const LayerCreationContext& creation_context,
                                const AttentionCreationConfig& attn_config)
-    : reuse_prefix_caching_(attn_config.reuse_prefix_caching),
+    : reuse_prefix_caching_(attn_config.layer_info.reuse_prefix_caching),
       context_(creation_context.context),
       rank_(creation_context.rank),
       enable_blocked_multi_token_forwarding_kv_(
           creation_context.runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
+  use_draft_kv_pool_ = attn_config.use_draft_kv_pool;
+#ifdef ENABLE_DCU
+  use_qwen_paged_fa_ =
+      attn_config.layer_info.base_cfg->gdn != nullptr && attn_config.layer_info.base_cfg->moe != nullptr;
+#endif
   uint32_t zero = 0;
   flash_attention_layer_ = std::make_shared<FlashAttentionLayer>();
 
+  const int scale_idx = attn_config.idx + creation_context.pipeline_config.lower_layer_idx;
+  KLLM_CHECK_WITH_INFO(scale_idx >= 0 && attn_config.layer_info.k_scales_ptr != nullptr &&
+                           attn_config.layer_info.v_scales_ptr != nullptr &&
+                           static_cast<size_t>(scale_idx) <
+                               std::min(attn_config.layer_info.k_scales_size, attn_config.layer_info.v_scales_size),
+                       fmt::format("FlashAttention scale index {} is invalid for K/V scale sizes {}/{}.", scale_idx,
+                                   attn_config.layer_info.k_scales_size, attn_config.layer_info.v_scales_size));
+
   std::vector<std::any> attention_param;
-  attention_param.push_back(attn_config.model_config.quant_config.method);  // for quant method
-  attention_param.push_back(attn_config.model_config.layernorm_eps);        // for q k layernorm
-  attention_param.push_back(attn_config.model_config.use_qk_norm);
+  attention_param.push_back(attn_config.layer_info.quant_method);             // for quant method
+  attention_param.push_back(attn_config.layer_info.base_cfg->layernorm_eps);  // for q k layernorm
+  attention_param.push_back(attn_config.layer_info.base_cfg->use_qk_norm);
   attention_param.push_back(attn_config.idx);
-  attention_param.push_back(attn_config.layer_num_on_node);
-  attention_param.push_back(attn_config.max_position_embeddings);
-  attention_param.push_back(attn_config.head_num_per_tp);
-  attention_param.push_back(attn_config.num_kv_heads_per_tp);
-  attention_param.push_back(attn_config.size_per_head);
-  attention_param.push_back(attn_config.stride_size);
-  attention_param.push_back(attn_config.tensor_para_size);
-  attention_param.push_back(attn_config.kv_cache_dtype);
-  attention_param.push_back(
-      attn_config.model_config.k_scales[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
-  attention_param.push_back(
-      attn_config.model_config.v_scales[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
-  attention_param.push_back(attn_config.rotary_embedding);
-  attention_param.push_back(attn_config.rope_theta);
+  attention_param.push_back(attn_config.layer_info.layer_num_on_node);
+  attention_param.push_back(attn_config.layer_info.base_cfg->max_position_embeddings);
+  attention_param.push_back(attn_config.layer_info.head_num_per_tp);
+  attention_param.push_back(attn_config.layer_info.num_kv_heads_per_tp);
+  attention_param.push_back(attn_config.layer_info.base_cfg->size_per_head);
+  attention_param.push_back(attn_config.layer_info.stride_size);
+  attention_param.push_back(attn_config.layer_info.tensor_para_size);
+  attention_param.push_back(attn_config.layer_info.kv_cache_dtype);
+  attention_param.push_back(attn_config.layer_info.k_scales_ptr[scale_idx]);
+  attention_param.push_back(attn_config.layer_info.v_scales_ptr[scale_idx]);
+  attention_param.push_back(attn_config.layer_info.base_cfg->rotary_embedding);
+  attention_param.push_back(attn_config.layer_info.base_cfg->rope_theta);
   // new add for mla
   attention_param.push_back(zero);
   attention_param.push_back(zero);
@@ -47,28 +62,41 @@ FlashAttention::FlashAttention(bool is_neox, const LayerCreationContext& creatio
   attention_param.push_back(zero);
   // end new add for mla
   attention_param.push_back(is_neox);
-  attention_param.push_back(attn_config.position_encoding);
-  attention_param.push_back(attn_config.cos_sin_cache_ptr);
-  attention_param.push_back(attn_config.model_config.rope_scaling_factor_config);
-  attention_param.push_back(attn_config.max_batch_size);
+  attention_param.push_back(attn_config.layer_info.position_encoding);
+  attention_param.push_back(attn_config.layer_info.cos_sin_cache_ptr);
+  attention_param.push_back(attn_config.layer_info.base_cfg->rope_scaling_factor_config);
+  attention_param.push_back(attn_config.layer_info.max_batch_size);
   // add for applying temperature tuning
-  attention_param.push_back(attn_config.model_config.attn_temperature_tuning);
-  attention_param.push_back(attn_config.model_config.attn_scale);
-  attention_param.push_back(attn_config.model_config.floor_scale);
+  attention_param.push_back(attn_config.layer_info.attn_temperature_tuning);
+  attention_param.push_back(attn_config.layer_info.attn_scale);
+  attention_param.push_back(attn_config.layer_info.floor_scale);
   // end for applying temperature tuning
   std::vector<std::any> flash_attention_param = attention_param;
   flash_attention_param.push_back(true);
-  if (attn_config.model_config.rope_scaling_factor_config.type == "mrope") {
-    flash_attention_param.push_back(attn_config.mrope_section_ptr);
+  if (attn_config.layer_info.base_cfg->rope_scaling_factor_config.type == "mrope") {
+    flash_attention_param.push_back(attn_config.layer_info.mrope_section_ptr);
     use_mrotary_ = true;
-  } else if (attn_config.model_config.rope_scaling_factor_config.type == "xdrope") {
-    flash_attention_param.push_back(attn_config.xdrope_section_ptr);
+  } else if (attn_config.layer_info.base_cfg->rope_scaling_factor_config.type == "xdrope") {
+    flash_attention_param.push_back(attn_config.layer_info.xdrope_section_ptr);
     use_xdrotary_ = true;
   } else {
     flash_attention_param.push_back(nullptr);
   }
-  flash_attention_param.push_back(attn_config.model_config.enable_qk_pre_norm_before_rotary_pos);
-  flash_attention_layer_->Init(flash_attention_param, creation_context.runtime_config, context_, rank_);
+  flash_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
+  flash_attention_param.push_back(attn_config.sliding_window);
+  flash_attention_param.push_back(attn_config.is_causal);
+  STATUS_CHECK_FAILURE(
+      flash_attention_layer_->Init(flash_attention_param, creation_context.runtime_config, context_, rank_));
+#ifdef ENABLE_DCU
+  if (use_qwen_paged_fa_ && attn_config.layer_info.base_cfg->weight_data_type == TYPE_BF16 &&
+      attn_config.layer_info.base_cfg->size_per_head == 256 &&
+      creation_context.runtime_config.attn_backend_config.block_token_num == 64 &&
+      ((attn_config.layer_info.head_num_per_tp == 8 && attn_config.layer_info.num_kv_heads_per_tp == 1) ||
+       (attn_config.layer_info.head_num_per_tp == 16 && attn_config.layer_info.num_kv_heads_per_tp == 2))) {
+    KLLM_LOG_INFO << "Qwen BF16 Hygon paged prefill attention: "
+                  << (HasDasPagedKvContiguous() ? "pagedkv_to_contiguouskv+mha_varlen_fwd" : "legacy fallback");
+  }
+#endif
   // Workspace sizing for Kunlun: Q + K + V contiguous buffers.
   // Must be sized by max_step_token_num (total tokens in one forward step), NOT max_batch_size
   // (number of concurrent requests).  Using max_batch_size causes workspace overflow when
@@ -80,13 +108,20 @@ FlashAttention::FlashAttention(bool is_neox, const LayerCreationContext& creatio
   size_t flash_ws_size;
 #ifdef ENABLE_KUNLUN
   flash_ws_size = static_cast<size_t>(creation_context.runtime_config.max_step_token_num) *
-                  static_cast<size_t>(attn_config.stride_size) * GetTypeSize(attn_config.model_config.weight_data_type);
+                  static_cast<size_t>(attn_config.layer_info.stride_size) *
+                  GetTypeSize(attn_config.layer_info.base_cfg->weight_data_type);
 #else
-  flash_ws_size =
-      static_cast<size_t>(attn_config.max_batch_size) * static_cast<size_t>(attn_config.stride_size) * sizeof(uint16_t);
+  flash_ws_size = static_cast<size_t>(attn_config.layer_info.max_batch_size) *
+                  static_cast<size_t>(attn_config.layer_info.stride_size) * sizeof(uint16_t);
 #endif
   // Ensure at least 8MB for safety (covers max_step_tokens * stride * fp16).
   flash_ws_size = std::max(flash_ws_size, static_cast<size_t>(8 * 1024 * 1024));
+  if (use_draft_kv_pool_ && attn_config.layer_info.kv_cache_dtype == TYPE_FP8_E4M3) {
+    const size_t q_bytes = creation_context.runtime_config.max_step_token_num *
+                           static_cast<size_t>(attn_config.layer_info.head_num_per_tp) *
+                           attn_config.layer_info.base_cfg->size_per_head * GetTypeSize(TYPE_FP8_E4M3);
+    flash_ws_size = std::max(flash_ws_size, q_bytes);
+  }
   flash_attention_layer_->SetWorkspaceBuffer(creation_context.workspace_mgr->GetWorkspace(flash_ws_size));
 }
 
@@ -96,21 +131,28 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
                                std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& shared_buffer_tensors,
                                const AttentionForwardContext& forward_context, Tensor query_layernorm_weight,
                                Tensor key_layernorm_weight) {
+#ifndef ENABLE_KUNLUN
   if (reuse_prefix_caching_ && !enable_blocked_multi_token_forwarding_kv_) {
     AddAttentionPrefixCache(hidden_buffer_tensors_0, model_input, hidden_buffer_tensors_1, shared_buffer_tensors);
   }
+#endif
 
-#ifdef ENABLE_CUDA
+#if defined(ENABLE_CUDA) || defined(ENABLE_DCU)
   auto* typed_flash_layer = static_cast<FlashAttentionLayer*>(flash_attention_layer_.get());
   const auto& fs = forward_context.forward_shape;
+#  ifdef ENABLE_DCU
+  const Tensor& rotary_pos = model_input->flash_meta->rotary_embedding_pos;
+#  else
   const Tensor& rotary_pos = use_mrotary_ ? model_input->dp_mrotary_embedding_pos
                                           : (use_xdrotary_ ? model_input->dp_xdrotary_embedding_pos
                                                            : model_input->flash_meta->rotary_embedding_pos);
+#  endif
   const auto* std_meta = model_input->shared_attention_meta->GetStandard();
   FlashAttentionLayer::CudaForwardParams params;
   params.qkv = &hidden_buffer_tensors_0[0];
   params.token_offset = &model_input->dp_input_offset_uint64_tensor;
-  params.kv_list = &model_input->flash_meta->kv_list;
+  params.kv_list =
+      use_draft_kv_pool_ ? &model_input->flash_meta->eagle3_draft_kv_list : &model_input->flash_meta->kv_list;
   params.prefix_offset = &model_input->dp_input_prefix_uint64_tensor;
   params.kv_cache_offset = &model_input->flash_meta->kv_cache_offset;
   params.rotary_embedding_pos = &rotary_pos;
@@ -133,9 +175,24 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   params.query_layernorm_weight = &query_layernorm_weight;
   params.key_layernorm_weight = &key_layernorm_weight;
   params.use_cache = forward_context.flag_tensor.GetPtr<bool>()[0];
-  params.kv_cache_base_ptr = &std_meta->layer_kv_cache_ptr;
-  params.block_table = &model_input->flash_meta->block_table;
+  params.kv_cache_base_ptr =
+      use_draft_kv_pool_ ? &std_meta->eagle3_draft_layer_kv_cache_ptr : &std_meta->layer_kv_cache_ptr;
+  params.block_table =
+      use_draft_kv_pool_ ? &model_input->flash_meta->eagle3_draft_block_table : &model_input->flash_meta->block_table;
   params.input_without_prefix_offset = &model_input->dp_prefill_q_offset_uint64_tensor;
+  params.allow_paged_fa3 = use_draft_kv_pool_;
+#  ifdef ENABLE_DCU
+  params.precomputed_dense_cu_seqlens = model_input->use_precomputed_dense_cu_seqlens && !params.use_cache
+                                            ? &model_input->graph_dp_prefill_cu_seqlens_int32_tensor
+                                            : nullptr;
+  params.use_qwen_paged_fa = use_qwen_paged_fa_;
+  params.total_k_tokens =
+      model_input->dp_input_offset_uint64_host.GetPtr<size_t>()[model_input->dp_multi_token_request_num];
+  params.require_graph_safe_attention = GraphCaptureContext::IsCapturing();
+  params.has_cached_prefix =
+      std::any_of(model_input->flash_meta->dp_reqs.begin(), model_input->flash_meta->dp_reqs.end(),
+                  [](const auto* req) { return req->prefix_cache_len > 0 || req->kv_cached_token_num > 0; });
+#  endif
   STATUS_CHECK_RETURN(typed_flash_layer->Forward(params, &hidden_buffer_tensors_1[0]));
 #elif defined(ENABLE_ACL)
   auto* typed_flash_layer = static_cast<FlashAttentionLayer*>(flash_attention_layer_.get());
@@ -146,7 +203,7 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   params.layers_slot_mapping = &model_input->layers_slot_mapping;
   params.k_cache_blocks_base = &model_input->k_cache_blocks_base;
   params.v_cache_blocks_base = &model_input->v_cache_blocks_base;
-  params.seq_len_host = &model_input->seq_len_host;
+  params.context_len_host = &model_input->context_len_host;
   params.batch_size = static_cast<int>(fs.shape[0]);
   params.max_tokens = static_cast<int>(fs.shape[1]);
   params.layer_block_num = static_cast<int>(fs.shape[2]);
@@ -159,30 +216,52 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   FlashAttentionLayer::KunlunForwardParams params;
   params.qkv = &hidden_buffer_tensors_0[0];
   params.rotary_embedding_pos = &model_input->flash_meta->rotary_embedding_pos;
-  params.layers_slot_mapping = &model_input->layers_slot_mapping;
-  params.k_cache_blocks_base = &model_input->k_cache_blocks_base;
-  params.v_cache_blocks_base = &model_input->v_cache_blocks_base;
-  params.seq_len_host = &model_input->seq_len_host;
-  // Kunlun uses the CUDA-style 13-D forward_shape layout (see forwarding_context.cpp), NOT the ACL
-  // 3-D layout: shape[0] is the GLOBAL multi_token_request_num while the flash layer needs the
-  // DP-scoped batch. shape[7]=dp_multi_token_request_num (batch_size, = len(qlod)-1) and
-  // shape[8]=dp_multi_token_request_max_tokens. The ACL indices [0]/[1] were copied here by
-  // mistake; when attention DP>1, shape[0]>shape[7] so max_seq_len over-reads seq_len_host and
-  // batch_size desyncs from qlod → NaN prefill attention. Matches the CUDA branch and reference.
+  // EAGLE3 draft: route to the draft pool ATB tensors (page-id slot values + draft k/v base);
+  params.layers_slot_mapping =
+      use_draft_kv_pool_ ? &model_input->draft_layers_slot_mapping : &model_input->layers_slot_mapping;
+  params.k_cache_blocks_base =
+      use_draft_kv_pool_ ? &model_input->draft_k_cache_blocks_base : &model_input->k_cache_blocks_base;
+  params.v_cache_blocks_base =
+      use_draft_kv_pool_ ? &model_input->draft_v_cache_blocks_base : &model_input->v_cache_blocks_base;
   params.batch_size = static_cast<int>(fs.shape[7]);
   params.max_tokens = static_cast<int>(fs.shape[8]);
   params.layer_block_num = static_cast<int>(fs.shape[2]);
+  params.single_token_request_num = static_cast<int>(fs.shape[9]);
+  params.decode_token_num = static_cast<int>(fs.shape[12]);
+  // xfa max_seq hints (flash dp group), precomputed in model_input — replaces the layer's per-forward
+  // HOST lod 逐差分. shape[14]=dp_multi_token_request_max_new_tokens (max q_len), shape[8]=
+  // dp_multi_token_request_max_tokens (max total_len). Non-extend aliases kvlod≡qlod so max_seq_kv==
+  // max_seq_q==max q_len; target and draft extend use the full prefix+new length (= max total_len).
+  params.max_seq_q = static_cast<int>(fs.shape[14]);
   params.atb_attention_attr = &model_input->atb_attention_attr;
   params.query_layernorm_weight = &query_layernorm_weight;
   params.key_layernorm_weight = &key_layernorm_weight;
   params.qlod = &model_input->dp_prefill_q_offset_int32_host_tensor;
+  params.qlod_device = &model_input->dp_prefill_q_offset_int32_tensor;
+  // Extend uses suffix-only Q/K/V with full KV offsets. Draft and target pools have independent
+  // block tables; plain prefill leaves these null and aliases kvlod to qlod.
+  if (use_draft_kv_pool_) {
+    params.kvlod = &model_input->dp_input_offset_int32_host_tensor;
+    params.kvlod_device = &model_input->dp_input_offset_int32_tensor;
+    params.block_table = &model_input->draft_layers_block_table;
+    params.max_blocks_per_seq = model_input->atb_attention_attr.GetPtr<uint64_t>()[1];
+  } else if (model_input->flash_max_blocks_per_seq_ > 0) {
+    params.kvlod = &model_input->dp_input_offset_int32_host_tensor;
+    params.kvlod_device = &model_input->dp_input_offset_int32_tensor;
+    params.block_table = &model_input->layers_flash_block_table;
+    params.max_blocks_per_seq = model_input->flash_max_blocks_per_seq_;
+  }
+  params.max_seq_kv = params.block_table != nullptr ? static_cast<int>(fs.shape[8]) : params.max_seq_q;
+  params.use_cache = forward_context.flag_tensor.GetPtr<bool>()[0];
   STATUS_CHECK_RETURN(typed_flash_layer->Forward(params, &hidden_buffer_tensors_1[0]));
 #endif
   std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 
+#ifndef ENABLE_KUNLUN
   if (reuse_prefix_caching_ && !enable_blocked_multi_token_forwarding_kv_) {
     RemoveAttentionPrefixCache(hidden_buffer_tensors_0, model_input, hidden_buffer_tensors_1, shared_buffer_tensors);
   }
+#endif
 
   return Status();
 }
@@ -211,8 +290,8 @@ Status FlashAttention::AddAttentionPrefixCache(std::vector<Tensor>& hidden_buffe
       const size_t src_offset = (input_offset - prefix_offset) * size_per_token;
       const size_t remaining_bytes = mmha_origin_input.GetTotalBytes() - src_offset;
       MemcpyAsync(shared_buffer_tensors[0].template GetPtr<void>(),
-                  mmha_origin_input.template GetPtr<void>() + src_offset, remaining_bytes, MEMCPY_DEVICE_TO_DEVICE,
-                  context_->device->GetPrimaryComputeStream());
+                  static_cast<char*>(mmha_origin_input.template GetPtr<void>()) + src_offset, remaining_bytes,
+                  MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
       shared_buffer_tensors[0].shape = {remaining_bytes / dtype_size / model_input->dp_single_token_request_num,
                                         model_input->dp_single_token_request_num};
       total_token_num += model_input->dp_single_token_request_num;
@@ -226,9 +305,9 @@ Status FlashAttention::AddAttentionPrefixCache(std::vector<Tensor>& hidden_buffe
     const size_t copy_size = (input_length - prefix_length) * size_per_token;
     const size_t dst_offset = (input_offset + prefix_length) * size_per_token;
     // Copy multi tokens
-    MemcpyAsync(mmha_prefix_input.template GetPtr<void>() + dst_offset,
-                mmha_origin_input.template GetPtr<void>() + src_offset, copy_size, MEMCPY_DEVICE_TO_DEVICE,
-                context_->device->GetPrimaryComputeStream());
+    MemcpyAsync(static_cast<char*>(mmha_prefix_input.template GetPtr<void>()) + dst_offset,
+                static_cast<char*>(mmha_origin_input.template GetPtr<void>()) + src_offset, copy_size,
+                MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
     total_token_num += input_length;
   }
   mmha_prefix_input.shape = {total_token_num, mmha_origin_input.shape[1]};
@@ -261,9 +340,9 @@ Status FlashAttention::RemoveAttentionPrefixCache(std::vector<Tensor>& hidden_bu
     src_offset += prefix_length * size_per_token;
     size_t copy_size = size_per_token * (input_length - prefix_length);
 
-    MemcpyAsync(mmha_output.template GetPtr<void>() + dst_offset,
-                mmha_prefix_output.template GetPtr<void>() + src_offset, copy_size, MEMCPY_DEVICE_TO_DEVICE,
-                context_->device->GetPrimaryComputeStream());
+    MemcpyAsync(static_cast<char*>(mmha_output.template GetPtr<void>()) + dst_offset,
+                static_cast<char*>(mmha_prefix_output.template GetPtr<void>()) + src_offset, copy_size,
+                MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
     src_offset += copy_size;
     dst_offset += copy_size;
     total_token_num_without_prefix += input_length - prefix_length;
@@ -271,9 +350,9 @@ Status FlashAttention::RemoveAttentionPrefixCache(std::vector<Tensor>& hidden_bu
   mmha_output.shape = {total_token_num_without_prefix, mmha_prefix_output.shape[1]};
   mmha_output.dtype = mmha_prefix_output.dtype;
   if (model_input->dp_single_token_request_num > 0) {
-    MemcpyAsync(hidden_buffer_tensors_0[0].template GetPtr<void>() + shared_buffer_tensors[0].GetTotalBytes() /
-                                                                         model_input->dp_single_token_request_num *
-                                                                         total_token_num_without_prefix,
+    MemcpyAsync(static_cast<char*>(hidden_buffer_tensors_0[0].template GetPtr<void>()) +
+                    shared_buffer_tensors[0].GetTotalBytes() / model_input->dp_single_token_request_num *
+                        total_token_num_without_prefix,
                 shared_buffer_tensors[0].template GetPtr<void>(), shared_buffer_tensors[0].GetTotalBytes(),
                 MEMCPY_DEVICE_TO_DEVICE, context_->device->GetPrimaryComputeStream());
     hidden_buffer_tensors_0[0].shape = {total_token_num_without_prefix + model_input->dp_single_token_request_num,

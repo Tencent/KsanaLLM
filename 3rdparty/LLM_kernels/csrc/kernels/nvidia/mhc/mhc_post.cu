@@ -396,7 +396,7 @@ __global__ __launch_bounds__(Threads, 2) void mhc_post_bf16_hc4_persistent_split
 #endif
   for (size_t token = static_cast<size_t>(blockIdx.y); token < total_tokens; token += static_cast<size_t>(gridDim.y)) {
     const Hc4Mix mix = load_hc4_mix_warp(post_layer_mix, comb_res_mix, token);
-    if constexpr (StaticH == 4096 || StaticH == 7168) {
+    if constexpr (StaticH == 4096 || StaticH == 5120 || StaticH == 7168) {
       compute_vec8_head_serial<StaticH>(x, residual, out, mix, token, H, h);
     } else {
       compute_vec8<StaticH>(x, residual, out, mix, token, H, h);
@@ -516,6 +516,14 @@ void launch_bf16_hc4(const __nv_bfloat16* x_ptr, const __nv_bfloat16* residual_p
       case 4096:
         launch_persistent_split_vec_kernel<128, 1024, 2048, 4096>(x_ptr, residual_ptr, post_ptr, comb_ptr, out_ptr,
                                                                   total_tokens, H, stream);
+        break;
+      case 5120:
+        if (total_tokens >= 4096) {
+          launch_persistent_split_vec_kernel<128, 1024, 2048, 5120>(x_ptr, residual_ptr, post_ptr, comb_ptr, out_ptr,
+                                                                    total_tokens, H, stream);
+        } else {
+          launch_vec_plan<5120>(x_ptr, residual_ptr, post_ptr, comb_ptr, out_ptr, total_tokens, H, stream);
+        }
         break;
       case 7168:
         if (total_tokens >= 4096) {

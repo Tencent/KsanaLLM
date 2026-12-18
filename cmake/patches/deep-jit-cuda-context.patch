@@ -1,0 +1,67 @@
+--- a/include/deep_jit/backend/cuda/kernel.hpp
++++ b/include/deep_jit/backend/cuda/kernel.hpp
+@@ -34,10 +34,10 @@
+ class Kernel {
+ public:
+     CUlibrary library_handle{};
+-    CUfunction kernel_handle{};
++    CUkernel library_kernel_handle{};
+ 
+-    Kernel(const CUlibrary& library_handle, const CUfunction& kernel_handle)
+-        : library_handle(library_handle), kernel_handle(kernel_handle) {}
++    Kernel(const CUlibrary& library_handle, const CUkernel& library_kernel_handle)
++        : library_handle(library_handle), library_kernel_handle(library_kernel_handle) {}
+ 
+     ~Kernel() { unload(); }
+     Kernel(const Kernel&) = delete;
+@@ -63,7 +63,7 @@
+ 
+         // Load kernel
+         CUlibrary library_handle{};
+-        CUfunction kernel_handle{};
++        CUkernel library_kernel_handle{};
+         DJ_CUDA_DRIVER_CHECK(driver::lazy_cuLibraryLoadFromFile(
+             &library_handle, cubin_path.c_str(), nullptr, nullptr, 0, nullptr, nullptr, 0));
+         try {
+@@ -72,9 +72,7 @@
+             if (num_kernels != 1)
+                 DJ_PANIC("expected exactly one kernel in {}", cubin_path.string());
+ 
+-            CUkernel library_kernel_handle{};
+             DJ_CUDA_DRIVER_CHECK(driver::lazy_cuLibraryEnumerateKernels(&library_kernel_handle, 1, library_handle));
+-            DJ_CUDA_DRIVER_CHECK(driver::lazy_cuKernelGetFunction(&kernel_handle, library_kernel_handle));
+         } catch (...) {
+             driver::lazy_cuLibraryUnload(library_handle);
+             throw;
+@@ -85,7 +83,7 @@
+             const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start_time;
+             std::fputs(std::format("Load time ({}): {:.2f} ms\n", dir.string(), elapsed.count()).c_str(), stdout);
+         }
+-        return std::make_shared<Kernel>(library_handle, kernel_handle);
++        return std::make_shared<Kernel>(library_handle, library_kernel_handle);
+     }
+ 
+     template <typename... Args>
+@@ -94,7 +92,12 @@
+         GilScopedRelease gil_release;
+ 
+         // Checks
+-        DJ_HOST_ASSERT(kernel_handle != nullptr, "kernel must be loaded before launch");
++        DJ_HOST_ASSERT(library_kernel_handle != nullptr, "kernel must be loaded before launch");
++        // CUfunction belongs to a CUDA context; CUkernel is context-independent.
++        // The JIT memory cache is shared across devices, so resolve here rather
++        // than retaining the CUfunction from the first device that loaded it.
++        CUfunction kernel_handle{};
++        DJ_CUDA_DRIVER_CHECK(driver::lazy_cuKernelGetFunction(&kernel_handle, library_kernel_handle));
+         DJ_HOST_ASSERT(launch_options.num_smem_bytes.has_value(), "CUDA dynamic shared-memory size must be specified");
+         DJ_HOST_ASSERT(launch_options.grid_dim.has_value(), "CUDA grid dimension must be specified");
+         DJ_HOST_ASSERT(launch_options.block_dim.has_value(), "CUDA block dimension must be specified");
+@@ -179,7 +182,7 @@
+         } catch (...) {
+         }
+         library_handle = nullptr;
+-        kernel_handle = nullptr;
++        library_kernel_handle = nullptr;
+     }
+ };
+ 

@@ -13,6 +13,10 @@ setting:
     embed_tokens_use_cpu: false
     enable_cuda_graph: false
     enable_full_shared_expert: false
+    # 昆仑前向组织方式开关(默认 true): true 时 kContext/kDecode 合并为一次 mixed Forward
+    # (与 CUDA 对齐); false 时回退为 kContext -> kDecode 两次子 Forward 并分阶段传递
+    # draft row 基址(即 ACL 布局)。仅昆仑后端消费,其它后端 no-op。
+    enable_kunlun_mixed_forward: true
 
   batch_scheduler:
     scheduler_type: 0

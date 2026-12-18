@@ -33,6 +33,16 @@ namespace ksana_llm {
 // like python "for i in range(begin, end)"
 #define FOR_RANGE(type, i, begin, end) for (type i = begin; i < end; ++i)
 
+// Treat unset, empty and "0" as disabled; accept the conventional
+// 1/true/yes spellings (case-insensitive) as enabled.
+inline bool IsEnvEnabled(const char* env_name) {
+  const char* value = std::getenv(env_name);
+  if (value == nullptr || value[0] == '\0') {
+    return false;
+  }
+  return value[0] == '1' || value[0] == 't' || value[0] == 'T' || value[0] == 'y' || value[0] == 'Y';
+}
+
 inline int GetEnvAsPositiveInt(const std::string& env_name, int default_value) {
   const char* env_value = std::getenv(env_name.c_str());
   if (env_value == nullptr) {

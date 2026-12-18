@@ -91,7 +91,7 @@ class GlobalCacheConnectorInterface {
                                       const std::vector<void*>& block_ptrs, int* put_ok_out = nullptr) = 0;
 
   /**
-   * @brief 将 SWA block 上传到全局存储，key 用 "skv_" 命名空间。
+   * @brief 将 SWA block 上传到全局存储，key 用 "skv2_" 命名空间。
    *
    * 与主 KV 不同，这里传入的是**显式的稀疏 block 索引列表**而不是连续区间：SWA block 未压缩，
    * 字节数远大于主 KV block（DSv4 实测约 7.6 倍），全量存储会让全局 cache 占用翻倍，

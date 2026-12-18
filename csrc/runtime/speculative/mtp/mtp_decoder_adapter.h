@@ -37,6 +37,8 @@ class MtpDecoderAdapter : public SpeculativeDecoderInterface {
   // Called before main forward to handle MTP serialization (Wait/Reset)
   // and hidden buffer injection.
   void PreMainForward(SpecContext& ctx) override;
+  Status FillPrefillCache(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs, HiddenUnitDeviceBuffer* hidden_unit,
+                          std::shared_ptr<ScheduleOutput> schedule_output) override;
 
   // Wake the prev_mtp_done_ Waiter to unblock the main forward thread during stop.
   void Shutdown() override;

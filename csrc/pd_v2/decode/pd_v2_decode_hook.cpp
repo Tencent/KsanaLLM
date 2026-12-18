@@ -4,11 +4,18 @@
 #include "pd_v2/decode/pd_v2_decode_hook.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
 
+#include "configure/environment.h"
 #include "pd_v2/decode/local_load.h"
+#include "pd_v2/public/pd_v2_model_traits.h"
 #include "profiler/timer.h"
 #include "runtime/infer_request.h"
 #include "utils/logger.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 namespace pd_v2 {
@@ -33,19 +40,40 @@ size_t PdV2DecodeHook::PendingCountForTest() const {
   return completion_results_.size();
 }
 
+size_t PdV2DecodeHook::LocalDraftStepNum() const {
+  // Draft tokens this node verifies per decode step. Only mtp_step_num counts: Prefill reads its
+  // drafts from draft_tokens.mtp (InferRequest::UpdateAfterInflightTaskFinished) and the hook
+  // writes them back into draft_tokens.mtp, which is the MTP / DSpark slot. EAGLE3 consumes
+  // draft_tokens.spec instead, so counting eagle3_step_num here could only inflate
+  // remaining.draft_token_num past what EAGLE3 actually verifies. Carrying EAGLE3 drafts across
+  // the PD boundary needs the .spec slot on both sides and is not part of this feature.
+  return SchedulerConfig().mtp_step_num;
+}
+
+const BatchSchedulerConfig& PdV2DecodeHook::SchedulerConfig() const {
+  std::call_once(batch_scheduler_config_once_, [this] {
+    // The engine reads this same config at startup (inference_engine.cpp) and the getter only
+    // copies a parsed member, so a failure here is a broken process, not a recoverable state.
+    // Fail instead of degrading: silently dropping max_token_len and the drafts would let the
+    // hook keep serving with limits that no longer match the deployment.
+    const Status status = Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config_);
+    KLLM_CHECK_WITH_INFO(status.OK(), "PdV2DecodeHook: failed to read BatchSchedulerConfig: " + status.GetMessage());
+  });
+  return batch_scheduler_config_;
+}
+
 SamplingConfigWire PdV2DecodeHook::MakeWireSamplingConfig(const SamplingConfig& sc) {
   SamplingConfigWire wire;
   wire.topk = sc.topk;
   wire.topp = sc.topp;
   wire.temperature = sc.temperature;
   wire.repetition_penalty = sc.repetition_penalty;
-  // Prefill must produce exactly the tokens Decode needs to bootstrap:
-  // 1 main token + max(0, ptp_token_num) MTP/PTP drafts. ptp_token_num
-  // == -1 means "use global default" in ksana_llm semantics; for the
-  // wire we collapse that to 0 drafts so Prefill doesn't have to know
-  // the Decode-side global.
-  const int drafts = std::max(0, sc.ptp_token_num);
-  wire.max_new_tokens = 1 + drafts;
+  // Prefill produces exactly one sampled token. MTP / DSpark drafts are not
+  // sampled tokens: they come back separately (PdPrefillMetrics::draft_tokens)
+  // and Decode verifies them. ptp_token_num only sizes PTP placeholders, so it
+  // must not raise max_new_tokens either: extra tokens sampled on Prefill would
+  // be real output, and placeholders carry nothing Decode cannot regenerate.
+  wire.max_new_tokens = 1;
   wire.stop_token_ids.assign(sc.stop_token_ids.begin(), sc.stop_token_ids.end());
   wire.stop_strings = sc.stop_strings;
   wire.ignore_eos = sc.ignore_eos;
@@ -64,14 +92,14 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
   for (const auto& req : requests) {
     // pd_v2 warmup bypass: Decode warmup requests carry req_id == -1
     // (set by inference_engine.cpp::DoWarmupRun for pd_v2 DECODE role,
-    // mirroring V1 PREFILL convention). Skip the SubmitPrefillRequest
-    // round-trip and run warmup locally so Decode bring-up doesn't
-    // depend on a peer Prefill being alive at warmup time, and so the
-    // partial PD state propagation issues (kv_from_remote / kv_cached
-    // not flowing to executor) don't crash warmup before any user
-    // request arrives.
+    // same convention as the standalone (non-PD) prefill warmup). Skip
+    // the SubmitPrefillRequest round-trip and run warmup locally so
+    // Decode bring-up doesn't depend on a peer Prefill being alive at
+    // warmup time, and so the partial PD state propagation issues
+    // (kv_from_remote / kv_cached not flowing to executor) don't crash
+    // warmup before any user request arrives.
     if (req->req_id < 0) {
-      KLLM_LOG_INFO << "PdV2DecodeHook: req_id=" << req->req_id << " (warmup) → bypass Prefill, run locally";
+      KLLM_LOG_DEBUG << "PdV2DecodeHook: req_id=" << req->req_id << " (warmup) → bypass Prefill, run locally";
       continue;
     }
 
@@ -89,7 +117,7 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
       continue;
     }
 
-    // global cache 全命中 (V1 standalone 行为下): GlobalCacheFetcher 已经
+    // global cache 全命中 (与非 PD 单机模式行为一致): GlobalCacheFetcher 已经
     //   - 把 KV 数据写入 kv_cache_blocks (executor QueryAndFetch 阶段)
     //   - 把 infer_stage flip 为 kDecode
     //   - 已 AppendCachedTokens (有 cached tokens 时) 或 HandleFullPrefixCacheHit
@@ -199,6 +227,30 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
 
     SamplingConfigWire wire = MakeWireSamplingConfig(req->sampling_config);
 
+    const size_t swa_window_block_num = SwaWindowBlockNum();
+    const size_t swa_total_before = req->swa_kv_cache_block_idx_offsets.size();
+    if (swa_window_block_num > 0 && swa_total_before > swa_window_block_num && req->cache_manager != nullptr) {
+      const size_t keep_start_block_idx = req->swa_kv_cache_block_idx_offsets[swa_total_before - swa_window_block_num];
+      Status drop_status = req->cache_manager->DropUnbackedSwaBlocks(
+          req->req_id, keep_start_block_idx, req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets);
+      if (!drop_status.OK()) {
+        KLLM_LOG_WARNING << "PdV2DecodeHook: DropUnbackedSwaBlocks failed req_id=" << req->req_id
+                         << " keep_start_block_idx=" << keep_start_block_idx << ", msg=" << drop_status.GetMessage()
+                         << " → fall back to full SWA transfer";
+      } else {
+        KLLM_LOG_DEBUG << "[PD-DUMP][D-SWA裁剪] req=" << req->req_id << " W=" << swa_window_block_num
+                       << " keep_start_block_idx=" << keep_start_block_idx << " swa_blocks=" << swa_total_before
+                       << " → " << req->swa_kv_cache_block_idx_offsets.size();
+      }
+    }
+
+    // SWA 模型：携带该请求的 SWA blocks 让 peer Prefill 全量传输（c4 /
+    // c4-indexer compressor state 随 SWA block tail 一起传）。c128 compressor
+    // slot 由 BuildPrefillRequest 侧预留（它知道 per-rank device_ids）。
+    // swa_kv_cache_blocks 为空 ⇒ 非 SWA 模型 ⇒ 连接器按纯 FA 传输处理（不变）。
+    // 逻辑字段折进下面的 DecodeTopologyLite（swa_kv_block_ids /
+    // swa_cached_block_count），per-rank 物理 target 由连接器 BuildPrefillRequest 解析。
+
     // pd_v2 prefix-cache hint to peer Prefill. The cached prefix length combines:
     //   - 本地 prefix cache 命中 (req->prefix_cache_len)
     //   - global cache 部分命中 (planning_workload.prefill_start_offset 由 fetcher
@@ -208,9 +260,47 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
     // 跳过已经被 fetcher / 本地 prefix 写好的 block, 避免重算 + RDMA 覆盖.
     const int local_prefix = std::max(0, req->prefix_cache_len);
     const int fetcher_prefix = static_cast<int>(req->GetPlanningWorkload().prefill_start_offset);
-    const uint32_t decode_prefix_cache_offset = static_cast<uint32_t>(std::max(local_prefix, fetcher_prefix));
+    uint32_t decode_prefix_cache_offset = static_cast<uint32_t>(std::max(local_prefix, fetcher_prefix));
     const uint32_t block_token_num = req->block_token_num > 0 ? static_cast<uint32_t>(req->block_token_num) : 1u;
-    const uint32_t cached_block_count = decode_prefix_cache_offset / block_token_num;
+    uint32_t cached_block_count = decode_prefix_cache_offset / block_token_num;
+
+    // 注意: 这里对 DeepSeek-V4 / SWA 模型不做任何特殊处理, 上报的是真实 prefix 提示。
+    // 历史上曾对 ModelUsesDsv4Attention() 强制清零 offset/cached_block_count, 让 peer
+    // Prefill 全量重传, 其前提是 GlobalCacheQueryHook 对这类 pd_v2 Decode 请求跳过 prefix
+    // 查询、全新分配 block。上游 MR !2036 (D 节点自查 prefix cache) 已删除那个短路, D 侧
+    // 现在照常做前缀匹配并可能持有 is_shareable 的共享块 —— 此时再上报 cached=0 会让
+    // dispatcher 从 i=0 全量整块覆写别的请求正在 decode 的 KV。跳过共享前缀块的保护改由
+    // Prefill 侧承担: FA 从 i=cached_block_count 起写, SWA 按下面统计出的
+    // swa_cached_block_count 跳过头部, 并按 FA 全局索引配对。
+    //
+    // DeepSeek-V4 SWA prefix-cache 对称跳过：统计落在 prefix 命中区间内的前缀 SWA block 数。
+    // swa_kv_cache_block_idx_offsets[i] 是第 i 个 SWA block 对应的 FA 全局 block 索引；
+    // FA 前 cached_block_count 个 block 属于 prefix 命中 ⇒ offset < cached_block_count 的 SWA
+    // block 即为 prefix-cache 命中、与其他请求物理共享的块。SWA 数组按 FA 索引升序排列，命中的
+    // 前缀块必为最前面的连续段，遇到首个非命中即停。peer Prefill 会跳过这前 N 个 SWA block 的
+    // 全量整块写，避免覆盖其他请求正在 decode 的滑窗 KV（否则 decode 立即乱码/重复输出）。
+    uint32_t swa_cached_block_count = 0;
+    for (size_t i = 0; i < req->swa_kv_cache_block_idx_offsets.size(); ++i) {
+      if (req->swa_kv_cache_block_idx_offsets[i] < static_cast<size_t>(cached_block_count)) {
+        ++swa_cached_block_count;
+      } else {
+        break;
+      }
+    }
+
+    // ===== PD 传输前 (D传输前 / Decode 派发给 peer Prefill) 详细日志 =====
+    // 汇总 Decode 侧计算出的、要告诉 Prefill 的全部前缀/块信息。重点看 FA 与 SWA 的
+    // 前缀命中块数是否一致（swa_cached 是否 <= cached），以及 offsets 分布。
+    KLLM_LOG_DEBUG << "[PD-DUMP][D传输前] req=" << req->req_id << " attn_dp_group_id=" << req->attn_dp_group_id
+                   << " prefill_tokens(" << Vector2Str(prefill_tokens) << ")"
+                   << " | prefix: prefix_cache_len=" << req->prefix_cache_len
+                   << " fetcher_prefill_start_offset=" << fetcher_prefix
+                   << " decode_prefix_cache_offset=" << decode_prefix_cache_offset
+                   << " block_token_num=" << block_token_num << " cached_block_count=" << cached_block_count
+                   << " | FA kv_cache_blocks(" << Vector2Str(req->kv_cache_blocks) << ")"
+                   << " | SWA swa_kv_cache_blocks(" << Vector2Str(req->swa_kv_cache_blocks) << ")"
+                   << " swa_kv_cache_block_idx_offsets(" << Vector2Str(req->swa_kv_cache_block_idx_offsets) << ")"
+                   << " swa_cached_block_count=" << swa_cached_block_count;
 
     // GlobalCacheQueryHook 是 KV block 分配的单一所有者 (hook_idx=0)。pd_v2 Decode 角色下
     // 它在 alloc 失败时会自行挂起重试 (defer_admission_on_block_full), 因此能走到这里的 req
@@ -224,9 +314,24 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
       continue;
     }
 
+    DecodeTopologyLite topo;
+    topo.attn_dp_group_id = static_cast<uint32_t>(req->attn_dp_group_id);
+    topo.cached_block_count = cached_block_count;
+    topo.decode_prefix_cache_offset = decode_prefix_cache_offset;
+    // DeepSeek-V4 logical SWA fields fold onto the topology: block ids ride the
+    // stage payload, swa_cached_block_count rides the topology header; per-rank
+    // physical SWA/compressor bases are resolved in BuildPrefillRequest.
+    topo.swa_kv_block_ids = req->swa_kv_cache_blocks;
+    topo.swa_block_idx_offsets.reserve(req->swa_kv_cache_block_idx_offsets.size());
+    for (size_t offset : req->swa_kv_cache_block_idx_offsets) {
+      topo.swa_block_idx_offsets.push_back(static_cast<uint32_t>(offset));
+    }
+    KLLM_CHECK_WITH_INFO(topo.swa_kv_block_ids.size() == topo.swa_block_idx_offsets.size(),
+                         FormatStr("PdV2DecodeHook: req_id=%ld SWA ids/offsets size mismatch: %zu != %zu", req->req_id,
+                                   topo.swa_kv_block_ids.size(), topo.swa_block_idx_offsets.size()));
+    topo.swa_cached_block_count = swa_cached_block_count;
     Status s = connector_->SubmitPrefillRequest(static_cast<uint64_t>(req->req_id), prefill_tokens,
-                                                req->kv_cache_blocks, wire, req->attn_dp_group_id, cached_block_count,
-                                                decode_prefix_cache_offset, &PdV2DecodeHook::OnPrefillComplete,
+                                                req->kv_cache_blocks, wire, topo, &PdV2DecodeHook::OnPrefillComplete,
                                                 /*ctx=*/this);
 
     if (!s.OK()) {
@@ -251,7 +356,7 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
     // T2: request dispatched to peer Prefill (RDMA flight window opens here).
     StampOnce(req->pd_v2.prefill_dispatched_time_us);
     // PD 链路关键点[1/4]: decode 已受理请求并派发给 peer Prefill (保留 INFO 便于阻塞定位)。
-    KLLM_LOG_INFO << "PdV2DecodeHook: req_id=" << req->req_id << " submitted to peer Prefill, waiting for complete";
+    KLLM_LOG_DEBUG << "PdV2DecodeHook: req_id=" << req->req_id << " submitted to peer Prefill, waiting for complete";
     result[req->req_id] = NextStep{NextStepAction::kWaitAsyncResult, 0};
   }
   return result;
@@ -266,6 +371,15 @@ void PdV2DecodeHook::OnPrefillComplete(uint64_t req_id, PdCompleteStatus status,
     KLLM_LOG_ERROR << "PdV2DecodeHook::OnPrefillComplete: null ctx for req_id=" << req_id;
     return;
   }
+
+  // ===== PD 接收后 (D接收后 / Decode 收到 Prefill 完成回调，KV/首 token 已落地) 详细日志 =====
+  KLLM_LOG_DEBUG << "[PD-DUMP][D接收后] req=" << req_id << " status=" << static_cast<int>(status)
+                 << " prefill_peer=" << prefill_peer << " generated_tokens(" << Vector2Str(generated_tokens) << ")"
+                 << " | pf_metrics: prefix_hit=" << prefill_metrics.prefix_cache_hit_tokens
+                 << " queue_us=" << prefill_metrics.queue_us << " compute_us=" << prefill_metrics.compute_us
+                 << " send_us=" << prefill_metrics.send_us << " draft_tokens("
+                 << Vector2Str(prefill_metrics.draft_tokens) << ")";
+
   {
     std::lock_guard<std::mutex> lk(self->mu_);
     PendingResult pr;
@@ -354,6 +468,17 @@ ReqIdToNextStep PdV2DecodeHook::UpdateAsyncResult(const std::vector<AsyncTaskRes
       (*req->req_ctx)["pd_v2_prefill_peer"] = pr.prefill_peer;
     }
 
+    // DeepSeek-V4 PP cross-stage compressor slot: stamp the chief-reserved slot K onto the
+    // request's own decode topology BEFORE it re-enters EDS for its first decode forward.
+    // This is the ONLY moment K reaches the remote PP worker: the entry decode InferRequest's
+    // topology is otherwise empty (model_driver only populates it on the Prefill path), so
+    // the ScheduleOutput serialized to the worker carries K solely via this header scalar.
+    // The worker's inflight_resource adopts it (AllocWithSlot) instead of self-allocating a
+    // divergent slot, which would read stale compressor state Prefill never wrote (garble).
+    if (pr.prefill_metrics.decode_compressor_slot >= 0) {
+      req->pd_v2.decode_topology.pd_v2_compressor_slot = pr.prefill_metrics.decode_compressor_slot;
+    }
+
     // User cancel / EDS timeout while WAITING_KVCACHE, or non-OK Prefill status.
     const bool pending_stop = req->pd_v2.pending_stop;
     if (pending_stop || pr.status != PdCompleteStatus::kOk || pr.generated_tokens.empty()) {
@@ -367,13 +492,58 @@ ReqIdToNextStep PdV2DecodeHook::UpdateAsyncResult(const std::vector<AsyncTaskRes
     // Splice generated tokens into req. Order matters: append output
     // first so streaming sees the new token before we flip infer_stage
     // (which makes EDS route to decoding_reqs on the next sweep).
+    // Every generated token is a sampled token, so all of them are output
+    // (a peer that predates max_new_tokens = 1 may still return several).
+    size_t out_token_num = 0;
     {
       std::lock_guard<std::mutex> ol(req->output_mutex);
-      req->output_tokens.push_back(pr.generated_tokens[0]);
+      req->output_tokens.insert(req->output_tokens.end(), pr.generated_tokens.begin(), pr.generated_tokens.end());
+      // Read the size inside the lock: output_tokens is guarded by output_mutex for its whole
+      // lifetime (the abort path and the streaming snapshot both touch it concurrently).
+      out_token_num = req->output_tokens.size();
     }
-    if (pr.generated_tokens.size() > 1) {
-      // MTP drafts produced by Prefill's first-step + MTP forward.
-      req->draft_tokens.mtp.assign(pr.generated_tokens.begin() + 1, pr.generated_tokens.end());
+    // These tokens never pass through a local sampling step, so the finish checks that run after
+    // one (stop token in UpdateAfterInflightTaskFinished, max_new_tokens / max_token_len in
+    // IsRequestFinished) do not see them, and a request already complete here would decode at
+    // least one extra token. Same three conditions as request_finish_checker.h; stop_token_ids
+    // already excludes EOS under ignore_eos.
+    const auto& stop_ids = req->sampling_config.stop_token_ids;
+    const bool first_token_stops =
+        std::find(stop_ids.begin(), stop_ids.end(), pr.generated_tokens.back()) != stop_ids.end();
+    const bool reached_max_new_tokens =
+        req->sampling_config.max_new_tokens > 0 &&
+        out_token_num >= req->input_tokens.size() + req->sampling_config.max_new_tokens;
+    const bool reached_max_token_len =
+        SchedulerConfig().max_token_len > 0 && out_token_num >= SchedulerConfig().max_token_len;
+    if (first_token_stops || reached_max_new_tokens || reached_max_token_len) {
+      // Ends through HandleHookFailAndEnd, which keeps an OK status for a request the hook
+      // completed and releases the KV blocks Prefill wrote; nothing is left to decode.
+      req->MarkCompletedBeforeDecode();
+      req->draft_tokens.clear();
+      // HandleHookFailAndEnd does not run IsRequestFinished, the only other writer of
+      // finish_reason, so write it here or the client sees an empty reason — which
+      // Request::finish_reasons defines as "still generating". Same stop/length wording
+      // and the same EOS-wins-over-length precedence as request_finish_checker.h.
+      {
+        std::lock_guard<std::mutex> ol(req->output_mutex);
+        req->finish_reason = first_token_stops ? "stop" : "length";
+      }
+      KLLM_LOG_SCHEDULER << "PdV2DecodeHook: req_id=" << req_id << " finished by the Prefill token(s) ("
+                         << (first_token_stops        ? "stop token"
+                             : reached_max_new_tokens ? "max_new_tokens"
+                                                      : "max_token_len")
+                         << ")";
+      result[req->req_id] = NextStep{NextStepAction::kFailAndEnd, 0};
+      continue;
+    }
+    // MTP / DSpark drafts Prefill proposed after its last token. They are only
+    // valid right after a single sampled token, and only as many as this node's
+    // speculative decoder verifies per step (decode buffers are sized for that).
+    req->draft_tokens.clear();
+    if (pr.generated_tokens.size() == 1 && !pr.prefill_metrics.draft_tokens.empty()) {
+      const size_t max_drafts = LocalDraftStepNum();
+      const auto& drafts = pr.prefill_metrics.draft_tokens;
+      req->draft_tokens.mtp.assign(drafts.begin(), drafts.begin() + std::min(drafts.size(), max_drafts));
     }
     // pd_v2 cache contract: peer Prefill RDMA-wrote K/V for the prompt
     // (positions 0..N-1). The first token Prefill sampled (= Paris) is
@@ -432,7 +602,7 @@ ReqIdToNextStep PdV2DecodeHook::UpdateAsyncResult(const std::vector<AsyncTaskRes
     remaining.prefill_token_num = 0;
     remaining.prefill_start_offset = prefill_tokens.size();
     remaining.generated_token_num = req->generated_tokens.size();
-    remaining.draft_token_num = 0;
+    remaining.draft_token_num = req->draft_tokens.size();
     req->SetRemainingWorkload(remaining);
 
     // TTFT critical: wake the streaming iterator immediately, do NOT
@@ -441,7 +611,7 @@ ReqIdToNextStep PdV2DecodeHook::UpdateAsyncResult(const std::vector<AsyncTaskRes
     req->NotifyStep();
 
     KLLM_LOG_SCHEDULER << "PdV2DecodeHook: req_id=" << req_id << " completed with " << pr.generated_tokens.size()
-                       << " tokens, flipped to kDecode";
+                       << " tokens and " << req->draft_tokens.size() << " draft tokens, flipped to kDecode";
     result[req->req_id] = NextStep{NextStepAction::kContinue, 0};
   }
   return result;

@@ -16,8 +16,7 @@ class ExpertParallelManager;
 class MoeLayerFactory {
  public:
   typedef std::shared_ptr<BaseMoeLayer> (MoeLayerFactory::*BuildLayerFunc)();
-  MoeLayerFactory(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                  std::shared_ptr<Context> context);
+  MoeLayerFactory(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context);
 
   ~MoeLayerFactory() {}
 
@@ -41,7 +40,7 @@ class MoeLayerFactory {
  private:
   std::shared_ptr<Context> context_;
   int rank_;
-  ModelConfig model_config_;
+  const BaseModelConfig* base_cfg_ = nullptr;
   RuntimeConfig runtime_config_;
 
   // map key: {weight_type, input_type, output_type, quant_mode, backend}

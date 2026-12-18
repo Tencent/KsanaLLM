@@ -5,9 +5,6 @@
  * real EventDrivenScheduleProcessor instances wired together through a
  * test-only FakePdV2Connector pairing, replacing the real
  * MooncakeEngineConnector + fake_tent + Redis discovery stack.
- *
- * See spec/scheduler/TAPD-1070131059135905223-pd-multi-scheduler-test/
- * 1-change-plan.md §A.6 / §B for the full design rationale.
  * ==============================================================================*/
 #pragma once
 
@@ -76,8 +73,7 @@ class FakePdV2Connector : public PdV2ConnectorInterface {
   bool CanAccept(uint64_t req_id, uint32_t input_token_count) override;
   Status SubmitPrefillRequest(uint64_t req_id, const std::vector<int>& input_tokens,
                               const std::vector<int>& kv_pool_block_ids, const SamplingConfigWire& sampling_config,
-                              uint32_t attn_dp_group_id, uint32_t cached_block_count,
-                              uint32_t decode_prefix_cache_offset, PdRequestCompleteCb on_complete,
+                              const DecodeTopologyLite& decode_topology, PdRequestCompleteCb on_complete,
                               void* ctx) override;
   bool HasHealthyPrefillPeer() const override;
   Status Release(uint64_t req_id) override;
@@ -300,7 +296,7 @@ class PdV2PrefillIntakeAdapter {
 
  private:
   struct PendingMeta {
-    std::vector<DecodeTargetLite> decode_targets;
+    DecodeTopologyLite decode_topology;
     std::string decode_engine_inference_addr;
     uint32_t input_token_num = 0;
     // Prompt-span KV contents captured by SnapshotPrefillKv; consumed by

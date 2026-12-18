@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -107,8 +108,16 @@ void SerializeVector(const std::vector<T>& vec, void* ptr, size_t& offset) {
   size_t vec_size = vec.size();
   SerializePod<size_t>(vec_size, ptr, offset);
 
-  for (const T& v : vec) {
-    SerializePod<T>(v, ptr, offset);
+  if constexpr (std::is_trivially_copyable_v<T>) {
+    if (vec_size > 0) {
+      uint8_t* dst = reinterpret_cast<uint8_t*>(ptr) + offset;
+      memcpy(dst, vec.data(), vec_size * sizeof(T));
+      offset += vec_size * sizeof(T);
+    }
+  } else {
+    for (const T& v : vec) {
+      SerializePod<T>(v, ptr, offset);
+    }
   }
 }
 
@@ -126,10 +135,19 @@ template <typename T>
 void DeserializeVector(std::vector<T>& vec, const void* ptr, size_t& offset) {
   size_t vec_size = DeserializePod<size_t>(ptr, offset);
 
-  vec.clear();
-  for (size_t i = 0; i < vec_size; ++i) {
-    T v = DeserializePod<T>(ptr, offset);
-    vec.push_back(v);
+  if constexpr (std::is_trivially_copyable_v<T>) {
+    vec.resize(vec_size);
+    if (vec_size > 0) {
+      const uint8_t* src = reinterpret_cast<const uint8_t*>(ptr) + offset;
+      memcpy(vec.data(), src, vec_size * sizeof(T));
+      offset += vec_size * sizeof(T);
+    }
+  } else {
+    vec.clear();
+    for (size_t i = 0; i < vec_size; ++i) {
+      T v = DeserializePod<T>(ptr, offset);
+      vec.push_back(v);
+    }
   }
 }
 

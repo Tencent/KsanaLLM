@@ -27,12 +27,25 @@ DirectCacheManager::DirectCacheManager(const CacheManagerConfig& cache_manager_c
     swa_cache_manager_ =
         std::make_unique<SWACacheManager>(swa_block_allocator_group, cache_manager_config_.sliding_window_size,
                                           cache_manager_config_.block_token_num, is_contiguous_swa_mode);
+    // Kunlun bounded replay maps every below-floor window slot to the reserved zero block (physical row 0).
+    // ReserveReplayZeroBlock is a no-op on backends that do not map a zero row.
+    if (cache_manager_config_.enable_request_private_swa || cache_manager_config_.enable_swa_encoder_replay) {
+      swa_cache_manager_->ReserveReplayZeroBlock();
+    }
   }
 
   if (mamba_block_allocator_group != nullptr) {
     mamba_cache_manager_ = std::make_unique<MambaCacheManager>(mamba_block_allocator_group);
   }
 }
+
+DirectCacheManager::~DirectCacheManager() { KLLM_LOG_DEBUG << "DirectCacheManager destroyed."; }
+
+bool DirectCacheManager::TryReserveDummyPage(DirectCachedBlock* /*cached_block*/, int /*memory_block_id*/) {
+  return false;
+}
+
+void DirectCacheManager::CheckDummyReservation() {}
 
 void DirectCacheManager::InitializeCachedBlocks() {
   size_t total_device_block_num = block_allocator_group_->GetDeviceBlockAllocator()->GetFreeBlockNumber();
@@ -44,8 +57,12 @@ void DirectCacheManager::InitializeCachedBlocks() {
     std::vector<int> blocks;
     block_allocator_group_->GetDeviceBlockAllocator(0)->AllocateBlocks(1, blocks);
     cached_block->memory_block_id = blocks[0];
+    if (TryReserveDummyPage(cached_block, blocks[0])) {
+      continue;
+    }
     free_cached_blocks_.push(cached_block);
   }
+  CheckDummyReservation();
   KLLM_LOG_DEBUG << "DirectCacheManager initialized, device num:" << block_device_num_
                  << ", device block num:" << free_cached_blocks_.size()
                  << ", host block num:" << block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber();
@@ -67,17 +84,18 @@ size_t DirectCacheManager::GetUsedBlockNumber() {
   return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::GetDeviceUsedBlockNumber() - GetUsableBlockNumber();
 }
 
-size_t DirectCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens, size_t mtp_step_num) {
+size_t DirectCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens, size_t draft_token_num) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     KLLM_THROW(FormatStr("Get step block num of req error, req %d is not exist.", req_id));
   }
   const size_t block_token_num = cache_manager_config_.block_token_num;
-  // input 和 mtp_step_num 分别按 block 向上取整，保证 MTP lookahead 使用独立 block。
+  // 统一 draft 的计数接口
+  // input 和 draft_token_num 分别按 block 向上取整，保证 draft lookahead 使用独立 block。
   // hook fast-path 与 backend fallback 都走这个入口，避免 pd_v2 dispatcher 两侧 block 计数不一致。
   const size_t input_blocks = (input_token_lens + block_token_num) / block_token_num;
-  const size_t mtp_blocks = (mtp_step_num + block_token_num - 1) / block_token_num;
-  const size_t total_require_block_num = input_blocks + mtp_blocks;
+  const size_t draft_blocks = (draft_token_num + block_token_num - 1) / block_token_num;
+  const size_t total_require_block_num = input_blocks + draft_blocks;
   return total_require_block_num <= it->second->cached_blocks.size()
              ? 0
              : total_require_block_num - it->second->cached_blocks.size();
@@ -88,7 +106,8 @@ size_t DirectCacheManager::GetRequestStepBlockNumberForOneNextToken(int64_t req_
   if (it == cached_requests_.end()) {
     KLLM_THROW(FormatStr("Get step block number for req %d error, req not exist.", req_id));
   }
-  return ((it->second->kvcached_token_num + 1) % cache_manager_config_.block_token_num == 0) ? 1 : 0;
+  const size_t block_token_num = cache_manager_config_.block_token_num;
+  return ((it->second->kvcached_token_num + 1) % block_token_num == 0) ? 1 : 0;
 }
 
 Status DirectCacheManager::GetRequestPrefixBlockNumber(int64_t req_id, const std::vector<int>& input_token_ids,
@@ -162,17 +181,16 @@ Status DirectCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
   // post-allocation FA count (old_size + block_num) without actually allocating first.
   std::vector<int> positions_to_allocate;
   if (swa_cache_manager_ != nullptr) {
-    // swa_right_block = total FA blocks AFTER this allocation round.
     const size_t swa_right_block = cached_request->cached_blocks.size() + block_num;
+    const size_t swa_cur_block = cached_request->cached_blocks.size();
     const size_t sliding_window_blocks =
         (cache_manager_config_.sliding_window_size + cache_manager_config_.block_token_num - 1) /
             cache_manager_config_.block_token_num +
         1;
     const size_t minimum_swa_block_num = std::min(block_num, sliding_window_blocks);
 
-    if (swa_cache_manager_->GetAllocatableSWACache(req_id, cached_request->cached_blocks.size(), swa_right_block,
-                                                   minimum_swa_block_num, /*disable_swa_block_num_adjust*/ false,
-                                                   positions_to_allocate,
+    if (swa_cache_manager_->GetAllocatableSWACache(req_id, swa_cur_block, swa_right_block, minimum_swa_block_num,
+                                                   /*disable_swa_block_num_adjust*/ false, positions_to_allocate,
                                                    cached_request->swa_window_fa_block_ids) < 0) {
       return Status(RET_OUT_OF_DEVICE_MEMORY,
                     FormatStr("GetAllocatableSWACache for req %d failed, no enough SWA blocks.", req_id));
@@ -183,9 +201,8 @@ Status DirectCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
   if (mamba_cache_manager_ != nullptr) {
     Status status = mamba_cache_manager_->AllocateRequestMambaBlock(req_id, mamba_kv_cache_block_id);
     if (!status.OK()) {
-      return Status(status.GetCode(),
-                    FormatStr("Allocate mamba working block for req %d failed: %s", req_id,
-                              status.GetMessage().c_str()));
+      return Status(status.GetCode(), FormatStr("Allocate mamba working block for req %d failed: %s", req_id,
+                                                status.GetMessage().c_str()));
     }
   }
 
@@ -207,7 +224,7 @@ Status DirectCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
 
   // Allocate SWA blocks at the queried positions and record them in the window tracking arrays.
   for (int pos : positions_to_allocate) {
-    const size_t fa_block_id = cached_request->cached_blocks[pos]->block_id;
+    const size_t fa_block_id = cached_request->cached_blocks[static_cast<size_t>(pos)]->block_id;
     int swa_mem_id = swa_cache_manager_->AllocateSWABlock(req_id, fa_block_id, static_cast<size_t>(pos));
     if (swa_mem_id < 0) {
       return Status(RET_OUT_OF_DEVICE_MEMORY, FormatStr("AllocateSWABlock at pos %d for req %d failed.", pos, req_id));
@@ -281,7 +298,8 @@ void DirectCacheManager::DestroyFinishedRequest(int64_t req_id) {
 Status DirectCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
                                                size_t shareable_kvcache_token_num, std::vector<int>& req_block_ids,
                                                bool& block_merged, std::vector<int>& swa_req_block_ids,
-                                               std::vector<size_t>& swa_block_idx_offsets) {
+                                               std::vector<size_t>& swa_block_idx_offsets,
+                                               bool /*defer_merged_block_recycle*/) {
   block_merged = false;
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
@@ -297,6 +315,8 @@ Status DirectCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
   }
 
   DirectCachedRequest* cached_request = it->second.get();
+  // swa_window_block_idxs (idxs below) holds SWA block indices; one index unit covers exactly the
+  // physical block_token_num global tokens.
   const size_t block_token_num = cache_manager_config_.block_token_num;
 
   // Compute the SWA window left boundary block index.
@@ -384,6 +404,17 @@ Status DirectCacheManager::DropUnbackedSwaBlocks(int64_t req_id, size_t keep_sta
 
 bool DirectCacheManager::IsPrefixCachingEnabled() {
   return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::IsPrefixCachingEnabled();
+}
+
+void DirectCacheManager::AddBatchShared(int64_t req_id, const std::vector<int>& input_token_ids,
+                                        const size_t shared_token_num, const size_t seq_token_num,
+                                        const size_t logits_slice_begin, std::vector<int64_t>& shared_req_ids) {
+  BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::AddBatchShared(
+      req_id, input_token_ids, shared_token_num, seq_token_num, logits_slice_begin, shared_req_ids);
+}
+
+void DirectCacheManager::ClearBatchShared() {
+  BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::ClearBatchShared();
 }
 
 }  // namespace ksana_llm

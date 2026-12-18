@@ -5,7 +5,6 @@
 
 #include <vector>
 
-#include "configure/model_config.h"
 #include "configure/schedule_config_parser.h"
 #include "models/base/attention_meta/attention_meta.h"
 
@@ -24,6 +23,15 @@ struct MLASharedAttentionMeta {
   Tensor chunk_kv_batch_starts_host;      // HOST, INT32, [max_batch_size + 1]
   Tensor chunk_kv_cu_extend_lens_tensor;  // DEVICE, INT32, [2 * max_batch_size]
   Tensor chunk_kv_cu_seq_lens_tensor;     // DEVICE, INT32, [2 * max_batch_size]
+#ifdef ENABLE_KUNLUN
+  // Per-chunk cross-attention max_seq hints (Kunlun two-step MLA prefill). Filled in PrepareChunkKV
+  // alongside the batch_starts: q side = max q_len (new tokens) over the chunk's requests; kv side =
+  // max PREFIX length over the chunk's requests (Kunlun cross-attn attends prefix-only KV, so this is
+  // max(total_len - q_len), NOT max total_len as NVIDIA's absorb path would use). HOST, INT32,
+  // [max_batch_size] (one entry per chunk, at most batch_size chunks).
+  Tensor chunk_kv_max_q_host;
+  Tensor chunk_kv_max_prefix_host;
+#endif
 
   // Intermediate host staging vectors that must outlive the async H2D memcpy.
   std::vector<int> chunk_kv_cu_extend_lens_list;
@@ -32,9 +40,8 @@ struct MLASharedAttentionMeta {
   // Maximum total KV tokens allowed per chunk (0 means chunking is disabled).
   int max_chunked_kv_tokens = 0;
 
-  // Allocates MLA tensors based on model/runtime config. No-op when use_mla is false.
-  void Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config, size_t decode_token_num_threshold,
-            int rank);
+  // Allocates MLA tensors based on model/runtime config. No-op when mla is nullptr.
+  void Init(const RuntimeConfig& runtime_config, size_t decode_token_num_threshold, int rank);
 };
 
 }  // namespace ksana_llm

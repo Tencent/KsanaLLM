@@ -34,15 +34,31 @@
 
 - LLaMA 7B/13B & LLaMA-2 7B/13B & LLaMA3 8B/70B
 - Baichuan1 7B/13B & Baichuan2 7B/13B
-- Qwen 7B/14B & QWen1.5 7B/14B/72B/110B QWen-VL
+- Qwen 7B/14B & Qwen1.5 7B/14B/72B/110B & Qwen-VL & Qwen2 / Qwen2-VL / Qwen2-MoE & Qwen3 / Qwen3-MoE & Qwen3.5 / Qwen3.5-MoE
 - Yi1.5-34B
-- DeepSeek V3/R1
+- DeepSeek V2 / V3 / R1 / V3.2 / V4 / V4.1
+- Kimi K2 / K2.5 / Kimi-Linear
+- GLM-4-MoE / GLM5 / GLM5.3 / GLM5.3-Flash
+- Hunyuan-Turbo / Hunyuan V3 / ARC-Hunyuan-Video
+- ChatGLM、InternLM2、InternLM-XComposer2、Mixtral、GPT-MoE、MiniCPM / BGE-Reranker
+
+可接受的 `model_type` 取值由 `csrc/models/base/model_arch.cpp` 中的内置表定义，不在表中的模型类型会在加载模型时以 `Not supported model type` 报错退出。如果新模型与已支持模型结构相同、只是权重名字不同，通常只需要提供一份 JSON 权重映射，详见 [Optional Weigth Map Guide](python/weight_map/README.md)。
 
 **支持的硬件**
 
- - Nvidia GPUs: A10, A100, L40, L20, H20
+ - Nvidia GPUs: A100 (SM80)、A10 (SM86)、L20 / L40 (SM89)、H20 (SM90a)、RTX Pro 5000 (SM120 / SM120a)
  - Huawei Ascend NPUs: 910B2C
  - Kunlunxin XPU: P800
+
+`-DSM=` 可取 `80`、`86`、`89`、`90`、`90a`、`120`、`120a`，也支持用逗号分隔的多架构编译，例如 `-DSM=80,89,90a`。可取值定义在 `cmake/nvidia.cmake`。
+
+CUDA 11.8 及以上会打开 FP8 算子(`-DENABLE_FP8`)。DeepGEMM 与 multicast 算子仅在架构列表包含 SM90 或 SM90a 时编译。CUDA 13.0 同样支持：该版本把 CCCL 头文件(`thrust`、`cub`、`nv`)移到了 `${CUDA_PATH}/include/cccl`，`cmake/nvidia.cmake` 会自动识别这一布局。
+
+**SM120 使用限制（消费级 Blackwell，例如 RTX Pro 5000）：**
+
+ - `fa4`(`flash_attn.cute`) 是 SM120 上唯一可用的 attention 实现。`fa3` 依赖 `wgmma` 指令，在 SM120 上无法执行。
+ - SM120 上的 `fa4` 不支持 paged KV cache，需要设置 `enable_blocked_multi_token_forwarding_kv: false`，因此 SM120 目前不支持 MTP。
+ - `fa4` 是 JIT 实现，首次推理存在编译延迟，压测性能前请先做预热。
 
 ## 使用
 
@@ -68,17 +84,29 @@ docker run \
 pip install -r requirements.txt
 ```
 
-#### 1.2 直接使用内部英伟达GPU镜像（H20）
+`docker/Dockerfile.gpu` 基于 `nvcr.io/nvidia/pytorch:25.01-py3`(Ubuntu 24.04、CUDA 12.8、Python 3.12)，并从源码编译 `vllm_flash_attn-2.6.2+cu128`。
 
-1. 内部镜像名称：
+#### 1.2 直接使用内部英伟达GPU镜像
+
+1. 内部镜像名称（A10/H20 / cuda-128）：
 
 ```bash
-mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2
+mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.17 
 ```
 
-2. 容器创建：
+2. 内部镜像名称（cuda-130，Python 3.12 / torch 2.12.1 / triton 3.7.1）：
+
 ```bash
- sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia  mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2 /bin/bash
+mirrors.tencent.com/todacc/venus-trpc-python-cu13.0-base:0.1.1
+```
+
+3. 容器创建：
+```bash
+ # A10/L20/L40/H20 / cuda-124
+ sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia  mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.17 /bin/bash
+
+ # cuda-130
+ sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia  mirrors.tencent.com/todacc/venus-trpc-python-cu13.0-base:0.1.1 /bin/bash
  ```
 
 #### 1.3 直接使用腾讯云GPU镜像
@@ -99,6 +127,8 @@ nvidia-docker run \
 # goto KsanaLLM root directory 
 pip install -r requirements.txt
 ```
+
+`docker/Dockerfile.tencentos4.gpu` 基于 `tencentos/tencentos4-minimal`，固定使用 `cuda-toolkit-12-4`、`cudnn9-cuda-12-4` 与 `torch==2.6.0+cu124`。服务层依赖的 Python 包版本固定在 `requirements.txt`（当前为 `transformers==5.2.0`、`openai==1.93.3`、`fastapi==0.110.0`、`tritonclient[grpc]==2.41.0`）。
 
 #### 1.4 华为昇腾 NPU
 
@@ -215,18 +245,16 @@ cmake -DSM=86 -DWITH_TESTING=ON -DWITH_INTERNAL_LIBRARIES=ON .. && make -j32
 
 Global Cache Connector 使用 [Mooncake Store](https://github.com/kvcache-ai/Mooncake) 作为存储后端，基于 RDMA 实现 KV cache 全局存取。
 
-**前置依赖：编译 Mooncake v0.3.9**
-
-```bash
-git clone https://github.com/kvcache-ai/Mooncake.git
-cd Mooncake
-git checkout v0.3.9
-
-mkdir build && cd build
-cmake .. -DUSE_CUDA=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-    -DBUILD_TESTING=OFF -DENABLE_TESTS=OFF
-make -j$(nproc)
-```
+**Mooncake 由 CMake 自动拉取并编译。** 配置阶段会把 Mooncake 按固定 ref
+`v0.3.14-rc1` clone 到 `build/third_party/install/mooncake_pd_v2`，并编译到
+`build/third_party/build/mooncake_store`。这份源码树和 ref 与 pd_v2 传输后端
+共用（见 `cmake/external/mooncake.cmake`），全仓只有一份 Mooncake
+checkout，也只有一次 Mooncake 子构建：`USE_MOONCAKE_REAL_STORE=ON` 时子构建是
+整个 monorepo（`build/third_party/build/mooncake_store`），其产物已覆盖 pd_v2
+所需；关闭该选项、只启用 pd_v2 时，子构建只编译成本低得多的
+`mooncake-transfer-engine` 子树（`build/third_party/build/mooncake_pd_v2`）。
+可用 `-DPD_V2_MOONCAKE_REF=<tag 或 sha>` 覆盖 ref（会同时影响
+**两个**使用方）。
 
 **启用 Mooncake 真实后端编译 KsanaLLM**
 
@@ -235,19 +263,27 @@ cd ${GIT_PROJECT_REPO_ROOT}/build
 
 cmake -DSM=90a -DCMAKE_BUILD_TYPE=Release \
     -DUSE_MOONCAKE_REAL_STORE=ON \
-    -DMOONCAKE_SOURCE_ROOT=/path/to/Mooncake \
     .. && make -j$(nproc)
 ```
 
 | CMake 变量 | 是否必须 | 说明 |
 |---|---|---|
 | `USE_MOONCAKE_REAL_STORE` | 是 | 设为 `ON` 启用真实 Mooncake Store 后端（默认 `OFF`，使用 mock 后端） |
-| `MOONCAKE_SOURCE_ROOT` | 是 | Mooncake 源码根目录（用于定位头文件）。必须处于 `v0.3.9` tag，CMake 会校验 git tag，版本不匹配会报错 |
-| `MOONCAKE_BUILD_ROOT` | 否 | Mooncake 编译产物目录（用于定位库文件），默认为 `${MOONCAKE_SOURCE_ROOT}/build` |
+| `PD_V2_MOONCAKE_REF` | 否 | 要拉取的 Mooncake git ref，默认 `v0.3.14-rc1-ksana.2`，与 pd_v2 后端共用 |
+| `MOONCAKE_SOURCE_ROOT` | 否 | 复用已有的 Mooncake checkout，跳过拉取。必须处于上述 ref；不匹配时 CMake 只告警并回退到自动拉取的版本 |
+| `MOONCAKE_BUILD_ROOT` | 否 | 该 checkout 的编译产物目录，默认为 `${MOONCAKE_SOURCE_ROOT}/build` |
 
 **独立编译（不依赖 KsanaLLM 整体构建）**
 
-单独编译 `libglobal_cache_connector.so`：
+`csrc/global_cache_connector/CMakeLists.standalone.txt` 可以单独编译
+`libglobal_cache_connector.so`。使用前需要把它覆盖成该目录下的
+`CMakeLists.txt`——`cmake <目录>` 只会读 `CMakeLists.txt`，也就是整体构建用的
+那一份。
+
+> 注意：除 Mooncake 接线外，这份独立配置目前已经落后：
+> `mooncake_mock_connector.cpp` / `mooncake_connector.cpp` 会包含
+> `csrc/device/*`，需要 `ENABLE_CUDA`/`ENABLE_ACL`/… 开关和只有整体构建才提供的
+> `device` 库。除非你愿意自己补齐，否则请用整体构建。
 
 ```bash
 mkdir build && cd build
@@ -258,12 +294,21 @@ cmake ../csrc/global_cache_connector/ \
     -DSTANDALONE_BUILD=ON
 make -j$(nproc)
 
-# 启用真实 Mooncake Store 后端
+# 启用真实 Mooncake Store 后端。独立编译不会自动拉取/编译 Mooncake，
+# 需要显式指向一份 v0.3.14-rc1 的已编译产物（例如整体构建生成的那份）。
 cmake ../csrc/global_cache_connector/ \
     -DUSE_MOONCAKE_REAL_STORE=ON \
-    -DMOONCAKE_SOURCE_ROOT=/path/to/Mooncake
+    -DMOONCAKE_SOURCE_ROOT=<ksana build>/third_party/install/mooncake_pd_v2 \
+    -DMOONCAKE_BUILD_ROOT=<ksana build>/third_party/build/mooncake_store \
+    -DMOONCAKE_DEPS_PREFIX=<ksana build>/third_party/install/mooncake_pd_v2_deps \
+    -DMSGPACK_INCLUDE_DIR=<ksana build>/third_party/install/msgpack/include
 make -j$(nproc)
 ```
+
+`MOONCAKE_DEPS_PREFIX` 可选：给了就从该前缀取
+glog/gflags/jsoncpp/yaml-cpp/hiredis/zstd/xxhash/liburing 的私有静态库（与整体
+构建同样的隔离方式），不给则用宿主机的共享库。`MSGPACK_INCLUDE_DIR` 仅在宿主机
+include 路径上没有 `msgpack.hpp` 时才需要。
 
 **运行时启用 Global Cache**
 
@@ -324,7 +369,7 @@ python serving_server.py \
 #### 4.1 单机执行
 
 ```bash
-cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+cd ${GIT_PROJECT_REPO_ROOT}/python
 ln -s ${GIT_PROJECT_REPO_ROOT}/build/lib .
 
 # download huggingface model for example:
@@ -360,7 +405,7 @@ python serving_server.py \
 
 ```bash
 # open another session
-cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+cd ${GIT_PROJECT_REPO_ROOT}/python
 python serving_generate_client.py --port 8080
 ```
 
@@ -369,6 +414,30 @@ forward推理测试（单轮推理，无采样）
 ```bash
 python serving_forward_client.py --port 8080
 ```
+
+##### 同时启动 HTTP 和 gRPC
+
+编译时启用 `-DWITH_GRPC_ENDPOINT=ON`。HTTP 使用 `--port`，原生 `ksana.engine.KsanaEngine` gRPC 服务使用 `--grpc-port`（也可写作 `--grpc_port`）。
+
+构建包含 gRPC 的 wheel 时，在 `CMAKE_ARGS` 中设置 `-DWITH_GRPC_ENDPOINT=ON`。离线构建还需用
+`-DKSANA_GRPC_SOURCE_DIR=/path/to/grpc` 指向包含子模块的 gRPC 源码。使用 `-DWITH_GRPC_ENDPOINT=ON -DWITH_TESTING=ON`
+配置 CMake 后，可通过 `cmake --build <build> --target grpc_server_test` 和
+`ctest --test-dir <build> -R '^grpc_server_test$' --output-on-failure` 运行 gRPC 服务测试。
+
+```bash
+python python/serving_server.py --config_file /path/to/ksana_llm.yaml --port 8080 --grpc-port 21064
+```
+
+gRPC 默认监听 `127.0.0.1`，使用明文且没有客户端认证。远程 Router 需要通过 `--grpc-host` 或
+`setting.grpc_endpoint.host` 显式指定监听地址，并通过网络策略只允许受信任的 Router 或 sidecar 访问。
+
+##### 上报 KV 缓存事件与负载
+
+使用 `--cache-event-dir /dev/shm/ksana-events/<worker>` 开启本机 ZeroMQ IPC 上报，每个 Worker 使用独立目录，Agent 的 `--state-dir` 与其一致。需要启用事件驱动调度以及固定的 gRPC 端口。gRPC 监听通配地址时，通过 `--cache-event-request-host` 指定路由可访问的地址。这些选项也可在 YAML 的 `setting.cache_events` 中配置，字段为 `directory`、`request_host` 和 `ready_timeout_ms`（默认 30000）。
+
+Worker 绑定 IPC 后继续 Warmup 和启动服务。Agent 可以稍后接入，从每个 Attention DP rank 的 PUB 收到探测后通过控制通道确认。`ready_timeout_ms` 内握手未完成时，Worker 记录告警并继续服务。有界队列保留握手前的增量，发生溢出时进入缓存恢复流程。Warmup 和请求期使用同一条增量链路。Engine 上报全注意力前缀的块关系与 token ID，并上报每个 rank 的请求数和缓存用量。包含 SWA 或线性注意力的混合布局只上报负载，启动日志会提示该模式。
+
+消费端需支持 `clear_recovery`。发现序号缺口、队列溢出或 Agent 重连时，先向 Router 确认已屏蔽此 Worker，再请求 Worker 排空并清理前缀缓存。收到每个 rank 的 `AllBlocksCleared` 后，Agent 才能接续增量并重新注册。失败后 Worker 以非零状态退出，由进程管理器拉起。
 
 #### 4.2 分布式执行
 
@@ -415,7 +484,7 @@ export USE_TCP_DATA_CHANNEL=1
 ```bash
 cmake -DSM=90a -DCMAKE_BUILD_TYPE=Release ..  && make -j
 
-cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+cd ${GIT_PROJECT_REPO_ROOT}/python
 ln -s ${GIT_PROJECT_REPO_ROOT}/build/lib .
 ```
 
@@ -458,16 +527,9 @@ python serving_server.py \
 --config_file ${GIT_PROJECT_REPO_ROOT}/examples/deepseek_fp8_perf.yaml \
 --port service_port
 ```
-备注：当前版本若使用mutil-batch功能(deepseek_fp8_perf.yaml中的max_pp_batch_num=2)需在节点间使用TCP(export USE_TCP_DATA_CHANNEL=1)进行通信，后续会支持NCCL通信。
-
-3. 提升服务启动速度（可选）:
-
-如果你觉得服务启动过慢，可以通过配置以下环境变量生成cache模型，这样在下一次服务启动的时候会加载cache模型，加快服务启动。
-```bash
-export ENABLE_MODEL_CACHE=1
-export MODEL_CACHE_PATH=/xxx_cache_model_dir/
-```
-备注：生成cache模型和使用cache模型都需配置以上环境变量，且每个节点都需要配置。
+`max_pp_batch_num` 表示流水线内的 schedule plan 数量，不是 GPU `ModelInput` 数量。EDS 未填写时由实际 PP stage 数自动推导：默认是 `P`，启用 Executor build-ahead 后是 `P+1`；非 EDS 保持原有默认值 `1`。显式填写会覆盖对应的默认值。
+旧的固定请求分桶通过 `pp_multibatch_wb_strategy.enable` 显式开启，不能与 Executor build-ahead 同时使用。
+备注：当前版本的 multi-batch 节点间通信必须使用 TCP（`export USE_TCP_DATA_CHANNEL=1`），NCCL 支持将在后续版本提供。
 
 ##### 4.3.3 单机8卡H20执行DeepSeek-R1-0528-GPTQ-int4模型
 
@@ -483,7 +545,6 @@ python serving_server.py \
 --config_file ${GIT_PROJECT_REPO_ROOT}/examples/deepseek_int4_perf.yaml \
 --port service_port
 ```
-备注：int4模型的服务启动也可以通过配置4.3.2中的生成cache模型的环境变量来加速
 
 ##### 4.3.4 性能压测（通用）
 ```bash
@@ -611,7 +672,7 @@ python -c "import ksana_llm"
 
 #### 6.1 模型权重映射
 
-在支持新模型时，如果模型结构与已知模型（例如Llama）相同，只是权重名字不同，可以通过JSON文件来对权重做一个映射，从而能够较简单的支持新模型。想要获取更详细的信息，请参考: [Optional Weigth Map Guide](src/ksana_llm/python/weight_map/README.md)。
+在支持新模型时，如果模型结构与已知模型（例如Llama）相同，只是权重名字不同，可以通过JSON文件来对权重做一个映射，从而能够较简单的支持新模型。想要获取更详细的信息，请参考: [Optional Weigth Map Guide](python/weight_map/README.md)。
 
 #### 6.2 自定义插件
 
@@ -624,11 +685,11 @@ python -c "import ksana_llm"
 - `preprocess`会在每条请求开始时被调用一次（如推理ViT）
 - `postprocess`会在每条请求结束前被调用一次（如计算困惑度PPL）
 
-更多细节见[示例](src/ksana_llm/python/ksana_plugin/qwen_vl/ksana_plugin.py)。
+更多细节见[示例](python/ksana_plugin/qwen_vl/ksana_plugin.py)。
 
 #### 6.3 KV Cache缩放因子
 
-打开FP8 E4M3 KV Cache量化时，为保证推理精度需要提供缩放因子。想要获取更详细的信息，请参考: [Optional KV Scale Guide](src/ksana_llm/python/kv_scale_files/README.md)。
+打开FP8 E4M3 KV Cache量化时，为保证推理精度需要提供缩放因子。想要获取更详细的信息，请参考: [Optional KV Scale Guide](python/kv_scale_files/README.md)。
 
 #### 7. 联系我们
 ##### 微信群

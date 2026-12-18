@@ -21,6 +21,7 @@ Status HunyuanTurboConfigParser::ParseModelConfig(const nlohmann::json &config_j
   model_config = hunyuan_turbo_config;
 
   hunyuan_turbo_config->weight_data_type = GetModelDataType(config_json);
+  hunyuan_turbo_config->type = config_json.value("model_type", "hunyuan_turbo");
 
   hunyuan_turbo_config->head_num = config_json.value("num_attention_heads", 32);
   hunyuan_turbo_config->num_key_value_heads = config_json.value("num_key_value_heads", 32);
@@ -32,6 +33,7 @@ Status HunyuanTurboConfigParser::ParseModelConfig(const nlohmann::json &config_j
   hunyuan_turbo_config->layernorm_eps = config_json.value("rms_norm_eps", 1e-6);
   hunyuan_turbo_config->start_id = config_json.value("bos_token_id", 1);
   hunyuan_turbo_config->end_id = config_json.value("eos_token_id", 2);
+  hunyuan_turbo_config->end_ids = std::vector<uint32_t>{hunyuan_turbo_config->end_id};
   hunyuan_turbo_config->pad_id = config_json.value("pad_token_id", 0);
   hunyuan_turbo_config->max_position_embeddings = config_json.value("max_position_embeddings", 2048);
 
@@ -43,6 +45,7 @@ Status HunyuanTurboConfigParser::ParseModelConfig(const nlohmann::json &config_j
   size_t size_per_head =
       config_json.value("head_dim", hunyuan_turbo_config->hidden_units / hunyuan_turbo_config->head_num);
   hunyuan_turbo_config->size_per_head = size_per_head;
+  hunyuan_turbo_config->rotary_embedding = size_per_head;
 
   // Parse MoE config
   ParseMoeConfig(config_json, hunyuan_turbo_config);
@@ -85,11 +88,9 @@ Status HunyuanTurboConfigParser::ParseMoeConfig(const nlohmann::json &config_jso
   hunyuan_turbo_config->moe_config.moe_inter_size = moe_inter_size;
 
   if (hunyuan_turbo_config->moe_config.num_experts > 1 && config_json["moe_topk"].is_number()) {
-    hunyuan_turbo_config->is_moe = true;
+    hunyuan_turbo_config->moe = &hunyuan_turbo_config->moe_config;
     hunyuan_turbo_config->moe_config.moe_inter_size = hunyuan_turbo_config->inter_size;
     hunyuan_turbo_config->moe_config.experts_topk = config_json.value("moe_topk", 1);
-  } else if (hunyuan_turbo_config->moe_config.num_experts == 1) {
-    hunyuan_turbo_config->is_moe = false;
   }
   // hunyuan_turbo_config->moe_config.num_shared_experts = config_json.value("num_shared_expert", 0);
   KLLM_LOG_DEBUG << fmt::format("num_shared_expert: {}", hunyuan_turbo_config->moe_config.num_shared_experts);
@@ -98,7 +99,7 @@ Status HunyuanTurboConfigParser::ParseMoeConfig(const nlohmann::json &config_jso
     hunyuan_turbo_config->moe_config.shared_expert_inter_size = hunyuan_turbo_config->inter_size;
   }
   hunyuan_turbo_config->cla_share_factor = config_json.value("cla_share_factor", 0);
-  if (hunyuan_turbo_config->is_moe && hunyuan_turbo_config->cla_share_factor != 0)
+  if (hunyuan_turbo_config->moe != nullptr && hunyuan_turbo_config->cla_share_factor != 0)
     hunyuan_turbo_config->load_bias =
         false;  // The current Hunyuan-large model has saved the bias weights, but does not utilize any bias weights
                 // during inference. We will continue to monitor this aspect in the future.

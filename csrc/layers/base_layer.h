@@ -17,6 +17,8 @@
 
 namespace ksana_llm {
 
+struct LayerCreateInfo;  // Forward declaration from models/base/layer_creation_context.h
+
 #ifdef ENABLE_CUDA
 using KTensor = llm_kernels::nvidia::tensorrt_llm::dev::Tensor;
 using KScalarType = llm_kernels::nvidia::tensorrt_llm::dev::ScalarType;
@@ -39,6 +41,8 @@ struct BaseLayerParameters {
 
 class BaseLayer {
  public:
+  virtual ~BaseLayer() = default;
+
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                       std::shared_ptr<Context> context, int rank) {
     context_ = context;
@@ -64,7 +68,7 @@ class BaseLayer {
     return Status();
   }
 
-  virtual Status Preprocess(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) { return Status(); }
+  virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) { return Status(); }
 
   virtual void Clear() {}
 

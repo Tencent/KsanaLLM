@@ -11,8 +11,8 @@ namespace ksana_llm {
 SituMul::SituMul(const LayerCreationContext& creation_context) {
   situ_mul_layer_ = std::make_shared<SituMulLayer>();
   SituMulLayerParameters params{
-      .situ_beta = creation_context.model_config.situ_beta,
-      .situ_linear_beta = creation_context.model_config.situ_linear_beta,
+      .situ_beta = creation_context.base_cfg->moe ? creation_context.base_cfg->moe->situ_beta : 0.0f,
+      .situ_linear_beta = creation_context.base_cfg->moe ? creation_context.base_cfg->moe->situ_linear_beta : 0.0f,
   };
   situ_mul_layer_->Init({params}, creation_context.runtime_config, creation_context.context, creation_context.rank);
 }

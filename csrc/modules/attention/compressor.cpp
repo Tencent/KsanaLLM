@@ -4,15 +4,24 @@
 
 #include "modules/attention/compressor.h"
 
+#ifdef ENABLE_CUDA
+#  include <cuda_bf16.h>
+#endif
 #include <fmt/core.h>
+
+#include <atomic>
+#include <vector>
 
 #include "layers/cast_layer.h"
 #include "layers/compressor_layer.h"
-#include "layers/nvidia/dsv4_tail_copy.h"
+#ifdef ENABLE_CUDA
+#  include "layers/nvidia/dsv4_tail_copy.h"
+#endif
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
 #include "profiler/profile_event.h"
 #include "utils/logger.h"
+#include "utils/memory_utils.h"
 
 namespace ksana_llm {
 
@@ -20,32 +29,33 @@ Compressor::Compressor(int layer_idx, bool is_in_indexer, const LayerCreationCon
                        const ModelCreationConfig& model_creation_config)
     : layer_idx_(layer_idx),
       local_layer_idx_(creation_context.pipeline_config.ComputeLocalLayerIdx(
-          layer_idx, static_cast<int>(model_creation_config.attn_config.model_config.num_layer))),
+          layer_idx, static_cast<int>(model_creation_config.attn_config.layer_info.base_cfg->num_layer))),
       is_in_indexer_(is_in_indexer) {
   const auto& attn_config = model_creation_config.attn_config;
-  const auto& model_config = attn_config.model_config;
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
   const auto& runtime_config = creation_context.runtime_config;
 
   compressor_dtype_ = runtime_config.compressor_config.state_dtype;
   KLLM_CHECK_WITH_INFO(compressor_dtype_ == TYPE_FP32 || compressor_dtype_ == TYPE_BF16,
                        "Compressor requires state_dtype to be either FP32 or BF16");
+  KLLM_CHECK_WITH_INFO(base_cfg->dsv4_attn != nullptr, "Compressor requires a non-null dsv4_attn config");
 
-  KLLM_CHECK_WITH_INFO(
-      layer_idx >= 0 && layer_idx < static_cast<int>(model_config.dsv4_attn_config.compress_ratios.size()),
-      "layer_idx out of bounds for compress_ratios array");
-  compress_ratio_ = model_config.dsv4_attn_config.compress_ratios[layer_idx];
+  KLLM_CHECK_WITH_INFO(layer_idx >= 0 && layer_idx < static_cast<int>(base_cfg->dsv4_attn->compress_ratios.size()),
+                       "layer_idx out of bounds for compress_ratios array");
+  compress_ratio_ = base_cfg->dsv4_attn->compress_ratios[layer_idx];
   coff_ = 1 + (compress_ratio_ == 4);
   KLLM_CHECK_WITH_INFO(compress_ratio_ > 0, "Compressor requires compress_ratio > 0");
   KLLM_CHECK_WITH_INFO(!is_in_indexer || compress_ratio_ == 4, "Indexer requires compress_ratio == 4");
-  const int n_heads = is_in_indexer ? model_config.dsa_config.index_n_heads
-                                    : attn_config.head_num_per_tp;  // Required to be passed but not actually used
-  head_dim_ = is_in_indexer ? model_config.dsa_config.index_head_dim : attn_config.size_per_head;
+  const int n_heads = is_in_indexer
+                          ? base_cfg->dsa->index_n_heads
+                          : attn_config.layer_info.head_num_per_tp;  // Required to be passed but not actually used
+  head_dim_ = is_in_indexer ? base_cfg->dsa->index_head_dim : attn_config.layer_info.base_cfg->size_per_head;
   per_token_bytes_ = static_cast<int>(2 * coff_ * head_dim_ * GetTypeSize(compressor_dtype_));
 
   const std::string layer_prefix = is_in_indexer
                                        ? fmt::format("model.layers.{}.self_attn.indexer.compressor", layer_idx)
                                        : fmt::format("model.layers.{}.self_attn.compressor", layer_idx);
-  const auto& linear_compute_backend = model_config.quant_config.backend;
+  const auto& linear_compute_backend = model_creation_config.attn_config.layer_info.quant_backend;
   const float layernorm_eps = model_creation_config.layernorm_config.layernorm_eps;
 
   // ── Weights ──────────────────────────────────────────────────────────────────
@@ -74,17 +84,18 @@ Compressor::Compressor(int layer_idx, bool is_in_indexer, const LayerCreationCon
   params.push_back(compress_ratio_);                                                       // compress_ratio
   params.push_back(n_heads);                                                               // n_heads
   params.push_back(static_cast<int>(head_dim_));                                           // head_dim
-  params.push_back(static_cast<int>(model_config.dsv4_attn_config.qk_rope_head_dim));      // rope_head_dim
+  params.push_back(static_cast<int>(base_cfg->dsv4_attn->qk_rope_head_dim));               // rope_head_dim
   params.push_back(layernorm_eps);                                                         // rms_norm_eps
   params.push_back(attn_config.idx);                                                       // local_layer_idx
-  params.push_back(attn_config.position_encoding);                                         // position_encoding
+  params.push_back(attn_config.layer_info.position_encoding);                              // position_encoding
   params.push_back(attn_config.compress_rope_theta);                                       // compress_rope_theta
-  params.push_back(attn_config.compress_cos_sin_cache_ptr);                                // freqs_cis
-  params.push_back(model_config.rope_scaling_factor_config);                               // rope_scaling
-  params.push_back(attn_config.max_position_embeddings);                                   // max_position_embeddings
+  params.push_back(attn_config.layer_info.compress_cos_sin_cache_ptr);                     // freqs_cis
+  params.push_back(static_cast<void*>(nullptr));                                           // indexer_freqs_cis
+  params.push_back(base_cfg->rope_scaling_factor_config);                                  // rope_scaling
+  params.push_back(attn_config.layer_info.base_cfg->max_position_embeddings);              // max_position_embeddings
   params.push_back(static_cast<int>(runtime_config.attn_backend_config.block_token_num));  // block_token_num
   params.push_back(static_cast<int64_t>(runtime_config.attn_backend_config.block_size));   // page_stride
-  params.push_back(attn_config.kv_cache_dtype);                                            // kv_cache_dtype (extra)
+  params.push_back(attn_config.layer_info.kv_cache_dtype);                                 // kv_cache_dtype (extra)
   params.push_back(compressor_dtype_);                                                     // compressor_dtype
 
   compressor_layer_->Init(params, runtime_config, creation_context.context, creation_context.rank);
@@ -131,13 +142,13 @@ Status Compressor::Forward(const Tensor& x, const Tensor& workspace, Tensor& kv_
   CompressorSharedAttentionMeta& compressor_shared = dsv4_shared.compressor;
   CompressorAttentionMeta& flash_compressor = dsv4_flash_meta.compressor;
 
-  // Find the single-token decode page_meta (q_seq_len == 1) for the paged compressor path.
-  // In MTP scenarios there may be higher-q_seq_len buckets before it.
+  // The single-token decode page_meta (q_seq_len == 1). page_metas are
+  // decode-descending, so the last bucket carries the smallest q_seq_len.
   DeepSeekV4PagedAttentionMeta* dsv4_paged_ptr = nullptr;
-  for (auto& pi : model_input->page_metas) {
-    if (pi->q_seq_len == 1) {
-      dsv4_paged_ptr = dynamic_cast<DeepSeekV4PagedAttentionMeta*>(pi.get());
-      break;
+  if (!model_input->page_metas.empty()) {
+    auto* last_paged = static_cast<DeepSeekV4PagedAttentionMeta*>(model_input->page_metas.back().get());
+    if (last_paged->q_seq_len == 1) {
+      dsv4_paged_ptr = last_paged;
     }
   }
 
@@ -177,7 +188,7 @@ Status Compressor::Forward(const Tensor& x, const Tensor& workspace, Tensor& kv_
     Tensor context_kv_score_input = kv_score_input.GetView({flash_tokens, kv_score_input.shape[1]});
     Tensor context_output = kv_compressed_output.GetView({flash_tokens, head_dim_});
     if (compress_ratio_ == 4) {
-      // ForwardPrefillC4
+      // ForwardPrefillC4。shape[2]!=0 表示 plan 已就绪（含 host 按 fa_cached 过滤后的 write_plan）。
       const bool plan_initialized = (compressor_shared.c4_compress_plan_tensor.shape[2] != 0);
       Tensor* kv_score_buf_tensor = is_in_indexer_ ? &compressor_shared.layer_c4_indexer_state_ptr_tensor
                                                    : &compressor_shared.layer_c4_state_ptr_tensor;
@@ -207,7 +218,7 @@ Status Compressor::Forward(const Tensor& x, const Tensor& workspace, Tensor& kv_
     }
   }
 
-  if (paged_tokens > 0 && dsv4_paged_ptr != nullptr) {
+  if (paged_tokens > 0) {
     CompressorAttentionMeta& paged_compressor = dsv4_paged_ptr->compressor;
     Tensor decode_kv_score_input =
         kv_score_input.GetView({paged_tokens, kv_score_input.shape[1]}, flash_tokens * kv_score_input.shape[1]);
@@ -270,9 +281,6 @@ Status Compressor::Forward(const Tensor& x, const Tensor& workspace, Tensor& kv_
     }
   }
 #endif  // ENABLE_CUDA
-
-  // Correctly set the output shape
-  kv_compressed_output.shape = {total_tokens, head_dim_};  // Uncompressed tokens remain in place
 
   KLLM_LOG_DEBUG << fmt::format("Compressor Forward completed: layer={}", layer_idx_);
 

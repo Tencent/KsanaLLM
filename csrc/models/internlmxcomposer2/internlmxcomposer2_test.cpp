@@ -10,7 +10,9 @@
 #include <vector>
 
 #include "3rdparty/half/include/half.hpp"
+#include "attention_backend_test_helper.h"
 #include "cache_manager/prefix_cache_manager.h"
+#include "cache_manager/default_cache_manager.h"
 #include "configure/json_config_utils.h"
 #include "configure/schedule_config_parser.h"
 #include "models/base/fake_weight_for_test.h"
@@ -33,7 +35,7 @@ using namespace ksana_llm;
 
 class InternlmxComposer2Test : public testing::Test {
  protected:
-  static void BuildMockInternlmxComposer2Weights(FakeWeight& weight, const ModelConfig& model_config) {
+  static void BuildMockInternlmxComposer2Weights(FakeWeight& weight, const BaseModelConfig& model_config) {
     const DataType dtype = model_config.weight_data_type;
     const MemoryLocation location = MemoryLocation::LOCATION_DEVICE;
 
@@ -77,7 +79,7 @@ class InternlmxComposer2Test : public testing::Test {
 
   void SetUp() override {
     InitLoguru();
-    AttentionBackendManager::GetInstance()->Initialize();
+    EnsureAttentionBackendInitialized();
     env_ = Singleton<Environment>::GetInstance();
     const auto& env = env_;
     SetupWeightLoaderConfig();
@@ -104,7 +106,6 @@ class InternlmxComposer2Test : public testing::Test {
 
     env->ParseConfig(config_path, model_path);
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
     env->GetPipelineConfig(pipeline_config);
 
     nlohmann::json test_config_json = {{"architectures", {"InternLMXComposer2ForCausalLM"}},
@@ -135,17 +136,13 @@ class InternlmxComposer2Test : public testing::Test {
     EXPECT_TRUE(ixc2_config->is_visual);
     EXPECT_TRUE(ixc2_config->has_plora);
 
-    model_config.type = "internlmxcomposer2";
-    model_config.num_layer = ixc2_config->num_layer;
-    model_config.hidden_units = ixc2_config->hidden_units;
-    model_config.head_num = ixc2_config->head_num;
-    model_config.num_key_value_heads = ixc2_config->num_key_value_heads;
-    model_config.size_per_head = ixc2_config->size_per_head;
-    model_config.inter_size = ixc2_config->inter_size;
-    model_config.vocab_size = ixc2_config->vocab_size;
-    model_config.weight_data_type = TYPE_FP16;
-    model_config.layernorm_eps = ixc2_config->layernorm_eps;
-    InitPipelineConfigForTest(env, model_config);
+    model_config = ixc2_config;
+    model_config->type = "internlmxcomposer2";
+    model_config->weight_data_type = TYPE_FP16;
+    model_config->max_training_seq_len = model_config->max_position_embeddings;
+    model_config->k_scales = std::vector<float>(model_config->num_layer + model_config->num_nextn_predict_layers, 1.0f);
+    model_config->v_scales = std::vector<float>(model_config->num_layer + model_config->num_nextn_predict_layers, 1.0f);
+    InitPipelineConfigForTest(env, *model_config);
 
     BatchSchedulerConfig batch_scheduler_config;
     env->GetBatchSchedulerConfig(batch_scheduler_config);
@@ -154,7 +151,7 @@ class InternlmxComposer2Test : public testing::Test {
     batch_scheduler_config.max_token_len = 128;
     env->SetBatchSchedulerConfig(batch_scheduler_config);
 
-    env->SetModelConfig(model_config);
+    env->SetBaseModelConfig(model_config);
     env->UpdateModelConfig();
 
     block_cache_layout_ = GetTestModelCacheLayout(env);
@@ -190,11 +187,11 @@ class InternlmxComposer2Test : public testing::Test {
     cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
     cache_manager_config.tensor_para_size = 1;
     cache_manager_config.enable_prefix_caching = false;
-    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, engine_block_group);
+    cache_manager = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, engine_block_group);
 
     hidden_unit = new HiddenUnitDeviceBuffer();
-    hidden_unit->tensor = Tensor(MemoryLocation::LOCATION_DEVICE, model_config.weight_data_type,
-                                 {runtime_config.max_step_token_num, static_cast<size_t>(model_config.hidden_units)});
+    hidden_unit->tensor = Tensor(MemoryLocation::LOCATION_DEVICE, model_config->weight_data_type,
+                                 {runtime_config.max_step_token_num, static_cast<size_t>(model_config->hidden_units)});
   }
 
   void TearDown() override {
@@ -203,7 +200,7 @@ class InternlmxComposer2Test : public testing::Test {
   }
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -245,10 +242,10 @@ class InternlmxComposer2Test : public testing::Test {
     EventCreate(&stop);
 
     auto fake_weight = std::make_shared<FakeWeight>(device_id);
-    BuildMockInternlmxComposer2Weights(*fake_weight, model_config);
+    BuildMockInternlmxComposer2Weights(*fake_weight, *model_config);
     std::shared_ptr<BaseWeight> model_weight = fake_weight;
     std::shared_ptr<InternlmxComposer2Model> model = std::make_shared<InternlmxComposer2Model>(
-        model_config, runtime_config, device_id, context, model_weight, block_cache_layout_);
+        runtime_config, device_id, context, model_weight, block_cache_layout_);
 
     auto forward = std::make_unique<ForwardRequest>();
     std::vector<int> input_ids = {233, 1203};
@@ -269,8 +266,8 @@ class InternlmxComposer2Test : public testing::Test {
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs);
 
-    forward->atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), {block_ids},
+    forward->atb_kv_cache_base_blk_ids.clear();
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), {block_ids},
                              forward->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
       Memset(forward->kv_cache_ptrs[block_idx], 0, runtime_config.attn_backend_config.block_size);
@@ -475,7 +472,7 @@ TEST_F(InternlmxComposer2Test, ConfigParserQuantW4A8AWQTest) {
 
   auto config = std::dynamic_pointer_cast<InternlmxComposer2Config>(base_config);
   ASSERT_NE(config, nullptr);
-  EXPECT_TRUE(config->is_quant);
+  EXPECT_NE(config->quant, nullptr);
   EXPECT_EQ(config->quant_config.method, QUANT_W4A8_AWQ);
 #endif
 }
@@ -497,7 +494,7 @@ TEST_F(InternlmxComposer2Test, ConfigParserNoQuantTest) {
 
   auto config = std::dynamic_pointer_cast<InternlmxComposer2Config>(base_config);
   ASSERT_NE(config, nullptr);
-  EXPECT_FALSE(config->is_quant);
+  EXPECT_EQ(config->quant, nullptr);
 #endif
 }
 
@@ -515,7 +512,7 @@ TEST_F(InternlmxComposer2Test, ConfigParserUnsupportedQuantMethodTest) {
 
   auto config = std::dynamic_pointer_cast<InternlmxComposer2Config>(base_config);
   ASSERT_NE(config, nullptr);
-  EXPECT_TRUE(config->is_quant);
+  EXPECT_NE(config->quant, nullptr);
 #endif
 }
 
@@ -534,7 +531,7 @@ TEST_F(InternlmxComposer2Test, ConfigParserUnsupportedQuantAlgoTest) {
 
   auto config = std::dynamic_pointer_cast<InternlmxComposer2Config>(base_config);
   ASSERT_NE(config, nullptr);
-  EXPECT_TRUE(config->is_quant);
+  EXPECT_NE(config->quant, nullptr);
 #endif
 }
 
@@ -654,7 +651,7 @@ TEST_F(InternlmxComposer2Test, ConfigParserComprehensiveTest) {
   EXPECT_FLOAT_EQ(config->rope_theta, 10000.0f);
   EXPECT_TRUE(config->tie_word_embeddings);
   EXPECT_EQ(config->vocab_size, 50000);
-  EXPECT_TRUE(config->is_quant);
+  EXPECT_NE(config->quant, nullptr);
   EXPECT_EQ(config->quant_config.method, QUANT_W4A8_AWQ);
   EXPECT_TRUE(config->is_visual);
   EXPECT_TRUE(config->has_plora);
@@ -763,7 +760,7 @@ TEST_F(InternlmxComposer2Test, WeightLoaderFilterWeightNamesKeepValidLayersTest)
 
 TEST_F(InternlmxComposer2Test, WeightLoaderPreProcessModelWeightsCommonTest) {
 #ifdef ENABLE_CUDA
-  weight_loader_config_->is_quant = false;
+  weight_loader_config_->quant = nullptr;
   NewInternlmxComposer2WeightLoader weight_loader(weight_loader_config_, env_, context);
 
   std::unordered_map<std::string, Tensor> host_model_weights;
@@ -774,7 +771,7 @@ TEST_F(InternlmxComposer2Test, WeightLoaderPreProcessModelWeightsCommonTest) {
 
 TEST_F(InternlmxComposer2Test, WeightLoaderPreProcessModelWeightsQuantW4A8AWQTest) {
 #ifdef ENABLE_CUDA
-  weight_loader_config_->is_quant = true;
+  weight_loader_config_->quant = &weight_loader_config_->quant_config;
   weight_loader_config_->quant_config.method = QUANT_W4A8_AWQ;
 
   NewInternlmxComposer2WeightLoader weight_loader(weight_loader_config_, env_, context);

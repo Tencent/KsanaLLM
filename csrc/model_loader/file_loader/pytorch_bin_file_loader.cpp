@@ -51,6 +51,12 @@ DataType GetTensorDataType(c10::ScalarType dtype) {
     case torch::kInt32:
       data_type = TYPE_INT32;
       break;
+    case torch::kInt64:
+      data_type = TYPE_INT64;
+      break;
+    case torch::kBool:
+      data_type = TYPE_BOOL;
+      break;
     default:
       break;
   }

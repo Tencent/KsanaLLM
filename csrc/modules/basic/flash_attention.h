@@ -5,6 +5,7 @@
 
 #include <memory>
 
+#include "models/base/attention_forward_context.h"
 #include "models/base/layer_creation_context.h"
 
 namespace ksana_llm {
@@ -40,5 +41,9 @@ class FlashAttention {
   bool use_mrotary_ = false;
   bool use_xdrotary_ = false;
   bool enable_blocked_multi_token_forwarding_kv_;
+  bool use_draft_kv_pool_ = false;
+#ifdef ENABLE_DCU
+  bool use_qwen_paged_fa_ = false;
+#endif
 };
 }  // namespace ksana_llm

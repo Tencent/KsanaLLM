@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include <cmath>
 #include <cstdint>
 #include <tuple>
 #include <utility>
@@ -209,6 +210,36 @@ TEST_F(TopkSoftplusSqrtTestSuit, NonHashFloat_256_WithBias) {
 TEST_F(TopkSoftplusSqrtTestSuit, NonHashBF16_256_WithBias) {
   RunOneCase(128, 256, 6, true, 1.5, false, true, torch::kBFloat16, torch::kInt32,
              /*seed=*/42, /*w_atol=*/2e-2f, /*w_rtol=*/1e-2f);
+}
+
+TEST_F(TopkSoftplusSqrtTestSuit, NonHashFloat_384_WithVlBias) {
+  constexpr int kTokens = 4;
+  constexpr int kExperts = 384;
+  constexpr int kTopk = 6;
+  constexpr int32_t kImageTokenId = 129264;
+  auto float_opts = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32);
+  auto int_opts = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32);
+  auto logits = torch::zeros({kTokens, kExperts}, float_opts);
+  auto text_bias = torch::zeros({kExperts}, float_opts);
+  auto vl_bias = torch::zeros({kExperts}, float_opts);
+  text_bias.slice(0, 0, kTopk).fill_(10.0f);
+  vl_bias.slice(0, kTopk, 2 * kTopk).fill_(10.0f);
+  auto input_ids = torch::tensor({1, kImageTokenId, 2, kImageTokenId}, int_opts);
+  auto weights = torch::empty({kTokens, kTopk}, float_opts);
+  auto ids = torch::empty({kTokens, kTopk}, int_opts);
+  auto scratch = torch::empty({kTokens, kTopk}, int_opts);
+
+  InvokeTopkSoftplusSqrt(logits.data_ptr(), weights.data_ptr(), ids.data_ptr(), scratch.data_ptr(), kTokens, kExperts,
+                         kTopk, false, 1.0, text_bias.data_ptr<float>(), vl_bias.data_ptr<float>(),
+                         input_ids.data_ptr(), nullptr, kImageTokenId, tensorrt_llm::dev::ScalarType::Float,
+                         tensorrt_llm::dev::ScalarType::Int, stream);
+  CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+
+  auto sorted_ids = std::get<0>(ids.sort(-1));
+  EXPECT_TRUE(torch::equal(sorted_ids[0], torch::arange(0, kTopk, int_opts)));
+  EXPECT_TRUE(torch::equal(sorted_ids[1], torch::arange(kTopk, 2 * kTopk, int_opts)));
+  const float raw_score = std::sqrt(std::log(2.0f));
+  EXPECT_TRUE(torch::allclose(weights, torch::full_like(weights, raw_score), 1e-5, 1e-5));
 }
 
 TEST_F(TopkSoftplusSqrtTestSuit, NonHashHalf_256_WithBias) {

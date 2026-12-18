@@ -4,15 +4,43 @@
 
 import os
 import pathlib
+import re
 import shlex
 import shutil
-import re
 import subprocess
 import sys
+import sysconfig
 from distutils.file_util import copy_file
 
-from setuptools import setup, Extension
+from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext as build_ext_orig
+
+# ---------- wheel 打包压缩级别（只影响打包，不影响编译）----------
+# 打包时间几乎全花在对 libtorch_serving.so（约 3.8 GB）做 deflate：
+#   level 6（Python 默认）：约 162 s；level 1：约 85 s；level 0：几乎不压缩。
+# 默认降到 1 —— 打包快一半，包体积只增加约 4%（1.66 GB → 1.73 GB）。
+# 需要最小体积时：WHL_COMPRESS_LEVEL=6；需要最快：WHL_COMPRESS_LEVEL=0。
+try:
+    import zipfile as _zipfile
+
+    _whl_compress_level = os.environ.get("WHL_COMPRESS_LEVEL", "1").strip()
+    if _whl_compress_level and int(_whl_compress_level) != 6:
+        _zipfile_orig_init = _zipfile.ZipFile.__init__
+
+        def _zipfile_init(self, file, mode="r", compression=_zipfile.ZIP_STORED,
+                          allow_zip64=True, compresslevel=None, **kwargs):
+            # zipfile 上游用 allowZip64 关键字传参，这里保持与之兼容。
+            allow_zip64 = kwargs.pop("allowZip64", allow_zip64)
+            if compression == _zipfile.ZIP_DEFLATED and compresslevel is None:
+                compresslevel = int(_whl_compress_level)
+            return _zipfile_orig_init(self, file, mode, compression, allow_zip64,
+                                      compresslevel, **kwargs)
+
+        _zipfile.ZipFile.__init__ = _zipfile_init
+        print(f"[setup.py] wheel deflate level = {_whl_compress_level} "
+              f"(可用 WHL_COMPRESS_LEVEL 覆盖，6=默认体积优先)")
+except (ImportError, ValueError, TypeError, AttributeError, OSError) as _e:  # 压缩级别调整失败绝不影响打包本身
+    print(f"[setup.py] wheel compression hook skipped: {_e}")
 
 
 # Custom flags recognized by this setup script (consumed here and stripped from
@@ -49,7 +77,7 @@ DEFAULT_SM_ARCHS = "80,86,89,90a"
 # consumed here and stripped from sys.argv so setuptools does not treat it as an
 # unknown option. Returns the SM value, falling back to DEFAULT_SM_ARCHS.
 def pop_sm_arch():
-    sm = None
+    architectures = None
     remaining = []
     args = list(sys.argv)
     i = 0
@@ -57,20 +85,20 @@ def pop_sm_arch():
         arg = args[i]
         if arg == "--with-sm":
             if i + 1 < len(args):
-                sm = args[i + 1]
+                architectures = args[i + 1]
                 i += 2
                 continue
             i += 1
             continue
         if arg.startswith("--with-sm="):
-            sm = arg[len("--with-sm="):]
+            architectures = arg[len("--with-sm="):]
             i += 1
             continue
         remaining.append(arg)
         i += 1
     sys.argv[:] = remaining
-    sm = sm.strip() if sm else ""
-    return sm or DEFAULT_SM_ARCHS
+    architectures = architectures.strip() if architectures else ""
+    return architectures or DEFAULT_SM_ARCHS
 
 
 APPEND_COMMIT_ID = pop_version_flags()
@@ -132,11 +160,38 @@ def get_version():
     return DEFAULT_BASE_VERSION
 
 
+def _read_mooncake_bin_paths(build_temp):
+    """Read only the master/client binaries selected by this CMake configuration."""
+    recorded = pathlib.Path(build_temp) / "mooncake_bin_paths.txt"
+    if not recorded.is_file():
+        return []
+    return [pathlib.Path(line.strip()) for line in recorded.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _read_mooncake_runtime_paths(build_temp, require_tent=False):
+    """Read only artifacts selected and staged by this CMake configuration."""
+    manifest = pathlib.Path(build_temp) / "mooncake_runtime_paths.txt"
+    if not manifest.is_file():
+        if require_tent:
+            raise FileNotFoundError(f"Encoder TENT artifact manifest is missing: {manifest}")
+        return []
+    paths = [pathlib.Path(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line]
+    for path in paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"Configured Mooncake artifact is missing: {path}")
+    if require_tent:
+        binding = "tent" + sysconfig.get_config_var("EXT_SUFFIX")
+        if not any(path.name == binding for path in paths):
+            raise FileNotFoundError(f"Encoder TENT manifest has no binding for this Python: {binding}")
+    return paths
+
+
 class CMakeExtension(Extension):
     """
     An extension module that will be built using CMake.
     We override the default behavior since we don't have sources here.
     """
+
     def __init__(self, name):
         super().__init__(name, sources=[])
 
@@ -150,17 +205,31 @@ def is_run_on_npu_device() -> bool:
     return "torch_npu" in [pkg.name for pkg in pkgutil.iter_modules()]
 
 
+def is_run_on_kunlun_device() -> bool:
+    """已装 torch_xmlir 时走 WITH_KUNLUN，不要默认 WITH_CUDA。"""
+    import pkgutil
+    return "torch_xmlir" in [pkg.name for pkg in pkgutil.iter_modules()]
+
+
 class BuildExt(build_ext_orig):
     """
     A custom build extension for building CMake-based projects.
     """
+
     def run(self):
         """
-        Run method that builds the CMake extension before proceeding with the standard build.
+        Build CMake artifacts without linking an empty setuptools extension.
         """
-        for ext in self.extensions:
-            self.build_cmake(ext)
-        super().run()
+        # setup.cfg defaults to inplace development builds. A wheel must put
+        # its resources in build_lib even when a preceding `build` command runs.
+        old_inplace = self.inplace
+        if "bdist_wheel" in self.distribution.commands:
+            self.inplace = False
+        try:
+            for ext in self.extensions:
+                self.build_cmake(ext)
+        finally:
+            self.inplace = old_inplace
 
     def build_cmake(self, ext):
         """
@@ -175,13 +244,20 @@ class BuildExt(build_ext_orig):
 
         # Ensure the extension output directory exists
         extdir = pathlib.Path(self.get_ext_fullpath(ext.name))
-        extdir.mkdir(parents=True, exist_ok=True)
+        extdir.parent.mkdir(parents=True, exist_ok=True)
 
-        # Collect all the implemented endpoints from the 'endpoints/warpper' directory
-        endpoints_dir = cwd / "csrc" / "endpoints" / "wrapper"
-        implemented_endpoints = [
+        # Collect all the implemented endpoints from the 'endpoints/wrapper' directory
+        endpoints_root = cwd / "csrc" / "endpoints"
+        endpoints_dir = endpoints_root / "wrapper"
+        implemented_endpoints = sorted(
             entry.name for entry in endpoints_dir.iterdir() if entry.is_dir()
-        ]
+        )
+        # Endpoint plugins that live directly under csrc/endpoints/ (outside wrapper/)
+        # but are still built as lib<name>_endpoint.so and dlopen'd by EndpointFactory.
+        for standalone_endpoint in ("grpc",):
+            if ((endpoints_root / standalone_endpoint / "CMakeLists.txt").is_file()
+                    and standalone_endpoint not in implemented_endpoints):
+                implemented_endpoints.append(standalone_endpoint)
 
         # Configuration: 'Debug' or 'Release'
         config = "Debug" if self.debug else "Release"
@@ -203,6 +279,11 @@ class BuildExt(build_ext_orig):
                 "WITH_CUDA": "OFF",
                 "WITH_ACL": "ON",
             })
+        elif is_run_on_kunlun_device():
+            cmake_options.update({
+                "WITH_CUDA": "OFF",
+                "WITH_KUNLUN": "ON",
+            })
         else:
             # CUDA device specific options
             cmake_options.update({
@@ -217,35 +298,24 @@ class BuildExt(build_ext_orig):
         for endpoint in implemented_endpoints:
             # Formulate the option name, e.g., 'WITH_GRPC_ENDPOINT'
             option_name = f"WITH_{endpoint.upper()}_ENDPOINT"
-            # Default to enabling the endpoint
-            endpoint_status[endpoint] = True
-            cmake_options[option_name] = "ON"
+            # Native gRPC requires a separate source tree on offline builders.
+            enabled = endpoint != "grpc" or f"-D{option_name}=ON" in cmake_args
+            enabled = enabled and f"-D{option_name}=OFF" not in cmake_args
+            endpoint_status[endpoint] = enabled
+            cmake_options[option_name] = "ON" if enabled else "OFF"
 
-            # Check if the endpoint is explicitly turned off via '-D' argument
-            turned_off_option = f"-D{option_name}=OFF"
-            if turned_off_option in cmake_args:
-                # If the option is found in cmake_args, disable the endpoint
-                endpoint_status[endpoint] = False
-                cmake_options[option_name] = "OFF"
-
-        # 默认打进真实 Mooncake Store 插件；可用 CMAKE_ARGS=-DUSE_MOONCAKE_REAL_STORE=OFF 关闭
+        # cmake/make 默认 OFF；whl 默认打进真实 Mooncake Store。
+        # CMAKE_ARGS=-DUSE_MOONCAKE_REAL_STORE=OFF 可关。
         cmake_options["USE_MOONCAKE_REAL_STORE"] = "ON"
         if "-DUSE_MOONCAKE_REAL_STORE=OFF" in cmake_args:
             cmake_options["USE_MOONCAKE_REAL_STORE"] = "OFF"
 
-        # 有预装 Mooncake 时走 MOONCAKE_SOURCE_ROOT，避免 FetchContent 从头编译
-        # 优先环境变量 / CMAKE_ARGS，否则用本机约定路径 /data/mcinstall/Mooncake
-        if cmake_options.get("USE_MOONCAKE_REAL_STORE") == "ON":
-            has_mc_src_arg = any(a.startswith("-DMOONCAKE_SOURCE_ROOT=") for a in cmake_args)
-            if not has_mc_src_arg:
-                mc_src = os.environ.get("MOONCAKE_SOURCE_ROOT", "/data/mcinstall/Mooncake")
-                if os.path.isdir(mc_src):
-                    cmake_options["MOONCAKE_SOURCE_ROOT"] = mc_src
-                    has_mc_build_arg = any(a.startswith("-DMOONCAKE_BUILD_ROOT=") for a in cmake_args)
-                    if not has_mc_build_arg:
-                        mc_build = os.environ.get("MOONCAKE_BUILD_ROOT", os.path.join(mc_src, "build"))
-                        if os.path.isfile(os.path.join(mc_build, "mooncake-store", "src", "libmooncake_store.a")):
-                            cmake_options["MOONCAKE_BUILD_ROOT"] = mc_build
+        # CUDA and Kunlun wheels include PD v2 by default.
+        pd_v2_backend = cmake_options.get("WITH_CUDA") == "ON" or cmake_options.get("WITH_KUNLUN") == "ON"
+        with_pd_v2 = pd_v2_backend and "-DENABLE_PD_V2_MOONCAKE=OFF" not in cmake_args
+        cmake_options["ENABLE_PD_V2_MOONCAKE"] = "ON" if with_pd_v2 else "OFF"
+
+        cmake_options["Python3_EXECUTABLE"] = sys.executable
 
         # Convert the cmake_options dictionary into command-line arguments
         cmake_args.extend([f"-D{key}={value}" for key, value in cmake_options.items()])
@@ -255,10 +325,12 @@ class BuildExt(build_ext_orig):
 
         # Only build the targets that actually get packaged. torch_serving pulls
         # in all static libs + loguru + tbb transitively; endpoint .so's and
-        # mooncake_connector are dlopen'd at runtime so they must be listed explicitly.
+        # Mooncake plugins are dlopen'd at runtime so they must be listed explicitly.
         build_targets = ["torch_serving"]
         if cmake_options.get("USE_MOONCAKE_REAL_STORE") == "ON":
             build_targets.append("mooncake_connector")
+        if with_pd_v2:
+            build_targets.append("pd_v2_connector_mooncake")
         for endpoint in implemented_endpoints:
             if endpoint_status[endpoint] and endpoint != "triton":
                 build_targets.append(f"{endpoint}_endpoint")
@@ -272,7 +344,10 @@ class BuildExt(build_ext_orig):
         # Change to the build temporary directory and run CMake configuration
         os.chdir(build_temp)
         self.spawn(["cmake", str(cwd)] + cmake_args)
+        with_encoder_tent = False
         if not self.dry_run:
+            # 按 CMake 的最终开关校验打包内容，包含默认值和显式覆盖。
+            with_encoder_tent = "WITH_ENCODER_TENT:BOOL=ON" in pathlib.Path("CMakeCache.txt").read_text().splitlines()
             # Build the project
             self.spawn(["cmake", "--build", "."] + build_args)
 
@@ -280,10 +355,14 @@ class BuildExt(build_ext_orig):
         os.chdir(cwd)
 
         # After building, copy the necessary files to the package directory
-        self.copy_built_libraries(extdir, build_temp, cwd, implemented_endpoints, endpoint_status)
-        self.copy_python_files_and_dirs(extdir, build_temp, cwd, implemented_endpoints, endpoint_status)
+        self.copy_built_libraries(extdir, build_temp, cwd, implemented_endpoints, endpoint_status,
+                                  with_pd_v2=with_pd_v2, with_encoder_tent=with_encoder_tent)
+        self.copy_python_files_and_dirs(
+            extdir, build_temp, cwd, implemented_endpoints, endpoint_status,
+            with_cuda=cmake_options.get("WITH_CUDA") == "ON")
 
-    def copy_built_libraries(self, extdir, build_temp, cwd, implemented_endpoints, endpoint_status):
+    def copy_built_libraries(self, extdir, build_temp, cwd, implemented_endpoints, endpoint_status,
+                             *, with_pd_v2=True, with_encoder_tent=False):
         """
         Copy the built libraries to the appropriate locations in the package.
         """
@@ -291,8 +370,9 @@ class BuildExt(build_ext_orig):
         deps_lib = cwd / "python" / "lib"
         build_temp_lib = build_temp / "lib"
 
-        # Ensure the dependencies library directory exists
-        deps_lib.mkdir(parents=True, exist_ok=True)
+        # Wheel builds must not replace source-tree development libraries.
+        if self.inplace:
+            deps_lib.mkdir(parents=True, exist_ok=True)
 
         # Create package directories
         package_lib_dir = extdir.parent / "ksana_llm" / "lib"
@@ -306,30 +386,52 @@ class BuildExt(build_ext_orig):
             "libglobal_cache_connector.so.1",
             "libmooncake_store.so",
             "libmooncake_connector.so",
+            # etcd HA backend (Go c-shared); DT_NEEDED of libmooncake_store.so
+            # and the packaged mooncake_master binary.
+            "libetcd_wrapper.so",
         ]
 
+        pd_v2_plugin = "libpd_v2_connector_mooncake.so"
+        if with_pd_v2:
+            target_libs.append(pd_v2_plugin)
+        else:
+            # A reused build or package directory can still contain the previous plugin.
+            output_dirs = (package_lib_dir, deps_lib) if self.inplace else (package_lib_dir,)
+            for output_dir in output_dirs:
+                try:
+                    (output_dir / pd_v2_plugin).unlink()
+                except FileNotFoundError:
+                    pass
+
         # Include endpoint libraries that are enabled
-        for endpoint in implemented_endpoints:
-            if endpoint_status[endpoint] and endpoint != "triton":
-                target_libs.append(f"lib{endpoint}_endpoint.so")
+        endpoint_libs = [
+            f"lib{endpoint}_endpoint.so" for endpoint in implemented_endpoints
+            if endpoint_status[endpoint] and endpoint != "triton"
+        ]
+        target_libs.extend(endpoint_libs)
 
         # Also copy tbb dynamic library if it exists
         tbb_so = build_temp / "tbb_install" / "lib64" / "libtbb.so.12"
         if tbb_so.exists():
             target_libs.append("libtbb.so.12")
 
-        # Copy libraries to both the local development directory and the package directory
+        # Always populate the package; update development libraries only in-place.
         for target_lib in target_libs:
             if target_lib == "libtbb.so.12":
                 src_lib = tbb_so
             else:
                 src_lib = build_temp_lib / target_lib
             if not src_lib.exists():
+                if target_lib in endpoint_libs and not self.dry_run:
+                    raise FileNotFoundError(
+                        f"Enabled endpoint library {src_lib} was not built; "
+                        f"pass -DWITH_{target_lib[3:-len('_endpoint.so')].upper()}_ENDPOINT=OFF "
+                        "in CMAKE_ARGS to skip it.")
                 continue
 
-            # Copy to the dependencies library directory for local development
-            dst_lib_deps = deps_lib / target_lib
-            copy_file(str(src_lib), str(dst_lib_deps))
+            if self.inplace:
+                dst_lib_deps = deps_lib / target_lib
+                copy_file(str(src_lib), str(dst_lib_deps))
             # Copy to package directory: pybind11 module to root, others to lib
             if target_lib == "libtorch_serving.so":
                 dst_lib_package = package_root_dir / target_lib  # libtorch_serving.so in site-packages/ksana_llm
@@ -337,21 +439,70 @@ class BuildExt(build_ext_orig):
                 dst_lib_package = package_lib_dir / target_lib   # other libs in /ksana_llm/lib/
             copy_file(str(src_lib), str(dst_lib_package))
 
-        # Mooncake connector 依赖的 libasio.so（同目录 $ORIGIN 可解析）
-        mc_build = os.environ.get("MOONCAKE_BUILD_ROOT", "")
-        if not mc_build:
-            mc_src = os.environ.get("MOONCAKE_SOURCE_ROOT", "/data/mcinstall/Mooncake")
-            mc_build = os.path.join(mc_src, "build")
-        asio_so = pathlib.Path(mc_build) / "mooncake-asio" / "libasio.so"
-        if asio_so.exists():
-            copy_file(str(asio_so), str(package_lib_dir / "libasio.so"))
-            copy_file(str(asio_so), str(deps_lib / "libasio.so"))
+        for src in _read_mooncake_runtime_paths(build_temp, require_tent=with_encoder_tent):
+            copy_file(str(src), str(package_lib_dir / src.name))
+            if self.inplace:
+                copy_file(str(src), str(deps_lib / src.name))
+        bin_paths = _read_mooncake_bin_paths(build_temp)
+        if bin_paths:
+            pkg_bin = package_root_dir / "bin"
+            pkg_bin.mkdir(parents=True, exist_ok=True)
+            for src in bin_paths:
+                if not src.is_file():
+                    continue
+                dst = pkg_bin / src.name
+                copy_file(str(src), str(dst))
+                os.chmod(dst, 0o755)
 
-        # Copy deepseek-ai deepgemm package
-        src_dir = build_temp / "third_party" / "DeepGEMM" / "deep_gemm"
+        def _read_deepgemm_package_path(build_temp):
+            """Use the dependency selected by CMake, including its enabled state."""
+            build_temp = pathlib.Path(build_temp)
+            cache = build_temp / "CMakeCache.txt"
+            values = {}
+            if cache.is_file():
+                for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ":" in line and "=" in line and not line.startswith(("//", "#")):
+                        key, value = line.split("=", 1)
+                        values[key.split(":", 1)[0]] = value.strip()
+
+            def is_disabled(value):
+                value = value.upper()
+                return (
+                    value in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE", "NOTFOUND")
+                    or value.endswith("-NOTFOUND")
+                )
+
+            # A reused build tree can still contain a dependency from a previous target.
+            for key in ("WITH_CUDA", "ENABLE_DEEPSEEK_DEEPGEMM_FLAG"):
+                if key in values and is_disabled(values[key]):
+                    return None
+
+            recorded = values.get("DEEPGEMM_LIBRARY_ROOT_PATH", "")
+            if recorded:
+                path = pathlib.Path(recorded)
+                return path if path.is_absolute() else build_temp / path
+            if "ENABLE_DEEPSEEK_DEEPGEMM_FLAG" in values:
+                raise FileNotFoundError(
+                    f"DeepGEMM is enabled, but {cache} did not record DEEPGEMM_LIBRARY_ROOT_PATH. "
+                    "Configure CMake before packaging.")
+
+            # Compatibility with builds predating the CMake dependency-path record.
+            legacy = build_temp / "third_party" / "DeepGEMM" / "deep_gemm"
+            return legacy if legacy.is_dir() else None
+
+        # Both Hopper and SM120 record their actual dependency root in CMake.
+        src_dir = _read_deepgemm_package_path(build_temp)
         dst_dir = extdir.parent / "ksana_llm" / "deepseek_deep_gemm"
-        if src_dir.exists():
-            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+        if src_dir is not None:
+            required_dirs = [src_dir / "include" / name for name in ("deep_gemm", "cute", "cutlass")]
+            missing = [str(path) for path in required_dirs if not path.is_dir()]
+            if missing:
+                raise FileNotFoundError(
+                    "DeepGEMM JIT resources are missing: " + ", ".join(missing) +
+                    ". Build the CMake-selected dependency before packaging.")
+            # Dereference the dependency's absolute CUTLASS/CUTE symlinks so
+            # an installed wheel does not depend on the original checkout.
+            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True, symlinks=False)
 
     @staticmethod
     def _cmake_recorded_triton_kernel_dir(build_temp):
@@ -374,35 +525,27 @@ class BuildExt(build_ext_orig):
             f"{build_temp} (expected triton_kernel_path.txt or CMakeCache.txt). "
             "Configure cmake before packaging.")
 
-    def copy_python_files_and_dirs(self, extdir, build_temp, cwd, implemented_endpoints, endpoint_status):
+    def copy_python_files_and_dirs(self, extdir, build_temp, cwd, implemented_endpoints,
+                                   endpoint_status, with_cuda=True):
         """
         Copy the required Python files and directories into the package.
         """
         # List of directories to copy into the package
-        need_dirs = ["weight_map", "ksana_plugin", "simple_router", "openaiapi", "utilize", "ksana_encoder"]
+        need_dirs = ["weight_map", "ksana_plugin", "simple_router", "openaiapi", "utilize", "ksana_encoder",
+                     "3rdparty"]
 
         # Copy each required directory
         for need_dir in need_dirs:
             src_dir = cwd / "python" / need_dir
             dst_dir = extdir.parent / "ksana_llm" / need_dir
-            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
 
-        # KsanaLLM links the XGrammar C++ runtime directly.  Only its pure
-        # Python model structural-tag builders are needed by the OpenAI request
-        # layer, so copy the exact files from the same pinned FetchContent
-        # checkout instead of installing a second native XGrammar package.
-        xgrammar_python_src = (build_temp / "third_party" / "xgrammar" /
-                               "python" / "xgrammar")
-        xgrammar_python_dst = (extdir.parent / "ksana_llm" / "openaiapi" /
-                               "_xgrammar")
-        xgrammar_python_dst.mkdir(parents=True, exist_ok=True)
-        for module_name in ("structural_tag.py", "openai_tool_call_schema.py",
-                            "builtin_structural_tag.py"):
-            src_file = xgrammar_python_src / module_name
-            if not src_file.exists():
-                raise FileNotFoundError(
-                    f"Pinned XGrammar Python module is missing: {src_file}")
-            copy_file(str(src_file), str(xgrammar_python_dst / module_name))
+        if with_cuda:
+            package_root = extdir.parent / "ksana_llm"
+            notices = package_root / "licenses"
+            notices.mkdir(parents=True, exist_ok=True)
+            copy_file(str(cwd / "LICENSE"), str(notices / "LICENSE"))
 
         # Copy endpoint configuration files if they exist
         for endpoint in implemented_endpoints:
@@ -413,14 +556,17 @@ class BuildExt(build_ext_orig):
                     dst_dir = extdir.parent / "ksana_llm" / "triton_backend"
                     shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
 
-                    src_conf = cwd / "examples" /  "ksana_llm.yaml"
+                    src_conf = cwd / "examples" / "ksana_llm.yaml"
                     dst_conf = extdir.parent / "ksana_llm/triton_backend/config/ksana_llm/1/ksana_llm.yaml"
                     shutil.copyfile(src_conf, dst_conf)
                 else:
                     # For other endpoints, copy the 'rpc_config' directory
+                    # gRPC is configured through setting.grpc_endpoint / --grpc_port
+                    # and ships no rpc_config directory.
                     src_dir = cwd / "csrc" / "endpoints" / "wrapper" / endpoint / "rpc_config"
-                    dst_dir = extdir.parent / "ksana_llm" / "rpc_config"
-                    shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+                    if src_dir.is_dir():
+                        dst_dir = extdir.parent / "ksana_llm" / "rpc_config"
+                        shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
 
         # List of required Python files to copy into the package
         server_need_files = [
@@ -435,6 +581,13 @@ class BuildExt(build_ext_orig):
             src_file = cwd / "python" / need_file
             dst_dir = extdir.parent / "ksana_llm"
             copy_file(str(src_file), str(dst_dir))
+
+        # Engram meta generator. The C++ loader (FindGeneratorScript in
+        # csrc/modules/engram/engram_meta.cpp) looks it up by the relative path
+        # "tools/gen_engram_meta.py", so keep that same layout inside the wheel.
+        engram_tool_dir = extdir.parent / "ksana_llm" / "tools"
+        engram_tool_dir.mkdir(parents=True, exist_ok=True)
+        copy_file(str(cwd / "tools" / "gen_engram_meta.py"), str(engram_tool_dir))
 
         # Default YAML config + env-override helper (also under utilize/ via need_dirs)
         package_root = extdir.parent / "ksana_llm"
@@ -455,22 +608,23 @@ class BuildExt(build_ext_orig):
         dst_dir = extdir.parent / "ksana_llm" / "humming"
         shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
 
-        # Copy humming jit Python file
+        # Package the shared generator; runtime arguments select the target architecture.
         src_file = (cwd / "3rdparty" / "LLM_kernels" / "csrc" / "kernels" / "nvidia" /
                     "others" / "humming" / "jit" / "humming_tool.py")
-        dst_dir = extdir.parent / "ksana_llm"
-        copy_file(str(src_file), str(dst_dir))
+        # KSANA_HUMMING_BASE_DIR points at the installed package directory.
+        copy_file(str(src_file), str(extdir.parent / "ksana_llm" / "humming_tool.py"))
 
-        # Copy triton cubin kernels from the path cmake recorded under build_temp
-        # (CMAKE_BINARY_DIR). Packaging may not have KSANA_TRITON_KERNEL_PATH.
-        triton_kernel_dir = self._cmake_recorded_triton_kernel_dir(build_temp)
-        dst_dir = extdir.parent / "ksana_llm" / "triton_kernel_files"
-        # Per-job md5_sum/ ships with the wheel as later integrity metadata.
-        # Creator logs are still build-time only.
-        shutil.copytree(triton_kernel_dir,
-                        dst_dir,
-                        dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns(".creator_logs", "*.log"))
+        # Triton cubin 只在 CUDA 构建里编。CUDA 必须打进 whl（缺记录按原逻辑失败）；
+        # 昆仑/NPU 不编 cubin，直接跳过。
+        if with_cuda:
+            triton_kernel_dir = self._cmake_recorded_triton_kernel_dir(build_temp)
+            dst_dir = extdir.parent / "ksana_llm" / "triton_kernel_files"
+            shutil.copytree(triton_kernel_dir,
+                            dst_dir,
+                            dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns(".creator_logs", "*.log"))
+        else:
+            print("Skip packaging triton_kernel_files (WITH_CUDA=OFF).")
 
 
 # Setup configuration for the ksana_llm package
@@ -491,8 +645,12 @@ setup(
             'libtorch_serving.so',
             'lib*.so*',
             'lib/*.so*',
+            'licenses/*',
+            'bin/mooncake_master',
+            'bin/mooncake_client',
             'ksana_llm.yaml',
             'yaml_env_override.py',
+            'tools/*.py',
             'utilize/**/*',
             'triton_kernel_files/**/*',
             # Stamp files are dotfiles under <NAME>/md5_sum/; **/* does not match them.

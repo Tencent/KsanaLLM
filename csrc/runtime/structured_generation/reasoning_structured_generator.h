@@ -1,9 +1,8 @@
-/* Copyright 2025 Tencent Inc.  All rights reserved.
+/* Copyright 2026 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
 #pragma once
 
-#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -12,30 +11,28 @@
 namespace ksana_llm {
 
 /*!
- * \brief Wrapper for structured generators that handles reasoning content.
+ * \brief Wrapper that delays inner grammar until a reasoning-end token sequence.
  *
- * Delays the inner constraint generator until think_end_token_id is accepted.
- * Reasoning tokens and think_end are not forwarded to inner; only the
- * constrained suffix is. Rollback therefore peels newest-first across the
- * three accepted segments documented on the counters below.
+ * A single-token boundary is a sequence of length 1.  Structural Tag requests
+ * should not use this wrapper.
+ *
+ * Usage (aligned with SGLang ReasonerGrammarObject):
+ * - Reasoning: AcceptToken calls TokenSequenceMatcher::Advance and does not
+ *   consult the inner grammar.  FillNextTokenBitmask returns false.
+ * - thinking_match_history_ stores matched_think_end_tokens_ from before each
+ *   Advance so Rollback can restore a partial marker (including self-overlap).
+ * - After a full match, the next AcceptToken / FillNextTokenBitmask go to the
+ *   inner generator; tokens_after_end_ counts those delegated tokens.
+ * - matched_think_end_tokens_ is the next index into the think-end sequence
+ *   (think_end_ids[matched]) when a later thinking budget forces the close.
  */
 class ReasoningStructuredGenerator : public StructuredGeneratorInterface {
  public:
-  /*!
-   * \brief Constructor
-   * \param inner_generator The underlying structured generator to wrap
-   * \param think_end_token_id The token ID that marks the end of reasoning
-   * \param start_in_reasoning Whether to start in reasoning mode
-   *                          Set to true for models like DeepSeek-R1/QwQ that start with thinking
-   *                          Set to false if reasoning needs to be explicitly triggered
-   */
-  ReasoningStructuredGenerator(std::shared_ptr<StructuredGeneratorInterface> inner_generator,
-                               int think_end_token_id,
-                               bool start_in_reasoning);
+  ReasoningStructuredGenerator(const std::shared_ptr<StructuredGeneratorInterface>& inner_generator,
+                               const std::vector<int>& think_end_token_ids, bool start_in_reasoning);
 
   virtual ~ReasoningStructuredGenerator() = default;
 
-  // StructuredGeneratorInterface implementation
   bool AcceptToken(int token_id) override;
   bool FillNextTokenBitmask(void* next_token_bitmask) override;
   void Rollback(int rollback_token_num) override;
@@ -46,22 +43,35 @@ class ReasoningStructuredGenerator : public StructuredGeneratorInterface {
   bool IsValid() const override;
   StructuredConstraintType GetConstraintType() const override;
 
-  /*!
-   * \brief Check if currently in reasoning phase
-   * \return true if in reasoning phase, false otherwise
-   */
   bool IsInReasoningPhase() const { return is_in_reasoning_; }
 
  private:
+  /*!
+   * \brief Streaming KMP matcher for a token-id pattern.
+   *
+   * prefix_lengths_ exists so a self-overlapping marker (e.g. {2,2,3} against
+   * 2,2,2,3) keeps the longest valid prefix instead of resetting to 0.
+   * Advance is a pure step: state lives on the wrapper as
+   * matched_think_end_tokens_, matching SGLang TokenSequenceMatcher.advance.
+   */
+  class TokenSequenceMatcher {
+   public:
+    explicit TokenSequenceMatcher(const std::vector<int>& pattern);
+    int Advance(int matched, int token_id) const;
+    int Size() const { return static_cast<int>(pattern_.size()); }
+
+   private:
+    std::vector<int> pattern_;
+    std::vector<int> prefix_lengths_;
+  };
+
   std::shared_ptr<StructuredGeneratorInterface> inner_generator_;
-  int think_end_token_id_;
+  TokenSequenceMatcher think_end_matcher_;
+  std::vector<int> thinking_match_history_;
+  int matched_think_end_tokens_ = 0;
+  int tokens_after_end_ = 0;
   const bool start_in_reasoning_;
-  bool is_in_reasoning_;  // bitmask / jump / terminated; restored when think_end is peeled
-  // Accepted segments, oldest → newest. Rollback peels the reverse order so
-  // inner->Rollback() only covers generation_token_count_.
-  size_t reasoning_token_count_ = 0;   // unconstrained body, not sent to inner
-  bool reasoning_end_seen_ = false;    // single think_end token, not sent to inner
-  size_t generation_token_count_ = 0;  // constrained tokens, sent to inner
+  bool is_in_reasoning_;
 };
 
 }  // namespace ksana_llm

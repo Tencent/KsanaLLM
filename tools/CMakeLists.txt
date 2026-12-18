@@ -3,4 +3,3 @@
 # ==============================================================================
 
 add_subdirectory(cpp_client)
-add_subdirectory(model_performance)

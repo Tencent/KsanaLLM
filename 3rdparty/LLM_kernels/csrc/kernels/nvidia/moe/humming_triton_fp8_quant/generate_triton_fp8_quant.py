@@ -65,20 +65,45 @@ def generate_quant_kernel(
     num_warps = min(max(effective_block // 256, 1), 8)
     num_stages = 1
 
+    # humming-kernels >= 0.1.13 signature (mirror humming.ops.input.quant_input).
+    # Runtime params: x/xq/scale ptrs, stride_x, num_blocks, and M_ROWS (the
+    # scale-buffer row count — a REAL launch slot even though the M_MAJOR/MX_PACK
+    # store paths that read it are constexpr-compiled out below).  The remaining
+    # new args are constexpr-baked to the legacy-equivalent config (M_MAJOR /
+    # MX_PACK / HAS_GLOBAL_SCALE = False, float32 scales) or specialized away
+    # (global_scale_ptr=None).  The C++ launcher passes 6 explicit args + the 2
+    # implicit Triton scratch ptrs (InvokeHummingFp8Quant, triton_wrapper.cpp).
+    # USE_PDL bakes the griddepcontrol protocol (C++ launches with allow_pdl=true,
+    # gated by GetEnablePDL() at runtime — KLLM_DISABLE_PDL makes gdc a no-op).
+    # Hardcoded True (not gated by torch.cuda.get_device_capability like upstream
+    # humming/ops/input.py) because the build gate is `if(HAS_SM90 OR HAS_SM90A)`
+    # (a compile-arch switch), not a build-machine GPU check: unconditional True
+    # lets offline/no-GPU build machines still generate (USE_PDL is a tl.constexpr,
+    # never queries the device); the cubin's gdc instructions run on sm90 targets.
+    # Product name carries only N (_quant_tensor_kernel_N_{n}); if PDL config ever
+    # changes, bake it into the name so PDL/non-PDL cubins cannot overwrite each other.
     kernel = _quant_tensor_kernel[(grid_blocks,)](
         inputs,
         outputs,
         scales,
         inputs.stride(0),
         num_blocks,
-        True,                     # is_dynamic
-        inputs.size(1),           # N
-        group_size,               # GROUP_SIZE
+        True,               # is_dynamic
+        inputs.size(1),     # N
+        group_size,         # GROUP_SIZE
         BLOCK,
         groups_per_block,
         dtype,
+        inputs.size(0),     # M_ROWS
+        False,              # M_MAJOR
+        "float32",          # SCALE_DTYPE
+        False,              # HAS_GLOBAL_SCALE
+        None,               # global_scale_ptr
+        False,              # MX_PACK
         num_warps=num_warps,
         num_stages=num_stages,
+        launch_pdl=True,
+        USE_PDL=True,
     )
 
     scales = scales.view(*outputs.shape[:-1], scales.size(-1))
@@ -91,14 +116,17 @@ def generate_kernel_variant(n: int, output_dir: str) -> None:
     Shared by the CLI entry point (main) and the batch creator script so the
     Triton/torch runtime is imported only once per process.
     """
-    assert n % 128 == 0, f"N must be divisible by 128, got {n}"
+    assert n % 64 == 0, f"N must be divisible by 64, got {n}"
     os.makedirs(output_dir, exist_ok=True)
 
-    # Create dummy input with enough tokens to force Triton to bake a large
-    # num_blocks constant.  The kernel hardcodes `in_range = block_id < num_blocks`
-    # at JIT time, so if we compile with num_blocks=1, only block 0 is valid and
-    # multi-token launches produce all-zero rows.  4096 tokens covers realistic
-    # batch sizes (~118 MB for N=7168 BF16 i/o).
+    # Create dummy input with realistic token counts.  num_blocks and M_ROWS are
+    # RUNTIME params (param_4/5), not JIT-baked: the kernel guards every access
+    # with `in_range = block_id < num_blocks`, so cubins compiled at one dummy
+    # size launch correctly at any other size — humming_fp8_quant_test covers
+    # tokens={1,50,100,4096,8192} (incl. non-div-16 values, which matter because
+    # the dummy 4096 lets Triton bake div-16 hints on these params; they only
+    # feed predicates, never address math, so violating the hint is harmless).
+    # (~118 MB for N=7168 BF16 i/o.)
     max_tokens = 4096
     x = torch.randn(max_tokens, n, dtype=torch.bfloat16, device="cuda")
 

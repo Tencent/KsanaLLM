@@ -62,8 +62,7 @@ class Glm4MoeMtpLayer {
   Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context);
 
  private:
-  std::shared_ptr<Layernorm> enorm_;
-  std::shared_ptr<Layernorm> hnorm_;
+  std::shared_ptr<Layernorm> eh_norm_;
   std::shared_ptr<BaseLayer> concat_layer_;
   std::shared_ptr<Linear> eh_proj_;
   std::shared_ptr<BaseLayer> gather_layer_;
@@ -77,7 +76,7 @@ class Glm4Moe : public ModelInterface {
   Glm4Moe() {}
   ~Glm4Moe() = default;
 
-  Status GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) override;
+  Status GetModelRunConfig(ModelRunConfig& model_run_config) override;
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override;
   Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) override;
 
@@ -91,9 +90,8 @@ class Glm4Moe : public ModelInterface {
 
 class Glm4MoeModel : public CommonModel {
  public:
-  Glm4MoeModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-               std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
-               std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+  Glm4MoeModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+               std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
   ~Glm4MoeModel() = default;
 
  private:

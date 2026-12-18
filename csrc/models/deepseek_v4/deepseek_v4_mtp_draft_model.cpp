@@ -25,10 +25,6 @@ DeepSeekV4MtpDraftModel::~DeepSeekV4MtpDraftModel() = default;
 
 Status DeepSeekV4MtpDraftModel::ForwardLayer(std::vector<Tensor>& residual_buffer,
                                              ForwardingContext& forwarding_context) {
-  if (nextn_layers_->empty()) {
-    return Status(RET_INVALID_ARGUMENT, "No MTP layers available");
-  }
-
   auto it = nextn_layers_->find(nextn_layer_idx_);
   if (it == nextn_layers_->end()) {
     return Status(RET_INVALID_ARGUMENT, "MTP layer not found");

@@ -11,6 +11,8 @@ void ExecutorRequestManager::AddInferRequest(int64_t req_id, std::shared_ptr<Exe
   std::lock_guard<std::mutex> lock(mutex_);
 
   // If the request is existed yet, such as recompute, just replace it.
+  // First admission is the only chance to inherit NextN coverage from a prefix hit.
+  InheritNextnCacheFromPrefixHit(infer_req->spec_state, infer_req->prefix_cache_len);
   cached_requests_[req_id].infer_request = infer_req;
   KLLM_LOG_DEBUG << "req " << req_id << " cached." << std::endl;
 }
@@ -18,24 +20,48 @@ void ExecutorRequestManager::AddInferRequest(int64_t req_id, std::shared_ptr<Exe
 void ExecutorRequestManager::UpdateInferRequest(int64_t req_id, std::shared_ptr<InferRequestPatch> infer_req_patch) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  if (cached_requests_.find(req_id) == cached_requests_.end()) {
+  auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end()) {
     KLLM_THROW(fmt::format("Update req {} error, req not cached yet.", req_id));
   }
 
-  auto& executor_request = cached_requests_[req_id];
-  size_t forwarding_tokens_offset = infer_req_patch->forwarding_tokens_offset;
+  auto& executor_request = it->second;
+
+  if (infer_req_patch->forwarding_tokens_offset > executor_request.infer_request->forwarding_tokens.size()) {
+    KLLM_LOG_ERROR << "Update req " << req_id << " error, forwarding_tokens_offset "
+                   << infer_req_patch->forwarding_tokens_offset << " exceeds cached forwarding_tokens size "
+                   << executor_request.infer_request->forwarding_tokens.size()
+                   << ", engine and executor state desynced, patch skipped." << std::endl;
+    return;
+  }
+
   executor_request.infer_request->infer_stage = infer_req_patch->infer_stage;
   executor_request.infer_request->step = infer_req_patch->step;
   executor_request.infer_request->spec_state.forwarding_tokens_draft_num = infer_req_patch->forwarding_tokens_draft_num;
   executor_request.infer_request->kv_cached_token_num = infer_req_patch->kv_cached_token_num;
+  executor_request.infer_request->fa_cached_token_num = infer_req_patch->fa_cached_token_num;
   executor_request.infer_request->kv_from_remote = infer_req_patch->kv_from_remote;
   executor_request.infer_request->is_last_prefill_step = infer_req_patch->is_last_prefill_step;
   executor_request.infer_request->prefix_cache_len = infer_req_patch->prefix_cache_len;
+  // NextN 覆盖只在首次 admission（AddInferRequest）继承：patch 更新阶段
+  // nextn_prefix_hit_applied 已置位，继承在这里不会再生效。
+  executor_request.infer_request->shared_req_ids = infer_req_patch->shared_req_ids;
   executor_request.infer_request->sampling_token_num = infer_req_patch->sampling_token_num;
 
-  // TODO(yancyliu): transfer full forwarding_tokens & kv_cache_blocks now, change to incremental later.
-  executor_request.infer_request->forwarding_tokens = infer_req_patch->delta_forwarding_tokens;
-  executor_request.infer_request->kv_cache_blocks = infer_req_patch->delta_kv_cache_blocks;
+  // Apply incremental forwarding_tokens update.
+  const size_t forwarding_tokens_offset = infer_req_patch->forwarding_tokens_offset;
+  auto& forwarding_tokens = executor_request.infer_request->forwarding_tokens;
+  if (forwarding_tokens_offset == 0) {
+    forwarding_tokens = std::move(infer_req_patch->delta_forwarding_tokens);
+  } else {
+    // resize() drops any stale tail (e.g. rejected draft tokens) before the delta is copied in.
+    forwarding_tokens.resize(forwarding_tokens_offset + infer_req_patch->delta_forwarding_tokens.size());
+    std::copy(infer_req_patch->delta_forwarding_tokens.begin(), infer_req_patch->delta_forwarding_tokens.end(),
+              forwarding_tokens.begin() + forwarding_tokens_offset);
+  }
+
+  // kv_cache_blocks are still transferred in full.
+  executor_request.infer_request->kv_cache_blocks = std::move(infer_req_patch->delta_kv_cache_blocks);
 
   // Transfer full swa_kv_cache_blocks (SWA blocks are always sent in full).
   executor_request.infer_request->swa_kv_cache_blocks = infer_req_patch->swa_kv_cache_blocks;
@@ -48,8 +74,8 @@ void ExecutorRequestManager::UpdateInferRequest(int64_t req_id, std::shared_ptr<
 std::shared_ptr<ExecutorInferRequest> ExecutorRequestManager::GetInferRequest(int64_t req_id) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  if (cached_requests_.find(req_id) != cached_requests_.end()) {
-    return cached_requests_.at(req_id).infer_request;
+  if (auto it = cached_requests_.find(req_id); it != cached_requests_.end()) {
+    return it->second.infer_request;
   }
   return nullptr;
 }

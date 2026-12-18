@@ -3,6 +3,8 @@
 ==============================================================================*/
 #include "pd_v2/mooncake/engine_tent_wrapper.h"
 
+#include <cstdlib>
+
 #include "base64.hpp"
 #include "common/base/status.h"
 #include "fmt/core.h"
@@ -19,11 +21,15 @@ namespace mooncake_backend {
 
 namespace {
 
-// Engine TransferEngine ports start here. Mooncake's metadata server
-// gates server_name uniqueness, but the local rpc_port is still bound;
-// engine and executor must use distinct ports within the same process.
-// 12345 is the upstream default but we move engine off it so executor
-// (rare same-process case) can keep the default.
+// Engine TransferEngine RPC bind port, used ONLY when MC_TENT_CONF carries no
+// rpc_server_port of its own.
+//
+// Under the tent backend TransferEngine::init IGNORES its rpc_port argument
+// (transfer_engine.cpp: the tent branch forwards only local_segment_name and
+// metadata_type) — the bind port comes from MC_TENT_CONF.rpc_server_port via
+// ConfigHelper().loadFromEnv. So this value has to be stamped into the env to
+// take effect; passing it to init() alone does nothing. The launch scripts
+// normally set rpc_server_port explicitly and that wins.
 constexpr uint64_t kEngineRpcPortDefault = 17070;
 
 }  // namespace
@@ -51,6 +57,7 @@ Status EngineTentWrapper::Initialize(const std::string& metadata_addr, const std
   // run RDMA transfers reliably. pd_v2 always uses tent — we override
   // any pre-existing env so callers can't accidentally fall back.
   setenv("MC_USE_TENT", "1", /*overwrite=*/1);
+  setenv("MC_STRICT_LOCAL_NUMA", "1", /*overwrite=*/1);
 
   // Tent's RPC bind host, RDMA HCA whitelist, transport flags etc. are
   // all configured via the upstream MC_TENT_CONF env (JSON). HCA names
@@ -82,21 +89,36 @@ Status EngineTentWrapper::Initialize(const std::string& metadata_addr, const std
   // inherit the full multi-NIC whitelist for KV-cache parallel rail.
   std::string mc_tent_conf_backup;
   bool mc_tent_conf_restore = false;
+  uint64_t effective_port = kEngineRpcPortDefault;
   const char* mc_tent_conf_env = std::getenv("MC_TENT_CONF");
   if (mc_tent_conf_env != nullptr && *mc_tent_conf_env != '\0') {
     mc_tent_conf_backup.assign(mc_tent_conf_env);
     try {
       nlohmann::json conf = nlohmann::json::parse(mc_tent_conf_backup);
       auto& wl = conf["topology"]["rdma_whitelist"];
+      bool rewritten = false;
       if (wl.is_array() && wl.size() > 1) {
         std::string first_nic = wl[0].get<std::string>();
         wl = nlohmann::json::array({first_nic});
-        std::string engine_conf = conf.dump();
-        setenv("MC_TENT_CONF", engine_conf.c_str(), /*overwrite=*/1);
-        mc_tent_conf_restore = true;
+        rewritten = true;
         KLLM_LOG_INFO << "EngineTentWrapper: control-plane NIC isolation — engine TransferEngine "
                       << "init will use single NIC '" << first_nic << "' (full whitelist restored "
                       << "after init so executor subprocesses see multi-NIC).";
+      }
+      // Tent takes its bind port from here, not from init()'s argument. Only
+      // supply our default when the operator left it unset, so an explicit
+      // rpc_server_port in the launch script still wins.
+      if (!conf.contains("rpc_server_port")) {
+        conf["rpc_server_port"] = kEngineRpcPortDefault;
+        rewritten = true;
+      } else {
+        effective_port = conf["rpc_server_port"].is_string()
+                             ? std::strtoull(conf["rpc_server_port"].get<std::string>().c_str(), nullptr, 10)
+                             : conf["rpc_server_port"].get<uint64_t>();
+      }
+      if (rewritten) {
+        setenv("MC_TENT_CONF", conf.dump().c_str(), /*overwrite=*/1);
+        mc_tent_conf_restore = true;
       }
     } catch (const std::exception& e) {
       KLLM_LOG_WARNING << "EngineTentWrapper: failed to rewrite MC_TENT_CONF for single-NIC engine "
@@ -132,7 +154,7 @@ Status EngineTentWrapper::Initialize(const std::string& metadata_addr, const std
   (void)engine_->installTransport("tcp", &args);
 
   KLLM_LOG_INFO << "EngineTentWrapper::Initialize metadata=" << md << " local_server_name=" << local_server_name
-                << " rpc_port=" << kEngineRpcPortDefault;
+                << " rpc_port=" << effective_port << " (from MC_TENT_CONF; tent ignores the init() argument)";
   initialized_ = true;
   return Status();
 }

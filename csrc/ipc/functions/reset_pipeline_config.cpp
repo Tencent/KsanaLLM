@@ -79,9 +79,9 @@ Status ResetPipelineConfigCallable::Call(const IpcRequest* request, IpcResponse*
   const ResetPipelineConfigRequest* real_req = reinterpret_cast<const ResetPipelineConfigRequest*>(request);
   env_->SetPipelineConfig(real_req->pipeline_config);
 
-  // Create cache memory layout.
-  ModelConfig model_config;
-  STATUS_CHECK_RETURN(env_->GetModelConfig(model_config));
+  // Create cache memory layout — use BaseConfig Initialize (fetches BaseModelConfig internally).
+  auto base_cfg = env_->GetBaseModelConfig();
+  if (!base_cfg) return Status(RET_MODEL_INVALID, "base_model_config not initialized");
 
   RuntimeConfig runtime_config;
   STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
@@ -89,7 +89,7 @@ Status ResetPipelineConfigCallable::Call(const IpcRequest* request, IpcResponse*
   PipelineConfig pipeline_config;
   STATUS_CHECK_RETURN(env_->GetPipelineConfig(pipeline_config));
 
-  block_cache_layout_->Initialize(model_config, pipeline_config, runtime_config);
+  block_cache_layout_->Initialize(*base_cfg, pipeline_config, runtime_config);
 
   // Get block size, must invoked before load model.
   STATUS_CHECK_RETURN(env_->InitializeBlockManagerConfig(block_cache_layout_));

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -104,6 +105,21 @@ class KdaKernelWrapperTest : public testing::Test {
 
   cudaStream_t stream_{nullptr};
 };
+
+TEST_F(KdaKernelWrapperTest, ContextCommitRejectsNonChainModes) {
+  DeviceBuffer commits(sizeof(int32_t));
+  commits.Upload<int32_t>({0});
+  for (auto mode : {KdaForwardMode::kDecode, KdaForwardMode::kTargetVerifyTree}) {
+    KdaCausalConv1dUpdateParams conv;
+    conv.mode = mode;
+    conv.commit_dst_indices = commits.As<int32_t>();
+    EXPECT_THROW(InvokeCausalConv1dUpdate(conv, stream_), std::runtime_error);
+    KdaRecurrentUpdateParams recurrent;
+    recurrent.mode = mode;
+    recurrent.commit_dst_indices = commits.As<int32_t>();
+    EXPECT_THROW(InvokeFusedSigmoidGatingDeltaRuleUpdate(recurrent, stream_), std::runtime_error);
+  }
+}
 
 TEST_F(KdaKernelWrapperTest, ChunkKdaSmallGridLaunches) {
   DeviceBuffer q(kTokenVectorElements * kBf16Bytes);
@@ -300,7 +316,8 @@ TEST_F(KdaKernelWrapperTest, RecurrentDecodeAndVerifyLaunch) {
 TEST_F(KdaKernelWrapperTest, RecurrentDecodeBf16StateLaunches) {
   const std::string dir = Singleton<TritonWrapper>::GetInstance()->GetKernelsDir();
   const std::string canary =
-      dir + "/kda/fused_sigmoid_gating_delta_rule_update_kernel_H_12_MODE_decode_NP2_1_BK_128_BV_32_LB_0_SSM_bf16";
+      dir +
+      "/kda/fused_sigmoid_gating_delta_rule_update_kernel_H_12_MODE_decode_NP2_1_BK_128_BV_32_LB_0_SSM_bf16_COMMIT_0";
   if (!std::filesystem::exists(canary + ".json") || !std::filesystem::exists(canary + ".cubin")) {
     GTEST_SKIP() << "BF16 recurrent-state artifacts were not generated";
   }

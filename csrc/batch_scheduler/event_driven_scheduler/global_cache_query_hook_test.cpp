@@ -8,11 +8,14 @@
 #include <memory>
 #include <vector>
 
+#include "batch_scheduler/event_driven_scheduler/continuous_batching_backend.h"
 #include "batch_scheduler/event_driven_scheduler/global_cache_query_hook.h"
 #include "batch_scheduler/event_driven_scheduler/schedule_context.h"
+#include "batch_scheduler/event_driven_scheduler/workload_balance/basic_workload_balancer.h"
 #include "batch_scheduler/global_cache_fetcher.h"
 #include "cache_manager/cache_manager_interface.h"
 #include "configure/environment.h"
+#include "ipc/ipc_func_wrapper.h"
 #include "loguru.hpp"
 #include "runtime/infer_request.h"
 #include "utils/request.h"
@@ -48,17 +51,22 @@ class MockCacheManager : public CacheManagerInterface {
               (int64_t, const std::vector<int>&, size_t, const std::vector<size_t>&), (override));
   MOCK_METHOD(Status, AllocateRequestBlocks,
               (int64_t, size_t, std::vector<int>&, std::vector<int>&, std::vector<size_t>&, int&), (override));
+  MOCK_METHOD(Status, AllocateRequestBlocksWithoutSwa, (int64_t, size_t, std::vector<int>&, int&), (override));
+  MOCK_METHOD(Status, BindSwaForEncoderReplay, (int64_t, size_t, std::vector<int>&, std::vector<size_t>&), (override));
   MOCK_METHOD(void, UpdateFlexibleCache,
               (int64_t, const std::vector<int>&, int, std::vector<FlexibleCachedCopyTask>&, size_t&), (override));
   MOCK_METHOD(Status, UpdateRequestTokens,
               (int64_t, const std::vector<int>&, size_t, std::vector<int>&, bool&, std::vector<int>&,
-               std::vector<size_t>&),
+               std::vector<size_t>&, bool),
               (override));
   MOCK_METHOD(Status, DropUnbackedSwaBlocks, (int64_t, size_t, std::vector<int>&, std::vector<size_t>&), (override));
   MOCK_METHOD(void, BeginSwaPutHold, (int64_t), (override));
   MOCK_METHOD(void, EndSwaPutHold, (int64_t), (override));
   MOCK_METHOD(void, DestroyFinishedRequest, (int64_t), (override));
   MOCK_METHOD(bool, IsPrefixCachingEnabled, (), (override));
+  MOCK_METHOD(void, AddBatchShared, (int64_t, const std::vector<int>&, size_t, size_t, size_t, std::vector<int64_t>&),
+              (override));
+  MOCK_METHOD(void, ClearBatchShared, (), (override));
 };
 
 // InferRequest 持有 Request 成员的引用，必须保证 Request 生命周期不短于 InferRequest。
@@ -195,6 +203,7 @@ TEST_F(QueryHookTest, SetAsyncTaskFinishedCallback) {
   pending.req = req;
   pending.devices_completed = 0;
   pending.total_devices = 1;
+  pending.device_done_us.assign(1, -1);
   fetcher_->pending_requests_[600] = std::move(pending);
 
   GlobalCacheQueryResult r0;
@@ -213,6 +222,7 @@ TEST_F(QueryHookTest, UpdateAsyncResultWithActualCompletedRequests) {
   pending.req = req;
   pending.devices_completed = 0;
   pending.total_devices = 1;
+  pending.device_done_us.assign(1, -1);
   fetcher_->pending_requests_[700] = std::move(pending);
 
   // 空 matched_ranges + standalone 模式：UpdateRequestWorkload 不操作（new_cached_len=0），
@@ -264,12 +274,22 @@ class QueryHookPdDisaggPrefillTest : public ::testing::Test {
   std::vector<std::shared_ptr<CacheManagerInterface>> dp_cache_managers_;
 };
 
+// PD prefill retains complete allocation for its KV transfer contract.
+TEST_F(QueryHookPdDisaggPrefillTest, SplitFusePreservesFullAllocation) {
+  BatchSchedulerConfig config;
+  config.split_fuse_token_num = 8192;
+  hook_ = std::make_unique<GlobalCacheQueryHook>(fetcher_, config, 0);
+  EXPECT_CALL(*mock_cm_, GetRequestStepBlockNumber(799, 10000, 0)).WillOnce(testing::Return(1));
+  hook_->Process({MakeHookTestRequest(799, 10000)}, context_);
+}
+
 TEST_F(QueryHookPdDisaggPrefillTest, FullGlobalHitStaysContext) {
   auto req = MakeHookTestRequest(800, 20);
   GlobalCacheFetcher::PendingRequest pending;
   pending.req = req;
   pending.devices_completed = 0;
   pending.total_devices = 1;
+  pending.device_done_us.assign(1, -1);
   fetcher_->pending_requests_[800] = std::move(pending);
 
   GlobalCacheQueryResult r0;
@@ -496,6 +516,184 @@ TEST_F(QueryHookTest, LocalPrefixHitUsesPartialWorkload) {
   EXPECT_EQ(req->infer_stage, InferStage::kContext);
   EXPECT_EQ(req->GetPlanningWorkload().prefill_start_offset, 11u);
   EXPECT_EQ(req->GetPlanningWorkload().prefill_token_num, 1u);
+}
+
+// T08：shared_token_num 与 FA block 乘积脱钩时，skip 用 token，fa_cached 用 FA 块数。
+TEST_F(QueryHookTest, EncoderReplaySkipUsesSharedTokenNotBlockProduct) {
+  auto env = Singleton<Environment>::GetInstance();
+  CacheManagerConfig old_cfg;
+  env->GetCacheManagerConfig(old_cfg);
+  CacheManagerConfig cfg = old_cfg;
+  cfg.enable_swa_encoder_replay = true;
+  env->SetCacheManagerConfig(cfg);
+
+  ON_CALL(*mock_cm_,
+          GetRequestPrefixBlockNumber(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+      .WillByDefault([](int64_t, const std::vector<int>&, size_t, size_t& shared_block_num, size_t& req_step_block_num,
+                        size_t& shared_token_num) {
+        shared_block_num = 4;
+        shared_token_num = 768;
+        req_step_block_num = 2;
+        return Status();
+      });
+  ON_CALL(*mock_cm_, AllocateRequestBlocks(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+      .WillByDefault([](int64_t, size_t, std::vector<int>& kv, std::vector<int>& swa, std::vector<size_t>& off, int&) {
+        kv = {1, 2, 3, 4, 5};
+        swa = {10, 11};
+        off = {0, 1};
+        return Status();
+      });
+
+  auto req = MakeHookTestRequest(960, 2000);
+  req->block_token_num = 256;
+  hook_->Process({req}, context_);
+
+  EXPECT_EQ(req->GetPlanningWorkload().prefill_start_offset, 768u);
+  EXPECT_NE(req->GetPlanningWorkload().prefill_start_offset, 4u * 256u);
+  EXPECT_EQ(req->fa_cached_token_num, 1024u);
+  env->SetCacheManagerConfig(old_cfg);
+}
+
+TEST_F(QueryHookTest, OnlyGlobalCacheReplayWithSplitPrefillDefersSwa) {
+  auto env = Singleton<Environment>::GetInstance();
+  CacheManagerConfig original;
+  env->GetCacheManagerConfig(original);
+  auto ipc = std::make_shared<IpcFuncWrapper>(1, true, 0, false, 1, false);
+  for (const bool global_cache : {false, true}) {
+    for (const bool replay : {false, true}) {
+      for (const bool split_fuse : {false, true}) {
+        auto config = original;
+        config.enable_swa_encoder_replay = replay;
+        env->SetCacheManagerConfig(config);
+        auto fetcher = std::make_shared<GlobalCacheFetcher>(1, global_cache ? ipc : nullptr);
+        BatchSchedulerConfig schedule_config;
+        schedule_config.split_fuse_token_num = split_fuse ? 512 : 0;
+        GlobalCacheQueryHook hook(fetcher, schedule_config, 0);
+        auto req = MakeHookTestRequest(980, 2000);
+        const bool defer_swa = global_cache && replay && split_fuse;
+        EXPECT_CALL(*mock_cm_, GetRequestStepBlockNumber(980, 2000, 0)).WillOnce(testing::Return(8));
+        EXPECT_CALL(*mock_cm_, AllocateRequestBlocksWithoutSwa(980, 8, testing::_, testing::_))
+            .Times(defer_swa ? 1 : 0);
+        EXPECT_CALL(*mock_cm_, AllocateRequestBlocks(980, 8, testing::_, testing::_, testing::_, testing::_))
+            .Times(defer_swa ? 0 : 1);
+        EXPECT_TRUE(hook.PrepareRequest(req, mock_cm_));
+        EXPECT_EQ(req->encoder_replay_split_prefill, defer_swa);
+        testing::Mock::VerifyAndClearExpectations(mock_cm_.get());
+      }
+    }
+  }
+  env->SetCacheManagerConfig(original);
+}
+
+TEST_F(QueryHookTest, AsyncEncoderReplayRewindsWorkloadAndPropagatesBindingFailure) {
+  for (const bool bind_ok : {false, true}) {
+    auto req = MakeHookTestRequest(984, 2000);
+    req->encoder_replay_split_prefill = true;
+    req->block_token_num = 256;
+    req->kv_cache_blocks = {1, 2, 3, 4, 5, 6, 7, 8};
+    GlobalCacheFetcher::PendingRequest pending;
+    pending.req = req;
+    pending.total_devices = 1;
+    pending.device_done_us.assign(1, -1);
+    fetcher_->pending_requests_[984] = std::move(pending);
+
+    GlobalCacheQueryResult response;
+    response.req_id = 984;
+    response.device_id = 0;
+    response.success = true;
+    response.matched_ranges = {0, 1023};
+    fetcher_->OnDeviceComplete(response);
+
+    EXPECT_CALL(*mock_cm_, BindSwaForEncoderReplay(984, 1024, testing::_, testing::_))
+        .WillOnce([bind_ok](int64_t, size_t, std::vector<int>& swa, std::vector<size_t>& offsets) {
+          if (!bind_ok) {
+            return Status(RET_OUT_OF_DEVICE_MEMORY, "swa pool exhausted");
+          }
+          swa = {51};
+          offsets = {3};
+          return Status();
+        });
+    AsyncTaskResult task_result;
+    task_result.hook_idx = 0;
+    auto result = hook_->UpdateAsyncResult({task_result}, context_);
+    if (bind_ok) {
+      EXPECT_EQ(result.at(984).action, NextStepAction::kContinue);
+      EXPECT_EQ(req->fa_cached_token_num, 1024u);
+      EXPECT_EQ(req->GetPlanningWorkload().prefill_start_offset, 768u);
+      EXPECT_EQ(req->GetRemainingWorkload().prefill_start_offset, 768u);
+      EXPECT_EQ(req->GetPlanningSequenceLen(), 2000u);
+    } else {
+      EXPECT_EQ(result.at(984).action, NextStepAction::kFailAndEnd);
+      EXPECT_EQ(req->finish_status.GetCode(), RET_OUT_OF_DEVICE_MEMORY);
+    }
+  }
+}
+
+TEST_F(QueryHookTest, PrepareRequestSanitizesDraftTokensBeforeReservingBlocks) {
+  BatchSchedulerConfig config;
+  config.enable_speculative_decoding = true;
+  config.max_vocab_size = 500;
+  config.max_token_len = 12;
+  config.max_batch_size = 4;
+  config.max_step_token_num = 128;
+  config.max_decode_tokens_per_req = 4;
+  config.max_pp_batch_num = 1;
+  hook_ = std::make_unique<GlobalCacheQueryHook>(fetcher_, config, /*hook_idx=*/0);
+
+  auto req = MakeHookTestRequest(970, 10);
+  req->input_tokens.assign(10, 1);
+  req->draft_tokens.spec = {-1, 42, 600, 43, 44, 45};
+
+  size_t observed_total_tokens = 999;
+  EXPECT_CALL(*mock_cm_, GetRequestStepBlockNumber(970, testing::_, testing::_))
+      .WillOnce([&](int64_t, size_t total_tokens, size_t) {
+        observed_total_tokens = total_tokens;
+        return 2u;
+      });
+
+  auto result = hook_->Process({req}, context_);
+  ASSERT_EQ(result.size(), 1u);
+  EXPECT_EQ(result[970].action, NextStepAction::kContinue);
+  EXPECT_EQ(req->draft_tokens.spec, (std::vector<int>{42, 43}));
+  EXPECT_EQ(observed_total_tokens, 12u);
+
+  // ContinuousBatchingBackend::ProcessPrefillingQueue (EDS prefill without GlobalCacheQueryHook)
+  // must sanitize draft_tokens.spec and pass the exact same total_tokens to GetRequestStepBlockNumber.
+  RuntimeConfig runtime_config;
+  runtime_config.attn_backend_config.block_token_num = 16;
+  ContinuousBatchingBackend backend(config, runtime_config);
+  backend.SetWorkloadBalancer(std::make_shared<BasicWorkloadBalancer>(
+      /*dp_num=*/1, config.max_batch_size, config.max_decode_tokens_per_req, config.max_step_token_num));
+
+  auto backend_req = MakeHookTestRequest(971, 10);
+  backend_req->input_tokens.assign(10, 1);
+  backend_req->draft_tokens.spec = {-1, 42, 600, 43, 44, 45};
+
+  size_t backend_observed_total_tokens = 999;
+  ON_CALL(*mock_cm_, GetUsableBlockNumber()).WillByDefault(testing::Return(64));
+  ON_CALL(*mock_cm_, GetHostFreeBlockNumber()).WillByDefault(testing::Return(64));
+  EXPECT_CALL(*mock_cm_, GetRequestStepBlockNumber(971, testing::_, testing::_))
+      .WillOnce([&](int64_t, size_t total_tokens, size_t) {
+        backend_observed_total_tokens = total_tokens;
+        return 1u;
+      });
+
+  ScheduleState schedule_state;
+  schedule_state.schedule_states.assign(1, std::vector<DpScheduleState>(1));
+  schedule_state.schedule_states[0][0].prefilling_reqs.push_back(backend_req);
+  ScheduleContext backend_context;
+  backend_context.SetDpCacheManagers(&dp_cache_managers_);
+  backend_context.SetScheduleState(&schedule_state);
+  backend_context.SetCurrentMultiBatchId(0);
+
+  auto planning_batch = std::make_shared<PlanningBatch>();
+  planning_batch->dp_batches.resize(1);
+  std::vector<std::shared_ptr<PlanningBatch>> planning_batches{planning_batch};
+  std::vector<ScheduleBackendEvent> events;
+  backend.Schedule(backend_context, planning_batches, events);
+
+  EXPECT_EQ(backend_req->draft_tokens.spec, (std::vector<int>{42, 43}));
+  EXPECT_EQ(backend_observed_total_tokens, 12u);
 }
 
 }  // namespace

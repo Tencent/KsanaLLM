@@ -37,18 +37,17 @@ class HiddenUnitBufferTest : public testing::Test {
   void TearDown() override {}
 
   void InitBufferSize() {
-    ModelConfig model_config;
-    Status status = Singleton<Environment>::GetInstance()->GetModelConfig(model_config);
-    if (!status.OK()) {
+    auto model_config = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
+    if (model_config == nullptr) {
       throw std::runtime_error("No model_config provided.");
     }
     RuntimeConfig runtime_config;
     Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
 
-    weight_type_ = model_config.weight_data_type;
+    weight_type_ = model_config->weight_data_type;
     tensor_para_size_ = runtime_config.parallel_basic_config.tensor_parallel_size;
     max_token_num_ = runtime_config.max_step_token_num;
-    hidden_unit_size_ = model_config.size_per_head * model_config.head_num;
+    hidden_unit_size_ = model_config->size_per_head * model_config->head_num;
   }
 
   void SetHiddenUnitBuffer(HiddenUnitHostBuffer* host_hidden_unit, size_t dim0, size_t dim1) {

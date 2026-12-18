@@ -3,7 +3,7 @@
 ==============================================================================*/
 #pragma once
 
-#include "models/base/base_model_config_parser.h"
+#include "models/deepseek_v3/deepseek_v3_config_parser.h"
 #include "models/kimi_k3/kimi_k3_config.h"
 
 namespace ksana_llm {

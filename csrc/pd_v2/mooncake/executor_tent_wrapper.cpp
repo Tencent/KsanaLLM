@@ -5,11 +5,9 @@
 
 #include <cstdlib>
 
-#include <chrono>
-#include <thread>
-
 #include "common/base/status.h"
 #include "fmt/core.h"
+#include "nlohmann/json.hpp"
 #include "transfer_engine.h"
 #include "transport/transport.h"
 #include "utils/logger.h"
@@ -27,9 +25,6 @@ namespace {
 // assignment via PdV2ConnectorConfig::ExecutorConfig::rpc_port).
 constexpr uint64_t kExecutorRpcPortFallback = 12345;
 
-constexpr int kSubmitPollIntervalUs = 200;
-constexpr int kSubmitPollMaxIters = 5000;  // 1s ceiling on poll
-
 }  // namespace
 
 ExecutorTentWrapper::ExecutorTentWrapper() = default;
@@ -41,7 +36,7 @@ ExecutorTentWrapper::~ExecutorTentWrapper() {
 }
 
 Status ExecutorTentWrapper::Initialize(const std::string& metadata_addr, const std::string& local_server_name,
-                                       uint64_t rpc_port) {
+                                       uint64_t rpc_port, int executor_rank) {
   if (initialized_) {
     return Status(RET_INVALID_ARGUMENT, "ExecutorTentWrapper already initialized");
   }
@@ -51,16 +46,56 @@ Status ExecutorTentWrapper::Initialize(const std::string& metadata_addr, const s
   // Force tent backend. See engine_tent_wrapper.cpp for the rationale —
   // pd_v2 always uses tent, no caller override.
   setenv("MC_USE_TENT", "1", /*overwrite=*/1);
+  setenv("MC_STRICT_LOCAL_NUMA", "1", /*overwrite=*/1);
 
   // MC_TENT_CONF (rpc_server_hostname / topology / transports) is the
   // upstream Mooncake config knob. We ship no default (HCA names + GPU
   // topology are fleet-specific); operator must export MC_TENT_CONF
   // before launch.
-  if (getenv("MC_TENT_CONF") == nullptr) {
+  const char* mc_tent_conf_env = getenv("MC_TENT_CONF");
+  if (mc_tent_conf_env == nullptr) {
     KLLM_LOG_WARNING << "ExecutorTentWrapper: MC_TENT_CONF env not set — tent "
                      << "may auto-pick HCAs that don't share a NUMA/PCI domain "
                      << "with the GPU buffer being registered, leading to "
                      << "ibv_reg_mr EFAULT failures.";
+  }
+
+  // Stamp our per-rank port into MC_TENT_CONF.rpc_server_port.
+  //
+  // Under the tent backend TransferEngine::init IGNORES its rpc_port argument
+  // (transfer_engine.cpp: the tent branch only forwards local_segment_name and
+  // metadata_type); the bind port comes solely from MC_TENT_CONF via
+  // ConfigHelper().loadFromEnv. All ranks inherit one MC_TENT_CONF from the
+  // launch script, so without this rewrite every rank tries the same port,
+  // all but one lose the bind, and CoroRpcAgent::start silently retries onto a
+  // random 15000-17000 port — the "Failed to start RPC server ... address in
+  // used" warnings, and a rank whose advertised port nobody configured.
+  //
+  // Mooncake reads env exactly once at init and then uses its in-memory Config,
+  // so the value only needs to be correct across the TransferEngine ctor.
+#ifdef ENABLE_KUNLUN
+  const bool bind_kunlun_device = executor_rank >= 0;
+#else
+  const bool bind_kunlun_device = false;
+#endif
+  const bool has_tent_conf = mc_tent_conf_env != nullptr && *mc_tent_conf_env != '\0';
+  if (has_tent_conf || bind_kunlun_device) {
+    try {
+      nlohmann::json conf = has_tent_conf ? nlohmann::json::parse(mc_tent_conf_env) : nlohmann::json::object();
+      conf["rpc_server_port"] = effective_port;
+      if (bind_kunlun_device) conf["kunlun_device"] = executor_rank;
+      if (setenv("MC_TENT_CONF", conf.dump().c_str(), /*overwrite=*/1) != 0) {
+        return Status(RET_RUNTIME_FAILED, "Unable to set MC_TENT_CONF");
+      }
+      KLLM_LOG_INFO << "ExecutorTentWrapper: stamped rpc_server_port=" << effective_port
+                    << " into MC_TENT_CONF (tent ignores the init() rpc_port argument).";
+    } catch (const std::exception& e) {
+      if (bind_kunlun_device) {
+        return Status(RET_INVALID_ARGUMENT, fmt::format("Unable to configure the Kunlun TENT device: {}", e.what()));
+      }
+      KLLM_LOG_WARNING << "ExecutorTentWrapper: failed to stamp rpc_server_port into MC_TENT_CONF (" << e.what()
+                       << ") — ranks may collide on one port and fall back to random ports.";
+    }
   }
 
   KLLM_LOG_INFO << "ExecutorTentWrapper: before make_unique<TransferEngine> port=" << effective_port;
@@ -120,65 +155,6 @@ Status ExecutorTentWrapper::RegisterKvPool(void* base, size_t total_bytes, const
   return Status();
 }
 
-Status ExecutorTentWrapper::SubmitWrite(const std::string& target_server_name, uint64_t target_va, void* source,
-                                        size_t length) {
-  if (!initialized_) {
-    return Status(RET_INVALID_ARGUMENT, "ExecutorTentWrapper not initialized");
-  }
-  // openSegment resolves a SegmentID for the remote engine's registered
-  // memory region. The same SegmentID covers all RDMA-accessible memory
-  // that engine registered via registerLocalMemory; target_offset is the
-  // absolute remote VA, not relative to any sub-region.
-  mooncake::SegmentHandle seg = engine_->openSegment(target_server_name);
-  if (seg == mooncake::Transport::SegmentID(-1) || static_cast<int64_t>(seg) < 0) {
-    return Status(RET_RUNTIME_FAILED, fmt::format("openSegment({}) failed", target_server_name));
-  }
-
-  mooncake::BatchID batch = engine_->allocateBatchID(/*batch_size=*/1);
-  if (batch == mooncake::INVALID_BATCH_ID) {
-    return Status(RET_RUNTIME_FAILED, "allocateBatchID failed");
-  }
-
-  mooncake::TransferRequest req;
-  req.opcode = mooncake::TransferRequest::WRITE;
-  req.source = source;
-  req.target_id = static_cast<mooncake::SegmentID>(seg);
-  req.target_offset = target_va;
-  req.length = length;
-
-  mooncake::Status s = engine_->submitTransfer(batch, {req});
-  if (!s.ok()) {
-    engine_->freeBatchID(batch);
-    return Status(RET_RUNTIME_FAILED, fmt::format("submitTransfer failed code={} msg={}", static_cast<int>(s.code()),
-                                                  std::string(s.message())));
-  }
-
-  // Poll until COMPLETED / FAILED / TIMEOUT. Mooncake CQEs are reaped by
-  // a background poll thread inside the transport, so this is just a
-  // status check; the transport handles the actual completion event.
-  for (int i = 0; i < kSubmitPollMaxIters; ++i) {
-    mooncake::TransferStatus ts;
-    mooncake::Status gs = engine_->getBatchTransferStatus(batch, ts);
-    if (!gs.ok()) {
-      engine_->freeBatchID(batch);
-      return Status(RET_RUNTIME_FAILED,
-                    fmt::format("getBatchTransferStatus failed code={}", static_cast<int>(gs.code())));
-    }
-    if (ts.s == mooncake::Transport::COMPLETED) {
-      engine_->freeBatchID(batch);
-      return Status();
-    }
-    if (ts.s == mooncake::Transport::FAILED || ts.s == mooncake::Transport::TIMEOUT ||
-        ts.s == mooncake::Transport::CANCELED || ts.s == mooncake::Transport::INVALID) {
-      engine_->freeBatchID(batch);
-      return Status(RET_RUNTIME_FAILED, fmt::format("submitTransfer terminal state={}", static_cast<int>(ts.s)));
-    }
-    std::this_thread::sleep_for(std::chrono::microseconds(kSubmitPollIntervalUs));
-  }
-  engine_->freeBatchID(batch);
-  return Status(RET_RUNTIME_FAILED, "submitTransfer poll timeout (>1s)");
-}
-
 Status ExecutorTentWrapper::FreeBatchID(uint64_t batch_id) {
   if (!initialized_) {
     return Status(RET_INVALID_ARGUMENT, "ExecutorTentWrapper not initialized");
@@ -191,35 +167,6 @@ Status ExecutorTentWrapper::FreeBatchID(uint64_t batch_id) {
                      << ") failed code=" << static_cast<int>(s.code());
     return Status(RET_RUNTIME_FAILED, "freeBatchID failed");
   }
-  return Status();
-}
-
-Status ExecutorTentWrapper::SubmitWriteAsync(const std::string& target_server_name, uint64_t target_va, void* source,
-                                             size_t length, uint64_t* out_batch_id) {
-  if (out_batch_id) *out_batch_id = 0;
-  if (!initialized_) {
-    return Status(RET_INVALID_ARGUMENT, "ExecutorTentWrapper not initialized");
-  }
-  mooncake::SegmentHandle seg = engine_->openSegment(target_server_name);
-  if (seg == mooncake::Transport::SegmentID(-1) || static_cast<int64_t>(seg) < 0) {
-    return Status(RET_RUNTIME_FAILED, fmt::format("openSegment({}) failed", target_server_name));
-  }
-  mooncake::BatchID batch = engine_->allocateBatchID(/*batch_size=*/1);
-  if (batch == mooncake::INVALID_BATCH_ID) {
-    return Status(RET_RUNTIME_FAILED, "allocateBatchID failed");
-  }
-  mooncake::TransferRequest req;
-  req.opcode = mooncake::TransferRequest::WRITE;
-  req.source = source;
-  req.target_id = static_cast<mooncake::SegmentID>(seg);
-  req.target_offset = target_va;
-  req.length = length;
-  mooncake::Status s = engine_->submitTransfer(batch, {req});
-  if (!s.ok()) {
-    engine_->freeBatchID(batch);
-    return Status(RET_RUNTIME_FAILED, fmt::format("submitTransfer failed code={}", static_cast<int>(s.code())));
-  }
-  if (out_batch_id) *out_batch_id = static_cast<uint64_t>(batch);
   return Status();
 }
 

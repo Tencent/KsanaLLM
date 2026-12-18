@@ -965,11 +965,13 @@ def _generate_sigmoid_recurrent(
     np2_t: int,
     lower_bound: Optional[float],
     ssm_dtype_name: str,
+    commit_context_state: bool = False,
 ) -> None:
+    assert not commit_context_state or mode == "verify_chain"
     is_verify = mode != "decode"
     has_tree = mode == "verify_tree"
-    batch = 1 if is_verify else 2
-    tokens_per_sequence = min(np2_t, 3) if is_verify else 1
+    batch = 2 if commit_context_state else (1 if is_verify else 2)
+    tokens_per_sequence = 3 if commit_context_state else (min(np2_t, 3) if is_verify else 1)
     total_tokens = batch * tokens_per_sequence
     dtype = torch.bfloat16
     device = "cuda"
@@ -996,6 +998,10 @@ def _generate_sigmoid_recurrent(
         dtype=ssm_dtype,
     )
     state_indices = torch.arange(batch, device=device, dtype=torch.int32)
+    commit_dst_indices = (
+        torch.tensor([0, -1], device=device, dtype=torch.int32)
+        if commit_context_state else None
+    )
     cu_seqlens = torch.arange(
         0,
         total_tokens + 1,
@@ -1057,6 +1063,7 @@ def _generate_sigmoid_recurrent(
             intermediate_states_buffer=intermediate,
             intermediate_state_indices=intermediate_indices,
             cache_steps=tokens_per_sequence if is_verify else 0,
+            state_slot_stride=state.stride(0) if is_verify else 0,
             retrieve_parent_token_ptr=parents,
             stride_retrieve_parent_token_seq=parent_stride_seq,
             stride_retrieve_parent_token_token=parent_stride_token,
@@ -1093,6 +1100,8 @@ def _generate_sigmoid_recurrent(
             stride_beta_slot=0,
             MAX_CACHE_LEN=0,
             CACHE_RING=False,
+            commit_dst_indices=commit_dst_indices,
+            COMMIT_CONTEXT_STATE=commit_context_state,
             num_warps=config["num_warps"],
             num_stages=config["num_stages"],
         )
@@ -1119,6 +1128,7 @@ def _generate_sigmoid_recurrent(
             ["intermediate_states_buffer", "intermediate_state_indices"]
         )
     expected_arg_names.append("cache_steps")
+    expected_arg_names.append("state_slot_stride")
     if has_tree:
         expected_arg_names.append("retrieve_parent_token_ptr")
     expected_arg_names.extend(
@@ -1134,6 +1144,8 @@ def _generate_sigmoid_recurrent(
             "stride_b",
         ]
     )
+    if commit_context_state:
+        expected_arg_names.append("commit_dst_indices")
 
     _tune_and_dump(
         output_dir,
@@ -1143,6 +1155,7 @@ def _generate_sigmoid_recurrent(
             f"_BK_{RECURRENT_BLOCK_K}_BV_{RECURRENT_BLOCK_V}"
             f"_LB_{int(lower_bound is not None)}"
             f"_SSM_{SSM_DTYPE_TOKENS[ssm_dtype_name]}"
+            f"_COMMIT_{int(commit_context_state)}"
         ),
         [
             _config(
@@ -1286,12 +1299,14 @@ def _generate_causal_conv_update(
     num_heads: int,
     mode_name: str,
     np2_seqlen: int,
+    commit_context_state: bool = False,
 ) -> None:
     """Generate decode/verify conv; verify length remains a runtime scalar."""
+    assert not commit_context_state or mode_name == "verify_chain"
     is_verify = mode_name != "decode"
     has_tree = mode_name == "verify_tree"
     batch = 2
-    seqlen = min(np2_seqlen, 3) if is_verify else 1
+    seqlen = 3 if commit_context_state else (min(np2_seqlen, 3) if is_verify else 1)
     num_cache_lines = 4
     channels = 3 * num_heads * HEAD_DIM
     dtype = torch.bfloat16
@@ -1315,9 +1330,15 @@ def _generate_causal_conv_update(
     )
     state = state_storage.transpose(1, 2)
     state_indices = torch.tensor([0, 2], device=device, dtype=torch.int32)
+    commit_dst_indices = (
+        torch.tensor([0, -1], device=device, dtype=torch.int32)
+        if commit_context_state else None
+    )
 
-    # cache_seqlens stays in the source signature. The compiled ABI drops
-    # num_accept_tokens because IS_SPEC_DECODING=False dead-strips the load.
+    # cache_seqlens keeps its slot in the compiled ABI even though the kernel
+    # never reads it: a parameter only leaves the signature when its argument is
+    # None, which is what drops num_accept_tokens below. Dead code alone does
+    # not remove a parameter.
     cache_seqlens = torch.zeros(batch, device=device, dtype=torch.int32)
 
     if is_verify:
@@ -1423,6 +1444,8 @@ def _generate_causal_conv_update(
             SAVE_INTERMEDIATE=is_verify,
             HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=has_tree,
             USE_GDC=False,
+            commit_dst_indices=commit_dst_indices,
+            COMMIT_CONTEXT_STATE=commit_context_state,
             num_warps=config["num_warps"],
             num_stages=config["num_stages"],
         )
@@ -1467,6 +1490,8 @@ def _generate_causal_conv_update(
         "stride_o_dim",
         "stride_o_token",
     ]
+    if commit_context_state:
+        expected_arg_names.append("commit_dst_indices")
 
     _tune_and_dump(
         output_dir,
@@ -1474,6 +1499,7 @@ def _generate_causal_conv_update(
             "causal_conv1d_update_kernel"
             f"_D_{channels}_W_{CAUSAL_CONV_WIDTH}"
             f"_MODE_{mode_name}_NP2_{np2_seqlen}"
+            f"_COMMIT_{int(commit_context_state)}"
         ),
         [_config(num_warps=4, num_stages=2)],
         launch,
@@ -1530,6 +1556,13 @@ def main() -> None:
             mode_name="verify_chain",
             np2_seqlen=1,
         )
+        _generate_causal_conv_update(
+            args.output_dir,
+            num_heads,
+            mode_name="verify_chain",
+            np2_seqlen=1,
+            commit_context_state=True,
+        )
         for np2_seqlen in verify_sizes:
             _generate_causal_conv_update(
                 args.output_dir,
@@ -1584,6 +1617,15 @@ def main() -> None:
                     np2_t=1,
                     lower_bound=lower_bound,
                     ssm_dtype_name=ssm_dtype_name,
+                )
+                _generate_sigmoid_recurrent(
+                    args.output_dir,
+                    num_heads,
+                    mode="verify_chain",
+                    np2_t=1,
+                    lower_bound=lower_bound,
+                    ssm_dtype_name=ssm_dtype_name,
+                    commit_context_state=True,
                 )
                 for np2_t in verify_sizes:
                     _generate_sigmoid_recurrent(

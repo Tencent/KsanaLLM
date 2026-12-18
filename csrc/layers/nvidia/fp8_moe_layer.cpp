@@ -17,8 +17,8 @@ Status Fp8MoeLayer::Init(const std::vector<std::any>& parameters, const RuntimeC
 
 size_t Fp8MoeLayer::GetWorkspaceSize() { DISPATCH_BY_2_DTYPE(inter_data_type_, GetWorkspaceSizeT); }
 
-Status Fp8MoeLayer::Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
-  DISPATCH_BY_2_DTYPE(inter_data_type_, PreprocessT, model_config, runtime_config);
+Status Fp8MoeLayer::Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
+  DISPATCH_BY_2_DTYPE(inter_data_type_, PreprocessT, layer_info, runtime_config);
 }
 
 template <typename T>
@@ -45,7 +45,7 @@ Status Fp8MoeLayer::SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspace_
 }
 
 template <typename T>
-Status Fp8MoeLayer::PreprocessT(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) {
+Status Fp8MoeLayer::PreprocessT(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
   bool is_fp8 = true;
   best_config_index_ = InvokeMoeGemmConfigProfile<WT, WT, T>(this->tactics_, is_fp8);
   return Status();

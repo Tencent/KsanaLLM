@@ -10,9 +10,20 @@
 #include "3rdparty/LLM_kernels/csrc/utils/ascend/common.h"
 #include "csrc/utils/ascend/common.h"
 #include "kernels/cast.h"
+#include "kernels/prompt_score.h"
 #include "utils/ascend/acl_utils.h"
 
 namespace ksana_llm {
+
+const PromptScoreKernels* GetPromptScoreKernels() { return nullptr; }
+
+Status PromptScoreProbabilities(const void*, DataType, const int32_t*, int32_t, int32_t, int32_t, float*, Stream&) {
+  return Status(RET_NOT_IMPLEMENTED, "Compact prompt-score kernels are not supported by this backend.");
+}
+
+Status PromptScoreExpand(const float*, const int32_t*, int32_t, float*, Stream&) {
+  return Status(RET_NOT_IMPLEMENTED, "Compact prompt-score expansion is not supported by this backend.");
+}
 
 void LookupEmbedding(const aclTensor* input_ids, const aclTensor* embedding_table, const aclTensor* position_table,
                      aclTensor* output, aclrtStream stream, WorkSpaceFunc ws_func) {

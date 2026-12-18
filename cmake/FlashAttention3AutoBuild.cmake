@@ -35,6 +35,10 @@ endfunction()
 
 # Function to auto build Flash Attention 3
 function(auto_build_flash_attn_3)
+    if(HAS_SM120 OR HAS_SM120A)
+      message(STATUS "Flash Attention 3 auto-install disabled; configure an isolated runtime environment explicitly")
+      return()
+    endif()
     message(STATUS "Starting Flash Attention 3 auto build process...")
 
     # pip delegates the git clone to the git CLI, so git must be on PATH

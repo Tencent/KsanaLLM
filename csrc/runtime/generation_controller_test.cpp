@@ -3,12 +3,14 @@
 ==============================================================================*/
 
 #include <gtest/gtest.h>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
 #include "runtime/generation_controller.h"
 #include "runtime/speculative/common/draft_generator_interface.h"
 #include "runtime/structured_generation/reasoning_structured_generator.h"
+#include "ipc/functions/create_executor_runtime.h"
 
 namespace ksana_llm {
 
@@ -34,6 +36,7 @@ class MockStructuredGenerator : public StructuredGeneratorInterface {
   bool FillNextTokenBitmask(void* next_token_bitmask) override { return true; }
 
   void Rollback(int rollback_token_num) override {
+    KLLM_CHECK(rollback_token_num >= 0);
     KLLM_CHECK(static_cast<size_t>(rollback_token_num) <= expecting_idx_);
     expecting_idx_ -= rollback_token_num;
   }
@@ -133,6 +136,85 @@ TEST_F(GenerationControllerTest, CreateGenerators) {
   EXPECT_TRUE(exec_req->structured_generator->IsValid());
 }
 
+TEST_F(GenerationControllerTest, MissingFactoryRetainsTheBaselineNoOp) {
+  GenerationController controller(nullptr);
+  auto output = std::make_shared<ScheduleOutput>();
+  auto req = CreateMockExecutorInferRequest(1);
+  req->structured_generator_config = StructuredGeneratorConfig(StructuredConstraintType::REGEX, "a");
+  output->executor_running_reqs = {req};
+  output->need_create_generator_req_ids.insert(req->req_id);
+  EXPECT_NO_THROW(controller.CreateGenerators(output));
+  EXPECT_EQ(req->structured_generator, nullptr);
+}
+
+TEST_F(GenerationControllerTest, UnsupportedCreatorDoesNotDiscardAnotherRequestsGenerator) {
+  auto output = std::make_shared<ScheduleOutput>();
+  auto supported = CreateMockExecutorInferRequest(1);
+  supported->structured_generator_config = StructuredGeneratorConfig(StructuredConstraintType::REGEX, "a");
+  auto unsupported = CreateMockExecutorInferRequest(2);
+  unsupported->structured_generator_config = StructuredGeneratorConfig(StructuredConstraintType::JSON, "{}");
+  output->executor_running_reqs = {supported, unsupported};
+  output->need_create_generator_req_ids = {1, 2};
+  EXPECT_NO_THROW(generation_controller_->CreateGenerators(output));
+  ASSERT_NE(supported->structured_generator, nullptr);
+  EXPECT_EQ(unsupported->structured_generator, nullptr);
+  auto generator = supported->structured_generator;
+  supported->structured_generator.reset();
+  generation_controller_->RestoreGenerators(output);
+  EXPECT_EQ(supported->structured_generator, generator);
+}
+
+// Intermediate chunk samples must not consume the grammar's first token.
+TEST_F(GenerationControllerTest, SplitPrefillAdvancesGrammarOnlyOnFinalChunk) {
+  auto generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{1});
+  auto req = CreateMockExecutorInferRequest(1);
+  req->structured_generator = generator;
+  req->infer_stage = InferStage::kContext;
+  req->is_last_prefill_step = false;
+  req->sampling_result_tokens = {1};
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req};
+
+  for (int chunk = 0; chunk < 2; ++chunk) {
+    generation_controller_->UpdateGenerationState(reqs);
+    EXPECT_FALSE(generator->IsCompleted());
+  }
+
+  req->is_last_prefill_step = true;
+  generation_controller_->UpdateGenerationState(reqs);
+  EXPECT_TRUE(generator->IsCompleted());
+}
+
+TEST_F(GenerationControllerTest, DecodeAdvancesGrammarWithStalePrefillFlag) {
+  auto generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{1});
+  auto req = CreateMockExecutorInferRequest(1);
+  req->structured_generator = generator;
+  req->infer_stage = InferStage::kDecode;
+  req->is_last_prefill_step = false;
+  req->sampling_result_tokens = {1};
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {req};
+
+  generation_controller_->UpdateGenerationState(reqs);
+  EXPECT_TRUE(generator->IsCompleted());
+}
+
+TEST_F(GenerationControllerTest, MixedPrefillBatchAdvancesOnlyFinalRequest) {
+  auto middle_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{1});
+  auto final_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{1});
+  auto middle_req = CreateMockExecutorInferRequest(1);
+  auto final_req = CreateMockExecutorInferRequest(2);
+  middle_req->structured_generator = middle_generator;
+  final_req->structured_generator = final_generator;
+  middle_req->infer_stage = final_req->infer_stage = InferStage::kContext;
+  middle_req->is_last_prefill_step = false;
+  final_req->is_last_prefill_step = true;
+  middle_req->sampling_result_tokens = final_req->sampling_result_tokens = {1};
+  std::vector<std::shared_ptr<ExecutorInferRequest>> reqs = {middle_req, final_req};
+
+  generation_controller_->UpdateGenerationState(reqs);
+  EXPECT_FALSE(middle_generator->IsCompleted());
+  EXPECT_TRUE(final_generator->IsCompleted());
+}
+
 TEST_F(GenerationControllerTest, UpdateGenerationState) {
   // 测试 structured_generator 拒绝新生成 token 的情况
 
@@ -197,15 +279,14 @@ TEST_F(GenerationControllerTest, UpdateGenerationState) {
 }
 
 // 测试 ReasoningStructuredGenerator - 有思考内容的模型
-// 当 think_end_token_id > 0 时，会包装 ReasoningStructuredGenerator
+// 当 think_end_token_ids 非空时，会包装 ReasoningStructuredGenerator
 TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorWithReasoning) {
   // 期望的输出序列: [10, 20, 30]
   std::vector<int> expected_output_tokens = {10, 20, 30};
   auto inner_generator = std::make_shared<MockStructuredGenerator>(expected_output_tokens);
 
-  // 思考结束标记为 999（> 0，表示支持思考）
-  int think_end_token_id = 999;
-  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, think_end_token_id, true);
+  const std::vector<int> think_end_token_ids = {999};
+  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, think_end_token_ids, true);
 
   // 验证初始状态：处于推理阶段
   EXPECT_TRUE(reasoner_generator->IsInReasoningPhase());
@@ -219,7 +300,7 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorWithReasoning) {
   EXPECT_TRUE(reasoner_generator->IsInReasoningPhase());
 
   // 遇到思考结束标记，退出推理阶段
-  EXPECT_TRUE(reasoner_generator->AcceptToken(think_end_token_id));
+  EXPECT_TRUE(reasoner_generator->AcceptToken(think_end_token_ids.front()));
   EXPECT_FALSE(reasoner_generator->IsInReasoningPhase());
 
   // 推理阶段结束后，只接受符合约束的 token
@@ -236,7 +317,8 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorWithReasoning) {
 
 TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorReset) {
   auto inner_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{10});
-  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, 999, true);
+  auto reasoner_generator =
+      std::make_shared<ReasoningStructuredGenerator>(inner_generator, std::vector<int>{999}, true);
 
   EXPECT_FALSE(reasoner_generator->IsCompleted());
   EXPECT_TRUE(reasoner_generator->AcceptToken(1));
@@ -256,7 +338,8 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorReset) {
 
 TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorResetPreservesDisabledReasoning) {
   auto inner_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{10});
-  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, 999, false);
+  auto reasoner_generator =
+      std::make_shared<ReasoningStructuredGenerator>(inner_generator, std::vector<int>{999}, false);
 
   EXPECT_TRUE(reasoner_generator->AcceptToken(10));
   EXPECT_TRUE(reasoner_generator->IsCompleted());
@@ -268,7 +351,7 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorResetPreservesDisab
 }
 
 // 测试没有思考内容的模型 - 直接使用Xgrammar 作为约束解码后端
-// 这个测试模拟 StructuredGeneratorFactory 在 think_end_token_id <= 0 时的行为
+// 这个测试模拟 StructuredGeneratorFactory 在 think_end_token_ids 为空时的行为
 TEST_F(GenerationControllerTest, StructuredGeneratorWithoutReasoning) {
   // 期望的输出序列: [100, 200, 300]
   std::vector<int> expected_output_tokens = {100, 200, 300};
@@ -294,8 +377,8 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorFillNextTokenBitmas
   std::vector<int> expected_output_tokens = {10, 20, 30};
   auto inner_generator = std::make_shared<MockStructuredGenerator>(expected_output_tokens);
 
-  int think_end_token_id = 999;
-  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, think_end_token_id, true);
+  const std::vector<int> think_end_token_ids = {999};
+  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, think_end_token_ids, true);
 
   void* dummy_bitmask = nullptr;
 
@@ -304,7 +387,7 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorFillNextTokenBitmas
   EXPECT_FALSE(reasoner_generator->FillNextTokenBitmask(dummy_bitmask));
 
   // 退出推理阶段
-  reasoner_generator->AcceptToken(think_end_token_id);
+  reasoner_generator->AcceptToken(think_end_token_ids.front());
   EXPECT_FALSE(reasoner_generator->IsInReasoningPhase());
 
   // 推理阶段结束后，FillNextTokenBitmask 应该返回 true（应用约束）
@@ -316,8 +399,8 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorRollback) {
   std::vector<int> expected_output_tokens = {10, 20, 30};
   auto inner_generator = std::make_shared<MockStructuredGenerator>(expected_output_tokens);
 
-  int think_end_token_id = 999;
-  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, think_end_token_id, true);
+  const std::vector<int> think_end_token_ids = {999};
+  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, think_end_token_ids, true);
 
   // 在推理阶段接受一些 token
   reasoner_generator->AcceptToken(1);
@@ -329,7 +412,7 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorRollback) {
   EXPECT_TRUE(reasoner_generator->IsInReasoningPhase());
 
   // 退出推理阶段
-  reasoner_generator->AcceptToken(think_end_token_id);
+  reasoner_generator->AcceptToken(think_end_token_ids.front());
   EXPECT_FALSE(reasoner_generator->IsInReasoningPhase());
 
   // 推理阶段结束后接受一些 token
@@ -348,7 +431,8 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorRollback) {
 
 TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorRollbackAcrossBoundary) {
   auto inner_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{10, 20});
-  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, 999, true);
+  auto reasoner_generator =
+      std::make_shared<ReasoningStructuredGenerator>(inner_generator, std::vector<int>{999}, true);
 
   EXPECT_TRUE(reasoner_generator->AcceptToken(1));
   EXPECT_TRUE(reasoner_generator->AcceptToken(2));
@@ -367,7 +451,8 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorRollbackAcrossBound
 
 TEST_F(GenerationControllerTest, ThinkEndTokenIsConstrainedWhenReasoningIsDisabled) {
   auto inner_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{999});
-  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, 999, false);
+  auto reasoner_generator =
+      std::make_shared<ReasoningStructuredGenerator>(inner_generator, std::vector<int>{999}, false);
 
   EXPECT_FALSE(reasoner_generator->IsInReasoningPhase());
   EXPECT_TRUE(reasoner_generator->AcceptToken(999));
@@ -378,7 +463,7 @@ TEST_F(GenerationControllerTest, ThinkEndTokenIsConstrainedWhenReasoningIsDisabl
 
 TEST_F(GenerationControllerTest, StructuralTagBypassesLegacyReasoningWrapper) {
   VocabInfo vocab_info;
-  vocab_info.think_end_token_id = 999;
+  vocab_info.think_end_token_ids = {999};
   auto factory = std::make_shared<StructuredGeneratorFactory>(vocab_info);
   const std::vector<int> expected_output_tokens = {1};
   factory->RegisterCreator(StructuredConstraintType::REGEX,
@@ -402,8 +487,8 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorFindJumpForwardToke
   std::vector<int> expected_output_tokens = {10, 20, 30};
   auto inner_generator = std::make_shared<MockStructuredGenerator>(expected_output_tokens);
 
-  int think_end_token_id = 999;
-  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, think_end_token_id, true);
+  const std::vector<int> think_end_token_ids = {999};
+  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, think_end_token_ids, true);
 
   std::vector<int> jump_tokens;
 
@@ -414,7 +499,7 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorFindJumpForwardToke
   EXPECT_TRUE(jump_tokens.empty());
 
   // 退出推理阶段
-  reasoner_generator->AcceptToken(think_end_token_id);
+  reasoner_generator->AcceptToken(think_end_token_ids.front());
   EXPECT_FALSE(reasoner_generator->IsInReasoningPhase());
 
   // 推理阶段结束后，FindJumpForwardTokens 会传递给内部生成器
@@ -513,6 +598,118 @@ TEST_F(GenerationControllerTest, DefaultFilterDraftTokensMismatch) {
 
   // Drafts are intact (no clear + no accept).
   EXPECT_EQ(exec_req->spec_state.draft_tokens.spec.size(), 3);
+}
+
+TEST(ReasoningStructuredGeneratorSequence, EmptyPatternStaysInReasoning) {
+  auto inner_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{10});
+  ReasoningStructuredGenerator generator(inner_generator, std::vector<int>{}, true);
+  EXPECT_TRUE(generator.AcceptToken(1));
+  EXPECT_TRUE(generator.IsInReasoningPhase());
+  EXPECT_FALSE(generator.FillNextTokenBitmask(nullptr));
+}
+
+TEST(ReasoningStructuredGeneratorSequence, MultiTokenBoundaryAndSameStepSuffix) {
+  auto inner_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{10, 20});
+  const std::vector<int> think_end_token_ids = {2, 2, 3};
+  ReasoningStructuredGenerator generator(inner_generator, think_end_token_ids, true);
+
+  EXPECT_TRUE(generator.AcceptToken(1));
+  EXPECT_TRUE(generator.IsInReasoningPhase());
+  EXPECT_FALSE(generator.FillNextTokenBitmask(nullptr));
+  EXPECT_TRUE(generator.AcceptToken(2));
+  EXPECT_TRUE(generator.AcceptToken(2));
+  EXPECT_TRUE(generator.IsInReasoningPhase());
+  EXPECT_TRUE(generator.AcceptToken(3));
+  EXPECT_FALSE(generator.IsInReasoningPhase());
+  EXPECT_TRUE(generator.FillNextTokenBitmask(nullptr));
+  EXPECT_TRUE(generator.AcceptToken(10));
+  EXPECT_TRUE(generator.AcceptToken(20));
+}
+
+TEST(ReasoningStructuredGeneratorSequence, OverlappingMarker) {
+  auto inner_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{10});
+  ReasoningStructuredGenerator generator(inner_generator, std::vector<int>{2, 2, 3}, true);
+
+  EXPECT_TRUE(generator.AcceptToken(2));
+  EXPECT_TRUE(generator.AcceptToken(2));
+  EXPECT_TRUE(generator.AcceptToken(2));
+  EXPECT_TRUE(generator.IsInReasoningPhase());
+  EXPECT_TRUE(generator.AcceptToken(3));
+  EXPECT_FALSE(generator.IsInReasoningPhase());
+  EXPECT_TRUE(generator.AcceptToken(10));
+}
+
+TEST(ReasoningStructuredGeneratorSequence, RollbackAcrossBoundaryAndReset) {
+  auto inner_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{10, 20});
+  ReasoningStructuredGenerator generator(inner_generator, std::vector<int>{8, 9}, true);
+
+  EXPECT_TRUE(generator.AcceptToken(1));
+  EXPECT_TRUE(generator.AcceptToken(8));
+  EXPECT_TRUE(generator.AcceptToken(9));
+  EXPECT_FALSE(generator.IsInReasoningPhase());
+  EXPECT_TRUE(generator.AcceptToken(10));
+  generator.Rollback(1);
+  EXPECT_FALSE(generator.IsInReasoningPhase());
+  EXPECT_TRUE(generator.AcceptToken(10));
+  generator.Rollback(2);
+  EXPECT_TRUE(generator.IsInReasoningPhase());
+  EXPECT_FALSE(generator.FillNextTokenBitmask(nullptr));
+  EXPECT_TRUE(generator.AcceptToken(9));
+  EXPECT_FALSE(generator.IsInReasoningPhase());
+  EXPECT_TRUE(generator.AcceptToken(10));
+  EXPECT_TRUE(generator.AcceptToken(20));
+  generator.Reset();
+  EXPECT_TRUE(generator.IsInReasoningPhase());
+  EXPECT_FALSE(generator.FillNextTokenBitmask(nullptr));
+  EXPECT_TRUE(generator.AcceptToken(8));
+  EXPECT_TRUE(generator.AcceptToken(9));
+  EXPECT_TRUE(generator.AcceptToken(10));
+}
+
+TEST(StructuredGeneratorFactoryReasoning, WrapsOrdinaryGrammarButNotStructuralTag) {
+  VocabInfo vocab_info;
+  vocab_info.think_end_token_ids = {9, 8, 7};
+  StructuredGeneratorFactory factory(vocab_info);
+  factory.RegisterCreator(StructuredConstraintType::JSON,
+                          std::make_unique<MockGeneratorCreator>(std::vector<int>{1}));
+  factory.RegisterCreator(StructuredConstraintType::REGEX,
+                          std::make_unique<MockGeneratorCreator>(std::vector<int>{1}));
+  factory.RegisterCreator(StructuredConstraintType::STRUCTURAL_TAG,
+                          std::make_unique<MockGeneratorCreator>(std::vector<int>{1}));
+
+  auto json_gen = factory.CreateGenerator(StructuredGeneratorConfig(StructuredConstraintType::JSON, "{}"), true);
+  auto regex_gen = factory.CreateGenerator(StructuredGeneratorConfig(StructuredConstraintType::REGEX, "a"), true);
+  auto tag_gen =
+      factory.CreateGenerator(StructuredGeneratorConfig(StructuredConstraintType::STRUCTURAL_TAG, "{}"), true);
+
+  ASSERT_NE(dynamic_cast<ReasoningStructuredGenerator*>(json_gen.get()), nullptr);
+  ASSERT_NE(dynamic_cast<ReasoningStructuredGenerator*>(regex_gen.get()), nullptr);
+  ASSERT_EQ(dynamic_cast<ReasoningStructuredGenerator*>(tag_gen.get()), nullptr);
+}
+
+TEST(StructuredGeneratorFactoryReasoning, EmptyBoundaryDoesNotWrap) {
+  StructuredGeneratorFactory factory;
+  factory.RegisterCreator(StructuredConstraintType::JSON,
+                          std::make_unique<MockGeneratorCreator>(std::vector<int>{1}));
+  auto json_gen = factory.CreateGenerator(StructuredGeneratorConfig(StructuredConstraintType::JSON, "{}"), true);
+  ASSERT_EQ(dynamic_cast<ReasoningStructuredGenerator*>(json_gen.get()), nullptr);
+}
+
+TEST(CreateExecutorRuntimeRequestThinkEnd, RoundTripEmptySingleAndMultiToken) {
+  const std::vector<std::vector<int>> cases = {{}, {42}, {1, 2, 3}};
+  for (const auto& ids : cases) {
+    CreateExecutorRuntimeRequest req;
+    req.vocab_info.initialized = true;
+    req.vocab_info.vocab_size = 1;
+    req.vocab_info.vocab = {"x"};
+    req.vocab_info.think_end_token_ids = ids;
+    std::vector<uint8_t> buf(4096, 0);
+    size_t bytes = 0;
+    ASSERT_TRUE(req.Serialize(buf.data(), &bytes).OK());
+    CreateExecutorRuntimeRequest out;
+    ASSERT_TRUE(out.Deserialize(buf.data()).OK());
+    EXPECT_EQ(out.vocab_info.think_end_token_ids, ids);
+  }
 }
 
 }  // namespace ksana_llm

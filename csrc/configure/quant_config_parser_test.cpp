@@ -4,8 +4,7 @@
 
 #include "configure/quant_config_parser.h"
 #include <gtest/gtest.h>
-#include "configure/model_config.h"
-#include "configure/model_config_parser.h"
+#include <vector>
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/deepseek_v3/deepseek_v3_config_parser.h"
 
@@ -41,8 +40,7 @@ TEST(QuantConfigParser, TestParseAndConvertQuantConfig) {
 // ============================================================================
 
 // Helper: build a Kimi-K2.5 style compressed-tensors quantization_config JSON
-static nlohmann::json BuildCompressedTensorsConfig(int num_bits = 4, int group_size = 32,
-                                                   bool with_ignore = true) {
+static nlohmann::json BuildCompressedTensorsConfig(int num_bits = 4, int group_size = 32, bool with_ignore = true) {
   nlohmann::json config;
   config["quantization_config"] = {
       {"quant_method", "compressed-tensors"},
@@ -57,79 +55,6 @@ static nlohmann::json BuildCompressedTensorsConfig(int num_bits = 4, int group_s
 }
 
 // ---------------------------------------------------------------------------
-// EnvModelConfigParser tests (model_config_parser.cpp compressed-tensors path)
-// ---------------------------------------------------------------------------
-
-// Test: basic compressed-tensors parsing via EnvModelConfigParser::ParseModelQuantConfig
-TEST(QuantConfigParser, EnvPath_CompressedTensorsBasic) {
-  nlohmann::json config_json = BuildCompressedTensorsConfig(4, 32, /*with_ignore=*/false);
-
-  EnvModelConfigParser parser("auto", "cutlass");
-  ModelConfig model_config;
-  model_config.is_moe = true;
-  model_config.path = "/tmp/nonexistent_model_dir";  // won't be read since config_json has quantization_config
-  std::string yaml_quant = "auto";
-  std::string yaml_gptq = "cutlass";
-
-  parser.ParseModelQuantConfig(config_json, model_config, yaml_quant, yaml_gptq);
-
-  EXPECT_TRUE(model_config.is_quant);
-  EXPECT_EQ(model_config.quant_config.method, QUANT_GPTQ);
-  EXPECT_EQ(model_config.quant_config.bits, 4u);
-  EXPECT_EQ(model_config.quant_config.group_size, 32u);
-  EXPECT_FALSE(model_config.quant_config.desc_act);
-  EXPECT_FALSE(model_config.quant_config.input_scale);
-  // Without ignore list, MoE INT4 should NOT be triggered
-  EXPECT_FALSE(model_config.quant_config.enable_moe_int4);
-  EXPECT_TRUE(model_config.sub_quant_configs.empty());
-}
-
-// Test: compressed-tensors with ignore list triggers MoE INT4 mode
-TEST(QuantConfigParser, EnvPath_CompressedTensorsWithIgnoreList) {
-  nlohmann::json config_json = BuildCompressedTensorsConfig(4, 32, /*with_ignore=*/true);
-
-  EnvModelConfigParser parser("auto", "cutlass");
-  ModelConfig model_config;
-  model_config.is_moe = true;
-  model_config.path = "/tmp/nonexistent_model_dir";
-  std::string yaml_quant = "auto";
-  std::string yaml_gptq = "cutlass";
-
-  parser.ParseModelQuantConfig(config_json, model_config, yaml_quant, yaml_gptq);
-
-  // Main quant_config should be reset with enable_moe_int4, but bits/group_size preserved
-  EXPECT_TRUE(model_config.quant_config.enable_moe_int4);
-  EXPECT_EQ(model_config.quant_config.method, QUANT_NONE);  // reset
-  EXPECT_EQ(model_config.quant_config.bits, 4u);             // preserved
-  EXPECT_EQ(model_config.quant_config.group_size, 32u);      // preserved
-
-  // sub_quant_configs should have expert config
-  ASSERT_EQ(model_config.sub_quant_configs.size(), 1u);
-  EXPECT_EQ(model_config.sub_quant_configs[0].method, QUANT_GPTQ);
-  EXPECT_EQ(model_config.sub_quant_configs[0].bits, 4u);
-  EXPECT_EQ(model_config.sub_quant_configs[0].group_size, 32u);
-  ASSERT_EQ(model_config.sub_quant_configs[0].pattern_layers.size(), 1u);
-  EXPECT_EQ(model_config.sub_quant_configs[0].pattern_layers[0], ".mlp.experts.");
-}
-
-// Test: custom num_bits and group_size via env path
-TEST(QuantConfigParser, EnvPath_CompressedTensorsCustomBitsGroupSize) {
-  nlohmann::json config_json = BuildCompressedTensorsConfig(8, 64, /*with_ignore=*/false);
-
-  EnvModelConfigParser parser("auto", "cutlass");
-  ModelConfig model_config;
-  model_config.is_moe = false;
-  model_config.path = "/tmp/nonexistent_model_dir";
-  std::string yaml_quant = "auto";
-  std::string yaml_gptq = "cutlass";
-
-  parser.ParseModelQuantConfig(config_json, model_config, yaml_quant, yaml_gptq);
-
-  EXPECT_EQ(model_config.quant_config.bits, 8u);
-  EXPECT_EQ(model_config.quant_config.group_size, 64u);
-}
-
-// ---------------------------------------------------------------------------
 // DeepSeekV3ConfigParser tests (deepseek_v3_config_parser.cpp compressed-tensors path)
 // ---------------------------------------------------------------------------
 
@@ -139,7 +64,7 @@ TEST(QuantConfigParser, DeepSeekV3Path_CompressedTensorsBasic) {
 
   DeepSeekV3ConfigParser parser;
   auto ds_config = std::make_shared<DeepSeekV3Config>();
-  ds_config->is_moe = true;
+  ds_config->moe = &ds_config->moe_config;
   ds_config->model_dir = "/tmp/nonexistent_model_dir";
   std::string yaml_quant = "auto";
   std::string yaml_gptq = "cutlass";
@@ -147,7 +72,7 @@ TEST(QuantConfigParser, DeepSeekV3Path_CompressedTensorsBasic) {
   Status status = parser.ParseQuantConfig(config_json, ds_config, yaml_quant, yaml_gptq);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
-  EXPECT_TRUE(ds_config->is_quant);
+  EXPECT_NE(ds_config->quant, nullptr);
   EXPECT_TRUE(ds_config->is_compressed_tensors);
   EXPECT_EQ(ds_config->quant_config.method, QUANT_GPTQ);
   EXPECT_EQ(ds_config->quant_config.bits, 4u);
@@ -161,7 +86,7 @@ TEST(QuantConfigParser, DeepSeekV3Path_CompressedTensorsWithIgnoreList) {
 
   DeepSeekV3ConfigParser parser;
   auto ds_config = std::make_shared<DeepSeekV3Config>();
-  ds_config->is_moe = true;
+  ds_config->moe = &ds_config->moe_config;
   ds_config->model_dir = "/tmp/nonexistent_model_dir";
   std::string yaml_quant = "auto";
   std::string yaml_gptq = "cutlass";
@@ -185,13 +110,12 @@ TEST(QuantConfigParser, DeepSeekV3Path_CompressedTensorsWithIgnoreList) {
 // Test: empty config_groups throws in DeepSeekV3 path
 TEST(QuantConfigParser, DeepSeekV3Path_CompressedTensorsEmptyConfigGroupsThrows) {
   nlohmann::json config_json;
-  config_json["quantization_config"] = {
-      {"quant_method", "compressed-tensors"},
-      {"config_groups", nlohmann::json::object()}};
+  config_json["quantization_config"] = {{"quant_method", "compressed-tensors"},
+                                        {"config_groups", nlohmann::json::object()}};
 
   DeepSeekV3ConfigParser parser;
   auto ds_config = std::make_shared<DeepSeekV3Config>();
-  ds_config->is_moe = true;
+  ds_config->moe = &ds_config->moe_config;
   ds_config->model_dir = "/tmp/nonexistent_model_dir";
   std::string yaml_quant = "auto";
   std::string yaml_gptq = "cutlass";
@@ -207,7 +131,7 @@ TEST(QuantConfigParser, DeepSeekV3Path_GptqStillWorks) {
 
   DeepSeekV3ConfigParser parser;
   auto ds_config = std::make_shared<DeepSeekV3Config>();
-  ds_config->is_moe = true;
+  ds_config->moe = &ds_config->moe_config;
   ds_config->model_dir = "/tmp/nonexistent_model_dir";
   std::string yaml_quant = "auto";
   std::string yaml_gptq = "cutlass";
@@ -264,6 +188,101 @@ TEST(QuantConfigParser, ParseFP8_MissingActivationScheme) {
 
   EXPECT_EQ(quant_config.method, QUANT_BLOCK_FP8_E4M3);
   EXPECT_FALSE(quant_config.is_activation_scheme_static);
+}
+
+// The no-quantization_config auto-detection must not treat a block-wise FP8 checkpoint as W4A8_KLX:
+// "weight_scale_inv" contains ".weight_scale" as a substring, so a plain substring match misfires.
+TEST(QuantConfigParser, W4A8KlxAutoDetectRejectsFp8WeightScaleInv) {
+  EXPECT_TRUE(IsW4A8KlxWeightScaleKey("model.layers.0.self_attn.q_proj.weight_scale"));
+  EXPECT_TRUE(IsW4A8KlxWeightScaleKey("layers.1.mlp.shared_experts.w1.weight_scale"));
+  // Block-wise FP8 scales: must not trigger W4A8_KLX.
+  EXPECT_FALSE(IsW4A8KlxWeightScaleKey("model.layers.0.self_attn.q_proj.weight_scale_inv"));
+  EXPECT_FALSE(IsW4A8KlxWeightScaleKey("layers.1.ffn.experts.0.w1.weight_scale_inv"));
+  // Norm scales and unrelated names.
+  EXPECT_FALSE(IsW4A8KlxWeightScaleKey("model.layers.0.attn_norm.weight"));
+  EXPECT_FALSE(IsW4A8KlxWeightScaleKey("model.layers.0.self_attn.q_proj.weight"));
+}
+
+// The explicit "w4a8_int4" checkpoint format maps to QUANT_W4A8_KLX. It must not set is_fp8_blockwise: the V4 loader
+// gates the W4A8_KLX path on the method instead, and FP8-only consumers rely on that flag staying false.
+TEST(QuantConfigParser, W4A8KlxParseSetsMethodWithoutFp8Blockwise) {
+  QuantConfig quant_config;
+  ParseW4A8KlxQuantConfig(quant_config);
+  EXPECT_EQ(quant_config.method, QUANT_W4A8_KLX);
+  EXPECT_FALSE(quant_config.is_fp8_blockwise);
+  EXPECT_TRUE(quant_config.weight_block_size.empty());
+}
+
+TEST(QuantConfigParser, W8A8FormatPreservesIgnoreAndValidatesScaleContract) {
+  nlohmann::json config = {
+      {"format", "int-quantized"},
+      {"ignore", {"lm_head"}},
+      {"config_groups",
+       {{"group_0",
+         {{"weights",
+           {{"num_bits", 8}, {"type", "int"}, {"strategy", "channel"}, {"dynamic", false}, {"symmetric", true}}},
+          {"input_activations",
+           {{"num_bits", 8}, {"type", "int"}, {"strategy", "token"}, {"dynamic", true}, {"symmetric", true}}}}}}}};
+  QuantConfig quant;
+  ParseW8A8DcuQuantConfig(config, quant);
+  EXPECT_EQ(quant.method, QUANT_W8A8_DCU);
+  EXPECT_EQ(quant.bits, 8u);
+  EXPECT_EQ(quant.group_size, 0u);
+  EXPECT_EQ(quant.ignored_layers, std::vector<std::string>{"lm_head"});
+
+  // Preserve the generic entry's existing interpretation, not support for this W8A8 checkpoint.
+  QuantConfig generic_quant;
+  std::vector<QuantConfig> generic_sub_configs;
+  ParseCompressedTensorsQuantConfig(config, true, generic_quant, generic_sub_configs);
+  EXPECT_EQ(generic_quant.method, QUANT_NONE);
+  EXPECT_TRUE(generic_quant.enable_moe_int4);
+  ASSERT_EQ(generic_sub_configs.size(), 1u);
+  EXPECT_EQ(generic_sub_configs[0].method, QUANT_GPTQ);
+  EXPECT_EQ(generic_sub_configs[0].bits, 8u);
+  EXPECT_EQ(generic_sub_configs[0].group_size, 32u);
+
+  auto unsupported_format = config;
+  unsupported_format["format"] = "pack-quantized";
+  EXPECT_THROW(ParseW8A8DcuQuantConfig(unsupported_format, quant), std::runtime_error);
+  auto unsupported_bits = config;
+  unsupported_bits["config_groups"]["group_0"]["weights"]["num_bits"] = 4;
+  EXPECT_THROW(ParseW8A8DcuQuantConfig(unsupported_bits, quant), std::runtime_error);
+
+  // Omitted fields use the compressed-tensors defaults: static and symmetric.
+  auto implicit_defaults = config;
+  auto& group = implicit_defaults["config_groups"]["group_0"];
+  group["weights"].erase("dynamic");
+  group["weights"].erase("symmetric");
+  group["input_activations"].erase("symmetric");
+  QuantConfig implicit_quant;
+  ParseW8A8DcuQuantConfig(implicit_defaults, implicit_quant);
+  EXPECT_EQ(implicit_quant.method, quant.method);
+  EXPECT_EQ(implicit_quant.bits, quant.bits);
+  EXPECT_EQ(implicit_quant.group_size, quant.group_size);
+  EXPECT_EQ(implicit_quant.ignored_layers, quant.ignored_layers);
+
+  for (const char* field : {"weights", "input_activations"}) {
+    auto invalid = config;
+    invalid["config_groups"]["group_0"][field]["symmetric"] = false;
+    EXPECT_THROW(ParseW8A8DcuQuantConfig(invalid, quant), std::runtime_error);
+    invalid = config;
+    invalid["config_groups"]["group_0"][field]["dynamic"] = std::string(field) == "weights";
+    EXPECT_THROW(ParseW8A8DcuQuantConfig(invalid, quant), std::runtime_error);
+  }
+  // Per-token activation quantization still requires dynamic=true explicitly.
+  group["input_activations"].erase("dynamic");
+  EXPECT_THROW(ParseW8A8DcuQuantConfig(implicit_defaults, quant), std::runtime_error);
+}
+
+TEST(QuantConfigParser, CompressedTensorsRetainsInt4Defaults) {
+  const nlohmann::json config = {{"config_groups", {{"group_0", {{"weights", nlohmann::json::object()}}}}}};
+  QuantConfig quant;
+  std::vector<QuantConfig> sub_configs;
+  ParseCompressedTensorsQuantConfig(config, false, quant, sub_configs);
+  EXPECT_EQ(quant.method, QUANT_GPTQ);
+  EXPECT_EQ(quant.bits, 4u);
+  EXPECT_EQ(quant.group_size, 32u);
+  EXPECT_TRUE(sub_configs.empty());
 }
 
 }  // namespace ksana_llm

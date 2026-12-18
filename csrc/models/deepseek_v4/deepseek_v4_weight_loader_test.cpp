@@ -2,6 +2,10 @@
 
 ==============================================================================*/
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -11,6 +15,8 @@
 
 #include "models/deepseek_v4/deepseek_v4_config.h"
 #include "models/deepseek_v4/deepseek_v4_weight_loader.h"
+#include "models/deepseek_v4/deepseek_v4_weight_utils.h"
+#include "models/weight_method/w4a8_klx_expert_names.h"
 #include "nlohmann/json.hpp"
 #include "test.h"
 #include "utils/logger.h"
@@ -18,6 +24,7 @@
 
 #ifdef ENABLE_CUDA
 #  include "configure/environment.h"
+#  include "csrc/kernels/nvidia/moe/fp8_to_mxfp4_quant/fp8_to_mxfp4_quant.h"
 #  include "device/nvidia/nccl_utils.h"
 #  include "helpers/model_test_helper.h"
 #  include "utils/memory_utils.h"
@@ -52,22 +59,6 @@ void WriteJsonFile(const std::string& path, const nlohmann::json& json) {
 // since it is file-static and not exposed in the header.
 bool IsRawMtpWeightName(const std::string& weight_name) {
   return weight_name.rfind("mtp.", 0) == 0 || weight_name.find("model.mtp.") != std::string::npos;
-}
-
-// Replicate the MTP weight name rewriting logic from ProcessModelWeights.
-// Returns the rewritten name, or the original if not an MTP weight.
-std::string RewriteMtpWeightName(const std::string& origin_name, size_t num_layer) {
-  std::string file_weight_name = origin_name;
-  if (auto mtp_pos = file_weight_name.find("model.mtp."); mtp_pos != std::string::npos) {
-    if (auto dot_pos = file_weight_name.find('.', mtp_pos + strlen("model.mtp.")); dot_pos != std::string::npos) {
-      int mtp_idx =
-          std::stoi(file_weight_name.substr(mtp_pos + strlen("model.mtp."), dot_pos - mtp_pos - strlen("model.mtp.")));
-      int mapped_layer = static_cast<int>(num_layer) + mtp_idx;
-      file_weight_name = file_weight_name.substr(0, mtp_pos) + "model.layers." + std::to_string(mapped_layer) + "." +
-                         file_weight_name.substr(dot_pos + 1);
-    }
-  }
-  return file_weight_name;
 }
 
 }  // namespace
@@ -225,7 +216,7 @@ TEST(MtpWeightRewriteTest, RewriteSingleMtp) {
   size_t num_layer = 61;
   std::string input = "model.mtp.0.attn.wq_a.weight";
   std::string expected = "model.layers.61.attn.wq_a.weight";
-  EXPECT_EQ(RewriteMtpWeightName(input, num_layer), expected);
+  EXPECT_EQ(RewriteV4MtpWeightName(input, num_layer, true), expected);
 }
 
 TEST(MtpWeightRewriteTest, RewriteMultipleMtp) {
@@ -234,36 +225,50 @@ TEST(MtpWeightRewriteTest, RewriteMultipleMtp) {
   std::string input1 = "model.mtp.1.attn.wq_a.weight";
   std::string input2 = "model.mtp.2.attn.wq_a.weight";
 
-  EXPECT_EQ(RewriteMtpWeightName(input0, num_layer), "model.layers.61.attn.wq_a.weight");
-  EXPECT_EQ(RewriteMtpWeightName(input1, num_layer), "model.layers.62.attn.wq_a.weight");
-  EXPECT_EQ(RewriteMtpWeightName(input2, num_layer), "model.layers.63.attn.wq_a.weight");
+  EXPECT_EQ(RewriteV4MtpWeightName(input0, num_layer, true), "model.layers.61.attn.wq_a.weight");
+  EXPECT_EQ(RewriteV4MtpWeightName(input1, num_layer, true), "model.layers.62.attn.wq_a.weight");
+  EXPECT_EQ(RewriteV4MtpWeightName(input2, num_layer, true), "model.layers.63.attn.wq_a.weight");
 }
 
 TEST(MtpWeightRewriteTest, NonMtpWeightUnchanged) {
   size_t num_layer = 61;
   std::string input = "model.layers.0.attn.wq_a.weight";
-  EXPECT_EQ(RewriteMtpWeightName(input, num_layer), input);
+  EXPECT_EQ(RewriteV4MtpWeightName(input, num_layer, true), input);
 
   std::string input2 = "model.embed_tokens.weight";
-  EXPECT_EQ(RewriteMtpWeightName(input2, num_layer), input2);
+  EXPECT_EQ(RewriteV4MtpWeightName(input2, num_layer, true), input2);
 }
 
 TEST(MtpWeightRewriteTest, RewritePreservesSuffix) {
   size_t num_layer = 10;
   std::string input = "model.mtp.3.mlp.experts.0.gate_proj.weight";
   std::string expected = "model.layers.13.mlp.experts.0.gate_proj.weight";
-  EXPECT_EQ(RewriteMtpWeightName(input, num_layer), expected);
+  EXPECT_EQ(RewriteV4MtpWeightName(input, num_layer, true), expected);
 }
 
 TEST(MtpWeightRewriteTest, RewritePreservesPrefix) {
   size_t num_layer = 10;
   // Weight name with a prefix before model.mtp.
   std::string input = "base_model.model.mtp.1.attn.wo_b.weight";
-  std::string result = RewriteMtpWeightName(input, num_layer);
+  const auto result = RewriteV4MtpWeightName(input, num_layer, true);
+  ASSERT_TRUE(result.has_value());
   // The prefix "base_model." should be preserved, and mtp.1 → layers.11
-  EXPECT_NE(result, input);
-  EXPECT_TRUE(result.find("model.layers.11.") != std::string::npos);
-  EXPECT_TRUE(result.find("base_model.") != std::string::npos);
+  EXPECT_EQ(*result, "base_model.model.layers.11.attn.wo_b.weight");
+}
+
+TEST(MtpWeightRewriteTest, DisabledMtpIsSkipped) {
+  EXPECT_EQ(RewriteV4MtpWeightName("model.mtp.0.mlp.gate.weight", 40, false), std::nullopt);
+  EXPECT_EQ(RewriteV4MtpWeightName("base_model.model.mtp.2.attn.wq_a.weight", 40, false), std::nullopt);
+}
+
+TEST(MtpWeightRewriteTest, DisabledMtpKeepsBackboneWeights) {
+  const std::string input = "model.layers.0.mlp.gate.weight";
+  EXPECT_EQ(RewriteV4MtpWeightName(input, 40, false), input);
+}
+
+TEST(MtpWeightRewriteTest, MissingStageSuffixIsUnchanged) {
+  const std::string input = "model.mtp.0";
+  EXPECT_EQ(RewriteV4MtpWeightName(input, 40, true), input);
 }
 
 // ---------------------------------------------------------------------------
@@ -855,6 +860,96 @@ TEST(AttnSinkReorderTest, ReorderHeads) {
 }
 
 // ---------------------------------------------------------------------------
+// W4A8_KLX expert-name rules. Host-side only: the header under test is free of
+// device, context and tensor dependencies, so these cases are deliberately
+// placed outside the ENABLE_CUDA guard below and run on every backend.
+// The same rules are also exercised by the Kunlun-path test in
+// csrc/kernels/kunlun/w4a8_klx_expert_names_test.cpp; that one is guarded by
+// WITH_KUNLUN and therefore does not execute in the CUDA (H20) build, so the
+// two are complementary rather than duplicates.
+// ---------------------------------------------------------------------------
+
+TEST(W4A8KlxExpertNameRulesTest, RoutedExpertNamesTakeFactorSeven) {
+  // Per-expert routed names, as they appear after the V4 weight-map rename.
+  EXPECT_TRUE(IsW4A8KlxRoutedExpertName("model.layers.0.mlp.experts.0.gate_proj.weight"));
+  EXPECT_TRUE(IsW4A8KlxRoutedExpertName("model.layers.0.mlp.experts.0.up_proj.weight"));
+  EXPECT_TRUE(IsW4A8KlxRoutedExpertName("model.layers.0.mlp.experts.0.down_proj.weight"));
+  EXPECT_TRUE(IsW4A8KlxRoutedExpertName("model.layers.255.mlp.experts.255.gate_proj.weight_scale_inv"));
+  // Stacked names, as they exist after the loader has merged the per-expert tensors.
+  EXPECT_TRUE(IsW4A8KlxRoutedExpertName("model.layers.40.mlp.experts.up_gate_proj.weight"));
+  EXPECT_TRUE(IsW4A8KlxRoutedExpertName("model.layers.40.mlp.experts.down_proj.weight_scale_inv"));
+
+  // Routed experts are INT4 packed into INT8 and the kernel divides by 7.
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.0.mlp.experts.0.gate_proj.weight"), 7.0f);
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.0.mlp.experts.0.down_proj.weight_scale_inv"), 7.0f);
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.40.mlp.experts.up_gate_proj.weight"), 7.0f);
+}
+
+TEST(W4A8KlxExpertNameRulesTest, SharedAndDenseNamesTakeFactor127) {
+  // Shared experts do not match the routed pattern: the leading dot in ".experts." keeps
+  // "shared_expert." and "shared_experts." out, so these stay true INT8 and divide by 127.
+  EXPECT_FALSE(IsW4A8KlxRoutedExpertName("model.layers.1.mlp.shared_expert.gate_proj.weight_scale_inv"));
+  EXPECT_FALSE(IsW4A8KlxRoutedExpertName("model.layers.1.mlp.shared_experts.gate_proj.weight"));
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.1.mlp.shared_expert.gate_proj.weight_scale_inv"), 127.0f);
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.1.mlp.shared_experts.down_proj.weight"), 127.0f);
+
+  // Attention and other dense tensors are never routed.
+  EXPECT_FALSE(IsW4A8KlxRoutedExpertName("model.layers.0.self_attn.wqkv_a.weight_scale_inv"));
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.0.self_attn.wqkv_a.weight_scale_inv"), 127.0f);
+  EXPECT_FLOAT_EQ(W4A8KlxScaleFactor("model.layers.0.self_attn.wo_b.weight_scale_inv"), 127.0f);
+}
+
+TEST(W4A8KlxExpertNameRulesTest, ClassificationSeparatesScaleWeightAndProjection) {
+  // A per-row scale also contains ".weight", so it must land in the scale slot only.
+  const W4A8KlxExpertSlot gate_scale =
+      ClassifyW4A8KlxExpertTensor("model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv");
+  EXPECT_TRUE(gate_scale.is_scale);
+  EXPECT_FALSE(gate_scale.is_weight);
+  EXPECT_TRUE(gate_scale.is_gate);
+  EXPECT_TRUE(gate_scale.is_up_gate);
+  EXPECT_FALSE(gate_scale.is_down);
+
+  const W4A8KlxExpertSlot gate_weight = ClassifyW4A8KlxExpertTensor("model.layers.0.mlp.experts.0.gate_proj.weight");
+  EXPECT_TRUE(gate_weight.is_weight);
+  EXPECT_FALSE(gate_weight.is_scale);
+  EXPECT_TRUE(gate_weight.is_gate);
+  EXPECT_TRUE(gate_weight.is_up_gate);
+
+  // up_proj shares the up_gate_proj slot but is not the gate half.
+  const W4A8KlxExpertSlot up_weight = ClassifyW4A8KlxExpertTensor("model.layers.0.mlp.experts.0.up_proj.weight");
+  EXPECT_TRUE(up_weight.is_weight);
+  EXPECT_TRUE(up_weight.is_up_gate);
+  EXPECT_FALSE(up_weight.is_gate);
+
+  const W4A8KlxExpertSlot down_scale =
+      ClassifyW4A8KlxExpertTensor("model.layers.0.mlp.experts.0.down_proj.weight_scale_inv");
+  EXPECT_TRUE(down_scale.is_scale);
+  EXPECT_TRUE(down_scale.is_down);
+  EXPECT_FALSE(down_scale.is_up_gate);
+  EXPECT_FALSE(down_scale.is_gate);
+
+  // An already-stacked down_proj name classifies as down as well.
+  const W4A8KlxExpertSlot stacked_down = ClassifyW4A8KlxExpertTensor("model.layers.40.mlp.experts.down_proj.weight");
+  EXPECT_TRUE(stacked_down.is_weight);
+  EXPECT_TRUE(stacked_down.is_down);
+  EXPECT_FALSE(stacked_down.is_up_gate);
+
+  // Names without ".experts." are not routed at all: every slot stays false.
+  const W4A8KlxExpertSlot shared =
+      ClassifyW4A8KlxExpertTensor("model.layers.1.mlp.shared_expert.gate_proj.weight_scale_inv");
+  EXPECT_FALSE(shared.is_weight);
+  EXPECT_FALSE(shared.is_scale);
+  EXPECT_FALSE(shared.is_gate);
+  EXPECT_FALSE(shared.is_up_gate);
+  EXPECT_FALSE(shared.is_down);
+
+  const W4A8KlxExpertSlot attn = ClassifyW4A8KlxExpertTensor("model.layers.0.self_attn.wkv.weight");
+  EXPECT_FALSE(attn.is_weight);
+  EXPECT_FALSE(attn.is_scale);
+  EXPECT_FALSE(attn.is_down);
+}
+
+// ---------------------------------------------------------------------------
 // Integration tests: actually call ProcessModelWeights to cover DSpark
 // weight loading code paths (lines 668-698 and 847-895 in
 // deepseek_v4_weight_loader.cpp)
@@ -903,7 +998,7 @@ class DeepSeekV4WeightLoaderIntegrationTest : public testing::Test {
     v4_config->head_num = 1;
     v4_config->vocab_size = 100;
     v4_config->weight_data_type = DataType::TYPE_BF16;
-    v4_config->is_quant = false;
+    v4_config->quant = nullptr;
     v4_config->is_compressed_tensors = false;
 
     // Parallel config (direct members of DeepSeekV3Config)
@@ -946,27 +1041,7 @@ class DeepSeekV4WeightLoaderIntegrationTest : public testing::Test {
     model_config_ = v4_config;
 
     // Set up environment configs.
-    // Environment::SetModelConfig takes ModelConfig&, but DeepSeekV4Config
-    // inherits from BaseModelConfig (not ModelConfig). We need to create a
-    // separate ModelConfig with the fields that Environment needs.
-    ModelConfig env_model_config;
-    env_model_config.num_layer = v4_config->num_layer;
-    env_model_config.num_nextn_predict_layers = v4_config->num_nextn_predict_layers;
-    env_model_config.hidden_units = v4_config->hidden_units;
-    env_model_config.size_per_head = v4_config->size_per_head;
-    env_model_config.head_num = v4_config->head_num;
-    env_model_config.vocab_size = v4_config->vocab_size;
-    env_model_config.weight_data_type = v4_config->weight_data_type;
-    env_model_config.type = v4_config->type;
-    env_model_config.use_dsa = true;
-    env_model_config.use_dsv4_attn = true;
-    env_model_config.use_mhc = true;
-    env_model_config.moe_config = v4_config->moe_config;
-    env_model_config.quant_config = v4_config->quant_config;
-    env_model_config.dspark_config = v4_config->dspark_config;
-    env_model_config.dsv4_attn_config = v4_config->dsv4_attn_config;
-    env_model_config.mhc_config = v4_config->mhc_config;
-    env->SetModelConfig(env_model_config);
+    env->SetBaseModelConfig(v4_config);
 
     PipelineConfig pipeline_config;
     pipeline_config.lower_layer_idx = 0;
@@ -1074,6 +1149,7 @@ TEST_F(DeepSeekV4WeightLoaderIntegrationTest, MarkovW2WeightLoaded) {
 // Test: confidence_head.proj.weight should be copied and transposed
 // via CopyToDevice + PermuteWeight (covers lines 886-895).
 TEST_F(DeepSeekV4WeightLoaderIntegrationTest, ConfidenceHeadWeightLoaded) {
+  weight_loader_->runtime_config_.enable_adaptive_mtp = true;
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> device_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
@@ -1162,6 +1238,7 @@ TEST_F(DeepSeekV4WeightLoaderIntegrationTest, DsparkWkvViewCreated) {
 // Test: All DSpark MTP weights loaded together in one call to
 // ProcessModelWeights (comprehensive integration test).
 TEST_F(DeepSeekV4WeightLoaderIntegrationTest, AllDsparkMtpWeightsLoaded) {
+  weight_loader_->runtime_config_.enable_adaptive_mtp = true;
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> device_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
@@ -1184,6 +1261,647 @@ TEST_F(DeepSeekV4WeightLoaderIntegrationTest, AllDsparkMtpWeightsLoaded) {
   EXPECT_NE(device_weights.find("model.layers.4.confidence_head.proj.weight"), device_weights.end());
   EXPECT_NE(device_weights.find("model.layers.4.e_proj.weight"), device_weights.end());
   EXPECT_NE(device_weights.find("model.layers.4.h_proj.weight"), device_weights.end());
+}
+
+// ---------------------------------------------------------------------------
+// Attention split uses attn_tp (= TP/ADP), not full TP.
+// is_quant=true so SplitOptTrans does not transpose; BF16 wo_a CHECK reads
+// the split dim0 (same axis as Flash FP8 after dequant).
+// ---------------------------------------------------------------------------
+
+class DeepSeekV4AttnTpSplitTest : public testing::Test {
+ protected:
+  static constexpr size_t kHidden = 64;
+  static constexpr size_t kOGroups = 8;
+  static constexpr size_t kOLora = 16;
+  static constexpr size_t kWoADim0 = kOGroups * kOLora;  // 128
+  static constexpr size_t kWoADim1 = 32;
+  static constexpr size_t kWqBDim0 = 128;
+  static constexpr size_t kQLora = 16;
+
+  void TearDown() override { DeviceSynchronize(); }
+
+  Tensor CreateHostTensor(const std::vector<size_t>& shape, float value) {
+    Tensor tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, shape);
+    bfloat16* ptr = tensor.GetPtr<bfloat16>();
+    const size_t n = tensor.GetElementNumber();
+    for (size_t i = 0; i < n; ++i) {
+      ptr[i] = bfloat16(value);
+    }
+    return tensor;
+  }
+
+  void BuildLoader(size_t tp, size_t adp) {
+    InitLoguru();
+    const auto& env = Singleton<Environment>::GetInstance();
+    context_ = std::make_shared<Context>();
+    context_->global.reset(new GlobalContext(tp, adp, 1, env));
+    context_->global->InitDistributedConfig();
+    context_->device = std::make_shared<DeviceContext>(1);
+    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
+    context_->device->ext->InitNcclParam(nccl_uid);
+
+    auto v4_config = std::make_shared<DeepSeekV4Config>();
+    v4_config->type = "deepseek_v4";
+    v4_config->num_layer = 4;
+    v4_config->num_nextn_predict_layers = 1;
+    v4_config->hidden_units = kHidden;
+    v4_config->size_per_head = 64;
+    v4_config->head_num = 8;
+    v4_config->vocab_size = 100;
+    v4_config->weight_data_type = DataType::TYPE_BF16;
+    v4_config->quant = &v4_config->quant_config;
+    v4_config->is_compressed_tensors = false;
+    v4_config->tensor_para_size = tp;
+    v4_config->attn_data_para_size = adp;
+    v4_config->expert_para_size = 1;
+    v4_config->moe_tensor_para_size = 1;
+    v4_config->moe_config.num_experts = 4;
+    v4_config->moe_config.moe_inter_size = 128;
+    v4_config->moe_config.shared_expert_inter_size = 128;
+    v4_config->moe_config.use_vllm_moe = false;
+    v4_config->moe_config.first_k_dense_replace = 0;
+    v4_config->expert_parallel_config.expert_world_size = 1;
+    v4_config->expert_parallel_config.expert_para_size = 1;
+    v4_config->expert_parallel_config.expert_node_rank = 0;
+    v4_config->quant_config.is_fp8_blockwise = true;
+    v4_config->quant_config.expert_dtype = "fp4";
+    v4_config->quant_config.weight_block_size = {128, 128};
+    v4_config->dspark_config.dspark_block_size = 0;
+    v4_config->dsv4_attn_config.q_lora_rank = kQLora;
+    v4_config->dsv4_attn_config.o_groups = kOGroups;
+    v4_config->dsv4_attn_config.o_lora_rank = kOLora;
+    v4_config->dsv4_attn_config.qk_rope_head_dim = 8;
+    v4_config->mhc_config.hc_mult = 4;
+    model_config_ = v4_config;
+
+    env->SetBaseModelConfig(v4_config);
+
+    PipelineConfig pipeline_config;
+    pipeline_config.lower_layer_idx = 0;
+    pipeline_config.upper_layer_idx = 3;
+    pipeline_config.lower_nextn_layer_idx = 4;
+    pipeline_config.upper_nextn_layer_idx = 4;
+    env->SetPipelineConfig(pipeline_config);
+
+    env->schedule_config_parser_.runtime_config_.parallel_basic_config.tensor_parallel_size = tp;
+    env->schedule_config_parser_.runtime_config_.parallel_basic_config.attn_data_parallel_size = adp;
+    env->schedule_config_parser_.runtime_config_.parallel_basic_config.attn_tensor_parallel_size = tp / adp;
+    env->schedule_config_parser_.runtime_config_.mtp_step_num = 1;
+    env->schedule_config_parser_.runtime_config_.enable_full_shared_expert = false;
+
+    weight_loader_ = std::make_unique<TestDeepSeekV4WeightLoader>(model_config_, env, context_);
+  }
+
+  Status LoadAttnWeights(int dev_rank, std::unordered_map<std::string, Tensor>& device_weights) {
+    std::unordered_map<std::string, Tensor> host_weights;
+    std::unordered_map<std::string, Tensor> left_host_weights;
+    host_weights["model.layers.0.attn.wo_a.weight"] = CreateHostTensor({kWoADim0, kWoADim1}, 1.0f);
+    host_weights["model.layers.0.attn.wq_b.weight"] = CreateHostTensor({kWqBDim0, kQLora}, 2.0f);
+    host_weights["model.layers.0.attn.wo_b.weight"] = CreateHostTensor({kHidden, kWoADim0}, 3.0f);
+    return weight_loader_->ProcessModelWeights(host_weights, dev_rank, device_weights, left_host_weights);
+  }
+
+  std::shared_ptr<BaseModelConfig> model_config_;
+  std::shared_ptr<Context> context_;
+  std::unique_ptr<TestDeepSeekV4WeightLoader> weight_loader_;
+};
+
+TEST_F(DeepSeekV4AttnTpSplitTest, Tp4Adp2ShapesMatchAttnTp) {
+  BuildLoader(/*tp=*/4, /*adp=*/2);
+  ASSERT_EQ(context_->global->GetTensorParallelSize(), 4u);
+  ASSERT_EQ(context_->global->GetAttentionTensorParallelSize(), 2u);
+
+  const size_t attn_tp = 2;
+  const size_t o_local_groups = kOGroups / attn_tp;
+  const size_t wo_a_rows = o_local_groups * kOLora;
+  const size_t wq_b_dim0 = kWqBDim0 / attn_tp;
+  const size_t wo_b_k = kWoADim0 / attn_tp;
+
+  std::vector<std::vector<size_t>> wo_a_shapes(4);
+  for (int rank = 0; rank < 4; ++rank) {
+    std::unordered_map<std::string, Tensor> device_weights;
+    Status status = LoadAttnWeights(rank, device_weights);
+    EXPECT_TRUE(status.OK()) << "rank " << rank << ": " << status.GetMessage();
+
+    ASSERT_NE(device_weights.find("model.layers.0.attn.wo_a.weight"), device_weights.end());
+    const auto& wo_a = device_weights.at("model.layers.0.attn.wo_a.weight");
+    ASSERT_EQ(wo_a.shape.size(), 3u) << "rank " << rank;
+    EXPECT_EQ(wo_a.shape[0], o_local_groups) << "rank " << rank;
+    EXPECT_EQ(wo_a.shape[1], kOLora) << "rank " << rank;
+    EXPECT_EQ(wo_a.shape[2], kWoADim1) << "rank " << rank;
+    EXPECT_EQ(wo_a_rows, wo_a.shape[0] * wo_a.shape[1]);
+    wo_a_shapes[rank] = {wo_a.shape[0], wo_a.shape[1], wo_a.shape[2]};
+
+    ASSERT_NE(device_weights.find("model.layers.0.attn.wq_b.weight"), device_weights.end());
+    const auto& wq_b = device_weights.at("model.layers.0.attn.wq_b.weight");
+    ASSERT_EQ(wq_b.shape.size(), 2u) << "rank " << rank;
+    EXPECT_EQ(wq_b.shape[0], wq_b_dim0) << "rank " << rank;
+
+    ASSERT_NE(device_weights.find("model.layers.0.attn.wo_b.weight"), device_weights.end());
+    const auto& wo_b = device_weights.at("model.layers.0.attn.wo_b.weight");
+    ASSERT_EQ(wo_b.shape.size(), 2u) << "rank " << rank;
+    EXPECT_EQ(wo_b.shape[0], kHidden) << "rank " << rank;
+    EXPECT_EQ(wo_b.shape[1], wo_b_k) << "rank " << rank;
+  }
+
+  EXPECT_EQ(wo_a_shapes[0], wo_a_shapes[2]);
+  EXPECT_EQ(wo_a_shapes[1], wo_a_shapes[3]);
+}
+
+TEST_F(DeepSeekV4AttnTpSplitTest, Tp4Adp1RegressionUsesFullTp) {
+  BuildLoader(/*tp=*/4, /*adp=*/1);
+  ASSERT_EQ(context_->global->GetAttentionTensorParallelSize(), 4u);
+
+  const size_t attn_tp = 4;
+  const size_t o_local_groups = kOGroups / attn_tp;
+  std::unordered_map<std::string, Tensor> device_weights;
+  Status status = LoadAttnWeights(/*dev_rank=*/0, device_weights);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+
+  const auto& wo_a = device_weights.at("model.layers.0.attn.wo_a.weight");
+  ASSERT_EQ(wo_a.shape.size(), 3u);
+  EXPECT_EQ(wo_a.shape[0], o_local_groups);
+  EXPECT_EQ(wo_a.shape[1], kOLora);
+  EXPECT_EQ(wo_a.shape[0] * wo_a.shape[1], kOGroups / 4 * kOLora);
+
+  const auto& wq_b = device_weights.at("model.layers.0.attn.wq_b.weight");
+  EXPECT_EQ(wq_b.shape[0], kWqBDim0 / attn_tp);
+
+  const auto& wo_b = device_weights.at("model.layers.0.attn.wo_b.weight");
+  EXPECT_EQ(wo_b.shape[0], kHidden);
+  EXPECT_EQ(wo_b.shape[1], kWoADim0 / attn_tp);
+}
+
+TEST_F(DeepSeekV4WeightLoaderIntegrationTest, SharedExpertAbsorbedIntoMxfp4AndFallback) {
+  auto v4_cfg = weight_loader_->deepseek_v4_config_;
+  v4_cfg->moe = &v4_cfg->moe_config;
+  v4_cfg->quant = &v4_cfg->quant_config;
+  v4_cfg->hidden_units = 128;
+  v4_cfg->moe_config.num_experts = 4;
+  v4_cfg->moe_config.moe_inter_size = 64;
+  v4_cfg->moe_config.shared_expert_inter_size = 64;
+  v4_cfg->quant_config.is_fp8_blockwise = true;
+  v4_cfg->quant_config.expert_dtype = "fp4";
+  v4_cfg->quant_config.weight_block_size = {32, 32};
+  weight_loader_->runtime_config_.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4HummingW4A8;
+  weight_loader_->runtime_config_.decode_fast_moe_max_tokens = -1;
+  weight_loader_->runtime_config_.enable_decode_shared_expert_absorption = true;
+
+  const size_t H = 128;
+  const size_t I = 64;
+  const size_t E = 4;
+
+  auto make_u8 = [](const std::vector<size_t>& shape, DataType dtype, uint8_t val) {
+    Tensor t(MemoryLocation::LOCATION_HOST, dtype, shape);
+    std::memset(t.GetPtr<void>(), val, t.GetTotalBytes());
+    return t;
+  };
+  auto make_f32 = [](const std::vector<size_t>& shape, float val) {
+    Tensor t(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, shape);
+    float* p = t.GetPtr<float>();
+    for (size_t i = 0; i < t.GetElementNumber(); ++i) p[i] = val;
+    return t;
+  };
+
+  std::unordered_map<std::string, Tensor> host_weights;
+  std::unordered_map<std::string, Tensor> device_weights;
+  std::unordered_map<std::string, Tensor> left_host_weights;
+
+  // Populate routed FP4 experts on layers 0 and 1.
+  for (int layer : {0, 1}) {
+    for (size_t e = 0; e < E; ++e) {
+      const std::string p = fmt::format("model.layers.{}.mlp.experts.{}", layer, e);
+      host_weights[p + ".gate_proj.weight"] = make_u8({I, H / 2}, DataType::TYPE_UINT8, 0x22);
+      host_weights[p + ".gate_proj.weight_scale_inv"] = make_u8({I, H / 32}, DataType::TYPE_FP8_E8M0, 127);
+      host_weights[p + ".up_proj.weight"] = make_u8({I, H / 2}, DataType::TYPE_UINT8, 0x22);
+      host_weights[p + ".up_proj.weight_scale_inv"] = make_u8({I, H / 32}, DataType::TYPE_FP8_E8M0, 127);
+      host_weights[p + ".down_proj.weight"] = make_u8({H, I / 2}, DataType::TYPE_UINT8, 0x22);
+      host_weights[p + ".down_proj.weight_scale_inv"] = make_u8({H, I / 32}, DataType::TYPE_FP8_E8M0, 127);
+    }
+  }
+
+  // Layer 0 has distinct gate_proj (0x38=1.0 * 0.5 = 0.5) and up_proj (0x40=2.0 * 1.0 = 2.0), down_proj = 0.25;
+  // Layer 1 omits shared_expert to test fallback shrink.
+  host_weights["model.layers.0.mlp.shared_expert.gate_proj.weight"] = make_u8({I, H}, DataType::TYPE_FP8_E4M3, 0x38);
+  host_weights["model.layers.0.mlp.shared_expert.gate_proj.weight_scale_inv"] = make_f32({I / 32, H / 32}, 0.5f);
+  host_weights["model.layers.0.mlp.shared_expert.up_proj.weight"] = make_u8({I, H}, DataType::TYPE_FP8_E4M3, 0x40);
+  host_weights["model.layers.0.mlp.shared_expert.up_proj.weight_scale_inv"] = make_f32({I / 32, H / 32}, 1.0f);
+  host_weights["model.layers.0.mlp.shared_expert.down_proj.weight"] = make_u8({H, I}, DataType::TYPE_FP8_E4M3, 0x38);
+  host_weights["model.layers.0.mlp.shared_expert.down_proj.weight_scale_inv"] = make_f32({H / 32, I / 32}, 0.25f);
+
+  ASSERT_TRUE(weight_loader_->PreProcessModelWeights(host_weights).OK());
+  ASSERT_TRUE(weight_loader_->ProcessModelWeights(host_weights, 0, device_weights, left_host_weights).OK());
+
+  // Verify quantized values & exact gate/up half layout offsets before Humming repack runs in PostProcess.
+  {
+    const auto& sh_gu_w = device_weights.at("model.layers.0.mlp.shared_expert.gate_up_proj.weight");
+    const auto& sh_gu_s = device_weights.at("model.layers.0.mlp.shared_expert.gate_up_proj.weight_scale_inv");
+    const auto& sh_dn_w = device_weights.at("model.layers.0.mlp.shared_expert.down_proj.weight");
+    const auto& sh_dn_s = device_weights.at("model.layers.0.mlp.shared_expert.down_proj.weight_scale_inv");
+    Tensor q_gu_w(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {2 * I, H / 2});
+    Tensor q_gu_s(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {2 * I, H / 32});
+    Tensor q_dn_w(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {H, I / 2});
+    Tensor q_dn_s(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {H, I / 32});
+    cudaStream_t q_stream = context_->device->GetMemoryManageStream().Get();
+    const size_t gu_half_w_bytes = I * (H / 2);
+    const size_t gu_half_s_bytes = I * (H / 32);
+    const size_t src_gu_half_w_bytes = I * H;
+    const size_t src_gu_half_s_elems = (I / 32) * (H / 32);
+    ASSERT_EQ(llm_kernels::nvidia::moe::LaunchQuantizeFp8BlockwiseToMxfp4(
+                  q_stream, sh_gu_w.GetPtr<uint8_t>(), sh_gu_s.GetPtr<float>(), q_gu_w.GetPtr<uint8_t>(),
+                  q_gu_s.GetPtr<uint8_t>(), I, H, 32, 32),
+              cudaSuccess);
+    ASSERT_EQ(
+        llm_kernels::nvidia::moe::LaunchQuantizeFp8BlockwiseToMxfp4(
+            q_stream, sh_gu_w.GetPtr<uint8_t>() + src_gu_half_w_bytes, sh_gu_s.GetPtr<float>() + src_gu_half_s_elems,
+            q_gu_w.GetPtr<uint8_t>() + gu_half_w_bytes, q_gu_s.GetPtr<uint8_t>() + gu_half_s_bytes, I, H, 32, 32),
+        cudaSuccess);
+    ASSERT_EQ(llm_kernels::nvidia::moe::LaunchQuantizeFp8BlockwiseToMxfp4(
+                  q_stream, sh_dn_w.GetPtr<uint8_t>(), sh_dn_s.GetPtr<float>(), q_dn_w.GetPtr<uint8_t>(),
+                  q_dn_s.GetPtr<uint8_t>(), H, I, 32, 32),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(q_stream), cudaSuccess);
+
+    auto decode_mxfp4_elem = [](const std::vector<uint8_t>& packed, const std::vector<uint8_t>& exp_s, size_t r,
+                                size_t c, size_t cols) {
+      static constexpr float kMag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+      const uint8_t byte = packed[r * (cols / 2) + (c / 2)];
+      const uint8_t nib = (c % 2 == 0) ? (byte & 0xF) : ((byte >> 4) & 0xF);
+      const float mag = kMag[nib & 0x7];
+      const float signed_mag = (nib & 0x8) ? -mag : mag;
+      const uint8_t exp_u8 = exp_s[r * (cols / 32) + (c / 32)];
+      return signed_mag * std::ldexp(1.0f, static_cast<int>(exp_u8) - 127);
+    };
+    std::vector<uint8_t> h_gu_w(q_gu_w.GetTotalBytes()), h_gu_s(q_gu_s.GetTotalBytes());
+    std::vector<uint8_t> h_dn_w(q_dn_w.GetTotalBytes()), h_dn_s(q_dn_s.GetTotalBytes());
+    Memcpy(h_gu_w.data(), q_gu_w.GetPtr<void>(), h_gu_w.size(), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(h_gu_s.data(), q_gu_s.GetPtr<void>(), h_gu_s.size(), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(h_dn_w.data(), q_dn_w.GetPtr<void>(), h_dn_w.size(), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(h_dn_s.data(), q_dn_s.GetPtr<void>(), h_dn_s.size(), MEMCPY_DEVICE_TO_HOST);
+    // Gate half [0..I) decodes to 0.5f; Up half [I..2*I) decodes to 2.0f; Down decodes to 0.25f.
+    EXPECT_FLOAT_EQ(decode_mxfp4_elem(h_gu_w, h_gu_s, 0, 0, H), 0.5f);
+    EXPECT_FLOAT_EQ(decode_mxfp4_elem(h_gu_w, h_gu_s, I - 1, H - 1, H), 0.5f);
+    EXPECT_FLOAT_EQ(decode_mxfp4_elem(h_gu_w, h_gu_s, I, 0, H), 2.0f);
+    EXPECT_FLOAT_EQ(decode_mxfp4_elem(h_gu_w, h_gu_s, 2 * I - 1, H - 1, H), 2.0f);
+    EXPECT_FLOAT_EQ(decode_mxfp4_elem(h_dn_w, h_dn_s, 0, 0, I), 0.25f);
+    EXPECT_FLOAT_EQ(decode_mxfp4_elem(h_dn_w, h_dn_s, H - 1, I - 1, I), 0.25f);
+  }
+
+  // Inject a malformed layer key to confirm PostProcessModelWeights skips it without throwing from stoi/from_chars.
+  device_weights["model.layers.not_an_int.mlp.experts.up_gate_proj.weight"] =
+      Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP4_E2M1FN_x2, {E, 2 * I, H / 2});
+  ASSERT_TRUE(weight_loader_->PostProcessModelWeights(device_weights, 0).OK());
+  device_weights.erase("model.layers.not_an_int.mlp.experts.up_gate_proj.weight");
+
+  // Layer 0: expanded to E + 1 (slot 4 = absorbed shared_expert), and original FP8 shared_expert weights preserved.
+  const auto& l0_w1 = device_weights.at("model.layers.0.mlp.experts.up_gate_proj.weight");
+  const auto& l0_w2 = device_weights.at("model.layers.0.mlp.experts.down_proj.weight");
+  EXPECT_EQ(l0_w1.shape[0], E + 1);
+  EXPECT_EQ(l0_w2.shape[0], E + 1);
+  ASSERT_NE(l0_w1.weight_global_scale, nullptr);
+  ASSERT_NE(l0_w2.weight_global_scale, nullptr);
+  EXPECT_EQ(l0_w1.weight_global_scale->shape[0], E + 1);
+  EXPECT_EQ(l0_w2.weight_global_scale->shape[0], E + 1);
+  std::vector<float> h_gs1(E + 1, 0.0f), h_gs2(E + 1, 0.0f);
+  Memcpy(h_gs1.data(), l0_w1.weight_global_scale->GetPtr<void>(), (E + 1) * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(h_gs2.data(), l0_w2.weight_global_scale->GetPtr<void>(), (E + 1) * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+  // process_mxfp4_w4a8_weight computes global_scale = 2^(scale_min_new - 127) / 2 per expert:
+  // routed slot 0 has E8M0=127 -> 0.5; absorbed gate(0.5)->E8M0=124, up(2.0)->E8M0=126 -> 0.0625;
+  // absorbed down(0.25)->E8M0=123 -> 0.03125.
+  EXPECT_FLOAT_EQ(h_gs1[0], 0.5f);
+  EXPECT_FLOAT_EQ(h_gs1[4], 0.0625f);
+  EXPECT_FLOAT_EQ(h_gs2[0], 0.5f);
+  EXPECT_FLOAT_EQ(h_gs2[4], 0.03125f);
+  ASSERT_NE(device_weights.find("model.layers.0.mlp.shared_expert.gate_up_proj.weight"), device_weights.end());
+  ASSERT_NE(device_weights.find("model.layers.0.mlp.shared_expert.down_proj.weight"), device_weights.end());
+  EXPECT_EQ(device_weights.at("model.layers.0.mlp.shared_expert.gate_up_proj.weight").dtype, DataType::TYPE_FP8_E4M3);
+  EXPECT_EQ(device_weights.at("model.layers.0.mlp.shared_expert.down_proj.weight").dtype, DataType::TYPE_FP8_E4M3);
+
+  // Layer 1: lacks shared_expert, so expert tensors shrink cleanly back to E before Humming repack.
+  const auto& l1_w1 = device_weights.at("model.layers.1.mlp.experts.up_gate_proj.weight");
+  const auto& l1_w2 = device_weights.at("model.layers.1.mlp.experts.down_proj.weight");
+  EXPECT_EQ(l1_w1.shape[0], E);
+  EXPECT_EQ(l1_w2.shape[0], E);
+  ASSERT_NE(l1_w1.weight_global_scale, nullptr);
+  ASSERT_NE(l1_w2.weight_global_scale, nullptr);
+  EXPECT_EQ(l1_w1.weight_global_scale->shape[0], E);
+  EXPECT_EQ(l1_w2.weight_global_scale->shape[0], E);
+}
+
+TEST_F(DeepSeekV4WeightLoaderIntegrationTest, SharedExpertAbsorptionDisabledByConfigAndEnvSwitch) {
+  struct ScopedEnvRestore {
+    const char* name;
+    bool had = false;
+    std::string old;
+    explicit ScopedEnvRestore(const char* n) : name(n) {
+      if (const char* v = std::getenv(n); v != nullptr) {
+        had = true;
+        old = v;
+      }
+    }
+    ~ScopedEnvRestore() {
+      if (had) {
+        setenv(name, old.c_str(), 1);
+      } else {
+        unsetenv(name);
+      }
+    }
+  } env_guard("KSANA_ENABLE_DECODE_SHARED_ABSORPTION");
+  unsetenv("KSANA_ENABLE_DECODE_SHARED_ABSORPTION");
+
+  auto v4_cfg = weight_loader_->deepseek_v4_config_;
+  v4_cfg->moe = &v4_cfg->moe_config;
+  v4_cfg->quant = &v4_cfg->quant_config;
+  v4_cfg->hidden_units = 128;
+  v4_cfg->moe_config.num_experts = 4;
+  v4_cfg->moe_config.moe_inter_size = 64;
+  v4_cfg->moe_config.shared_expert_inter_size = 64;
+  v4_cfg->quant_config.is_fp8_blockwise = true;
+  v4_cfg->quant_config.expert_dtype = "fp4";
+  v4_cfg->quant_config.weight_block_size = {32, 32};
+  weight_loader_->runtime_config_.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4HummingW4A8;
+
+  const size_t H = 128;
+  const size_t I = 64;
+  const size_t E = 4;
+
+  auto make_u8 = [](const std::vector<size_t>& shape, DataType dtype, uint8_t val) {
+    Tensor t(MemoryLocation::LOCATION_HOST, dtype, shape);
+    std::memset(t.GetPtr<void>(), val, t.GetTotalBytes());
+    return t;
+  };
+  auto make_f32 = [](const std::vector<size_t>& shape, float val) {
+    Tensor t(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, shape);
+    float* p = t.GetPtr<float>();
+    for (size_t i = 0; i < t.GetElementNumber(); ++i) p[i] = val;
+    return t;
+  };
+
+  auto build_host_weights = [&]() {
+    std::unordered_map<std::string, Tensor> hw;
+    for (size_t e = 0; e < E; ++e) {
+      const std::string p = fmt::format("model.layers.0.mlp.experts.{}", e);
+      hw[p + ".gate_proj.weight"] = make_u8({I, H / 2}, DataType::TYPE_UINT8, 0x22);
+      hw[p + ".gate_proj.weight_scale_inv"] = make_u8({I, H / 32}, DataType::TYPE_FP8_E8M0, 127);
+      hw[p + ".up_proj.weight"] = make_u8({I, H / 2}, DataType::TYPE_UINT8, 0x22);
+      hw[p + ".up_proj.weight_scale_inv"] = make_u8({I, H / 32}, DataType::TYPE_FP8_E8M0, 127);
+      hw[p + ".down_proj.weight"] = make_u8({H, I / 2}, DataType::TYPE_UINT8, 0x22);
+      hw[p + ".down_proj.weight_scale_inv"] = make_u8({H, I / 32}, DataType::TYPE_FP8_E8M0, 127);
+    }
+    hw["model.layers.0.mlp.shared_expert.gate_proj.weight"] = make_u8({I, H}, DataType::TYPE_FP8_E4M3, 0x38);
+    hw["model.layers.0.mlp.shared_expert.gate_proj.weight_scale_inv"] = make_f32({I / 32, H / 32}, 0.5f);
+    hw["model.layers.0.mlp.shared_expert.up_proj.weight"] = make_u8({I, H}, DataType::TYPE_FP8_E4M3, 0x38);
+    hw["model.layers.0.mlp.shared_expert.up_proj.weight_scale_inv"] = make_f32({I / 32, H / 32}, 0.5f);
+    hw["model.layers.0.mlp.shared_expert.down_proj.weight"] = make_u8({H, I}, DataType::TYPE_FP8_E4M3, 0x38);
+    hw["model.layers.0.mlp.shared_expert.down_proj.weight_scale_inv"] = make_f32({H / 32, I / 32}, 0.25f);
+    return hw;
+  };
+
+  // Default switches (decode_fast_moe=0, enable_decode_shared_expert_absorption=false) must skip absorption.
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights());
+
+  // Fast decode off (0) even with absorption switch enabled must skip absorption.
+  weight_loader_->runtime_config_.decode_fast_moe_max_tokens = 0;
+  weight_loader_->runtime_config_.enable_decode_shared_expert_absorption = true;
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights());
+
+  // Enable decode_fast_moe for switch A/B cases below.
+  weight_loader_->runtime_config_.decode_fast_moe_max_tokens = -1;
+
+  // Case A: disabled via RuntimeConfig.
+  {
+    weight_loader_->runtime_config_.enable_decode_shared_expert_absorption = false;
+    auto hw = build_host_weights();
+    std::unordered_map<std::string, Tensor> dw;
+    std::unordered_map<std::string, Tensor> left;
+    ASSERT_TRUE(weight_loader_->PreProcessModelWeights(hw).OK());
+    ASSERT_TRUE(weight_loader_->ProcessModelWeights(hw, 0, dw, left).OK());
+    ASSERT_TRUE(weight_loader_->PostProcessModelWeights(dw, 0).OK());
+
+    const auto& w1 = dw.at("model.layers.0.mlp.experts.up_gate_proj.weight");
+    const auto& w2 = dw.at("model.layers.0.mlp.experts.down_proj.weight");
+    EXPECT_EQ(w1.shape[0], E);
+    EXPECT_EQ(w2.shape[0], E);
+    ASSERT_NE(w1.weight_global_scale, nullptr);
+    ASSERT_NE(w2.weight_global_scale, nullptr);
+    EXPECT_EQ(w1.weight_global_scale->shape[0], E);
+    EXPECT_EQ(w2.weight_global_scale->shape[0], E);
+    EXPECT_EQ(dw.at("model.layers.0.mlp.shared_expert.gate_up_proj.weight").dtype, DataType::TYPE_FP8_E4M3);
+    EXPECT_EQ(dw.at("model.layers.0.mlp.shared_expert.down_proj.weight").dtype, DataType::TYPE_FP8_E4M3);
+  }
+
+  // Case B: RuntimeConfig true, disabled via KSANA_ENABLE_DECODE_SHARED_ABSORPTION=0.
+  {
+    weight_loader_->runtime_config_.enable_decode_shared_expert_absorption = true;
+    setenv("KSANA_ENABLE_DECODE_SHARED_ABSORPTION", "0", 1);
+    auto hw = build_host_weights();
+    std::unordered_map<std::string, Tensor> dw;
+    std::unordered_map<std::string, Tensor> left;
+    ASSERT_TRUE(weight_loader_->PreProcessModelWeights(hw).OK());
+    ASSERT_TRUE(weight_loader_->ProcessModelWeights(hw, 0, dw, left).OK());
+    ASSERT_TRUE(weight_loader_->PostProcessModelWeights(dw, 0).OK());
+
+    const auto& w1 = dw.at("model.layers.0.mlp.experts.up_gate_proj.weight");
+    const auto& w2 = dw.at("model.layers.0.mlp.experts.down_proj.weight");
+    EXPECT_EQ(w1.shape[0], E);
+    EXPECT_EQ(w2.shape[0], E);
+  }
+}
+
+TEST_F(DeepSeekV4AttnTpSplitTest, SharedExpertAbsorptionSkippedWhenTpBlockScaleMisaligned) {
+  BuildLoader(/*tp=*/2, /*adp=*/1);
+  auto v4_cfg = weight_loader_->deepseek_v4_config_;
+  v4_cfg->moe = &v4_cfg->moe_config;
+  v4_cfg->quant = &v4_cfg->quant_config;
+  v4_cfg->moe_tensor_para_size = 2;
+  v4_cfg->hidden_units = 128;
+  v4_cfg->moe_config.num_experts = 4;
+  // inter = 192 with TP=2 -> inter_per_rank = 96 (% 32 == 0, but % 128 != 0) -> must NOT absorb.
+  v4_cfg->moe_config.moe_inter_size = 192;
+  v4_cfg->moe_config.shared_expert_inter_size = 192;
+  v4_cfg->quant_config.is_fp8_blockwise = true;
+  v4_cfg->quant_config.expert_dtype = "fp4";
+  v4_cfg->quant_config.weight_block_size = {128, 128};
+  weight_loader_->runtime_config_.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4HummingW4A8;
+  weight_loader_->runtime_config_.decode_fast_moe_max_tokens = -1;
+  weight_loader_->runtime_config_.enable_decode_shared_expert_absorption = true;
+
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights());
+
+  // Aligned inter = 256 with TP=2 -> inter_per_rank = 128 (% 128 == 0) -> allowed to absorb.
+  v4_cfg->moe_config.moe_inter_size = 256;
+  v4_cfg->moe_config.shared_expert_inter_size = 256;
+  EXPECT_TRUE(weight_loader_->CanAbsorbSharedExpertWeights());
+}
+
+TEST_F(DeepSeekV4WeightLoaderIntegrationTest, CanAbsorbSharedExpertWeightsGuardRejections) {
+  auto v4_cfg = weight_loader_->deepseek_v4_config_;
+  v4_cfg->moe = &v4_cfg->moe_config;
+  v4_cfg->quant = &v4_cfg->quant_config;
+  v4_cfg->hidden_units = 128;
+  v4_cfg->moe_tensor_para_size = 1;
+  v4_cfg->moe_config.num_experts = 4;
+  v4_cfg->moe_config.moe_inter_size = 64;
+  v4_cfg->moe_config.shared_expert_inter_size = 64;
+  v4_cfg->quant_config.is_fp8_blockwise = true;
+  v4_cfg->quant_config.expert_dtype = "fp4";
+  v4_cfg->quant_config.weight_block_size = {32, 32};
+  weight_loader_->runtime_config_.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4HummingW4A8;
+  weight_loader_->runtime_config_.decode_fast_moe_max_tokens = -1;
+  weight_loader_->runtime_config_.enable_decode_shared_expert_absorption = true;
+
+  std::string reason;
+  EXPECT_TRUE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+
+  // Exercise PostProcessModelWeights when absorption is requested with decode_fast_moe=off (warning branch).
+  {
+    std::unordered_map<std::string, Tensor> dw;
+    weight_loader_->runtime_config_.decode_fast_moe_max_tokens = 0;
+    EXPECT_TRUE(weight_loader_->PostProcessModelWeights(dw, 0).OK());
+    weight_loader_->runtime_config_.decode_fast_moe_max_tokens = -1;
+  }
+
+  // Exercise unexpected weight key skipping inside AbsorbSharedExpertWeights.
+  {
+    std::unordered_map<std::string, Tensor> dw;
+    dw["model.layers.bad.mlp.experts.up_gate_proj.weight"] =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP4_E2M1FN_x2, {4, 128, 64});
+    EXPECT_TRUE(weight_loader_->PostProcessModelWeights(dw, 0).OK());
+  }
+
+  // Situ activation rejection.
+  v4_cfg->activation_function = "situ";
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+  v4_cfg->activation_function = "silu";
+
+  // enable_full_shared_expert & enable_load_eplb_config rejections.
+  weight_loader_->runtime_config_.enable_full_shared_expert = true;
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+  weight_loader_->runtime_config_.enable_full_shared_expert = false;
+  weight_loader_->runtime_config_.enable_load_eplb_config = true;
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+  weight_loader_->runtime_config_.enable_load_eplb_config = false;
+
+  // Backend, dtype, blockwise & block_size_dims rejections.
+  weight_loader_->runtime_config_.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4Marlin;
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+  weight_loader_->runtime_config_.fp4_moe_backend = FP4_MOE_BACKEND_TYPE::FP4HummingW4A8;
+
+  v4_cfg->quant_config.is_fp8_blockwise = false;
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+  v4_cfg->quant_config.is_fp8_blockwise = true;
+
+  v4_cfg->quant_config.weight_block_size = {32};
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+  v4_cfg->quant_config.weight_block_size = {32, 32};
+
+  // shared_expert_inter_size != moe_inter_size.
+  v4_cfg->moe_config.shared_expert_inter_size = 32;
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+  v4_cfg->moe_config.shared_expert_inter_size = 64;
+
+  // global_ep != 1.
+  v4_cfg->expert_parallel_config.expert_para_size = 2;
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+  v4_cfg->expert_parallel_config.expert_para_size = 1;
+
+  // shared_tp != moe_tp.
+  v4_cfg->moe_tensor_para_size = 2;
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+  v4_cfg->moe_tensor_para_size = 1;
+
+  // invalid block_size (0, 32).
+  v4_cfg->quant_config.weight_block_size = {0, 32};
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+  v4_cfg->quant_config.weight_block_size = {32, 32};
+
+  // inter_per_rank not 32-aligned.
+  v4_cfg->moe_config.moe_inter_size = 16;
+  v4_cfg->moe_config.shared_expert_inter_size = 16;
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+  v4_cfg->moe_config.moe_inter_size = 64;
+  v4_cfg->moe_config.shared_expert_inter_size = 64;
+
+  // expert_dtype != fp4 -> AbsorbSharedExpertWeights early return.
+  v4_cfg->quant_config.expert_dtype = "fp8";
+  EXPECT_FALSE(weight_loader_->CanAbsorbSharedExpertWeights(&reason));
+  {
+    std::unordered_map<std::string, Tensor> dw;
+    EXPECT_TRUE(weight_loader_->PostProcessModelWeights(dw, 0).OK());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// wo_a stays quantized: the CUDA Bmm runs it as a grouped blockwise FP8 GEMM, so
+// PostProcess must present the weight as [G, N, K] with matching 3-D block scales
+// instead of dequantizing every layer to BF16.
+// ---------------------------------------------------------------------------
+TEST_F(DeepSeekV4AttnTpSplitTest, KeepsQuantizedWoAForGroupedFp8Bmm) {
+  BuildLoader(/*tp=*/1, /*adp=*/1);
+  auto v4_cfg = std::static_pointer_cast<DeepSeekV4Config>(model_config_);
+  // One 32-block per group row: o_lora_rank == block_n == 32, K == block_k == 32.
+  v4_cfg->dsv4_attn_config.o_lora_rank = kWoADim1;
+  v4_cfg->quant_config.weight_block_size = {32, 32};
+
+  const size_t rows = kOGroups * kWoADim1;
+  Tensor wo_a(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP8_E4M3, {rows, kWoADim1});
+  std::memset(wo_a.GetPtr<void>(), 0x38, wo_a.GetTotalBytes());
+  Tensor wo_a_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {rows / 32, kWoADim1 / 32});
+  std::fill_n(wo_a_scale.GetPtr<float>(), wo_a_scale.GetElementNumber(), 0.5f);
+
+  std::unordered_map<std::string, Tensor> host_weights;
+  host_weights["model.layers.0.attn.wo_a.weight"] = wo_a;
+  host_weights["model.layers.0.attn.wo_a.weight_scale_inv"] = wo_a_scale;
+
+  std::unordered_map<std::string, Tensor> device_weights;
+  std::unordered_map<std::string, Tensor> left_host_weights;
+  ASSERT_TRUE(weight_loader_->PreProcessModelWeights(host_weights).OK());
+  ASSERT_TRUE(weight_loader_->ProcessModelWeights(host_weights, 0, device_weights, left_host_weights).OK());
+  ASSERT_TRUE(weight_loader_->PostProcessModelWeights(device_weights, 0).OK());
+
+  const auto& kept = device_weights.at("model.layers.0.attn.wo_a.weight");
+  EXPECT_EQ(kept.dtype, DataType::TYPE_FP8_E4M3);
+  EXPECT_EQ(kept.shape, (std::vector<size_t>{kOGroups, kWoADim1, kWoADim1}));
+  ASSERT_NE(kept.weight_scales, nullptr);
+  EXPECT_EQ(kept.weight_scales, &device_weights.at("model.layers.0.attn.wo_a.weight_scale_inv"));
+  EXPECT_EQ(kept.weight_scales->shape, (std::vector<size_t>{kOGroups, 1, 1}));
+  EXPECT_EQ(kept.weight_scales->dtype, DataType::TYPE_FP32);
+  // The grouped BMM consumes the [G, N, K] trans_b layout directly: no {0, 2, 1} permute.
+  EXPECT_EQ(weight_loader_->weights_to_permute_[0].count("model.layers.0.attn.wo_a.weight"), 0u);
+}
+
+TEST_F(DeepSeekV4AttnTpSplitTest, DequantizesWoAWhenBlockDoesNotFitTheGroupedKernel) {
+  BuildLoader(/*tp=*/1, /*adp=*/1);
+  auto v4_cfg = std::static_pointer_cast<DeepSeekV4Config>(model_config_);
+  // o_lora_rank 48 is not a multiple of the 32-row block, so the grouped kernel cannot
+  // consume the scale layout; the loader must keep the historical dequant path.
+  constexpr size_t kLora = 48;
+  v4_cfg->dsv4_attn_config.o_lora_rank = kLora;
+  v4_cfg->quant_config.weight_block_size = {32, 32};
+
+  const size_t rows = kOGroups * kLora;
+  const size_t scale_rows = (rows + 31) / 32;
+  Tensor wo_a(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP8_E4M3, {rows, kWoADim1});
+  std::memset(wo_a.GetPtr<void>(), 0x38, wo_a.GetTotalBytes());
+  Tensor wo_a_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {scale_rows, kWoADim1 / 32});
+  std::fill_n(wo_a_scale.GetPtr<float>(), wo_a_scale.GetElementNumber(), 0.5f);
+
+  std::unordered_map<std::string, Tensor> host_weights;
+  host_weights["model.layers.0.attn.wo_a.weight"] = wo_a;
+  host_weights["model.layers.0.attn.wo_a.weight_scale_inv"] = wo_a_scale;
+
+  std::unordered_map<std::string, Tensor> device_weights;
+  std::unordered_map<std::string, Tensor> left_host_weights;
+  ASSERT_TRUE(weight_loader_->PreProcessModelWeights(host_weights).OK());
+  ASSERT_TRUE(weight_loader_->ProcessModelWeights(host_weights, 0, device_weights, left_host_weights).OK());
+  ASSERT_TRUE(weight_loader_->PostProcessModelWeights(device_weights, 0).OK());
+
+  const auto& dequantized = device_weights.at("model.layers.0.attn.wo_a.weight");
+  EXPECT_EQ(dequantized.dtype, DataType::TYPE_BF16);
+  EXPECT_EQ(dequantized.shape, (std::vector<size_t>{kOGroups, kWoADim1, kLora}));
+  EXPECT_EQ(dequantized.weight_scales, nullptr);
+  EXPECT_EQ(device_weights.count("model.layers.0.attn.wo_a.weight_scale_inv"), 0u);
 }
 
 #endif  // ENABLE_CUDA

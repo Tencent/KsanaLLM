@@ -17,6 +17,12 @@ namespace ksana_llm {
 // bytes into corresponding KsanaPythonInput and KsanaPythonOutput objects.
 class RequestPacker {
  public:
+  // Normalize a raw Content-Type value: drop parameters after ';' (e.g. "; charset=utf-8"),
+  // trim leading/trailing whitespace and lowercase it, so that variants like
+  // "Application/JSON; charset=utf-8" are recognized as "application/json".
+  // Returns empty string for empty/blank input.
+  static std::string NormalizeContentType(const std::string& raw);
+
   // Unpack a serialized request into KsanaPythonInput objects.
   Status Unpack(const std::string& request_bytes, std::vector<std::shared_ptr<KsanaPythonInput>>& ksana_python_inputs,
                 const std::optional<std::string>& content_type);

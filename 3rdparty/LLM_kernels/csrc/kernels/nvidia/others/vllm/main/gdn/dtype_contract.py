@@ -1,9 +1,13 @@
 # Copyright 2026 Tencent Inc. All rights reserved.
 #
-# GDN kernel dtype contract: params default to model dtype; those in FP32_PARAMS
-# are fp32. BUFFER_FP32 must stay in sync with C++ PlanWorkspace() buffer sizes.
+# GDN kernel dtype contract: FP32_PARAMS 恒 fp32；SSM_PARAMS 指向 rec state 池（恒 bf16）；
+# 其余跟随 model dtype。
 
 import torch
+
+# rec state 池存储 dtype（恒 bf16，与 conv 同）。token 进 cubin 名末段 _SSM_*。
+STATE_DTYPE = torch.bfloat16
+STATE_DTYPE_TOKEN = "bf16"
 
 # (kernel_name, param_name) → always fp32 regardless of model dtype.
 FP32_PARAMS: set[tuple[str, str]] = {
@@ -16,7 +20,6 @@ FP32_PARAMS: set[tuple[str, str]] = {
     ("solve_tril_64",             "A"),
     ("wy_fast_recompute",         "beta"),
     ("wy_fast_recompute",         "g"),
-    ("chunk_h",                   "h0"),
     ("chunk_h",                   "g"),
     ("chunk_o",                   "g"),
     ("fused_recurrent_fwd",       "g"),
@@ -30,9 +33,19 @@ FP32_PARAMS: set[tuple[str, str]] = {
     ("rmsnorm_gated",             "rstd"),
 }
 
-# Workspace buffers that are fp32.
-BUFFER_FP32: set[str] = {"g", "beta", "A", "h0", "cumsum", "rstd", "ht"}
+# 指向 rec state 池的参数。h0 与 ht 是同一池行，必须同 dtype：kernel 对两者加同一个
+# 整数偏移，元素宽度不同则步进字节数不同。
+SSM_PARAMS: set[tuple[str, str]] = {
+    ("chunk_h", "h0"),
+    ("chunk_h", "ht"),
+    ("fused_recurrent_fwd", "h0"),
+    ("fused_recurrent_fwd", "ht"),
+    ("packed_decode", "h0"),
+    ("packed_decode", "ht"),
+}
 
 
 def resolve(kernel: str, param: str, model_dtype: torch.dtype) -> torch.dtype:
+    if (kernel, param) in SSM_PARAMS:
+        return STATE_DTYPE
     return torch.float32 if (kernel, param) in FP32_PARAMS else model_dtype

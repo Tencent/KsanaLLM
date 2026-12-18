@@ -6,13 +6,11 @@
 #include <string>
 #include <unordered_set>
 
-#include "configure/model_config.h"
 #include "device/device_types.h"
 #include "kernels/trans_layout.h"
 #include "model_loader/model_loader_utils.h"
 #include "models/base/model_arch.h"
 #include "models/base/model_format.h"
-#include "models/chatglm/chatglm_config.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"
@@ -113,9 +111,11 @@ Status ChatglmModelWeightLoader::ProcessModelWeights(const std::unordered_map<st
     return Status(RET_INVALID_ARGUMENT, "Not support GGUF format yet.");
   }
 
-  ModelConfig model_config;
-  STATUS_CHECK_RETURN(env_->GetModelConfig(model_config));
-  DataType weight_data_type = model_config.weight_data_type;
+  auto model_config = env_->GetBaseModelConfig();
+  if (!model_config) {
+    return Status(RET_INVALID_ARGUMENT, "BaseModelConfig not initialized.");
+  }
+  DataType weight_data_type = model_config->weight_data_type;
 
   auto registry = weight_method_->GetRegistry()["load"];
 
@@ -229,12 +229,11 @@ Status ChatglmModelWeightLoader::PostProcessModelWeights(std::unordered_map<std:
 Status ChatglmModelWeightLoader::load_chatglm_qkv_weight(std::unordered_map<std::string, Tensor>& device_model_weights,
                                                          const std::string& weight_name, const Tensor& weight_tensor,
                                                          int dev_rank) {
-  ModelConfig model_config;
-  STATUS_CHECK_RETURN(env_->GetModelConfig(model_config));
-
-  size_t head_num = model_config.head_num;
-  size_t num_kv_heads = model_config.num_key_value_heads;
-  size_t size_per_head = model_config.size_per_head;
+  auto base_cfg = env_->GetBaseModelConfig();
+  if (!base_cfg) return Status(RET_MODEL_INVALID, "base_model_config not initialized");
+  size_t head_num = base_cfg->head_num;
+  size_t num_kv_heads = base_cfg->num_key_value_heads ? base_cfg->num_key_value_heads : base_cfg->head_num;
+  size_t size_per_head = base_cfg->size_per_head;
 
   // Calculate dimensions (K and V have same dimension in GQA/MQA)
   size_t q_dim_full = head_num * size_per_head;
@@ -264,13 +263,13 @@ Status ChatglmModelWeightLoader::load_chatglm_qkv_weight(std::unordered_map<std:
   size_t v_dst_offset = (q_dim_rank + kv_dim_rank) * row_bytes;
 
   // Copy Q, K, V parts (all on same stream, no intermediate sync needed)
-  Memcpy2DAsync(qkv_tensor.GetPtr<void>() + q_dst_offset, row_bytes, weight_tensor.GetPtr<void>() + q_src_offset,
+  Memcpy2DAsync(qkv_tensor.GetPtr<uint8_t>() + q_dst_offset, row_bytes, weight_tensor.GetPtr<uint8_t>() + q_src_offset,
                 row_bytes, row_bytes, q_dim_rank, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
-  Memcpy2DAsync(qkv_tensor.GetPtr<void>() + k_dst_offset, row_bytes, weight_tensor.GetPtr<void>() + k_src_offset,
+  Memcpy2DAsync(qkv_tensor.GetPtr<uint8_t>() + k_dst_offset, row_bytes, weight_tensor.GetPtr<uint8_t>() + k_src_offset,
                 row_bytes, row_bytes, kv_dim_rank, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
-  Memcpy2DAsync(qkv_tensor.GetPtr<void>() + v_dst_offset, row_bytes, weight_tensor.GetPtr<void>() + v_src_offset,
+  Memcpy2DAsync(qkv_tensor.GetPtr<uint8_t>() + v_dst_offset, row_bytes, weight_tensor.GetPtr<uint8_t>() + v_src_offset,
                 row_bytes, row_bytes, kv_dim_rank, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
   StreamSynchronize(context_->device->GetMemoryManageStream());
@@ -283,12 +282,11 @@ Status ChatglmModelWeightLoader::load_chatglm_qkv_weight(std::unordered_map<std:
 Status ChatglmModelWeightLoader::load_chatglm_qkv_bias(std::unordered_map<std::string, Tensor>& device_model_weights,
                                                        const std::string& weight_name, const Tensor& weight_tensor,
                                                        int dev_rank) {
-  ModelConfig model_config;
-  STATUS_CHECK_RETURN(env_->GetModelConfig(model_config));
-
-  size_t head_num = model_config.head_num;
-  size_t num_kv_heads = model_config.num_key_value_heads;
-  size_t size_per_head = model_config.size_per_head;
+  auto base_cfg = env_->GetBaseModelConfig();
+  if (!base_cfg) return Status(RET_MODEL_INVALID, "base_model_config not initialized");
+  size_t head_num = base_cfg->head_num;
+  size_t num_kv_heads = base_cfg->num_key_value_heads ? base_cfg->num_key_value_heads : base_cfg->head_num;
+  size_t size_per_head = base_cfg->size_per_head;
 
   // Calculate dimensions (K and V have same dimension in GQA/MQA)
   size_t q_dim_full = head_num * size_per_head;
@@ -315,13 +313,13 @@ Status ChatglmModelWeightLoader::load_chatglm_qkv_bias(std::unordered_map<std::s
   size_t v_dst_offset = (q_dim_rank + kv_dim_rank) * type_size;
 
   // All on same stream, no intermediate sync needed
-  MemcpyAsync(bias_tensor.GetPtr<void>() + q_dst_offset, weight_tensor.GetPtr<void>() + q_src_offset,
+  MemcpyAsync(bias_tensor.GetPtr<uint8_t>() + q_dst_offset, weight_tensor.GetPtr<uint8_t>() + q_src_offset,
               q_dim_rank * type_size, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
-  MemcpyAsync(bias_tensor.GetPtr<void>() + k_dst_offset, weight_tensor.GetPtr<void>() + k_src_offset,
+  MemcpyAsync(bias_tensor.GetPtr<uint8_t>() + k_dst_offset, weight_tensor.GetPtr<uint8_t>() + k_src_offset,
               kv_dim_rank * type_size, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
-  MemcpyAsync(bias_tensor.GetPtr<void>() + v_dst_offset, weight_tensor.GetPtr<void>() + v_src_offset,
+  MemcpyAsync(bias_tensor.GetPtr<uint8_t>() + v_dst_offset, weight_tensor.GetPtr<uint8_t>() + v_src_offset,
               kv_dim_rank * type_size, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
   StreamSynchronize(context_->device->GetMemoryManageStream());
@@ -370,10 +368,11 @@ Status ChatglmModelWeightLoader::load_chatglm_gate_up(std::unordered_map<std::st
     actual_slice_width = inter_size * type_size - tp_rank * tp_slice_size * type_size;
   }
 
-  Memcpy2DAsync(gate_tensor.GetPtr<void>(), dst_pitch, permute_dev_tensor.GetPtr<void>() + gate_col_offset, src_pitch,
-                actual_slice_width, hidden_size, MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
+  Memcpy2DAsync(gate_tensor.GetPtr<void>(), dst_pitch, permute_dev_tensor.GetPtr<uint8_t>() + gate_col_offset,
+                src_pitch, actual_slice_width, hidden_size, MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetMemoryManageStream());
 
-  Memcpy2DAsync(up_tensor.GetPtr<void>(), dst_pitch, permute_dev_tensor.GetPtr<void>() + up_col_offset, src_pitch,
+  Memcpy2DAsync(up_tensor.GetPtr<void>(), dst_pitch, permute_dev_tensor.GetPtr<uint8_t>() + up_col_offset, src_pitch,
                 actual_slice_width, hidden_size, MEMCPY_DEVICE_TO_DEVICE, context_->device->GetMemoryManageStream());
 
   StreamSynchronize(context_->device->GetMemoryManageStream());
@@ -384,7 +383,7 @@ Status ChatglmModelWeightLoader::load_chatglm_gate_up(std::unordered_map<std::st
   std::string up_proj_name = weight_name;
   size_t gate_pos = up_proj_name.find(gate_proj_str);
   KLLM_CHECK_WITH_INFO(gate_pos != std::string::npos,
-                        fmt::format("Weight name '{}' does not contain 'gate_proj'", weight_name));
+                       fmt::format("Weight name '{}' does not contain 'gate_proj'", weight_name));
   up_proj_name.replace(gate_pos, gate_proj_str.length(), "up_proj");
   device_model_weights[up_proj_name] = up_tensor;
 

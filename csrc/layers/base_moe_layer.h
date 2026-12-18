@@ -3,11 +3,21 @@
 ==============================================================================*/
 #pragma once
 
+#include <vector>
+
 #include "distributed/expert_parallel/expert_parallel_manager.h"
 #include "layers/base_layer.h"
-#include "models/common_moe/moe_config.h"
+
+#ifdef ENABLE_CUDA
+#  include "layers/nvidia/expert_load_monitor.h"
+#endif
 
 namespace ksana_llm {
+
+class SharedExpertLayer;
+class ForwardingContext;
+// The moe experts norm mode.
+enum class MoeScaleNormMode { NO_NORM = 0, RE_NORM = 1 };
 
 struct MoeLayerParameters : public BaseLayerParameters {
   // Normalization mode for expert routing weights after top-k selection:
@@ -85,12 +95,32 @@ struct MoeLayerParameters : public BaseLayerParameters {
   }
 };
 
-#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
+inline size_t TokenParallelChunkSize(size_t num_tokens, size_t tp_size) {
+  return (num_tokens + tp_size - 1) / tp_size;  // ceil, so every rank gets an equal chunk
+}
+
+inline size_t TokenParallelTokenOffset(int rank, size_t num_tokens, size_t tp_size) {
+  return (static_cast<size_t>(rank) % tp_size) * TokenParallelChunkSize(num_tokens, tp_size);
+}
+
+// AllGather every rank's chunk into `workspace` (holds chunk*tp rows), then copy the real
+// tokens back and truncate to `original_num_tokens`.
+Status TokenParallelAllGather(Tensor* inout, Tensor* workspace, size_t original_num_tokens,
+                              const std::shared_ptr<Context>& context, int rank);
+
+#if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN) || defined(ENABLE_DCU)
 // Abstract base class for all MoE layer implementations.
 // Provides a unified typed Forward interface so callers can invoke it without
 // knowing the concrete subtype.
 class BaseMoeLayer : public BaseLayer {
  public:
+  void SetModelPerfForwardingContext(ForwardingContext* forwarding_context) {
+    model_perf_forwarding_context_ = forwarding_context;
+  }
+  // Optional device-side weight layout conversion, performed once after loading
+  // and before the first forward/graph capture. Backends without one keep the weights unchanged.
+  virtual Status PreprocessWeights(Tensor* w1, Tensor* w2) { return Status(); }
+
   // Unified typed Forward for all MoE layer variants.
   // eplb_map, e_score_bias, input_ids may be nullptr when unused (e.g., Marlin path).
   virtual Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
@@ -98,11 +128,154 @@ class BaseMoeLayer : public BaseLayer {
                          const Tensor* e_score_bias = nullptr, const Tensor* input_ids = nullptr,
                          const LayerExecContext& exec_ctx = {}) = 0;
 
+  // Only backends that consume LayerExecContext::vl_correction_bias may opt in.
+  virtual bool SupportsVlRouting() const { return false; }
+
+  // Shared output is consumed after all expert GEMMs.
+  virtual bool SupportsSharedOutputFusion() const { return false; }
+
+  // True if this MoE backend supports absorbing one quantized shared expert
+  // (stored at expert slot params_.expert_num_per_node) during Decode for `hidden_states`
+  // using weights `w1`/`w2`.
+  virtual bool SupportsAbsorbSharedExpert(const Tensor* hidden_states, const Tensor* w1, const Tensor* w2) const {
+    return false;
+  }
+  // Optional backend hook for treating one shared expert as an extra expert in
+  // the routed MoE GEMMs. The router logits still cover routed experts only;
+  // shared_expert_gate is the already-activated per-token weight [tokens, 1].
+  virtual Status ForwardFusedSharedExpert(const Tensor* hidden_states, const Tensor* gating_output,
+                                          const Tensor* shared_expert_gate, const Tensor* w1, const Tensor* w2,
+                                          Tensor* output, Tensor* workspace, const LayerExecContext& exec_ctx = {}) {
+    return Status(RET_UNDEFINED_REFERENCE, "This MoE backend does not support shared-expert fusion.");
+  }
+
   // Default no-op. Subclasses with expert parallel support override this.
   virtual void SetExpertParallelManager(std::shared_ptr<ExpertParallelManager> expert_parallel_manager) {}
 
+  // ─── SBO Dispatch-Overlap support (shared by all MoE subclasses) ────────────
+  // Register an externally-owned SharedExpertLayer so the operator can co-schedule
+  // it on the secondary stream right after Dispatch is enqueued, hiding the
+  // all-to-all latency behind SharedExpert compute.
+  //
+  // Lifecycle:
+  //   - AttachSharedExpertForOverlap(): one-shot wiring (owner is the model layer).
+  //   - BindOverlapForwardContext(): per-Forward bind of transient state.
+  //   - ClearOverlapForwardContext(): per-Forward unbind (must be called by caller).
+  //
+  // All overlap behavior is gated by (subclass's using_deepep_ &&
+  // shared_expert_for_overlap_ && overlap_forwarding_context_), so missing any wiring means we
+  // silently fall back to the original Forward path.
+  void AttachSharedExpertForOverlap(SharedExpertLayer* shared_expert) { shared_expert_for_overlap_ = shared_expert; }
+
+  void BindOverlapForwardContext(ForwardingContext* forwarding_ctx, std::vector<Tensor>* hidden_in,
+                                 std::vector<Tensor>* reduce_buffer, bool is_multi_token_forward) {
+    overlap_forwarding_context_ = forwarding_ctx;
+    overlap_hidden_in_ = hidden_in;
+    overlap_reduce_buffer_ = reduce_buffer;
+    overlap_is_multi_token_forward_ = is_multi_token_forward;
+  }
+
+  void ClearOverlapForwardContext() {
+    overlap_forwarding_context_ = nullptr;
+    overlap_hidden_in_ = nullptr;
+    overlap_reduce_buffer_ = nullptr;
+    overlap_is_multi_token_forward_ = false;
+  }
+
+  // True only under DeepEP token-parallel MoE; subclasses opt in via SupportsTokenParallelMoe().
+  bool IsTokenParallelMoeEnabled() const {
+    return SupportsTokenParallelMoe() && dp_size_ == 1 && using_deepep_ &&
+           context_->global->GetTensorParallelSize() > 1;
+  }
+
  protected:
+  void SaveModelPerfTensor(const Tensor& tensor, const std::string& tensor_name);
+
+  // Helper: launches SharedExpert on secondary stream (host-async). Called at most
+  // once per Forward(), only when all overlap preconditions are met. Implementation
+  // lives in base_moe_layer.cpp to keep this header free of heavy includes.
+  Status DispatchOverlapLaunchSharedExpert();
+
+  // ─── SBO Dispatch-Overlap state ───────────────────────────────────────────────
+  // Non-owning. Owner is the model layer (e.g., DeepSeekV3DecoderLayer /
+  // DeepSeekV4DecoderLayer), which outlives this operator. nullptr when SBO is
+  // not enabled.
+  SharedExpertLayer* shared_expert_for_overlap_ = nullptr;
+  // Per-Forward transient state. All four are reset to null/false by
+  // ClearOverlapForwardContext() to prevent stale-pointer reuse.
+  ForwardingContext* overlap_forwarding_context_ = nullptr;
+  std::vector<Tensor>* overlap_hidden_in_ = nullptr;
+  std::vector<Tensor>* overlap_reduce_buffer_ = nullptr;
+  bool overlap_is_multi_token_forward_ = false;
+  ForwardingContext* model_perf_forwarding_context_ = nullptr;
+
   MoeLayerParameters params_;
+
+  virtual bool SupportsTokenParallelMoe() const { return false; }
+
+  bool using_deepep_ = false;
+  bool low_latency_mode_ = false;
+  bool enable_full_shared_expert_ = false;
+
+  // Split along the token dim into equal zero-padded chunks (ncclAllGather requirement).
+  void SplitMoEInputByToken(const Tensor* hidden_states, const Tensor* gating_output, Tensor& local_hidden,
+                            Tensor& local_gating);
+
+  // Real (non-padding) tokens this rank owns after SplitMoEInputByToken; returns
+  // num_tokens unchanged when token-parallel MoE is off. Valid only after that split.
+  size_t LocalTokenNum(size_t num_tokens) const;
+
+#ifdef ENABLE_CUDA
+  // Expert load monitor (setting.expert_load_monitor). MoeLayer and Humming
+  // override Init without BaseLayer::Init, so derive the attn-DP fields here.
+  void InitAttentionDataParallelFields(const RuntimeConfig& runtime_config);
+  // Shared wiring: config, reporter choice (DP head) and layer registration; no-op if disabled.
+  void InitExpertLoadMonitor(const RuntimeConfig& runtime_config, size_t expert_num, size_t ep_size);
+  // Once per Forward: rotates the TP-group aggregation before this forward's records.
+  void AggregateExpertLoadMonitor();
+  // Records this rank's logical topk ids; padding rows are excluded here.
+  void RecordExpertLoadMonitor(const int32_t* topk_ids, size_t num_tokens);
+
+  // Non-null on the ranks that record when setting.expert_load_monitor.enable.
+  std::shared_ptr<ExpertLoadMonitor> expert_load_monitor_;
+#endif
+
+  Status GatherMoEOutput(Tensor* output, Tensor* workspace);
+
+  // Token count before padding, set by SplitMoEInputByToken.
+  size_t original_num_tokens_ = 0;
+
+  // Dispatch recv capacity in rows, set by subclasses (0 = unchecked).
+  size_t dispatch_recv_capacity_rows_ = 0;
+
+  Status CheckDispatchRecvRows(size_t recv_rows, size_t layer_idx) const;
+
+  friend class TokenParallelMoeScope;
+};
+
+// RAII token-parallel split: while active, repoints hidden_states/gating_output at the local
+// chunks owned by this guard, so they outlive the Forward() body. No-op when disabled.
+class TokenParallelMoeScope {
+ public:
+  TokenParallelMoeScope(BaseMoeLayer* layer, const Tensor*& hidden_states, const Tensor*& gating_output)
+      : active_(layer->IsTokenParallelMoeEnabled()) {
+    if (!active_) {
+      return;
+    }
+    layer->SplitMoEInputByToken(hidden_states, gating_output, local_hidden_, local_gating_);
+    hidden_states = &local_hidden_;
+    gating_output = &local_gating_;
+  }
+
+  TokenParallelMoeScope(const TokenParallelMoeScope&) = delete;
+  TokenParallelMoeScope& operator=(const TokenParallelMoeScope&) = delete;
+
+  bool IsActive() const { return active_; }
+
+ private:
+  bool active_ = false;
+  Tensor local_hidden_;
+  Tensor local_gating_;
 };
 #endif
 

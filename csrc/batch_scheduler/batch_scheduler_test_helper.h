@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <mutex>
 #include <sstream>
+#include <variant>
 
 #include "cache_manager/block_allocator/block_allocator_interface.h"
 #include "device/device_types.h"
@@ -107,6 +108,11 @@ class FakedBlockAllocator : public BlockAllocatorInterface {
 
   virtual Status GetBlockPtrs(const std::vector<int>& blocks, std::vector<void*>& addrs) override {
     KLLM_LOG_DEBUG << "GetBlockPtrs should only be invoked in asynchronous mode.";
+    return Status();
+  }
+
+  virtual Status AppendBlockPtrs(const std::vector<int>& blocks, std::vector<void*>& addrs) override {
+    KLLM_LOG_DEBUG << "AppendBlockPtrs should only be invoked in asynchronous mode.";
     return Status();
   }
 
@@ -745,17 +751,26 @@ class BatchSchedulerEnvironmentSimulator {
                    << ", output_tokens.size=" << req->output_tokens.size()
                    << ", expected_generate_output_token_num=" << expected_generate_output_token_num;
     std::vector<int> expect_output_tokens;
-    bool with_eos = true;
+    const bool with_eos = true;
 
     GenerateFakeTokens(req->input_tokens, expected_generate_output_token_num, expect_output_tokens, with_eos,
                        generation_seeds, sliding_window_size_);
     if (req->finish_status.OK()) {
+      // KSAN-1042: IsRequestFinished() trims the matched trailing stop token from output_tokens
+      // unless no_stop_trim is enabled (while mock loops without IsRequestFinished leave matched_stop unset).
+      const bool eos_trimmed = !req->sampling_config.no_stop_trim && std::holds_alternative<int>(req->matched_stop);
+      if (eos_trimmed && !expect_output_tokens.empty()) {
+        EXPECT_EQ(std::get<int>(req->matched_stop), expect_output_tokens.back());
+        expect_output_tokens.pop_back();
+      }
       EXPECT_EQ(expect_output_tokens.size(), req->output_tokens.size());
       if (expect_output_tokens.size() != req->output_tokens.size()) {
         KLLM_LOG_ERROR << "check size fail " << req;
         std::cerr << "check size fail " << *req << std::endl;
       }
-      EXPECT_EQ(expect_output_tokens.size(), req->input_tokens.size() + expected_generate_output_token_num);
+      const size_t expected_trimmed = eos_trimmed ? 1 : 0;
+      EXPECT_EQ(expect_output_tokens.size(),
+                req->input_tokens.size() + expected_generate_output_token_num - expected_trimmed);
       size_t check_num = req->output_tokens.size();
       if (expect_output_tokens.size() < req->output_tokens.size()) {
         check_num = expect_output_tokens.size() + 1;

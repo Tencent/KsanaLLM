@@ -19,80 +19,170 @@ MSGPACK_ADD_ENUM(ksana_llm::pd_v2::PdCompleteStatus);
 namespace ksana_llm {
 namespace pd_v2 {
 
-// All wire types use msgpack MAP encoding (field names as keys), so a
-// rolling Prefill/Decode upgrade can land new fields without breaking
-// either side: unknown fields are dropped, missing fields fall back to
-// the in-source default. Frame envelope (u32 type + u32 body_len + body)
-// is added by WrapFrame below; msgpack handles only the body bytes.
+// All wire types use msgpack MAP encoding (field names as keys): unknown
+// fields are dropped, missing fields fall back to the in-source default.
+// Rolling-upgrade safety holds ONLY for append-only changes whose default
+// means "feature off". Removing or renaming a field (e.g. the PP change that
+// replaced PrefillRequest::decode_targets / decode_attn_dp_group_id with
+// decode_topology) is breaking and requires upgrading both sides together;
+// receivers must fail closed when a required field arrives as its default
+// (see the empty-topology reject in PdV2PrefillEndpoint::OnIncoming).
+// Frame envelope (u32 type + u32 body_len + body) is added by WrapFrame
+// below; msgpack handles only the body bytes.
 
-// Per-rank receive descriptor inside a PrefillRequest. One DecodeTarget
-// per Decode attn_TP rank in the destination group; size of
-// decode_targets[] equals attn_TP_decode (not attn_TP_prefill).
-//
-// Token-based: only the KV pool side is described — Prefill
-// returns generated_tokens via PrefillRequestComplete, no hidden buffer
-// transfer.
-struct DecodeTarget {
-  // The Decode attn_TP rank (within the destination DP group) that this
-  // entry targets. The Prefill executor's ShouldHandleEntry plug-in
-  // matches this against the local rank to decide whether the local rank
-  // participates.
-  uint32_t decode_attn_tp_rank_in_group = 0;
+// One decode attn-TP rank's DeepSeek-V4 SWA + compressor-state (c128/c4/
+// c4-indexer) transfer targets, msgpack MAP mirror of DecodeRankStateTargetLite.
+// All default to "disabled" (0 / slot_id -1) so non-v4 senders emit zeros and
+// the receiver behaves exactly as before — rolling-upgrade safe.
+struct DecodeRankStateTarget {
+  uint64_t swa_kv_pool_base_va = 0;
+  uint64_t c128_state_base_va = 0;
+  int32_t decode_compressor_slot_id = -1;
+  uint64_t c128_slot_stride_bytes = 0;
+  uint64_t c4_state_base_va = 0;
+  uint64_t c4_slot_stride_bytes = 0;
+  uint64_t c4_indexer_state_base_va = 0;
+  uint64_t c4_indexer_slot_stride_bytes = 0;
 
-  // Remote VA of block 0 of the Decode KV pool. Prefill executor writes
-  // via Mooncake submitTransfer(target_id = openSegment(
-  //   decode_engine_inference_addr), target_offset = kv_pool_base_va +
-  //   kv_block_ids[i] * block_size + chunk_layer_offset).
-  // The Mooncake SegmentID is per-engine (one per remote process), not
-  // per-buffer, and is resolved by the Prefill side at openSegment time;
-  // it is NOT carried on the wire. block_size / num_layers come from the
-  // RegisterKvPool boot metadata (kept in the engine's local cache table).
-  uint64_t kv_pool_base_va = 0;
+  MSGPACK_DEFINE_MAP(swa_kv_pool_base_va, c128_state_base_va, decode_compressor_slot_id, c128_slot_stride_bytes,
+                     c4_state_base_va, c4_slot_stride_bytes, c4_indexer_state_base_va, c4_indexer_slot_stride_bytes);
 
-  // Logical block ids in the Decode KV pool. Receiver assigned them at
-  // admission; sender does not interpret them, only uses them as offsets.
-  std::vector<int> kv_block_ids;
+  DecodeRankStateTargetLite ToLite() const {
+    DecodeRankStateTargetLite lite;
+    lite.swa_kv_pool_base_va = swa_kv_pool_base_va;
+    lite.c128_state_base_va = c128_state_base_va;
+    lite.decode_compressor_slot_id = decode_compressor_slot_id;
+    lite.c128_slot_stride_bytes = c128_slot_stride_bytes;
+    lite.c4_state_base_va = c4_state_base_va;
+    lite.c4_slot_stride_bytes = c4_slot_stride_bytes;
+    lite.c4_indexer_state_base_va = c4_indexer_state_base_va;
+    lite.c4_indexer_slot_stride_bytes = c4_indexer_slot_stride_bytes;
+    return lite;
+  }
 
-  // pd_v2 prefix-cache awareness. When Decode admits a request and finds
-  // the leading N tokens already cached in its local KV pool (shared from
-  // a prior request that had the same prompt prefix), it carries those
-  // block_ids in `kv_block_ids` (so this list is always the FULL request
-  // span — debugging stays simple) but tells Prefill "skip writing the
-  // first `cached_block_count` of them; their K/V is already valid on
-  // me". Prefill executor's dispatcher iterates `kv_block_ids` from
-  // index `cached_block_count` onwards for per-block RDMA writes.
-  //
-  // `decode_prefix_cache_offset` is the same notion expressed in tokens
-  // (= `cached_block_count * block_token_num` for block-aligned hits;
-  // the runtime path on Decode side uses token granularity for prefix
-  // cache match). Both fields are derivable from each other given
-  // block_token_num, but block_token_num isn't carried on the wire and
-  // both sides assume the same value, so we ship both for clarity.
-  // Prefill dispatcher uses cached_block_count (block-level granularity
-  // matches its loop). Token-level field exists for logging / future
-  // partial-block prefix cache.
+  static DecodeRankStateTarget FromLite(const DecodeRankStateTargetLite& lite) {
+    DecodeRankStateTarget t;
+    t.swa_kv_pool_base_va = lite.swa_kv_pool_base_va;
+    t.c128_state_base_va = lite.c128_state_base_va;
+    t.decode_compressor_slot_id = lite.decode_compressor_slot_id;
+    t.c128_slot_stride_bytes = lite.c128_slot_stride_bytes;
+    t.c4_state_base_va = lite.c4_state_base_va;
+    t.c4_slot_stride_bytes = lite.c4_slot_stride_bytes;
+    t.c4_indexer_state_base_va = lite.c4_indexer_state_base_va;
+    t.c4_indexer_slot_stride_bytes = lite.c4_indexer_slot_stride_bytes;
+    return t;
+  }
+};
+
+// One decode PP stage's KV placement. All attn-TP ranks of this stage
+// share the same block ids (carried once in PrefillStagePayload).
+struct DecodeStagePlacement {
+  uint32_t stage_idx = 0;
+  uint32_t layer_lo = 0;
+  uint32_t layer_hi = 0;
+  uint32_t nextn_lo = 1;  // lo>hi means no nextn on this stage
+  uint32_t nextn_hi = 0;
+  uint32_t node_layer_num = 0;
+  std::string inference_addr;
+  uint64_t block_size = 0;
+  std::vector<uint64_t> kv_pool_base_va;
+  // DeepSeek-V4 per-rank SWA/compressor-state targets, index parallel to
+  // kv_pool_base_va. Empty for non-v4 requests → receiver skips SWA transfer.
+  std::vector<DecodeRankStateTarget> state_targets;
+  // Per-layer prefix-sum byte offsets of this stage's main KV inside one block
+  // (size node_layer_num + 1, [0] == 0, back() == block_size). See
+  // DecodeStagePlacementLite::layer_offsets. MAP-appended, so a peer running an
+  // older build omits it and the reader takes the empty default → element_size
+  // legacy path, wire-compatible in both directions.
+  std::vector<uint64_t> layer_offsets;
+
+  MSGPACK_DEFINE_MAP(stage_idx, layer_lo, layer_hi, nextn_lo, nextn_hi, node_layer_num, inference_addr, block_size,
+                     kv_pool_base_va, state_targets, layer_offsets);
+
+  DecodeStagePlacementLite ToLite() const {
+    DecodeStagePlacementLite lite;
+    lite.stage_idx = stage_idx;
+    lite.layer_lo = layer_lo;
+    lite.layer_hi = layer_hi;
+    lite.nextn_lo = nextn_lo;
+    lite.nextn_hi = nextn_hi;
+    lite.node_layer_num = node_layer_num;
+    lite.inference_addr = inference_addr;
+    lite.block_size = block_size;
+    lite.kv_pool_base_va = kv_pool_base_va;
+    lite.state_targets.reserve(state_targets.size());
+    for (const auto& st : state_targets) {
+      lite.state_targets.push_back(st.ToLite());
+    }
+    lite.layer_offsets = layer_offsets;
+    return lite;
+  }
+};
+
+// Decode-cluster topology for one PrefillRequest. stages.size() equals
+// decode PP world_size (1 in phase A).
+struct DecodeTopology {
+  uint32_t attn_tp_decode = 0;
+  uint32_t attn_dp_group_id = 0;
+  uint64_t element_size = 0;
   uint32_t cached_block_count = 0;
   uint32_t decode_prefix_cache_offset = 0;
+  std::vector<DecodeStagePlacement> stages;
 
-  // kv_block_ids removed from wire serialization — carried in
-  // PrefillStagePayload to avoid exceeding the 64 KB Tent notify limit
-  // on 128K+ token requests (8 targets × ~6 KB block IDs × 1.33 base64
-  // blows past 64 KB). Receiver populates this field from the stage
-  // payload after RDMA read.
-  MSGPACK_DEFINE_MAP(decode_attn_tp_rank_in_group, kv_pool_base_va, cached_block_count, decode_prefix_cache_offset);
+  // DeepSeek-V4 SWA prefix-cache skip count, shared across all attn-TP ranks
+  // (symmetric with cached_block_count for the FA pool). The SWA logical block
+  // ids ride on PrefillStagePayload.swa_kv_block_ids (may be long → keep off
+  // the 64 KB notify body); per-rank physical SWA/compressor bases live in
+  // DecodeStagePlacement::state_targets. 0 = no skip / no SWA transfer, so
+  // non-v4 requests are wire-identical to before (rolling-upgrade safe).
+  uint32_t swa_cached_block_count = 0;
 
-  // Converter from wire to runtime-local form (DecodeTargetLite from
-  // pd_v2/public/pd_v2_types.h). PrefillIntakeWrapper deserializes the
-  // wire frame, then converts each entry into the lite struct that lives
-  // on the synthesized Request — so runtime/ never pulls msgpack.
-  DecodeTargetLite ToLite() const {
-    DecodeTargetLite lite;
-    lite.decode_attn_tp_rank_in_group = decode_attn_tp_rank_in_group;
-    lite.kv_pool_base_va = kv_pool_base_va;
-    lite.kv_block_ids = kv_block_ids;
+  MSGPACK_DEFINE_MAP(attn_tp_decode, attn_dp_group_id, element_size, cached_block_count, decode_prefix_cache_offset,
+                     stages, swa_cached_block_count);
+
+  DecodeTopologyLite ToLite() const {
+    DecodeTopologyLite lite;
+    lite.attn_tp_decode = attn_tp_decode;
+    lite.attn_dp_group_id = attn_dp_group_id;
+    lite.element_size = element_size;
     lite.cached_block_count = cached_block_count;
     lite.decode_prefix_cache_offset = decode_prefix_cache_offset;
+    lite.stages.reserve(stages.size());
+    for (const auto& s : stages) {
+      lite.stages.push_back(s.ToLite());
+    }
+    lite.swa_cached_block_count = swa_cached_block_count;
     return lite;
+  }
+
+  static DecodeTopology FromLite(const DecodeTopologyLite& lite) {
+    DecodeTopology t;
+    t.attn_tp_decode = lite.attn_tp_decode;
+    t.attn_dp_group_id = lite.attn_dp_group_id;
+    t.element_size = lite.element_size;
+    t.cached_block_count = lite.cached_block_count;
+    t.decode_prefix_cache_offset = lite.decode_prefix_cache_offset;
+    t.swa_cached_block_count = lite.swa_cached_block_count;
+    t.stages.reserve(lite.stages.size());
+    for (const auto& s : lite.stages) {
+      DecodeStagePlacement p;
+      p.stage_idx = s.stage_idx;
+      p.layer_lo = s.layer_lo;
+      p.layer_hi = s.layer_hi;
+      p.nextn_lo = s.nextn_lo;
+      p.nextn_hi = s.nextn_hi;
+      p.node_layer_num = s.node_layer_num;
+      p.inference_addr = s.inference_addr;
+      p.block_size = s.block_size;
+      p.kv_pool_base_va = s.kv_pool_base_va;
+      p.layer_offsets = s.layer_offsets;
+      p.state_targets.reserve(s.state_targets.size());
+      for (const auto& st : s.state_targets) {
+        p.state_targets.push_back(DecodeRankStateTarget::FromLite(st));
+      }
+      t.stages.push_back(std::move(p));
+    }
+    return t;
   }
 };
 
@@ -102,7 +192,7 @@ struct DecodeTarget {
 // HostStagePool slot range referenced by stage_*, builds a minimal
 // Prefill-side InferRequest (with sampling_config translated from
 // sampling_config_wire and max_new_tokens already pinned to
-// 1 + ptp_token_num by Decode), and submits it to EDS.
+// 1 by Decode), and submits it to EDS.
 //
 // v5.2 (control-stage): input_tokens are NOT carried inline — they live
 // in the stage payload (PrefillStagePayload, msgpack), which Decode RDMA
@@ -134,27 +224,14 @@ struct PrefillRequest {
   uint32_t stage_payload_bytes = 0;
 
   // Sampling intent (mirror of ksana_llm::SamplingConfig essential
-  // fields). Decode hook overrides max_new_tokens to 1 + ptp_token_num
-  // before sending so Prefill produces exactly the tokens Decode needs.
+  // fields). Decode hook pins max_new_tokens to 1 before sending; drafts
+  // come back on PrefillRequestComplete::draft_tokens.
   SamplingConfigWire sampling_config;
 
-  // size = attn_TP_decode (number of Decode ranks in the receiving DP
-  // group), not attn_TP_prefill. ShouldHandleEntry plug-in maps each
-  // entry to the appropriate Prefill rank.
-  std::vector<DecodeTarget> decode_targets;
-
-  // Which Decode attn_dp group owns this request — assigned at admission
-  // by BasicWorkloadBalancer. Combined with
-  // decode_targets[r].decode_attn_tp_rank_in_group it yields the physical
-  // Decode device_id (= decode_attn_dp_group_id * attn_TP_decode + r),
-  // which is the suffix index in the executor's Mooncake server_name
-  // (`<inference_addr>.exec.r<device_id>`). Prefill side composes the
-  // target server_name with this offset; without it, Decode attn_DP > 1
-  // collapses every request to attn_dp_group=0.
-  uint32_t decode_attn_dp_group_id = 0;
+  DecodeTopology decode_topology;
 
   MSGPACK_DEFINE_MAP(decode_engine_inference_addr, req_id, stage_start_slot, stage_n_slots, stage_payload_bytes,
-                     sampling_config, decode_targets, decode_attn_dp_group_id);
+                     sampling_config, decode_topology);
 };
 
 // Body written by Decode into the Prefill HostStagePool slot range
@@ -169,8 +246,15 @@ struct PrefillRequest {
 struct PrefillStagePayload {
   std::vector<int> input_tokens;
   std::vector<int> kv_block_ids;
+  // DeepSeek-V4 SWA block ids (full request span). Like kv_block_ids, shared
+  // across all attn-TP ranks (logical block ids are identical per rank), so a
+  // single flat list — the Prefill receiver copies it into
+  // DecodeTopologyLite::swa_kv_block_ids. Empty when no SWA transfer.
+  std::vector<int> swa_kv_block_ids;
+  // FA-global indexes corresponding one-to-one with swa_kv_block_ids.
+  std::vector<uint32_t> swa_block_idx_offsets;
 
-  MSGPACK_DEFINE_MAP(input_tokens, kv_block_ids);
+  MSGPACK_DEFINE_MAP(input_tokens, kv_block_ids, swa_kv_block_ids, swa_block_idx_offsets);
 };
 
 // Sent by Prefill to Decode after the stage payload has been consumed,
@@ -204,9 +288,9 @@ struct PrefillRequestComplete {
   PdCompleteStatus status = PdCompleteStatus::kOk;
   PeerHealth snapshot;
 
-  // 1 main token + (max_new_tokens - 1) draft tokens, produced by
-  // Prefill's first-step LM_head + sampler. Decode hook splices into
-  // req->output_tokens and req->draft_tokens. Empty iff status != kOk.
+  // Token(s) sampled by Prefill's first-step LM_head + sampler (max_new_tokens,
+  // pinned to 1 by Decode). Decode hook splices them into req->output_tokens.
+  // Empty iff status != kOk.
   std::vector<int> generated_tokens;
 
   // Prefill-side metrics for the Decode access log (see PdPrefillMetrics). Durations are
@@ -216,8 +300,13 @@ struct PrefillRequestComplete {
   uint64_t pf_compute_us = 0;
   uint64_t pf_send_us = 0;
 
+  // MTP / DSpark draft tokens proposed by Prefill after generated_tokens (see
+  // PdPrefillMetrics::draft_tokens). A map key: a peer that predates the field
+  // leaves it empty and Decode simply starts speculation one step later.
+  std::vector<int> draft_tokens;
+
   MSGPACK_DEFINE_MAP(req_id, status, snapshot, generated_tokens, pf_prefix_cache_hit_tokens, pf_queue_us, pf_compute_us,
-                     pf_send_us);
+                     pf_send_us, draft_tokens);
 };
 
 // Per-recipient HostStagePool partition assignment carried inside

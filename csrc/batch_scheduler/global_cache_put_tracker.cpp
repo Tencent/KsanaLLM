@@ -4,12 +4,17 @@
 
 #include "batch_scheduler/global_cache_put_tracker.h"
 
+#include <string>
+
 #include "profiler/reporter.h"
 #include "profiler/timer.h"
 #include "utils/logger.h"
 #include "utils/request.h"
 
 namespace ksana_llm {
+
+// SWA hold 超过这个时长就升到 WARNING：健康路径通常几十毫秒，超过 1s 说明释放被 put 拖住。
+static constexpr double kSwaHoldWarnMs = 1000.0;
 
 GlobalCachePutTracker::GlobalCachePutTracker(int device_count, std::shared_ptr<CacheManagerInterface> cache_manager)
     : device_count_(device_count), cache_manager_(cache_manager) {}
@@ -43,7 +48,7 @@ void GlobalCachePutTracker::OnBatchDispatched(const std::vector<std::shared_ptr<
     pending_done_devices_[req->req_id].clear();
     if (req->request_ptr != nullptr) {
       pending_requests_[req->req_id] = req->request_ptr;
-      req->global_cache_put_pending.store(true, std::memory_order_release);
+      req->request_ptr->global_cache_put_pending.store(true, std::memory_order_release);
       req->global_cache_put_done_time_us.store(0, std::memory_order_relaxed);
       req->global_cache_put_fa_blocks.store(0, std::memory_order_relaxed);
       req->global_cache_put_swa_blocks.store(0, std::memory_order_relaxed);
@@ -54,6 +59,8 @@ void GlobalCachePutTracker::OnBatchDispatched(const std::vector<std::shared_ptr<
       // BeginSwaPutHold 仅在 scheduler 线程调用（OnBatchDispatched），与 Drain 同线程。
       if (!req->swa_kv_cache_blocks.empty()) {
         req->cache_manager->BeginSwaPutHold(req->req_id);
+        // 只记第一次：hold 的释放点在 Drain 的 EndSwaPutHold，时长与请求侧等待无关。
+        swa_hold_begin_us_.emplace(req->req_id, ProfileTimer::GetCurrentTimeInUs());
       }
     }
     KLLM_LOG_SCHEDULER << "register pending put, req_id=" << req->req_id
@@ -61,6 +68,7 @@ void GlobalCachePutTracker::OnBatchDispatched(const std::vector<std::shared_ptr<
   }
 }
 
+// 多机时卡号须已是全局编号；IPC 报的本机卡号不能直接进来。
 void GlobalCachePutTracker::OnDevicePutDone(int device_id, int64_t req_id, int fa_put_blocks, int swa_put_blocks) {
   // 锁内拷贝 wake / completion，锁外 stamp+wake，避免与 Wait/SetSchedulerWake 交叉持锁。
   std::function<void()> wake;
@@ -131,7 +139,7 @@ void GlobalCachePutTracker::StampPutMetricsOnRequest(const PendingCompletion& co
   completion.request->global_cache_put_swa_blocks.store(completion.swa_put_blocks, std::memory_order_relaxed);
   const uint64_t put_done_us = ProfileTimer::GetCurrentTimeInUs();
   completion.request->global_cache_put_done_time_us.store(put_done_us, std::memory_order_relaxed);
-  completion.request->NotifyGlobalCachePutDone();
+  completion.request->global_cache_put_pending.store(false, std::memory_order_release);
 
   // 与 ACCESS 的 put_fa / put_swa 对齐；有实际写入再计 req。
   if (completion.fa_put_blocks > 0) {
@@ -146,7 +154,53 @@ void GlobalCachePutTracker::StampPutMetricsOnRequest(const PendingCompletion& co
   // put 可能晚于 finish；finish 已打点时上报 ACCESS 同名字段。
   const uint64_t finish_us = completion.request->finish_time_us.load(std::memory_order_relaxed);
   if (finish_us > 0 && put_done_us > finish_us) {
-    REPORT_METRIC("global_cache_put_after_finish_ms", static_cast<double>(put_done_us - finish_us) / 1000.0);
+    const double after_finish_ms = static_cast<double>(put_done_us - finish_us) / 1000.0;
+    REPORT_METRIC("global_cache_put_after_finish_ms", after_finish_ms);
+    // 请求侧不等待 put（见 Request），迟到的 put 不会进 ACCESS 行，
+    // 用这一行单独记账，保证 put 指标不丢。
+    // 只记真正写成功的，避免存储故障期每次失败都补一行。
+    if (completion.fa_put_blocks + completion.swa_put_blocks > 0) {
+      KLLM_LOG_INFO << "[GC-PUT-LATE] req_id=" << completion.req_id << " fa_blocks=" << completion.fa_put_blocks
+                    << " swa_blocks=" << completion.swa_put_blocks
+                    << " after_finish_ms=" << after_finish_ms << "（ACCESS 行已发出，put 指标以本行为准）";
+    }
+  }
+}
+
+// SWA hold 时长：BeginSwaPutHold（最后一段 prefill 派发）→ EndSwaPutHold（全卡 put done、真正可回收）。
+// 这个量不依赖请求侧的 put 完成等待（请求路径不等待）：块被扣住多久仍然可观测。
+void GlobalCachePutTracker::ReportSwaHoldDuration(const PendingCompletion& completion, int64_t hold_begin_us) {
+  const int64_t now_us = ProfileTimer::GetCurrentTimeInUs();
+  const double hold_ms = static_cast<double>(now_us - hold_begin_us) / 1000.0;
+  REPORT_METRIC("global_cache_swa_put_hold_ms", hold_ms);
+
+  // 与 ACCESS 行对齐：request-id 是客户端 header，req_id 是内部 id。
+  std::string client_request_id = "-";
+  uint64_t put_done_us = 0;
+  uint64_t finish_us = 0;
+  if (completion.request != nullptr) {
+    put_done_us = completion.request->global_cache_put_done_time_us.load(std::memory_order_relaxed);
+    finish_us = completion.request->finish_time_us.load(std::memory_order_relaxed);
+    if (completion.request->req_ctx != nullptr) {
+      const auto it = completion.request->req_ctx->find("request-id");
+      if (it != completion.request->req_ctx->end()) {
+        client_request_id = it->second;
+      }
+    }
+  }
+  const double after_finish_ms = (finish_us > 0 && put_done_us > finish_us)
+                                     ? static_cast<double>(put_done_us - finish_us) / 1000.0
+                                     : 0.0;
+
+  // 健康路径 hold 通常 <100ms，DEBUG 不占日志；超过 1s 说明释放被 put 拖住，升到 WARNING。
+  if (hold_ms >= kSwaHoldWarnMs) {
+    KLLM_LOG_WARNING << "[GC-PUT-HOLD] request_id=" << client_request_id << " req_id=" << completion.req_id
+                     << " hold_ms=" << hold_ms << " after_finish_ms=" << after_finish_ms
+                     << " fa_blocks=" << completion.fa_put_blocks << " swa_blocks=" << completion.swa_put_blocks;
+  } else {
+    KLLM_LOG_DEBUG << "[GC-PUT-HOLD] request_id=" << client_request_id << " req_id=" << completion.req_id
+                   << " hold_ms=" << hold_ms << " after_finish_ms=" << after_finish_ms
+                   << " fa_blocks=" << completion.fa_put_blocks << " swa_blocks=" << completion.swa_put_blocks;
   }
 }
 
@@ -161,8 +215,21 @@ size_t GlobalCachePutTracker::DrainPutCompletions() {
   }
 
   for (const auto& completion : local) {
+    int64_t hold_begin_us = -1;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto hold_it = swa_hold_begin_us_.find(completion.req_id);
+      if (hold_it != swa_hold_begin_us_.end()) {
+        hold_begin_us = hold_it->second;
+        swa_hold_begin_us_.erase(hold_it);
+      }
+    }
     if (completion.cache_manager != nullptr) {
       completion.cache_manager->EndSwaPutHold(completion.req_id);
+    }
+    // EndSwaPutHold 之后 SWA 才真正可回收，所以到这里量 hold 时长。
+    if (hold_begin_us > 0) {
+      ReportSwaHoldDuration(completion, hold_begin_us);
     }
     TryFinishDeferred(completion.req_id);
   }
@@ -191,6 +258,11 @@ bool GlobalCachePutTracker::DeferDestructionIfNeeded(int64_t req_id, size_t dp_i
 bool GlobalCachePutTracker::HasDeferredRequests() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return !deferred_req_ids_.empty();
+}
+
+bool GlobalCachePutTracker::IsDeferred(int64_t req_id) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return deferred_req_ids_.count(req_id) > 0;
 }
 
 void GlobalCachePutTracker::TryFinishDeferred(int64_t req_id) {

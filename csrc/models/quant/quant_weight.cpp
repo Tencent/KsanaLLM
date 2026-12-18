@@ -44,14 +44,14 @@ namespace ksana_llm {
 #define NameReplace(ss, src, dst) std::regex_replace((ss), std::regex((src)), (dst))
 
 template <typename T>
-QuantWeight<T>::QuantWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config_, int rank,
+QuantWeight<T>::QuantWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config_, int rank,
                             std::shared_ptr<Context> context, std::unordered_map<std::string, Tensor>& weights_map,
                             std::unordered_map<std::string, DataType>& weights_data_type_map)
     : weights_map_(weights_map),
       weights_data_type_map_(weights_data_type_map),
       rank_(rank),
       context_(context),
-      model_config_(model_config),
+      base_cfg_(&model_config),
       runtime_config_(runtime_config_) {
   enable_ = CheckQuantModel();
   tensor_manager_ = std::make_shared<TensorManager>(rank, weights_map_);
@@ -62,10 +62,15 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, const RuntimeConfig
   weight_data_type_ = model_config.weight_data_type;
   enable_full_shared_expert_ = runtime_config_.enable_full_shared_expert;
 
-  cutlass_helper_ = std::make_shared<CutlassUtils>(context_, rank, model_config_.quant_config.bits);
-  marlin_helper_ = std::make_shared<MarlinUtils>(context_, rank, model_config_.quant_config.bits,
-                                                 model_config_.quant_config.group_size);
-  machete_helper_ = std::make_shared<MacheteUtils>(context_, rank, model_config_.quant_config.bits);
+  // The quant helpers are only used on the quantized path (enable_ == true), which
+  // requires a non-null quant config. Guard against a null quant pointer so the
+  // non-quantized path does not dereference it.
+  if (base_cfg_->quant != nullptr) {
+    cutlass_helper_ = std::make_shared<CutlassUtils>(context_, rank, base_cfg_->quant->bits);
+    marlin_helper_ =
+        std::make_shared<MarlinUtils>(context_, rank, base_cfg_->quant->bits, base_cfg_->quant->group_size);
+    machete_helper_ = std::make_shared<MacheteUtils>(context_, rank, base_cfg_->quant->bits);
+  }
 
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
 
@@ -78,7 +83,7 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, const RuntimeConfig
                                pipeline_config_.upper_layer_idx);
 
   // add nextn predict layers
-  if (static_cast<int>(pipeline_config_.lower_nextn_layer_idx) >= static_cast<int>(model_config_.num_layer)) {
+  if (static_cast<int>(pipeline_config_.lower_nextn_layer_idx) >= static_cast<int>(base_cfg_->num_layer)) {
     for (auto idx = pipeline_config_.lower_nextn_layer_idx; idx <= pipeline_config_.upper_nextn_layer_idx; ++idx) {
       required_layer_idx_.all.emplace(idx);
     }
@@ -88,14 +93,16 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, const RuntimeConfig
   }
 
   // extract dense and moe layer idx
-  std::vector<size_t>& moe_layers = model_config_.moe_config.moe_layers;
   for (const auto idx : required_layer_idx_.all) {
-    if (model_config_.is_moe && idx >= model_config_.moe_config.first_k_dense_replace &&
-        (moe_layers.empty() || std::find(moe_layers.begin(), moe_layers.end(), idx) != moe_layers.end())) {
-      required_layer_idx_.moe.emplace(idx);
-    } else {
-      required_layer_idx_.dense.emplace(idx);
+    if (base_cfg_->moe != nullptr) {
+      const std::vector<size_t>& moe_layers = base_cfg_->moe->moe_layers;
+      if (idx >= base_cfg_->moe->first_k_dense_replace &&
+          (moe_layers.empty() || std::find(moe_layers.begin(), moe_layers.end(), idx) != moe_layers.end())) {
+        required_layer_idx_.moe.emplace(idx);
+        continue;
+      }
     }
+    required_layer_idx_.dense.emplace(idx);
   }
 
   // init expert map
@@ -103,7 +110,7 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, const RuntimeConfig
   ExpertParallelConfig expert_parallel_config;
   Singleton<Environment>::GetInstance()->GetExpertParallelConfig(expert_parallel_config);
   size_t expert_node_rank = expert_parallel_config.expert_node_rank;
-  size_t num_experts = model_config_.moe_config.num_experts;
+  size_t num_experts = base_cfg_->moe != nullptr ? base_cfg_->moe->num_experts : 0;
   num_experts_per_rank_ = (num_experts + global_expert_para_size_ - 1) / global_expert_para_size_;
   expert_map_ = std::vector<int>(num_experts, -1);
   size_t rank_expert_offset = expert_node_rank * expert_para_size_ * num_experts_per_rank_;
@@ -132,10 +139,10 @@ bool QuantWeight<T>::FilterOutQuantWeight(const std::string& tensor_name) {
   }
 
   std::vector<std::string> skip_lists = {".o_proj.bias", ".gate_proj.bias", ".up_proj.bias", ".down_proj.bias"};
-  if (model_config_.quant_config.method == QUANT_GPTQ) {
+  if (base_cfg_->quant->method == QUANT_GPTQ) {
     skip_lists.push_back(".qzeros");
   }
-  if (model_config_.quant_config.desc_act != true || model_config_.quant_config.method == QUANT_AWQ) {
+  if (base_cfg_->quant->desc_act != true || base_cfg_->quant->method == QUANT_AWQ) {
     skip_lists.push_back(".g_idx");
   }
   for (const std::string& skip : skip_lists) {
@@ -149,14 +156,14 @@ bool QuantWeight<T>::FilterOutQuantWeight(const std::string& tensor_name) {
 template <typename T>
 bool QuantWeight<T>::CheckQuantModel() {
   // TODO(jinxcwu): make a struct to store different quant type: gptq, awq, ...
-  if (model_config_.is_quant) {
-    if (model_config_.quant_config.method == QUANT_GPTQ) {
+  if ((base_cfg_->quant != nullptr)) {
+    if (base_cfg_->quant->method == QUANT_GPTQ) {
       return true;
     }
-    if (model_config_.quant_config.method == QUANT_AWQ) {
+    if (base_cfg_->quant->method == QUANT_AWQ) {
       return true;
     }
-    if (model_config_.quant_config.method == QUANT_FP8_E4M3) {
+    if (base_cfg_->quant->method == QUANT_FP8_E4M3) {
       if (context_->global->IsGemmFp8Supported()) {
         KLLM_LOG_INFO << "Device is sufficient to support FP8 GEMM.";
       } else {
@@ -169,8 +176,7 @@ bool QuantWeight<T>::CheckQuantModel() {
 
 template <typename T>
 bool QuantWeight<T>::IsClaLayer(const int layer_idx) {
-  if (model_config_.use_cla && model_config_.cla_share_factor != 0 &&
-      (layer_idx % model_config_.cla_share_factor != 0)) {
+  if (base_cfg_->cla_share_factor != 0 && (layer_idx % base_cfg_->cla_share_factor != 0)) {
     return true;
   }
   return false;
@@ -181,12 +187,12 @@ template <typename T>
 void QuantWeight<T>::LoadMoeIntQuantWeight(const std::string& tensor_name, std::vector<size_t>& weight_shape,
                                            DataType& weight_data_type, void* weight_ptr) {
   SetDevice(rank_);
-  size_t moe_inter_size = model_config_.moe_config.moe_inter_size;
+  size_t moe_inter_size = base_cfg_->moe->moe_inter_size;
   size_t moe_inter_size_per_rank =
       DivRoundUp(moe_inter_size, runtime_config_.parallel_basic_config.moe_tensor_para_size);
-  size_t hidden_units = model_config_.hidden_units;
-  size_t pack_factor = 32 / model_config_.quant_config.bits;
-  size_t group_size = model_config_.quant_config.group_size;
+  size_t hidden_units = base_cfg_->hidden_units;
+  size_t pack_factor = 32 / base_cfg_->quant->bits;
+  size_t group_size = base_cfg_->quant->group_size;
   int layer_idx = -1, expert_idx = -1;
   GetExpertsScaleIdx(tensor_name, layer_idx, expert_idx);
   if (expert_map_[expert_idx] < 0) {
@@ -195,7 +201,7 @@ void QuantWeight<T>::LoadMoeIntQuantWeight(const std::string& tensor_name, std::
   }
   expert_idx = expert_map_[expert_idx];
   int tp_rank = (runtime_config_.parallel_basic_config.moe_tensor_para_size > 1 ? rank_ / expert_para_size_ : 0);
-  if (!model_config_.use_mla && !model_config_.moe_config.use_vllm_moe &&
+  if (!(base_cfg_->mla != nullptr) && !base_cfg_->moe->use_vllm_moe &&
       tensor_name.find(".g_idx") != std::string::npos) {
     if (tensor_name.find("up_proj") != std::string::npos || tensor_name.find("gate_proj") != std::string::npos) {
       // model.layers.layer_idx.mlp.experts.expert_idx.up/gate_proj.g_idx shape is {hidden_units}
@@ -207,7 +213,7 @@ void QuantWeight<T>::LoadMoeIntQuantWeight(const std::string& tensor_name, std::
         tensor_manager_->AddWeightTensor(name, shape, weight_data_type);
       }
       size_t size = shape[1] * GetTypeSize(weight_data_type);
-      void* dst_ptr = weights_map_[name].GetPtr<void>() + expert_idx * size;
+      void* dst_ptr = weights_map_[name].GetPtr<uint8_t>() + expert_idx * size;
       // up and gate use the same g_idx for all ranks
       MemcpyAsync(dst_ptr, weight_ptr, size, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
     } else if (tensor_name.find("down_proj") != std::string::npos) {
@@ -219,8 +225,8 @@ void QuantWeight<T>::LoadMoeIntQuantWeight(const std::string& tensor_name, std::
         tensor_manager_->AddWeightTensor(name, shape, weight_data_type);
       }
       size_t size = shape[1] * GetTypeSize(weight_data_type);
-      void* src_ptr = weight_ptr + tp_rank * size;
-      void* dst_ptr = weights_map_[name].GetPtr<void>() + expert_idx * size;
+      void* src_ptr = static_cast<uint8_t*>(weight_ptr) + tp_rank * size;
+      void* dst_ptr = weights_map_[name].GetPtr<uint8_t>() + expert_idx * size;
       MemcpyAsync(dst_ptr, src_ptr, size, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
     } else {
       KLLM_THROW(fmt::format("Not support weight : {}", tensor_name));
@@ -328,7 +334,7 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
   int tp = tensor_para_size_;
   int slice_pos = rank_;
   size_t attn_data_parallel_size = runtime_config_.parallel_basic_config.attn_data_parallel_size;
-  if (model_config_.quant_config.desc_act == true && tensor_name.find(".scales") != std::string::npos) {
+  if (base_cfg_->quant->desc_act == true && tensor_name.find(".scales") != std::string::npos) {
     tp = 1;
     slice_pos = 0;
   }
@@ -339,14 +345,14 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
     AddWeightFromTorchTensor(tensor_name, tensor);
   } else if (tensor_name.find(".g_idx") != std::string::npos) {
     torch::Tensor tensor = GetTorchTensorFromWeightPtr(weight_shape, weight_data_type, weight_ptr, true);
-    if (tensor_name.find(".experts.") != std::string::npos && !model_config_.use_mla &&
-        !model_config_.moe_config.use_vllm_moe) {
+    if (tensor_name.find(".experts.") != std::string::npos && !(base_cfg_->mla != nullptr) &&
+        !base_cfg_->moe->use_vllm_moe) {
       LoadMoeIntQuantWeight(tensor_name, weight_shape, weight_data_type, weight_ptr);
     } else if (tensor_name.find("W_pack") != std::string::npos) {
       AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "q_proj"), tensor);
       AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "k_proj"), tensor);
       AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "v_proj"), tensor);
-    } else if (model_config_.type == "chatglm" && tensor_name.find("gate_proj") != std::string::npos) {
+    } else if (base_cfg_->type == "chatglm" && tensor_name.find("gate_proj") != std::string::npos) {
       AddWeightFromTorchTensor(tensor_name, tensor);
       AddWeightFromTorchTensor(NameReplace(tensor_name, "gate", "up"), tensor);
     } else if (tensor_name.find("o_proj") != std::string::npos || tensor_name.find("down_proj") != std::string::npos) {
@@ -368,8 +374,8 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
   } else if (tensor_name.find(".qweight") != std::string::npos || tensor_name.find(".scales") != std::string::npos ||
              tensor_name.find(".qzeros") != std::string::npos) {
     if (tensor_name.find("W_pack") != std::string::npos) {
-      size_t q_proj_size = model_config_.size_per_head * model_config_.head_num;
-      size_t kv_proj_size = model_config_.size_per_head * model_config_.num_key_value_heads;
+      size_t q_proj_size = base_cfg_->size_per_head * base_cfg_->head_num;
+      size_t kv_proj_size = base_cfg_->size_per_head * base_cfg_->num_key_value_heads;
 
       size_t inner_tensor_para_size = tensor_para_size_;
       size_t attn_data_parallel_size = runtime_config_.parallel_basic_config.attn_data_parallel_size;
@@ -421,7 +427,7 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
       size_t inner_tensor_para_size = tensor_para_size_;
       int inner_group_rank = rank_;
       if (attn_data_parallel_size > 1) {
-        if (model_config_.quant_config.desc_act == true && tensor_name.find(".scales") != std::string::npos) {
+        if (base_cfg_->quant->desc_act == true && tensor_name.find(".scales") != std::string::npos) {
           inner_tensor_para_size = 1;
           inner_group_rank = 0;
         } else {
@@ -468,7 +474,7 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
       torch::Tensor tensor = GetTorchTensorFromWeightPtr(weight_shape, weight_data_type, weight_ptr, true);
       tensor = TrySmartAutoUnpack(tensor_name, tensor);
 
-      if (model_config_.type == "chatglm" && tensor_name.find("gate_proj") != std::string::npos) {
+      if (base_cfg_->type == "chatglm" && tensor_name.find("gate_proj") != std::string::npos) {
         auto tensors = torch::chunk(tensor, 2, -1);
         const size_t single_size = tensors[0].size(1) / tensor_para_size_;
         torch::Tensor gate_tensor = TpSplitTensor(tensors[0], 1, rank_, single_size);
@@ -491,20 +497,20 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
 #ifdef ENABLE_CUDA
 template <typename T>
 torch::Tensor QuantWeight<T>::TrySmartAutoUnpack(const std::string& tensor_name, torch::Tensor& tensor) {
-  if (model_config_.quant_config.backend != CUTLASS_LINEAR_BACKEND) {
+  if (base_cfg_->quant->backend != CUTLASS_LINEAR_BACKEND) {
     return tensor;
   }
   if (tensor_name.find(".qweight") != std::string::npos) {
-    if (model_config_.quant_config.method == QUANT_GPTQ) {
+    if (base_cfg_->quant->method == QUANT_GPTQ) {
       tensor = cutlass_helper_->CutlassUnpackGPTQ(tensor);
-    } else if (model_config_.quant_config.method == QUANT_AWQ) {
+    } else if (base_cfg_->quant->method == QUANT_AWQ) {
       tensor = cutlass_helper_->CutlassUnpackAWQ(tensor);
     }
-    int8_t zero = std::pow(2, model_config_.quant_config.bits - 1);
+    int8_t zero = std::pow(2, base_cfg_->quant->bits - 1);
     tensor = (tensor - zero).contiguous();
     tensor = cutlass_helper_->CutlassPackInt8ToPackedInt4(tensor);
   }
-  if (tensor_name.find(".qzeros") != std::string::npos && model_config_.quant_config.method == QUANT_AWQ) {
+  if (tensor_name.find(".qzeros") != std::string::npos && base_cfg_->quant->method == QUANT_AWQ) {
     tensor = cutlass_helper_->CutlassUnpackAWQ(tensor);
     tensor = tensor.to(torch::kHalf);
   }
@@ -528,8 +534,8 @@ Status QuantWeight<T>::PackAndBindGroupTensor(int layer_idx, const std::string& 
   SetDevice(rank_);
   KLLM_LOG_DEBUG << fmt::format("Starting bind quant weight {} on rank: {}", qweight_name, rank_);
   bool is_experts = (needed_slove_weight_name.find("mlp.experts") != std::string::npos);
-  if (!model_config_.use_mla && !model_config_.moe_config.use_vllm_moe || !is_experts) {
-    if (model_config_.quant_config.desc_act == true) {
+  if (!(base_cfg_->mla != nullptr) && (base_cfg_->moe == nullptr || !base_cfg_->moe->use_vllm_moe) || !is_experts) {
+    if (base_cfg_->quant->desc_act == true) {
       torch::Tensor gidx_gpu = GetTorchTensorFromWeight(gidx_name).clone();
       torch::Tensor perm_gpu = marlin_helper_->MarlinSortGIdx(gidx_gpu);
       weights_map_.erase(gidx_name);
@@ -537,27 +543,26 @@ Status QuantWeight<T>::PackAndBindGroupTensor(int layer_idx, const std::string& 
       AddWeightFromTorchTensor(perm_name, perm_gpu);
     }
     torch::Tensor qweight_gpu = GetTorchTensorFromWeight(qweight_name);
-    if (model_config_.quant_config.backend == CUTLASS_LINEAR_BACKEND && !is_experts) {
+    if (base_cfg_->quant->backend == CUTLASS_LINEAR_BACKEND && !is_experts) {
       torch::Tensor processed_tensor_gpu = cutlass_helper_->CutlassPreprocessWeightsForMixedGemmWarpper(
           qweight_gpu, llm_kernels::nvidia::QuantType::W4_A16);
       AddWeightFromTorchTensor(weight_name, processed_tensor_gpu);
-    } else if (model_config_.quant_config.backend == MARLIN_LINEAR_BACKEND || is_experts) {
-      if (model_config_.quant_config.method == QUANT_GPTQ) {
+    } else if (base_cfg_->quant->backend == MARLIN_LINEAR_BACKEND || is_experts) {
+      if (base_cfg_->quant->method == QUANT_GPTQ) {
         std::optional<torch::Tensor> perm_gpu = std::nullopt;
-        if (model_config_.quant_config.desc_act == true) {
+        if (base_cfg_->quant->desc_act == true) {
           perm_gpu.emplace(GetTorchTensorFromWeight(perm_name));
         }
         torch::Tensor processed_tensor_gpu = marlin_helper_->PackGptqWeight(qweight_gpu, perm_gpu);
         AddWeightFromTorchTensor(weight_name, processed_tensor_gpu);
-      } else if (model_config_.quant_config.method == QUANT_AWQ) {
+      } else if (base_cfg_->quant->method == QUANT_AWQ) {
         torch::Tensor processed_tensor_gpu = marlin_helper_->PackAwqWeight(qweight_gpu);
         AddWeightFromTorchTensor(weight_name, processed_tensor_gpu);
       } else {
         KLLM_THROW("Unsupported group quant method, only support GPTQ and AWQ.");
       }
-    } else if (model_config_.quant_config.backend == MACHETE_LINEAR_BACKEND) {
-      torch::Tensor processed_tensor_gpu =
-          machete_helper_->PackWeight<T>(qweight_gpu, model_config_.quant_config.method);
+    } else if (base_cfg_->quant->backend == MACHETE_LINEAR_BACKEND) {
+      torch::Tensor processed_tensor_gpu = machete_helper_->PackWeight<T>(qweight_gpu, base_cfg_->quant->method);
       AddWeightFromTorchTensor(weight_name, processed_tensor_gpu);
     } else {
       KLLM_THROW("Unsupported backend for group quant, only support CUTLASS, MARLIN and MACHETE(sm 90).");
@@ -566,10 +571,10 @@ Status QuantWeight<T>::PackAndBindGroupTensor(int layer_idx, const std::string& 
     weights_map_.erase(qweight_name);
 
     // In Marlin, GPTQ and AWQ share the same scale layout
-    if (model_config_.quant_config.backend == MARLIN_LINEAR_BACKEND || is_experts) {
+    if (base_cfg_->quant->backend == MARLIN_LINEAR_BACKEND || is_experts) {
       torch::Tensor scales_gpu = GetTorchTensorFromWeight(scales_name);
       scales_gpu = marlin_helper_->MarlinPermuteScales<T>(
-          scales_gpu, model_config_.quant_config.group_size * scales_gpu.size(-2), scales_gpu.size(-1));
+          scales_gpu, base_cfg_->quant->group_size * scales_gpu.size(-2), scales_gpu.size(-1));
       weights_map_.erase(scales_name);
       AddWeightFromTorchTensor(scales_name, scales_gpu);
     }
@@ -577,11 +582,11 @@ Status QuantWeight<T>::PackAndBindGroupTensor(int layer_idx, const std::string& 
   // binding scales
   weights_map_[weight_name].scales = &weights_map_[scales_name];
   // binding zeros
-  if (model_config_.quant_config.method == QUANT_AWQ) {
+  if (base_cfg_->quant->method == QUANT_AWQ) {
     weights_map_[weight_name].zeros = &weights_map_[zeros_name];
   }
   // binding g_idx and perm
-  if (model_config_.quant_config.desc_act == true) {
+  if (base_cfg_->quant->desc_act == true) {
     weights_map_[weight_name].g_idx = &weights_map_[gidx_name];
     weights_map_[weight_name].perm = &weights_map_[perm_name];
   }
@@ -597,23 +602,23 @@ Status QuantWeight<T>::AutoPackAndBindGroupTensor(std::vector<std::string> neede
     int max_layer_idx = pipeline_config_.upper_layer_idx;
     int min_layer_idx = pipeline_config_.lower_layer_idx;
     if (needed_slove_weight_name.find("mlp.") != std::string::npos &&
-        needed_slove_weight_name.find("expert") == std::string::npos &&
-        model_config_.moe_config.first_k_dense_replace != 0) {
-      if ((model_config_.moe_config.first_k_dense_replace - 1) >= pipeline_config_.lower_layer_idx &&
-          (model_config_.moe_config.first_k_dense_replace - 1) <= pipeline_config_.upper_layer_idx) {
-        max_layer_idx = (model_config_.moe_config.first_k_dense_replace - 1);
+        needed_slove_weight_name.find("expert") == std::string::npos && base_cfg_->moe != nullptr &&
+        base_cfg_->moe->first_k_dense_replace != 0) {
+      if ((base_cfg_->moe->first_k_dense_replace - 1) >= pipeline_config_.lower_layer_idx &&
+          (base_cfg_->moe->first_k_dense_replace - 1) <= pipeline_config_.upper_layer_idx) {
+        max_layer_idx = (base_cfg_->moe->first_k_dense_replace - 1);
       }
-      if ((model_config_.moe_config.first_k_dense_replace - 1) < pipeline_config_.lower_layer_idx) {
+      if ((base_cfg_->moe->first_k_dense_replace - 1) < pipeline_config_.lower_layer_idx) {
         continue;
       }
     }
-    if (needed_slove_weight_name.find("expert") != std::string::npos &&
-        model_config_.moe_config.first_k_dense_replace != 0) {
-      if (model_config_.moe_config.first_k_dense_replace >= pipeline_config_.lower_layer_idx &&
-          model_config_.moe_config.first_k_dense_replace <= pipeline_config_.upper_layer_idx) {
-        min_layer_idx = model_config_.moe_config.first_k_dense_replace;
+    if (needed_slove_weight_name.find("expert") != std::string::npos && base_cfg_->moe != nullptr &&
+        base_cfg_->moe->first_k_dense_replace != 0) {
+      if (base_cfg_->moe->first_k_dense_replace >= pipeline_config_.lower_layer_idx &&
+          base_cfg_->moe->first_k_dense_replace <= pipeline_config_.upper_layer_idx) {
+        min_layer_idx = base_cfg_->moe->first_k_dense_replace;
       }
-      if ((model_config_.moe_config.first_k_dense_replace - 1) > pipeline_config_.upper_layer_idx) {
+      if ((base_cfg_->moe->first_k_dense_replace - 1) > pipeline_config_.upper_layer_idx) {
         continue;
       }
     }
@@ -625,10 +630,10 @@ Status QuantWeight<T>::AutoPackAndBindGroupTensor(std::vector<std::string> neede
       }
       PackAndBindGroupTensor(layer_idx, name);
     }
-    if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
+    if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(base_cfg_->num_layer)) {
       if (needed_slove_weight_name.find("mlp.") != std::string::npos &&
-          needed_slove_weight_name.find("expert") == std::string::npos &&
-          model_config_.moe_config.first_k_dense_replace != 0) {
+          needed_slove_weight_name.find("expert") == std::string::npos && base_cfg_->moe != nullptr &&
+          base_cfg_->moe->first_k_dense_replace != 0) {
         continue;
       }
       for (int layer_idx = pipeline_config_.lower_nextn_layer_idx; layer_idx <= pipeline_config_.upper_nextn_layer_idx;
@@ -653,13 +658,13 @@ Status QuantWeight<T>::ConvertGroupTensor() {
 #ifdef ENABLE_CUDA
   SetDevice(rank_);
 
-  bool use_mla = model_config_.use_mla;
+  bool use_mla = (base_cfg_->mla != nullptr);
   // pack q, k, v to qkv
   std::vector<std::string> needed_slove_weights_name = {"qweight", "scales"};
-  if (model_config_.quant_config.method == QUANT_AWQ) {
+  if (base_cfg_->quant->method == QUANT_AWQ) {
     needed_slove_weights_name.push_back("qzeros");
   }
-  if (model_config_.quant_config.desc_act == true) {
+  if (base_cfg_->quant->desc_act == true) {
     needed_slove_weights_name.push_back("g_idx");
   }
   if (!use_mla) {
@@ -676,7 +681,7 @@ Status QuantWeight<T>::ConvertGroupTensor() {
         torch::Tensor k_tensor_gpu = GetTorchTensorFromWeight(k_name);
         torch::Tensor v_tensor_gpu = GetTorchTensorFromWeight(v_name);
         torch::Tensor qkv_tensor_gpu = torch::cat({q_tensor_gpu, k_tensor_gpu, v_tensor_gpu}, -1);
-        if (model_config_.quant_config.desc_act == true && needed_slove_weight_name == "g_idx") {
+        if (base_cfg_->quant->desc_act == true && needed_slove_weight_name == "g_idx") {
           qkv_tensor_gpu = q_tensor_gpu;
         }
 
@@ -688,7 +693,7 @@ Status QuantWeight<T>::ConvertGroupTensor() {
     }
   }
 
-  if (model_config_.is_moe && !model_config_.use_mla && !model_config_.moe_config.use_vllm_moe) {
+  if ((base_cfg_->moe != nullptr) && !(base_cfg_->mla != nullptr) && !base_cfg_->moe->use_vllm_moe) {
     std::vector<std::string> needed_slove_weights_name = {"up_gate_proj.weight", "up_gate_proj.scales",
                                                           "down_proj.weight", "down_proj.scales"};
     for (std::string& needed_slove_weight_name : needed_slove_weights_name) {
@@ -712,7 +717,7 @@ Status QuantWeight<T>::ConvertGroupTensor() {
   }
 
   // convert qzeros
-  if (model_config_.quant_config.method == QUANT_AWQ) {
+  if (base_cfg_->quant->method == QUANT_AWQ) {
     // TODO(winminkong) : MLA does not currently support AWQ, will be added.
     needed_slove_weights_name = {"self_attn.query_key_value", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj",
                                  "mlp.down_proj"};
@@ -730,15 +735,15 @@ Status QuantWeight<T>::ConvertGroupTensor() {
         torch::Tensor qzeros_gpu = GetTorchTensorFromWeight(qzeros_name);
 
         torch::Tensor zeros_cpu;
-        if (model_config_.quant_config.backend == CUTLASS_LINEAR_BACKEND) {
+        if (base_cfg_->quant->backend == CUTLASS_LINEAR_BACKEND) {
           // In AWQ: weight@fp16 = scale@fp16 * (qweight@uint4 - zeros@uint4)
           // In cutlass kernel: weight@fp16 = scale@fp16 * qweight@int4 + zeros@fp16
           // So: weight = scale * (qweight - zeros)
           //            = scale * (qweight - 8 + 8 - zeros)
           //            = scale * (qweight - 8) + scale * (8 - zeros)
-          int8_t zero = std::pow(2, model_config_.quant_config.bits - 1);
+          int8_t zero = std::pow(2, base_cfg_->quant->bits - 1);
           zeros_cpu = (scales_gpu * (zero - qzeros_gpu)).to(torch::kCPU).contiguous();
-        } else if (model_config_.quant_config.backend == MARLIN_LINEAR_BACKEND) {
+        } else if (base_cfg_->quant->backend == MARLIN_LINEAR_BACKEND) {
           torch::Tensor qzeros_cpu = qzeros_gpu.to(torch::kCPU);
           zeros_cpu = marlin_helper_->MarlinAwqToMarlinZeroPoints(qzeros_cpu, scales_gpu.size(0), scales_gpu.size(1));
         } else {
@@ -754,16 +759,16 @@ Status QuantWeight<T>::ConvertGroupTensor() {
   // convert qweight layout and binding scales
   needed_slove_weights_name = {"self_attn.o_proj", "self_attn.query_key_value"};
 
-  if (model_config_.is_moe) {
+  if ((base_cfg_->moe != nullptr)) {
     needed_slove_weights_name.push_back("mlp.experts.down_proj");
     needed_slove_weights_name.push_back("mlp.experts.up_gate_proj");
   }
-  if (!model_config_.is_moe || model_config_.moe_config.first_k_dense_replace > 0) {
+  if (!(base_cfg_->moe != nullptr) || base_cfg_->moe->first_k_dense_replace > 0) {
     std::vector<std::string> mlp_needed_slove_weights_name = {"mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"};
     needed_slove_weights_name.insert(needed_slove_weights_name.end(), mlp_needed_slove_weights_name.begin(),
                                      mlp_needed_slove_weights_name.end());
   }
-  if (model_config_.has_shared_experts) {
+  if (base_cfg_->moe != nullptr && base_cfg_->moe->num_shared_experts > 0) {
     std::vector<std::string> share_mlp_needed_slove_weights_name = {
         "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj"};
     needed_slove_weights_name.insert(needed_slove_weights_name.end(), share_mlp_needed_slove_weights_name.begin(),
@@ -865,7 +870,7 @@ template <typename T>
 bool QuantWeight<T>::LoadFp8E4m3Scale(const std::string& tensor_name, std::vector<size_t>& weight_shape,
                                       DataType& weight_data_type, void* weight_ptr) {
   SetDevice(rank_);
-  if (model_config_.quant_config.method != QUANT_FP8_E4M3 || model_config_.quant_config.is_fp8_blockwise) {
+  if (base_cfg_->quant->method != QUANT_FP8_E4M3 || base_cfg_->quant->is_fp8_blockwise) {
     return false;
   }
   if (tensor_name.find(".weight_scale") == std::string::npos && tensor_name.find(".input_scale") == std::string::npos) {
@@ -903,7 +908,7 @@ template <typename T>
 bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name, std::vector<size_t>& weight_shape,
                                                   DataType& weight_data_type, void* weight_ptr) {
   SetDevice(rank_);
-  if (model_config_.quant_config.method != QUANT_FP8_E4M3 && !model_config_.quant_config.is_fp8_blockwise) {
+  if (base_cfg_->quant->method != QUANT_FP8_E4M3 && !base_cfg_->quant->is_fp8_blockwise) {
     return false;
   }
   if (tensor_name.find(".weight_scale") == std::string::npos && tensor_name.find(".input_scale") == std::string::npos) {
@@ -925,11 +930,11 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
     }
     expert_idx = expert_map_[expert_idx];
 
-    size_t block_n = model_config_.quant_config.weight_block_size[0];
-    size_t block_k = model_config_.quant_config.weight_block_size[1];
+    size_t block_n = base_cfg_->quant->weight_block_size[0];
+    size_t block_k = base_cfg_->quant->weight_block_size[1];
 
     size_t moe_inter_size_per_rank =
-        DivRoundUp(model_config_.moe_config.moe_inter_size, runtime_config_.parallel_basic_config.moe_tensor_para_size);
+        DivRoundUp(base_cfg_->moe->moe_inter_size, runtime_config_.parallel_basic_config.moe_tensor_para_size);
     if (moe_inter_size_per_rank % block_n != 0) {
       KLLM_THROW(fmt::format(
           "The moe_inter_size_per_rank of gate's and up's weight = {}, is not divisible by weight quant block_n = {}",
@@ -940,7 +945,7 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
           "The moe_inter_size_per_rank of down's weight = {}, is not divisible by weight quant block_k = {}",
           moe_inter_size_per_rank, block_k));
     }
-    size_t hidden_units = model_config_.hidden_units;
+    size_t hidden_units = base_cfg_->hidden_units;
     std::vector<size_t> up_gate_experts_scale_shape = {size_t(num_experts_per_rank_),
                                                        DivRoundUp(moe_inter_size_per_rank, block_n) * 2,
                                                        DivRoundUp(hidden_units, block_k)};
@@ -949,7 +954,7 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
     // For up_gate proj scale
     if (tensor_name.find(".up_proj.weight_scale") != std::string::npos ||
         tensor_name.find(".gate_proj.weight_scale") != std::string::npos) {
-      if (weight_shape[0] != DivRoundUp(model_config_.moe_config.moe_inter_size, block_n)) {
+      if (weight_shape[0] != DivRoundUp(base_cfg_->moe->moe_inter_size, block_n)) {
         KLLM_THROW("Not support shape of scale:" + tensor_name);
       }
       std::string up_gate_experts_scale_name =
@@ -1051,7 +1056,7 @@ Status QuantWeight<T>::BindMoeFp8E4m3BlockWiseScaleOfWeight() {
   SetDevice(rank_);
   std::vector<std::string> names = {".mlp.shared_expert.gate_up_proj.", ".mlp.shared_expert.gate_proj.",
                                     ".mlp.shared_expert.up_proj.", ".mlp.shared_expert.down_proj."};
-  if (!model_config_.quant_config.enable_moe_int4) {
+  if (!base_cfg_->quant->enable_moe_int4) {
     names.push_back(".mlp.experts.down_proj.");
     names.push_back(".mlp.experts.up_gate_proj.");
   }
@@ -1162,14 +1167,14 @@ Tensor QuantWeight<T>::CommonDequantTensor(const std::string& weight_name, bool 
   auto options = torch::TensorOptions().device(torch::kCUDA, rank_).dtype(GetTorchTypeFromDataType(weight_data_type_));
   std::string dequant_weight_name = weight_name + "_dequant";
   size_t input_size_per_tp = weights_map_[weight_name].shape[0];
-  size_t pack_factor = 32 / model_config_.quant_config.bits;
+  size_t pack_factor = 32 / base_cfg_->quant->bits;
 
-  if (model_config_.quant_config.method == QUANT_GPTQ) {
+  if (base_cfg_->quant->method == QUANT_GPTQ) {
     eye_matrix = torch::eye(static_cast<int64_t>(input_size_per_tp * pack_factor), options);
     tensor_manager_->AddWeightTensor(
         dequant_weight_name, {input_size_per_tp * pack_factor, weights_map_[weight_name].shape[1]}, weight_data_type_);
   }
-  if (model_config_.quant_config.backend == MACHETE_LINEAR_BACKEND && model_config_.quant_config.method == QUANT_GPTQ) {
+  if (base_cfg_->quant->backend == MACHETE_LINEAR_BACKEND && base_cfg_->quant->method == QUANT_GPTQ) {
     size_t m = input_size_per_tp * pack_factor;
     size_t n = weights_map_[weight_name].shape[1];
     // 获取 workspace
@@ -1179,7 +1184,7 @@ Tensor QuantWeight<T>::CommonDequantTensor(const std::string& weight_name, bool 
                       weights_map_[dequant_weight_name].GetPtr<void>(), GetMacheteDataType<T>(),
                       llm_kernels::nvidia::vllm_dtype::kU4B8, weights_map_[weight_name].scales->GetPtr<void>(),
                       weights_map_[weight_name].scales->shape, GetMacheteDataType<T>(), std::nullopt, std::nullopt,
-                      std::nullopt, model_config_.quant_config.group_size, std::nullopt);
+                      std::nullopt, base_cfg_->quant->group_size, std::nullopt);
     if (current_workspace_size > -1) {
       std::string dequant_ws = "temp_dequant_workspace";
       tensor_manager_->AddWeightTensor(dequant_ws, {current_workspace_size}, DataType::TYPE_INT8);
@@ -1188,8 +1193,8 @@ Tensor QuantWeight<T>::CommonDequantTensor(const std::string& weight_name, bool 
                         weights_map_[weight_name].GetPtr<void>(), weights_map_[dequant_weight_name].GetPtr<void>(),
                         GetMacheteDataType<T>(), llm_kernels::nvidia::vllm_dtype::kU4B8,
                         weights_map_[weight_name].scales->GetPtr<void>(), weights_map_[weight_name].scales->shape,
-                        GetMacheteDataType<T>(), std::nullopt, std::nullopt, std::nullopt,
-                        model_config_.quant_config.group_size, std::nullopt);
+                        GetMacheteDataType<T>(), std::nullopt, std::nullopt, std::nullopt, base_cfg_->quant->group_size,
+                        std::nullopt);
       weights_map_.erase(dequant_ws);
     } else {
       KLLM_LOG_ERROR << "Machete GEMM failed for Dequant";
@@ -1204,10 +1209,10 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfMoeWeight() {
   // up_gate_proj packs the two projections along N. The MoE weight layout is
   // [gate, up] for the vLLM fused-MoE / hpc-ops kernels and [up, gate] for the cutlass one,
   // so the rescale below must follow the same order.
-  const bool gate_first = model_config_.moe_config.use_vllm_moe;
+  const bool gate_first = base_cfg_->moe->use_vllm_moe;
   std::vector<std::string> names = {".self_attn.q_proj.", ".mlp.shared_expert.gate_proj.",
                                     ".mlp.shared_expert.up_proj.", ".mlp.shared_expert.down_proj."};
-  size_t num_experts = model_config_.moe_config.num_experts;
+  size_t num_experts = base_cfg_->moe->num_experts;
   for (size_t idx = 0; idx < num_experts; idx++) {
     if (expert_map_[idx] < 0) {
       continue;

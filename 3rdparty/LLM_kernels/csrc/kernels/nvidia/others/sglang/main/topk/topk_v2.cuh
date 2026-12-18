@@ -4,7 +4,7 @@
 
 /*
  * Adapted from
- * https://github.com/sgl-project/sglang/blob/4807f6c5220c8ac53e395d6d2ed493cda241bc8e/python/sglang/jit_kernel/csrc/deepseek_v4/topk_v2.cuh
+ * https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh
  *
  * Copyright 2023-2024 SGLang Team
  *
@@ -21,215 +21,390 @@
  * limitations under the License.
  */
 
-// Ksana-local port of topk_v2.cuh.
+// Ksana-local port of sglang's topk_v2.cuh.
 //
 // Modifications vs. the original:
-//   * Replaced all sgl_kernel / TVM / dlpack includes with repo-relative compat headers.
-//   * Replaced anonymous `namespace {}` with `namespace llm_kernels::nvidia::topk {}`.
-//   * setup_kernel_smem_once: removed host::DebugInfo parameter; replaced std::bit_cast
-//     with reinterpret_cast; removed host::RuntimeDeviceCheck call.
-//   * topk_plan: replaced std::size(kCandidates) with sizeof(kCandidates)/sizeof(kCandidates[0]).
-//   * Removed #include <iterator> (no longer needed).
-//   * Stripped CombinedTopKKernel struct (TVM-dependent) entirely.
-//   * Added launch_topk_v2() plain-CUDA host launcher as replacement.
+//   * Replaced sgl_kernel / TVM / dlpack includes with repo-relative compat headers.
+//   * Replaced `namespace sglang {}` with `namespace llm_kernels::nvidia::topk {}`.
+//   * PDL helpers come from sgl_kernel/pdl_compat.cuh (no `device::` namespace).
+//   * TopKPagedParams is renamed TopKLaunchParams and extended with batch_indices /
+//     extend_len: Ksana's prefill expands one request into many query-token rows
+//     that share a page-table row, so work rows map onto batch rows.
+//   * The TVM-FFI host layer (TopKKernel::plan/transform_paged) is replaced by the
+//     plain-CUDA launch_topk_v2() below; its dispatch mirrors transform_paged.
+//   * The cluster-16 path (SGL_TOPK_V2_MAX_C16_OCC1) and the B200 candidate table
+//     are dropped: SM90a-only build, and non-portable cluster widths need a device
+//     probe Ksana does not perform.
+//   * The ragged/packed kernels (ROCm DSA layouts) are not ported; Ksana has no
+//     callers for them.
 
 #pragma once
 
-#include "sgl_kernel/deepseek_v4/topk/cluster.cuh"
-#include "sgl_kernel/deepseek_v4/topk/common.cuh"
-#include "sgl_kernel/deepseek_v4/topk/register.cuh"
-#include "sgl_kernel/deepseek_v4/topk/streaming.cuh"
-#include "sgl_kernel/deepseek_v4/topk/utils_compat.cuh"
+#include <cooperative_groups.h>
 
+#include "sgl_kernel/deepseek_v4/topk_impl.cuh"
+
+#include "csrc/kernels/nvidia/others/sglang/main/topk/topk_wrapper.h"
+#include "csrc/utils/nvidia/assert.h"
 #include "csrc/utils/nvidia/cuda_utils.h"
 
-#include <cooperative_groups.h>
-#include <cfloat>
+#include <cassert>
+#include <climits>
 #include <cstdint>
 
 namespace llm_kernels::nvidia::topk {
 
-// ---------------------------------------------------------------------------
-// One-shot helper: set the dynamic-SMEM limit for a kernel (idempotent).
-// ---------------------------------------------------------------------------
-template <auto* f, size_t kMaxDynamicSMEM>
-void setup_kernel_smem_once() {
-  [[maybe_unused]] static const auto result = [] {
-    const auto fptr = reinterpret_cast<const void*>(f);
-    return ::cudaFuncSetAttribute(fptr, ::cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxDynamicSMEM);
-  }();
-}
+namespace impl = device::topk;
+using impl::TopKProblem;
 
-namespace impl = ::device::top512;
-
-// Template aliases parameterized on K_VAL (supported: 512, 1024)
-template <uint32_t K_VAL>
-using Large_t = impl::ClusterTopK<K_VAL>;
-template <uint32_t K_VAL>
-using Medium_t = impl::StreamingTopK<K_VAL>;
-template <uint32_t K_VAL>
-using Small_t = impl::RegisterTopK<K_VAL>;
-
-// Metadata layout is identical for all K values (does not depend on K).
-using Metadata = typename Large_t<512>::Metadata;
-
-constexpr uint32_t kBlockSize = impl::kBlockSize;
-constexpr uint32_t kNumClusters = 15;  // based on hardware limits
-template <uint32_t K_VAL>
-inline constexpr uint32_t kClusterSize_v = Large_t<K_VAL>::kClusterSize;
-template <uint32_t K_VAL>
-inline constexpr uint32_t kMax2PassLength_v = Small_t<K_VAL>::kMax2PassLength;
-template <uint32_t K_VAL>
-inline constexpr uint32_t kMaxSupportedLength_v = Large_t<K_VAL>::kMaxLength;
-
-/// Common metadata lives at metadata[0] (first row of the [batch_size+1, 4] tensor).
-/// Per-item metadata starts at metadata[1..batch_size]. The plan kernel writes both.
-struct alignas(16) GlobalMetadata {
-  uint32_t cluster_threshold;  // decided per-batch in plan kernel
-  uint32_t num_cluster_items;  // N = number of items routed to the cluster path
-  uint32_t reserved[2];
+enum class TopKMode {
+  INDICES,      ///< raw selected indices into `out`; `page_table` unused
+  PAGE_TABLE,   ///< page-table-transformed indices into `out`
+  DUAL_OUTPUT,  ///< page-table-transformed indices into `out` and raw indices into `raw_indices`
 };
-static_assert(sizeof(GlobalMetadata) == sizeof(Metadata), "layout: row 0 must occupy one Metadata-sized slot");
 
-// Cluster size is the same (8) for all K values
-constexpr uint32_t kClusterSize = 8;
+using Register2 = impl::TopKRegister<2>;  // <= 8192, register-resident, 1 read
+using Register4 = impl::TopKRegister<4>;  // <= 16384, register-resident, 1 read
+using Streaming = impl::TopKStreaming;
 
-// optimize occupancy for prefill
-#define SMALL_TOPK_KERNEL __global__ __launch_bounds__(kBlockSize, 2)
-// cluster at y dim — requires SM 90+ (Hopper); stripped for older architectures.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#  define LARGE_CLUSTER __cluster_dims__(1, kClusterSize, 1)
-#else
-#  define LARGE_CLUSTER /* no cluster support */
-#endif
-// stage-1 is persistent cluster, and shared memory usage is huge (can not 2)
-#define LARGE_TOPK_STAGE_1 __global__ __launch_bounds__(kBlockSize, 1) LARGE_CLUSTER
-// stage-2 is non-persistent non-cluster, with less shared memory and higher occupancy
-#define LARGE_TOPK_STAGE_2 __global__ __launch_bounds__(kBlockSize, 2)
-// fused into 1 stage when batch-size <= kNumPersistentClusters
-#define FUSED_COMBINE_KERNEL __global__ __launch_bounds__(kBlockSize, 1) LARGE_CLUSTER
-// plan runs once as a single block before the combine kernels
-#define PLAN_KERNEL __global__ __launch_bounds__(kBlockSize, 1)
+constexpr uint32_t kBlockSize = impl::TopKConfig::kBlockSize;
+constexpr uint32_t kOccupancy = impl::TopKConfig::kOccupancy;
+constexpr uint32_t kReg2MaxSeqLen = Register2::kMaxSeqLen;  // 8192
+constexpr uint32_t kReg4MaxSeqLen = Register4::kMaxSeqLen;  // 16384
 
-template <uint32_t K_VAL>
-struct TopKParams {
-  const uint32_t* __restrict__ seq_lens;
+#define TOPK_KERNEL __global__ __launch_bounds__(kBlockSize, kOccupancy)
+
+/// Metadata tensor rows (each 8 B / 2 int32). Row 0 is the global plan result;
+/// rows 1..N are the (batch_id, seq_len) of items routed to the cluster pool.
+struct alignas(8) GlobalMetadata {
+  uint32_t cluster_threshold;
+  uint32_t num_cluster_items;  // N = number of items routed to the cluster pool
+};
+struct alignas(8) PlanItem {
+  uint32_t batch_id;
+  uint32_t seq_len;
+};
+static_assert(sizeof(GlobalMetadata) == 2 * sizeof(int32_t) && sizeof(PlanItem) == sizeof(GlobalMetadata));
+
+// Layout name kept for topk_wrapper.cu (declared in topk_wrapper.h as `Metadata`).
+using Metadata = PlanItem;
+
+struct PageTransform {
+  const int32_t* __restrict__ page_table;
+  uint32_t page_bits;
+  int32_t* __restrict__ raw_out;  // the row's raw output, written in DUAL_OUTPUT only
+
+  SGL_DEVICE int32_t page_to_indices(uint32_t i) const {
+    const uint32_t mask = (1u << page_bits) - 1u;
+    return (page_table[i >> page_bits] << page_bits) | (i & mask);
+  }
+};
+
+struct TopKLaunchParams {
   const float* __restrict__ scores;
+  const int32_t* __restrict__ seq_lens;
   const int32_t* __restrict__ page_table;
   int32_t* __restrict__ page_indices;
+  int32_t* __restrict__ raw_indices;          // DUAL_OUTPUT only, nullptr otherwise
+  const PlanItem* __restrict__ metadata;      // [0]=GlobalMetadata, [1+i]=PlanItem
+  const int32_t* __restrict__ batch_indices;  // [num_works] work_id -> batch_id for page_table; nullptr => decode
   int64_t score_stride;
   int64_t page_table_stride;
-  uint8_t* __restrict__ workspace;  // [batch, kWorkspaceBytes] -- internally allocated
-  /// Pointer to the full metadata tensor: metadata[0] is GlobalMetadata, metadata[1..]
-  /// are per-item entries (at most kNumClusters * rounds of them).
-  const Metadata* __restrict__ metadata = nullptr;
-  int64_t workspace_stride;  // bytes per batch
-  uint32_t batch_size;
+  uint32_t topk;
   uint32_t page_bits;
-  const int32_t* __restrict__ batch_indices = nullptr;  // [num_works], maps work_id -> batch_id for page_table
-  uint32_t extend_len = 0;  // tokens per batch in decode (0 = use batch_indices)
+  uint32_t cluster_floor;  // seq_len > this routes to the cluster path (batch-aware, host-set)
+  uint32_t batch_size;
+  uint32_t
+      extend_len;  // decode: tokens per batch (work_id / extend_len => batch_id); ignored if batch_indices != nullptr
 
-  SGL_DEVICE const float* get_scores(const uint32_t batch_id) const { return scores + batch_id * score_stride; }
-  SGL_DEVICE uint32_t get_batch_id(const uint32_t work_id) const {
+  SGL_DEVICE const GlobalMetadata& global() const { return *reinterpret_cast<const GlobalMetadata*>(metadata); }
+  SGL_DEVICE uint32_t cluster_threshold() const { return global().cluster_threshold; }
+  SGL_DEVICE const PlanItem& item(uint32_t i) const { return metadata[1 + i]; }
+  SGL_DEVICE int32_t* get_output_ptr(uint32_t work_id) const {
+    return page_indices + work_id * static_cast<int64_t>(topk);
+  }
+  // work_id -> batch_id: batch_indices lookup (prefill) or work_id/extend_len (decode).
+  SGL_DEVICE uint32_t get_batch_id(uint32_t work_id) const {
     if (batch_indices != nullptr) {
       return static_cast<uint32_t>(batch_indices[work_id]);
     }
     return (extend_len > 0) ? (work_id / extend_len) : work_id;
   }
-  SGL_DEVICE impl::TransformParams get_transform(const uint32_t work_id, int32_t* indices) const {
-    const uint32_t bid = get_batch_id(work_id);
+  SGL_DEVICE PageTransform get_transform(uint32_t work_id) const {
+    const auto bid = get_batch_id(work_id);
     return {
-        .page_table = page_table + bid * page_table_stride,
-        .indices_in = indices,
-        .indices_out = page_indices + work_id * K_VAL,
-        .page_bits = page_bits,
+        page_table == nullptr ? nullptr : page_table + bid * page_table_stride,
+        page_bits,
+        raw_indices == nullptr ? nullptr : raw_indices + work_id * static_cast<int64_t>(topk),
     };
   }
-  SGL_DEVICE const GlobalMetadata& get_global_metadata() const {
-    return *reinterpret_cast<const GlobalMetadata*>(metadata);
+  SGL_DEVICE TopKProblem problem(uint32_t work_id, uint32_t seq_len) const {
+    return TopKProblem{
+        .in = scores + work_id * score_stride,
+        .out = get_output_ptr(work_id),
+        .topk = topk,
+        .seq_len = seq_len,
+    };
   }
-  SGL_DEVICE const Metadata& get_item_metadata(uint32_t work_id) const {
-    return metadata[1 + work_id];  // +1 to skip the GlobalMetadata row
+  SGL_DEVICE TopKProblem problem(uint32_t work_id) const {
+    return this->problem(work_id, static_cast<uint32_t>(seq_lens[work_id]));
   }
 };
 
-template <uint32_t K_VAL>
-SGL_DEVICE uint2 partition_work(uint32_t length, uint32_t rank) {
-  constexpr uint32_t kTMAAlign = 4;
-  constexpr uint32_t kCS = kClusterSize_v<K_VAL>;
-  const auto total_units = (length + kTMAAlign - 1) / kTMAAlign;
-  const auto base = total_units / kCS;
-  const auto extra = total_units % kCS;
-  const auto local_units = base + (rank < extra ? 1u : 0u);
-  const auto offset_units = rank * base + min(rank, extra);
-  const auto offset = offset_units * kTMAAlign;
-  const auto finish = min(offset + local_units * kTMAAlign, length);
-  return {offset, finish - offset};
+template <typename F>
+SGL_DEVICE void for_each_item(uint32_t topk, const F& f) {
+  static_assert(kMaxTopK % kBlockSize == 0);
+  constexpr uint32_t kNumElems = kMaxTopK / kBlockSize;
+#pragma unroll
+  for (uint32_t i = 0; i < kNumElems; ++i) {
+    if (const auto tx = i * kBlockSize + threadIdx.x; tx < topk) {
+      __builtin_assume(tx < kMaxTopK);
+      f(tx, i);
+    }
+  }
 }
 
-/// Persistent scheduler. A single block:
-///  1. Decides a cluster_threshold from the real seq_lens distribution (or
-///     uses the caller-supplied `static_cluster_threshold` when non-zero).
-///  2. Writes that threshold + N into metadata[0] (the GlobalMetadata row).
-///  3. Compacts items with seq_len > threshold into metadata[1..N+1), laid out
-///     to match the persistent consumer's round-robin stride (kNumClusters).
-///     Entries for clusters that get no work are zero-filled.
-template <uint32_t K_VAL>
-PLAN_KERNEL void topk_plan(const uint32_t* __restrict__ seq_lens, Metadata* __restrict__ metadata,
-                           const uint32_t batch_size, const uint32_t static_cluster_threshold) {
-  // Candidate thresholds, strictly increasing. Picked to give the auto-heuristic
-  // reasonable granularity without needing a full sort. Must all be >= kMax2PassLength.
+template <bool kPDL, TopKMode kMode>
+SGL_DEVICE void trivial_transform(const TopKProblem& problem, const PageTransform& transform) {
+  PDLWaitPrimary<kPDL>();
+  PDLTriggerSecondary<kPDL>();
+  for_each_item(problem.topk, [&](uint32_t tx, uint32_t) {
+    if constexpr (kMode == TopKMode::INDICES) {
+      problem.out[tx] = tx < problem.seq_len ? static_cast<int32_t>(tx) : -1;
+    } else {
+      problem.out[tx] = tx < problem.seq_len ? transform.page_to_indices(tx) : -1;
+      if constexpr (kMode == TopKMode::DUAL_OUTPUT) {
+        transform.raw_out[tx] = tx < problem.seq_len ? static_cast<int32_t>(tx) : -1;
+      }
+    }
+  });
+}
 
+template <TopKMode kMode>
+SGL_DEVICE void paged_transform(const TopKProblem& problem, int32_t* out, const PageTransform& transform) {
+  static_assert(kMode != TopKMode::INDICES, "paged_transform requires page-table output");
+  static_assert(kMaxTopK % kBlockSize == 0);
+  constexpr uint32_t kNumElems = kMaxTopK / kBlockSize;
+  int32_t indices[kNumElems];
+  for_each_item(problem.topk, [&](uint32_t tx, uint32_t i) {
+    // load into register at once
+    indices[i] = problem.out[tx];
+  });
+  for_each_item(problem.topk, [&](uint32_t tx, uint32_t i) {
+    // safe write to output
+    out[tx] = indices[i] >= 0 ? transform.page_to_indices(indices[i]) : -1;
+    if constexpr (kMode == TopKMode::DUAL_OUTPUT) transform.raw_out[tx] = indices[i];
+  });
+}
+
+/**
+ * \brief Main kernel for the short items and epilogue of long items.
+ * \tparam kPDL whether to use PDL to synchronize with the cluster kernel (if any)
+ * \tparam kLevel:
+ * - Level 0: max_seq_len <= 8192           -> trivial + register<2>
+ * - Level 1: max_seq_len <= 16384          -> trivial + register<4>
+ * - Level 2: max_seq_len <= cluster_floor  -> trivial + register<4> + streaming
+ * - Level 3: max_seq_len > cluster_floor   -> + epilogue process of cluster path
+ */
+template <bool kPDL, int kLevel, TopKMode kMode>
+TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKLaunchParams params) {
+  ::device::topk::enable_smem_spilling();
+  constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
+  constexpr bool kHandleCluster = (kLevel == 3);
+  // Only the cluster path consumes the cluster kernel's output, so only it waits
+  // on that kernel (kPDLFinal). Every other path waits at most on the indexer
+  // (kPDLEarly) and must not be held on an SM slot until the long-running
+  // persistent pool retires -- that would serialize the short items behind it.
+  constexpr bool kPDLEarly = kPDL && !kHandleCluster;
+  constexpr bool kPDLFinal = kPDL && kHandleCluster;
+  __shared__ impl::MaxSmem<Register2::Smem, Register4::Smem, Streaming::Smem> smem;
+  __shared__ int32_t s_topk_indices[kMaxTopK];
+
+  const auto bx = blockIdx.x;
+  auto problem = params.problem(bx);
+  if (problem.seq_len <= problem.topk) {
+    return trivial_transform<kPDLEarly, kMode>(problem, params.get_transform(bx));
+  }
+  if constexpr (kNeedStaging) {
+    problem.out = s_topk_indices;  // write into stage buffer in smem first
+  }
+
+  // non-trivial path: dispatch based on level and seq_len
+  if constexpr (kLevel == 0) {
+    __builtin_assume(problem.seq_len <= kReg2MaxSeqLen);
+    Register2::forward<kPDL>(problem, &smem);
+  } else if constexpr (kLevel == 1) {
+    __builtin_assume(problem.seq_len <= kReg4MaxSeqLen);
+    Register4::forward<kPDL>(problem, &smem);  // max_seq_len <= 16384 guarantees seq <= 16384
+  } else {
+    const auto cluster_threshold = kHandleCluster ? params.cluster_threshold() : UINT_MAX;
+    static_assert(kLevel == 2 || kLevel == 3, "we only support level = 0,1,2,3 now");
+    if (problem.seq_len <= kReg4MaxSeqLen) {
+      Register4::forward<kPDLEarly>(problem, &smem);
+    } else if (problem.seq_len <= cluster_threshold) {
+      Streaming::forward<kPDLEarly>(problem, &smem);
+    } else {
+      // Cluster path: the pool already selected into our output row; the only
+      // work left is the epilogue, so this is the one path that waits for it.
+      if constexpr (kNeedStaging) {
+        PDLWaitPrimary<kPDLFinal>();
+        problem.out = params.get_output_ptr(bx);  // in-place transform
+        PDLTriggerSecondary<kPDL>();
+        return paged_transform<kMode>(problem, problem.out, params.get_transform(bx));
+      } else {
+        return PDLTriggerSecondary<kPDL>();
+      }
+    }
+  }
+
+  PDLTriggerSecondary<kPDL>();
+  if constexpr (kNeedStaging) {
+    __syncthreads();
+    paged_transform<kMode>(problem, params.get_output_ptr(bx), params.get_transform(bx));
+  }
+}
+
+#if SUPPORT_CLUSTER
+
+// Upstream tunes this per arch via SGL_TOPK_V2_MAX_C8_OCC2 (33 on B200, 30 on
+// H200); Ksana builds SM90a only, where 15 clusters * occupancy 2 = 30.
+constexpr uint32_t kNumPersistentClusters = 15 * kOccupancy;
+constexpr uint32_t kClusterMaxBatch = 512;
+#  define CLUSTER_TOPK_KERNEL TOPK_KERNEL __cluster_dims__(1, kClusterSize, 1)
+
+/**
+ * \brief Persistent cluster kernel for the items the plan routed to the pool;
+ * topk_main_kernel handles the rest.
+ */
+template <bool kPDL, uint32_t kClusterSize>
+CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ TopKLaunchParams params) {
+  ::device::topk::enable_smem_spilling();
+  using ClusterN = impl::TopKCluster<kClusterSize>;
+  __shared__ impl::MaxSmem<typename ClusterN::Smem> smem;
+  const auto bx = blockIdx.x;
+  const auto num_cluster_items = params.global().num_cluster_items;
+  PDLWaitPrimary<kPDL>();
+  if (bx >= params.batch_size) return;
+  PDLTriggerSecondary<kPDL>();
+  auto idx = static_cast<int32_t>(num_cluster_items - 1 - bx);
+#  pragma unroll 1
+  while (idx >= 0) {
+    const auto it = params.item(idx);
+    const auto problem = params.problem(it.batch_id, it.seq_len);
+    ClusterN::template forward<false>(problem, &smem);
+    idx -= kNumPersistentClusters;
+    if (idx >= 0) __syncthreads();
+  }
+}
+
+template <bool kPDL, TopKMode kMode, uint32_t kClusterSize, uint32_t kOccupancy>
+CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__ TopKLaunchParams params) {
+  ::device::topk::enable_smem_spilling();
+  constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
+  const auto bx = blockIdx.x;
+  const auto by = blockIdx.y;
+  auto problem = params.problem(bx);
+  __shared__ int32_t s_topk_indices[kMaxTopK];
+  using ClusterN = impl::TopKCluster<kClusterSize>;
+  __shared__ impl::MaxSmem<Register4::Smem, Streaming::Smem, typename ClusterN::Smem> smem;
+
+  // randomly elect one worker rank to avoid workload imbalance
+  const auto worker_rank = bx % kClusterSize;
+  if (problem.seq_len <= problem.topk) {
+    if (by != worker_rank) return;
+    return trivial_transform<kPDL, kMode>(problem, params.get_transform(bx));
+  }
+
+  if constexpr (kNeedStaging) {
+    problem.out = s_topk_indices;  // write into stage buffer in smem first
+  }
+  // for small batch, we will fuse in the cluster case
+  if (problem.seq_len <= kReg4MaxSeqLen) {
+    if (by != worker_rank) return;
+    Register4::forward<kPDL>(problem, &smem);
+  } else if (problem.seq_len <= params.cluster_floor) {
+    if (by != worker_rank) return;
+    Streaming::forward<kPDL>(problem, &smem);
+  } else {
+    auto cluster = cooperative_groups::this_cluster();
+    if constexpr (kNeedStaging) {
+      problem.out = cluster.map_shared_rank(s_topk_indices, 0);
+    }
+    ClusterN::forward<kPDL>(problem, &smem);
+    if constexpr (kNeedStaging) {
+      PDLTriggerSecondary<kPDL>();
+      cluster.sync();
+      if (by != 0) return;
+      problem.out = s_topk_indices;
+      return paged_transform<kMode>(problem, params.get_output_ptr(bx), params.get_transform(bx));
+    } else {
+      return PDLTriggerSecondary<kPDL>();
+    }
+  }
+
+  PDLTriggerSecondary<kPDL>();
+  if constexpr (kNeedStaging) {
+    __syncthreads();
+    paged_transform<kMode>(problem, params.get_output_ptr(bx), params.get_transform(bx));
+  }
+}
+
+// --- Plan: choose cluster_threshold from the seq_len distribution -----------
+__global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
+    const uint32_t* __restrict__ seq_lens,
+    PlanItem* __restrict__ metadata,  // [0]=GlobalMetadata, [1+i]=PlanItem
+    const uint32_t batch_size, const int32_t static_cluster_threshold) {
+  // Candidate (threshold T_j, cap_j) pairs, T strictly increasing. The plan lowers
+  // cluster_threshold to T_j while #(items with seq_len > T_j) <= cap_j, so cap_j
+  // bounds how many long items go to the persistent pool. The pool runs N items in
+  // ceil(N / kNumPersistentClusters) waves; the longer the seq the more waves pay
+  // off (streaming a single block over a long item is very slow), so cap_j is the
+  // measured cluster-vs-streaming crossover (B200, occ2) and GROWS with T -- a flat
+  // cap = pool size only fits the shortest (~98K, one-wave) bucket. (Plan is tunable.)
   struct Pair {
     uint32_t threshold;
     uint32_t max_batch_size;
   };
-  /// NOTE: only tuned on B200
   constexpr Pair kCandidates[] = {
-      {32768, 30}, {40960, 45}, {49152, 45}, {65536, 60}, {98304, 60}, {131072, 75}, {196608, 90}, {262144, 105},
+      {65536, 30},    // (65536,98304]
+      {98304, 45},    // (98304,131072]
+      {131072, 60},   // (131072,196608]
+      {196608, 80},   // (196608,262144]
+      {262144, 112},  // (262144,393216]
+      {393216, 128},  // (393216,inf): longest -- worth many pool waves; this
+                      // threshold lets overloaded ~280-393K batches still stream
   };
   constexpr uint32_t kNumCandidates = sizeof(kCandidates) / sizeof(kCandidates[0]);
-  constexpr uint32_t kMinBatchSize = kCandidates[0].max_batch_size;
-  static_assert(kCandidates[0].threshold == kMax2PassLength_v<K_VAL>);
-  static_assert(kCandidates[kNumCandidates - 1].threshold == kMaxSupportedLength_v<K_VAL>);
 
-  __shared__ uint32_t s_count;  // final N after compaction
   __shared__ uint32_t s_counts[kNumCandidates];
   __shared__ uint32_t s_threshold;
+  __shared__ uint32_t s_count;
 
   const auto tx = threadIdx.x;
-  if (tx == 0) s_count = 0;
   if (tx < kNumCandidates) s_counts[tx] = 0;
+  if (tx == 0) s_count = 0;
   __syncthreads();
 
-  // --- Phase 1: decide threshold ------------------------------------------
-  if (static_cluster_threshold > 0) {
+  if (static_cluster_threshold >= 0) {
     if (tx == 0) s_threshold = static_cluster_threshold;
-  } else if (batch_size <= kMinBatchSize) {
-    if (tx == 0) s_threshold = kMax2PassLength_v<K_VAL>;  // always prefer cluster
   } else {
-    // Count items above each candidate threshold. Monotonically non-increasing in T.
     for (uint32_t i = tx; i < batch_size; i += kBlockSize) {
-      const uint32_t sl = seq_lens[i];
-      assert(sl <= kMaxSupportedLength_v<K_VAL>);
+      const uint32_t seq_len = seq_lens[i];
       uint32_t count = 0;
-#pragma unroll
+#  pragma unroll
       for (uint32_t j = 0; j < kNumCandidates; ++j) {
-        count += (sl > kCandidates[j].threshold ? 1 : 0);
+        count += (seq_len > kCandidates[j].threshold ? 1 : 0);
       }
-      if (count > 0) {
-        atomicAdd(&s_counts[count - 1], 1);
-      }
+      if (count > 0) atomicAdd(&s_counts[count - 1], 1);
     }
     __syncthreads();
     if (tx == 0) {
       uint32_t accum = 0;
-      uint32_t chosen = kMaxSupportedLength_v<K_VAL>;
-#pragma unroll
+      uint32_t chosen = kCandidates[kNumCandidates - 1].threshold;
+#  pragma unroll
       for (uint32_t i = 0; i < kNumCandidates; ++i) {
         const auto j = kNumCandidates - 1 - i;
-        accum += s_counts[j];
-        /// NOTE: `accum` increasing, while `max_batch_size` decreasing
+        accum += s_counts[j];  // # items with seq_len > kCandidates[j].threshold
         if (accum > kCandidates[j].max_batch_size) break;
         chosen = kCandidates[j].threshold;
       }
@@ -237,258 +412,144 @@ PLAN_KERNEL void topk_plan(const uint32_t* __restrict__ seq_lens, Metadata* __re
     }
   }
   __syncthreads();
-  // sanity check: below 2 pass threshold, must fits in small path
-  const auto cluster_threshold = max(s_threshold, kMax2PassLength_v<K_VAL>);
 
-  // --- Phase 2: compact items with seq_len > threshold into metadata[1..] -
-  // Per-item rows live at metadata[1 + pos]; metadata[0] is the GlobalMetadata row.
+  constexpr uint32_t kClusterFloor = 32768;  // a very loose lower bound on threshold
+  const auto cluster_threshold = max(s_threshold, kClusterFloor);
+
+  // Compact items with seq_len > threshold into metadata[1..N]: their batch ids
+  // are the work list the persistent cluster pool fetches.
   for (uint32_t i = tx; i < batch_size; i += kBlockSize) {
-    const uint32_t sl = seq_lens[i];
-    if (sl > cluster_threshold) {
+    const uint32_t seq_len = seq_lens[i];
+    assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
+    if (seq_len > cluster_threshold) {
       const auto pos = atomicAdd(&s_count, 1);
-      metadata[1 + pos] = {i, sl, false};
+      metadata[1 + pos] = {i, seq_len};
     }
   }
   __syncthreads();
-  const auto N = s_count;
-
-  // --- Phase 3: has_next + sentinels + GlobalMetadata ---------------------
-  for (uint32_t i = tx; i < N; i += kBlockSize) {
-    if (i + kNumClusters < N) metadata[1 + i].has_next = true;
-  }
-  // Zero-fill the first kNumClusters sentinel slots that got no valid entry.
-  if (tx < kNumClusters && tx >= N) metadata[1 + tx] = {0, 0, false};
-  // Write global metadata (row 0).
   if (tx == 0) {
     auto* g = reinterpret_cast<GlobalMetadata*>(metadata);
-    *g = {
-        .cluster_threshold = cluster_threshold,
-        .num_cluster_items = N,
-        .reserved = {0, 0},
-    };
+    *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = s_count};
   }
 }
 
-template <uint32_t K_VAL>
-SMALL_TOPK_KERNEL void  // short context
-topk_short_transform(const __grid_constant__ TopKParams<K_VAL> params) {
-  using Small = Small_t<K_VAL>;
-  alignas(128) extern __shared__ uint8_t smem[];
-  __shared__ int32_t s_topk_indices[K_VAL];
-  const auto batch_id = blockIdx.x;
-  const auto seq_len = params.seq_lens[batch_id];
-  const auto transform = params.get_transform(batch_id, s_topk_indices);
-  // trivial case
-  if (seq_len <= K_VAL) {
-    impl::trivial_transform(transform, seq_len, K_VAL);
-  } else {
-    Small::run(params.get_scores(batch_id), s_topk_indices, seq_len, smem, /*use_pdl=*/true);
-    PDLTriggerSecondary<true>();
-    Small::transform(transform);
-  }
-}
-
-template <uint32_t K_VAL>
-LARGE_TOPK_STAGE_1 void  // long context, middle to large batch size
-topk_combine_preprocess(const __grid_constant__ TopKParams<K_VAL> params) {
-  using Large = Large_t<K_VAL>;
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
-  alignas(128) extern __shared__ uint8_t smem[];
-  __shared__ int32_t s_topk_indices[K_VAL];
-  uint32_t work_id = blockIdx.x;
-  uint32_t batch_id;
-  uint32_t seq_len;
-  bool has_next;
-  uint32_t length;
-  uint32_t offset;
-  const auto cluster_rank = blockIdx.y;
-
-  const auto prefetch_metadata = [&] {
-    const auto metadata = params.get_item_metadata(work_id);
-    batch_id = metadata.batch_id;
-    seq_len = metadata.seq_len;
-    has_next = metadata.has_next;
-    work_id += kNumClusters;  // advance to the next item for this cluster
-  };
-  const auto launch_prologue = [&] {
-    const auto partition = partition_work<K_VAL>(seq_len, cluster_rank);
-    offset = partition.x;
-    length = partition.y;
-    Large::stage1_prologue(params.get_scores(batch_id) + offset, length, smem);
-  };
-
-  PDLWaitPrimary<true>();
-  PDLTriggerSecondary<true>();
-
-  prefetch_metadata();
-  if (seq_len == 0) return;
-  Large::stage1_init(smem);
-  launch_prologue();
-  while (true) {
-    const auto this_length = length;
-    const auto this_offset = offset;
-    const auto need_prefetch = has_next;
-    const auto transform = params.get_transform(batch_id, s_topk_indices);
-    const auto ws = params.workspace + batch_id * params.workspace_stride;
-    if (need_prefetch) prefetch_metadata();
-    Large::stage1(s_topk_indices, this_length, smem, /*reuse=*/true);
-    if (need_prefetch) launch_prologue();
-    Large::stage1_epilogue(transform, this_offset, ws, smem);
-    if (!need_prefetch) break;
-  }
-#else
-  // Cluster path not available on SM < 90; should not be reached at runtime.
-  __trap();
-#endif
-}
-
-template <uint32_t K_VAL>
-LARGE_TOPK_STAGE_2 void  // long context, middle to large batch size
-topk_combine_transform(const __grid_constant__ TopKParams<K_VAL> params) {
-  using Large = Large_t<K_VAL>;
-  using Medium = Medium_t<K_VAL>;
-  using Small = Small_t<K_VAL>;
-  alignas(128) extern __shared__ uint8_t smem[];
-  __shared__ int32_t s_topk_indices[K_VAL];
-  const auto batch_id = blockIdx.x;
-  const auto seq_len = params.seq_lens[batch_id];
-  const auto cluster_threshold = params.get_global_metadata().cluster_threshold;
-  const auto transform = params.get_transform(batch_id, s_topk_indices);
-  if (seq_len <= K_VAL) {
-    impl::trivial_transform(transform, seq_len, K_VAL);
-  } else if (seq_len <= kMax2PassLength_v<K_VAL>) {
-    if (seq_len <= Small::kMax1PassLength) {
-      Small::run(params.get_scores(batch_id), s_topk_indices, seq_len, smem);
-    } else {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
-      __syncwarp();
-      Small::run<true>(params.get_scores(batch_id), s_topk_indices, seq_len, smem);
-#else
-      // 2-pass RegisterTopK requires TMA (SM 90+); not available on this arch.
-      __trap();
-#endif
-    }
-    Small::transform(transform);
-  } else if (seq_len <= cluster_threshold) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
-    Medium::run(params.get_scores(batch_id), seq_len, s_topk_indices, smem);
-    Medium::transform(transform, smem);
-#else
-    // StreamingTopK requires TMA (SM 90+); not available on this arch.
-    __trap();
-#endif
-  } else {
-    const auto ws = params.workspace + batch_id * params.workspace_stride;
-    PDLWaitPrimary<true>();
-    Large::transform(transform, ws, smem);
-  }
-}
-
-template <uint32_t K_VAL>
-FUSED_COMBINE_KERNEL void  // long context, small batch size
-topk_fused_transform(const __grid_constant__ TopKParams<K_VAL> params) {
-  using Large = Large_t<K_VAL>;
-  using Small = Small_t<K_VAL>;
-  alignas(128) extern __shared__ uint8_t smem[];
-  __shared__ int32_t s_topk_indices[K_VAL];
-  const auto batch_id = blockIdx.x;
-  const auto cluster_rank = blockIdx.y;
-  const auto seq_len = params.seq_lens[batch_id];
-  const auto transform = params.get_transform(batch_id, s_topk_indices);
-  if (seq_len <= K_VAL) {
-    if (cluster_rank != 0) return;  // only first rank work
-    impl::trivial_transform(transform, seq_len, K_VAL);
-  } else if (seq_len <= Small::kMax1PassLength) {
-    if (cluster_rank != 0) return;  // only first rank work
-    Small::run(params.get_scores(batch_id), s_topk_indices, seq_len, smem, /*use_pdl=*/true);
-    Small::transform(transform);
-  } else {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
-    const auto [offset, length] = partition_work<K_VAL>(seq_len, cluster_rank);
-    const auto ws = params.workspace + batch_id * params.workspace_stride;
-    Large::stage1_init(smem);
-    PDLWaitPrimary<true>();
-    Large::stage1_prologue(params.get_scores(batch_id) + offset, length, smem);
-    Large::stage1(s_topk_indices, length, smem);
-    Large::stage1_epilogue(transform, offset, ws, smem);
-    cooperative_groups::this_cluster().sync();
-    if (cluster_rank != 0) return;  // only first rank do the stage-2
-    Large::transform(transform, ws, smem);
-#else
-    // Cluster path not available on SM < 90; should not be reached at runtime.
-    __trap();
-#endif
-  }
-}
+#endif  // SUPPORT_CLUSTER
 
 // ---------------------------------------------------------------------------
-// Host launcher: replaces the stripped CombinedTopKKernel::plan +
-// CombinedTopKKernel::transform pair.
+// Host launcher.
 //
-// Template parameter K_VAL: top-K value (512, 1024, or 2048).
+// Layout notes:
+//   - `metadata` must have room for (batch_size + 1) PlanItem entries (i.e.
+//     (batch_size + 1) * 2 int32_t). Row 0 is written by topk_plan_cluster as
+//     GlobalMetadata; rows 1..N are the compacted long-item work list.
+//   - `page_size` must be a power of two.
+//   - `topk` must be in (0, kMaxTopK].
+//   - `score_stride` must be a multiple of 4 (16 B vectorized load).
+//   - `raw_indices` is optional; pass nullptr to skip the raw-index output.
+//   - `batch_indices` is optional; pass nullptr to fall back to
+//     `work_id / extend_len` (decode). When non-null it maps each work row
+//     directly to its batch (prefill).
+//   - `static_cluster_threshold`: -1 = auto-select.
 // ---------------------------------------------------------------------------
-template <uint32_t K_VAL>
-inline void launch_topk_v2(const uint32_t* seq_lens, const float* scores, const int32_t* page_table,
-                           int32_t* page_indices, int64_t score_stride, int64_t page_table_stride, uint8_t* workspace,
-                           Metadata* metadata, int64_t workspace_stride_bytes, uint32_t batch_size,
-                           uint32_t page_bits, uint32_t max_seq_len, uint32_t static_cluster_threshold,
-                           const int32_t* batch_indices, uint32_t extend_len, cudaStream_t stream) {
-  using Large = Large_t<K_VAL>;
-  using Medium = Medium_t<K_VAL>;
-  using Small = Small_t<K_VAL>;
+template <TopKMode kMode>
+inline void launch_topk_v2_dispatch(const TopKLaunchParams& params, const uint32_t* seq_lens, PlanItem* metadata,
+                                    uint32_t batch_size, uint32_t max_seq_len, int32_t static_cluster_threshold,
+                                    bool use_cluster, cudaStream_t stream) {
+  constexpr bool kUsePDL = true;
 
-  constexpr size_t kStage1SMEM = sizeof(typename Large::Smem) + 128;
-  constexpr size_t kStage2SMEM =
-      (sizeof(typename Small::Smem) > sizeof(typename Medium::Smem) ? sizeof(typename Small::Smem) : sizeof(typename Medium::Smem)) + 128;
-  constexpr size_t kFusedSMEM = kStage1SMEM > kStage2SMEM ? kStage1SMEM : kStage2SMEM;
-
-  // Set dynamic SMEM limits (each static initializer runs exactly once).
-  setup_kernel_smem_once<topk_short_transform<K_VAL>, kStage2SMEM>();
-  setup_kernel_smem_once<topk_combine_transform<K_VAL>, kStage2SMEM>();
-
-  // Detect cluster support at runtime (SM 90+).
-  static const bool has_cluster = (llm_kernels::utils::GetSMVersion() >= 90);
-
-  if (has_cluster) {
-    setup_kernel_smem_once<topk_combine_preprocess<K_VAL>, kStage1SMEM>();
-    setup_kernel_smem_once<topk_fused_transform<K_VAL>, kFusedSMEM>();
+#if SUPPORT_CLUSTER
+  if (use_cluster) {
+    if (batch_size <= kNumPersistentClusters) {
+      constexpr uint32_t kClusterSize = 8;
+      LAUNCH_KERNEL_WITH_PDL((topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2>),
+                             dim3(batch_size, kClusterSize), kBlockSize, 0, stream, params);
+      return;
+    }
+    constexpr uint32_t kClusterSize = 8;
+    const uint32_t num_clusters = batch_size < kNumPersistentClusters ? batch_size : kNumPersistentClusters;
+    // topk_plan_cluster writes cluster_threshold + compacts the long items.
+    topk_plan_cluster<<<1, kBlockSize, 0, stream>>>(seq_lens, metadata, batch_size, static_cluster_threshold);
+    LAUNCH_KERNEL_WITH_PDL((topk_persistent_cluster_kernel<kUsePDL, kClusterSize>), dim3(num_clusters, kClusterSize),
+                           kBlockSize, 0, stream, params);
+    LAUNCH_KERNEL_WITH_PDL((topk_main_kernel<kUsePDL, /*kLevel=*/3, kMode>), batch_size, kBlockSize, 0, stream, params);
+    return;
   }
+#endif
+  if (max_seq_len <= kReg2MaxSeqLen) {
+    LAUNCH_KERNEL_WITH_PDL((topk_main_kernel<kUsePDL, /*kLevel=*/0, kMode>), batch_size, kBlockSize, 0, stream, params);
+    return;
+  }
+  if (max_seq_len <= kReg4MaxSeqLen) {
+    LAUNCH_KERNEL_WITH_PDL((topk_main_kernel<kUsePDL, /*kLevel=*/1, kMode>), batch_size, kBlockSize, 0, stream, params);
+    return;
+  }
+  LAUNCH_KERNEL_WITH_PDL((topk_main_kernel<kUsePDL, /*kLevel=*/2, kMode>), batch_size, kBlockSize, 0, stream, params);
+}
 
-  const TopKParams<K_VAL> params = {
-      .seq_lens = seq_lens,
+inline void launch_topk_v2(const uint32_t* seq_lens, const float* scores, const int32_t* page_table,
+                           int32_t* page_indices, int32_t* raw_indices, int64_t score_stride, int64_t page_table_stride,
+                           PlanItem* metadata, uint32_t batch_size, uint32_t topk, uint32_t page_size,
+                           uint32_t max_seq_len, int32_t static_cluster_threshold, const int32_t* batch_indices,
+                           uint32_t extend_len, cudaStream_t stream) {
+  // sanity checks.
+  // is_pow2 is a manual replacement for std::has_single_bit (C++20); ctz_u32 replaces std::countr_zero.
+  const auto is_pow2 = [](uint32_t v) -> bool { return v != 0 && (v & (v - 1)) == 0; };
+  const auto ctz_u32 = [](uint32_t v) -> uint32_t {
+    // page_size is guaranteed pow-of-2 non-zero above; __builtin_ctz is well-defined.
+    return static_cast<uint32_t>(__builtin_ctz(v));
+  };
+  KLLM_KERNEL_CHECK_WITH_INFO(is_pow2(page_size), "launch_topk_v2: page_size (%u) must be a power of 2", page_size);
+  KLLM_KERNEL_CHECK_WITH_INFO(score_stride % 4 == 0,
+                              "launch_topk_v2: score_stride (%lld) must be a multiple of 4 (16 B vectorized loads)",
+                              static_cast<long long>(score_stride));
+  KLLM_KERNEL_CHECK_WITH_INFO(topk > 0 && topk <= kMaxTopK, "launch_topk_v2: topk (%u) must be in (0, %u]", topk,
+                              kMaxTopK);
+
+  const auto page_bits = ctz_u32(page_size);
+
+  // NOTE: 15 is exactly 0.5 wave which saturates all cluster-8 SMs on Hopper.
+  const auto get_static_cluster_floor = [](uint32_t batch_size) -> uint32_t {
+    return batch_size <= 15 ? 32768 : 65536;
+  };
+
+  const TopKLaunchParams params = {
       .scores = scores,
+      .seq_lens = reinterpret_cast<const int32_t*>(seq_lens),
       .page_table = page_table,
       .page_indices = page_indices,
+      .raw_indices = raw_indices,
+      .metadata = metadata,
+      .batch_indices = batch_indices,
       .score_stride = score_stride,
       .page_table_stride = page_table_stride,
-      .workspace = workspace,
-      .metadata = reinterpret_cast<const Metadata*>(metadata),
-      .workspace_stride = workspace_stride_bytes,
-      .batch_size = batch_size,
+      .topk = topk,
       .page_bits = page_bits,
-      .batch_indices = batch_indices,
+      .cluster_floor = get_static_cluster_floor(batch_size),
+      .batch_size = batch_size,
       .extend_len = extend_len,
   };
 
-  constexpr uint32_t kCS = kClusterSize_v<K_VAL>;
+  // Detect cluster support at runtime on top of the build-time SUPPORT_CLUSTER:
+  // non-cluster builds (and non-cluster GPUs) fall through to the streaming path.
+#if SUPPORT_CLUSTER
+  static const bool has_cluster = (llm_kernels::utils::GetSMVersion() >= 90);
+  const bool use_cluster = has_cluster && (max_seq_len > params.cluster_floor) && (batch_size <= kClusterMaxBatch);
+#else
+  constexpr bool use_cluster = false;
+#endif
 
-  if (max_seq_len <= Small::kMax1PassLength) {
-    // All items fit in the short (register) path — no stage-1 needed.
-    LAUNCH_KERNEL_WITH_PDL(topk_short_transform<K_VAL>, batch_size, kBlockSize, kStage2SMEM, stream, params);
-  } else if (has_cluster && batch_size <= kNumClusters) {
-    // Small batch: fuse stage-1 and stage-2 into one cluster kernel (SM 90+ only).
-    LAUNCH_KERNEL_WITH_PDL(topk_fused_transform<K_VAL>, dim3(batch_size, kCS), kBlockSize, kFusedSMEM, stream, params);
-  } else if (has_cluster) {
-    // Large batch: plan -> stage-1 cluster -> stage-2 (SM 90+ only).
-    topk_plan<K_VAL><<<1, kBlockSize, 0, stream>>>(seq_lens, metadata, batch_size, static_cluster_threshold);
-    const uint32_t num_clusters = batch_size < kNumClusters ? batch_size : kNumClusters;
-    LAUNCH_KERNEL_WITH_PDL(topk_combine_preprocess<K_VAL>, dim3(num_clusters, kCS), kBlockSize, kStage1SMEM, stream, params);
-    LAUNCH_KERNEL_WITH_PDL(topk_combine_transform<K_VAL>, batch_size, kBlockSize, kStage2SMEM, stream, params);
-  } else {
-    // SM < 90 fallback: use plan + stage-2 only.
-    topk_plan<K_VAL><<<1, kBlockSize, 0, stream>>>(seq_lens, metadata, batch_size, static_cluster_threshold);
-    LAUNCH_KERNEL_WITH_PDL(topk_combine_transform<K_VAL>, batch_size, kBlockSize, kStage2SMEM, stream, params);
+  // Dispatch on the page-table contract: absent page_table means "no transform"
+  // (raw indices out), matching upstream's TopKMode selection.
+  if (raw_indices != nullptr) {
+    return launch_topk_v2_dispatch<TopKMode::DUAL_OUTPUT>(params, seq_lens, metadata, batch_size, max_seq_len,
+                                                          static_cluster_threshold, use_cluster, stream);
   }
+  if (page_table != nullptr) {
+    return launch_topk_v2_dispatch<TopKMode::PAGE_TABLE>(params, seq_lens, metadata, batch_size, max_seq_len,
+                                                         static_cluster_threshold, use_cluster, stream);
+  }
+  return launch_topk_v2_dispatch<TopKMode::INDICES>(params, seq_lens, metadata, batch_size, max_seq_len,
+                                                    static_cluster_threshold, use_cluster, stream);
 }
 
 }  // namespace llm_kernels::nvidia::topk

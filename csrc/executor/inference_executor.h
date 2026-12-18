@@ -20,7 +20,7 @@
 #include "pd_v2/public/pd_v2_connector.h"
 #include "runtime/hidden_unit_buffer_pool.h"
 #include "runtime/model_instance.h"
-#include "runtime/weight_instance_inferface.h"
+#include "utils/memory_allocator_interface.h"
 
 #ifdef ENABLE_CUDA
 #  include "executor/nccl_executor_handler.h"
@@ -29,6 +29,8 @@
 namespace ksana_llm {
 
 struct PdV2RuntimeConfig;
+class ModelWeight;
+class GlobalCachePutWorker;
 
 // Used to execute the real forward on device.
 class InferenceExecutor {
@@ -51,7 +53,18 @@ class InferenceExecutor {
   // Stop the executor.
   void Stop();
 
+  // Load model weights. Called by IPC LoadWeight callback.
+  void LoadWeights();
+
+  // 幂等补建 SWA 块分配管理器：布局在模型加载期才注册、晚于 Initialize()，故 LoadWeights() 再问一次。
+  void EnsureSwaBlockAllocatorManager();
+
  private:
+  // EAGLE3 pruned draft: 将驻留 d2t hot-token map 注入 sampler。
+  // 权重不含 eagle3.d2t.hot_token_id（全词表 draft 或非 EAGLE3 模型）时为 no-op；
+  // sampler 尚未构建时经 post-init 回调延迟注入（时序细节见实现处注释）。
+  void InjectEagle3D2TMapIntoSampler(const std::shared_ptr<ModelWeight>& dev_weight);
+
   // pd_v2 引导：委托 pd_v2 层完成 dlopen + connector 创建/初始化
   // （pd_v2::BuildExecutorConnectorConfig + CreateAndInitConnector），随后注册
   // KV-pool 回调；Prefill 角色再建立 per-layer KV-write 基础设施。非 pd_v2 进程为 no-op。
@@ -83,12 +96,19 @@ class InferenceExecutor {
   // manage hidden_unit_buffer, for both standalone and distributed mode.
   std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool_ = nullptr;
 
-  // The model and weight instances, do not support multiple model or lora.
+  // The model instance, does not support multiple model or lora.
   std::shared_ptr<ModelInstance> model_instance_ = nullptr;
-  std::shared_ptr<WeightInstanceInterface> model_weight_ = nullptr;
+
+  // The loaded model weight.
+  std::shared_ptr<BaseWeight> weight_ = nullptr;
+
+  // The allocator shared by the block allocator managers (KV / SWA / mamba).
+  std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = nullptr;
 
   // The block allocator manager, used to manage device memory and kv block.
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;
+  // Separate physical pool for the one-layer MHA Draft cache.
+  std::shared_ptr<BlockAllocatorManager> draft_block_allocator_manager_ = nullptr;
   // The SWA block allocator manager; nullptr when SWA is disabled.
   std::shared_ptr<BlockAllocatorManager> swa_block_allocator_manager_ = nullptr;
   std::shared_ptr<BlockAllocatorManager> mamba_block_allocator_manager_ = nullptr;
@@ -108,6 +128,12 @@ class InferenceExecutor {
 
   // Global cache connector for fetching KV cache from global store
   std::shared_ptr<GlobalCacheConnectorInterface> global_cache_connector_ = nullptr;
+
+  // Executor-side async put worker. Kept here (not only inside ModelRunner) so that the SWA
+  // selection config can be injected late: the connector and worker are built in Initialize(),
+  // while the SWA allocator manager only appears afterwards in EnsureSwaBlockAllocatorManager()
+  // (the SWA layout is registered during weight loading).
+  std::shared_ptr<GlobalCachePutWorker> global_cache_put_worker_ = nullptr;
 
   // pd_v2 executor-side connector. Owned by InferenceExecutor; the dlopen
   // handle is closed on destruction. Only populated when ConnectorConfig

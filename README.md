@@ -32,15 +32,31 @@ KsanaLLM is a high performance and easy-to-use engine for LLM inference and serv
 
 - LLaMA 7B/13B & LLaMA-2 7B/13B & LLaMA3 8B/70B
 - Baichuan1 7B/13B & Baichuan2 7B/13B
-- Qwen 7B/14B & QWen1.5 7B/14B/72B/110B Qwen-VL
-- Yi1.5-34B 
-- DeepSeek V3/R1
+- Qwen 7B/14B & Qwen1.5 7B/14B/72B/110B & Qwen-VL & Qwen2 / Qwen2-VL / Qwen2-MoE & Qwen3 / Qwen3-MoE & Qwen3.5 / Qwen3.5-MoE
+- Yi1.5-34B
+- DeepSeek V2 / V3 / R1 / V3.2 / V4 / V4.1
+- Kimi K2 / K2.5 / Kimi-Linear
+- GLM-4-MoE / GLM5 / GLM5.3 / GLM5.3-Flash
+- Hunyuan-Turbo / Hunyuan V3 / ARC-Hunyuan-Video
+- ChatGLM, InternLM2, InternLM-XComposer2, Mixtral, GPT-MoE, MiniCPM / BGE-Reranker
+
+The accepted `model_type` values are defined by the built-in table in `csrc/models/base/model_arch.cpp`. A model type outside that table is rejected during model load with `Not supported model type`. If a new model shares the structure of a supported one and differs only in weight names, a JSON weight map is often enough; see [Optional Weight Map Guide](python/weight_map/README.md).
 
 **Supported Hardware**
 
- - Nvidia GPUs: A10, A100, L40, L20, H20
+ - Nvidia GPUs: A100 (SM80), A10 (SM86), L20 / L40 (SM89), H20 (SM90a), RTX Pro 5000 (SM120 / SM120a)
  - Huawei Ascend NPUs: 910B2C
  - Kunlunxin XPU: P800
+
+`-DSM=` accepts `80`, `86`, `89`, `90`, `90a`, `120` and `120a`, as well as a comma separated list for a multi-architecture build, for example `-DSM=80,89,90a`. The accepted values are defined in `cmake/nvidia.cmake`.
+
+CUDA 11.8 or later enables the FP8 kernels (`-DENABLE_FP8`). DeepGEMM and multicast kernels are built only when SM90 or SM90a is in the architecture list. CUDA 13.0 is supported as well: it moved the CCCL headers (`thrust`, `cub`, `nv`) under `${CUDA_PATH}/include/cccl`, and `cmake/nvidia.cmake` detects that layout automatically.
+
+**SM120 restrictions (consumer Blackwell, for example RTX Pro 5000):**
+
+ - `fa4` (`flash_attn.cute`) is the only attention implementation that runs on SM120. `fa3` relies on the `wgmma` instruction and cannot execute there.
+ - `fa4` on SM120 does not support a paged KV cache. Set `enable_blocked_multi_token_forwarding_kv: false`, which also means that MTP is currently unavailable on SM120.
+ - `fa4` is a JIT implementation, so the first inference includes a compilation delay. Warm the service up before you measure performance.
 
 ## Usage
 
@@ -66,28 +82,30 @@ docker run \
 pip install -r requirements.txt
 ```
 
+`docker/Dockerfile.gpu` is based on `nvcr.io/nvidia/pytorch:25.01-py3` (Ubuntu 24.04, CUDA 12.8, Python 3.12) and builds `vllm_flash_attn-2.6.2+cu128` from source.
+
 #### 1.2 Direct Use of Internal Nvidia GPU Image 
 
-1. Internal Image Name (For H20 / cuda-124):
+1. Internal Image Name (For A10/H20 / cuda-128):
 
 ```bash
-mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2
+mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.17
 ```
 
 
-2. Internal Image Name (For A10 / cuda-118):
+2. Internal Image Name (For cuda-130, Python 3.12 / torch 2.12.1 / triton 3.7.1):
 
 ```bash
-mirrors.tencent.com/todacc/venus-numerous-llm:1.0.0
+mirrors.tencent.com/todacc/venus-trpc-python-cu13.0-base:0.1.1
 ```
 
 3. Container Creation:
 ```bash
- # For H20 / cuda-124
- sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2 /bin/bash
+ # For A10/L20/L40/H20 / cuda-124
+ sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.17 /bin/bash
 
- # For A10 / cuda-118
- sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia mirrors.tencent.com/todacc/venus-numerous-llm:1.0.0 /bin/bash
+ # For cuda-130
+ sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia mirrors.tencent.com/todacc/venus-trpc-python-cu13.0-base:0.1.1 /bin/bash
  ```
 
 #### 1.3 Direct Use of Tencent Cloud Nvidia GPU Image
@@ -108,6 +126,8 @@ nvidia-docker run \
 # goto KsanaLLM root directory 
 pip install -r requirements.txt
 ```
+
+`docker/Dockerfile.tencentos4.gpu` is based on `tencentos/tencentos4-minimal` and pins `cuda-toolkit-12-4`, `cudnn9-cuda-12-4` and `torch==2.6.0+cu124`. The Python package versions used by the serving layer are pinned in `requirements.txt` (currently `transformers==5.2.0`, `openai==1.93.3`, `fastapi==0.110.0`, `tritonclient[grpc]==2.41.0`).
 
 #### 1.4 For Huawei Ascend NPU
 
@@ -224,18 +244,17 @@ cmake -DSM=86 -DWITH_TESTING=ON -DWITH_INTERNAL_LIBRARIES=ON .. && make -j32
 
 Global Cache Connector enables RDMA-based global KV cache access using [Mooncake Store](https://github.com/kvcache-ai/Mooncake) as the storage backend.
 
-**Prerequisites: Build Mooncake v0.3.9**
-
-```bash
-git clone https://github.com/kvcache-ai/Mooncake.git
-cd Mooncake
-git checkout v0.3.9
-
-mkdir build && cd build
-cmake .. -DUSE_CUDA=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-    -DBUILD_TESTING=OFF -DENABLE_TESTS=OFF
-make -j$(nproc)
-```
+**Mooncake is fetched and built automatically.** CMake clones Mooncake at the
+pinned ref `v0.3.14-rc1` into `build/third_party/install/mooncake_pd_v2` and
+builds it into `build/third_party/build/mooncake_store`. The same source tree
+and ref are shared with the pd_v2 transfer backend
+(`cmake/external/mooncake.cmake`), so there is only ever one Mooncake
+checkout and one Mooncake sub-build: with `USE_MOONCAKE_REAL_STORE=ON` that
+sub-build is the whole monorepo (`build/third_party/build/mooncake_store`),
+which already produces everything pd_v2 needs; with it `OFF` and only pd_v2
+enabled, it is the much cheaper `mooncake-transfer-engine` subtree
+(`build/third_party/build/mooncake_pd_v2`). Override the ref with
+`-DPD_V2_MOONCAKE_REF=<tag-or-sha>` (this moves **both** consumers).
 
 **Build KsanaLLM with Mooncake real store enabled**
 
@@ -244,19 +263,28 @@ cd ${GIT_PROJECT_REPO_ROOT}/build
 
 cmake -DSM=90a -DCMAKE_BUILD_TYPE=Release \
     -DUSE_MOONCAKE_REAL_STORE=ON \
-    -DMOONCAKE_SOURCE_ROOT=/path/to/Mooncake \
     .. && make -j$(nproc)
 ```
 
 | CMake Variable | Required | Description |
 |---|---|---|
 | `USE_MOONCAKE_REAL_STORE` | Yes | Set `ON` to enable the real Mooncake Store backend (default `OFF`, uses mock backend) |
-| `MOONCAKE_SOURCE_ROOT` | Yes | Path to Mooncake source root (for headers). Must be checked out at tag `v0.3.9` — CMake verifies the git tag and will error on mismatch |
-| `MOONCAKE_BUILD_ROOT` | No | Path to Mooncake build directory (for libraries). Defaults to `${MOONCAKE_SOURCE_ROOT}/build` |
+| `PD_V2_MOONCAKE_REF` | No | Mooncake git ref to fetch. Defaults to `v0.3.14-rc1-ksana.2`. Shared with the pd_v2 backend |
+| `MOONCAKE_SOURCE_ROOT` | No | Reuse a prebuilt Mooncake checkout instead of fetching. Must be at the pinned ref — on mismatch CMake warns and falls back to the vendored build |
+| `MOONCAKE_BUILD_ROOT` | No | Build directory of that prebuilt checkout. Defaults to `${MOONCAKE_SOURCE_ROOT}/build` |
 
 **Standalone build (without full KsanaLLM)**
 
-To build `libglobal_cache_connector.so` independently:
+`csrc/global_cache_connector/CMakeLists.standalone.txt` builds
+`libglobal_cache_connector.so` on its own. Copy it over `CMakeLists.txt` in that
+directory first — `cmake <dir>` always picks up `CMakeLists.txt`, which is the
+in-tree (full build) one.
+
+> Note: the standalone file is currently stale beyond the Mooncake wiring —
+> `mooncake_mock_connector.cpp` and `mooncake_connector.cpp` include
+> `csrc/device/*`, which needs the `ENABLE_CUDA`/`ENABLE_ACL`/... switch and the
+> `device` library that only the full build provides. Use the full build unless
+> you are prepared to fix that up.
 
 ```bash
 mkdir build && cd build
@@ -267,12 +295,23 @@ cmake ../csrc/global_cache_connector/ \
     -DSTANDALONE_BUILD=ON
 make -j$(nproc)
 
-# With real Mooncake Store backend
+# With real Mooncake Store backend. The standalone build does NOT fetch or
+# build Mooncake — point it at an existing checkout at v0.3.14-rc1 (e.g. the
+# one the full build already produced).
 cmake ../csrc/global_cache_connector/ \
     -DUSE_MOONCAKE_REAL_STORE=ON \
-    -DMOONCAKE_SOURCE_ROOT=/path/to/Mooncake
+    -DMOONCAKE_SOURCE_ROOT=<ksana build>/third_party/install/mooncake_pd_v2 \
+    -DMOONCAKE_BUILD_ROOT=<ksana build>/third_party/build/mooncake_store \
+    -DMOONCAKE_DEPS_PREFIX=<ksana build>/third_party/install/mooncake_pd_v2_deps \
+    -DMSGPACK_INCLUDE_DIR=<ksana build>/third_party/install/msgpack/include
 make -j$(nproc)
 ```
+
+`MOONCAKE_DEPS_PREFIX` is optional: when given, glog/gflags/jsoncpp/yaml-cpp/
+hiredis/zstd/xxhash/liburing are taken as private static archives from that
+prefix (same isolation the full build uses); otherwise the host's shared
+libraries are used. `MSGPACK_INCLUDE_DIR` is only needed when `msgpack.hpp` is
+not already on the host include path.
 
 **Enable Global Cache at runtime**
 
@@ -333,7 +372,7 @@ More env vars and field notes: [`docs/ksana_env_guide.md`](docs/ksana_env_guide.
 #### 4.1 Single
 
 ```bash
-cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+cd ${GIT_PROJECT_REPO_ROOT}/python
 ln -s ${GIT_PROJECT_REPO_ROOT}/build/lib .
 
 # download huggingface model for example:
@@ -370,7 +409,7 @@ Inference test with one shot conversation
 
 ```bash
 # open another session
-cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+cd ${GIT_PROJECT_REPO_ROOT}/python
 python serving_generate_client.py --port 8080
 ```
 
@@ -380,16 +419,7 @@ Inference test with forward(Single round inference without generate sampling)
 python serving_forward_client.py --port 8080
 ```
 
-Test performance of the model
-```bash
-cd ${GIT_PROJECT_REPO_ROOT}/build 
-./bin/run_model_performance --runtime-config ${GIT_PROJECT_REPO_ROOT}/examples/llama7b/ksana_llm_tp.yaml --perf-config ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/model_performance/test_config.csv 
-
-# enable nsys when using Cuda
-export ENABLE_PROFILE_EVENT=1 # enale profile event like NVTX on Cuda
-nsys profile ./bin/run_model_performance --runtime-config ${GIT_PROJECT_REPO_ROOT}/examples/llama7b/ksana_llm_tp.yaml --perf-config ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/model_performance/test_config.csv 
-unset ENABLE_PROFILE_EVENT # after using nsys
-```
+NSYS / NVTX (optional, CUDA): do not wrap `serving_server.py` with `nsys profile`. Set `ENABLE_PROFILE_EVENT=1` and `KSANA_NSYS_EXECUTOR_DIR=<dir>` before spawn so each executor is wrapped. ModelPerf uses `--model-perf-config` / `--model-perf-output-dir`; see `tools/model_perf/README.md`. Unset the variables afterwards.
 
 #### 4.2 Distributed
 
@@ -435,7 +465,7 @@ export USE_TCP_DATA_CHANNEL=1
 ```bash
 cmake -DSM=90a -DCMAKE_BUILD_TYPE=Release ..  && make -j
 
-cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+cd ${GIT_PROJECT_REPO_ROOT}/python
 ln -s ${GIT_PROJECT_REPO_ROOT}/build/lib .
 ```
 
@@ -478,18 +508,9 @@ python serving_server.py \
 --config_file ${GIT_PROJECT_REPO_ROOT}/examples/deepseek_fp8_perf.yaml \
 --port service_port
 ```
-Note: In the current version, when using the multi-batch feature (i.e., setting max_pp_batch_num=2 in deepseek_fp8_perf.yaml), 
-inter-node communication must be conducted via TCP (by exporting USE_TCP_DATA_CHANNEL=1). NCCL-based communication for multi-batch will be supported in future releases.
-
-3. Improving Service Startup Speed (Optional):
-
-If you find that the service startup is too slow, you can accelerate the process by configuring the following environment variables to generate a cached model. 
-Upon subsequent service startups, the cached model will be loaded, thereby reducing startup latency.
-```bash
-export ENABLE_MODEL_CACHE=1
-export MODEL_CACHE_PATH=/xxx_cache_model_dir/
-```
-Note: Both the generation and utilization of the cached model require the above environment variables to be set. Additionally, these configurations must be applied on every node.
+`max_pp_batch_num` is the number of scheduler plans in the pipeline, not the number of GPU `ModelInput` buffers. For EDS, when omitted, it is derived from the actual PP stage count: `P` by default and `P+1` when executor build-ahead is enabled. Non-EDS schedulers keep the legacy default of `1`. Setting it explicitly overrides these defaults.
+Legacy fixed request bucketing is opt-in through `pp_multibatch_wb_strategy.enable` and cannot be combined with executor build-ahead.
+Note: In the current version, multi-batch inter-node communication requires TCP (`export USE_TCP_DATA_CHANNEL=1`); NCCL support for multi-batch is planned for a future release.
 
 ##### 4.3.3 Single-Node 8-GPU Execution of the DeepSeek-R1-0528-GPTQ-int4 Model
 
@@ -505,7 +526,6 @@ python serving_server.py \
 --config_file ${GIT_PROJECT_REPO_ROOT}/examples/deepseek_int4_perf.yaml \
 --port service_port
 ```
-Note: The startup of int4 models can also be accelerated by configuring the environment variables for generating cached models as described in Section 4.3.2.
 
 ##### 4.3.4 Performance Stress Testing (General)
 ```bash
@@ -636,7 +656,7 @@ python -c "import ksana_llm"
 
 You can include an optional weight map JSON file for models that share the same structure as the Llama model but have different weight names.
 
-For more detailed information, please refer to the following link: [Optional Weight Map Guide](src/ksana_llm/python/weight_map/README.md)
+For more detailed information, please refer to the following link: [Optional Weight Map Guide](python/weight_map/README.md)
 
 #### 6.2 Plugin
 
@@ -650,15 +670,14 @@ You should implement a `KsanaPlugin` class with three optional methods:
 - `preprocess` is called at the start of each request (e.g., ViT inference)
 - `postprocess` is called at the end of each request (e.g., PPL calculation)
 
-See [Example](src/ksana_llm/python/ksana_plugin/qwen_vl/ksana_plugin.py) for more details.
+See [Example](python/ksana_plugin/qwen_vl/ksana_plugin.py) for more details.
 
 #### 6.3 KV Cache Scaling Factors
 
 When enabling FP8 E4M3 KV Cache quantization, it is necessary to provide scaling factors to ensure inference accuracy.
 
-For more detailed information, please refer to the following link: [Optional KV Scale Guide](src/ksana_llm/python/kv_scale_files/README.md)
+For more detailed information, please refer to the following link: [Optional KV Scale Guide](python/kv_scale_files/README.md)
 
 #### 7. Contact Us
 ##### WeChat Group
 <img src=docs/img/webchat-github.jpg width="200px">
-
