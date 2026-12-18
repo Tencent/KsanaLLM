@@ -3,6 +3,7 @@
 # ==============================================================================
 
 import asyncio
+import importlib.util
 import ipaddress
 import logging
 import os
@@ -10,7 +11,8 @@ import signal
 import sys
 import time
 from contextlib import asynccontextmanager
-from typing import Dict
+from pathlib import Path
+from typing import Dict, Optional
 
 import ksana_llm
 import orjson
@@ -24,6 +26,19 @@ from ksana_llm.exceptions import KsanaEngineError
 from request_id import generate_request_id, try_install_redis_allocator_from_yaml
 from transformers import logging as hf_logging
 from utilize.xpu_noc_idle_monitor import start_xpu_noc_idle_monitor, stop_xpu_noc_idle_monitor
+
+try:
+    from ksana_llm.traffic_forwarder import (
+        TrafficForwarder,
+        TrafficForwardMiddleware,
+    )
+except ImportError:
+    _TF_PATH = Path(__file__).resolve().with_name("traffic_forwarder.py")
+    _TF_SPEC = importlib.util.spec_from_file_location("ksana_llm_traffic_forwarder", _TF_PATH)
+    _TF_MOD = importlib.util.module_from_spec(_TF_SPEC)
+    _TF_SPEC.loader.exec_module(_TF_MOD)
+    TrafficForwarder = _TF_MOD.TrafficForwarder
+    TrafficForwardMiddleware = _TF_MOD.TrafficForwardMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +114,9 @@ class LLMService:
         # decode), the /health endpoint additionally gates on Prefill
         # reachability: a Decode node with no healthy Prefill peer reports 503.
         self._is_pd_v2_decode = self._detect_pd_v2_decode(engine_args)
+        self.traffic_forwarder = TrafficForwarder()
         self._setup_routes()
+        self.app.add_middleware(TrafficForwardMiddleware, forwarder=self.traffic_forwarder)
         self.model = ksana_llm.KsanaLLMEngine.from_engine_args(self.engine_args)
 
     @asynccontextmanager
@@ -111,6 +128,7 @@ class LLMService:
         finally:
             # 先停内核日志巡检，再走引擎清理：清理期的日志不该再被当成服务期故障。
             stop_xpu_noc_idle_monitor()
+            await self.traffic_forwarder.close()
             await self.model.close_engine()
 
     async def _warmup_multimodal(self):
@@ -235,6 +253,10 @@ class LLMService:
         self.app.get("/health")(self.health_check)
         # Local-only operational hook; see clear_cache().
         self.app.post("/clear_cache")(self.clear_cache)
+        # Local-only operational hooks for one-way traffic forwarding.
+        self.app.get("/traffic_forward")(self.get_traffic_forward)
+        self.app.post("/traffic_forward")(self.configure_traffic_forward)
+        self.app.delete("/traffic_forward")(self.delete_traffic_forward)
 
     @staticmethod
     def get_trace_context(request: Request) -> Dict[str, str]:
@@ -482,8 +504,8 @@ class LLMService:
             addr = addr.ipv4_mapped
         return any(addr in net for net in CLEAR_CACHE_LOCAL_NETS)
 
-    def _clear_cache_denied_reason(self, request: Request) -> str:
-        """Return why the caller may not clear the cache, "" when allowed.
+    def _local_only_denied_reason(self, request: Request) -> str:
+        """Return why the caller may not access a local-only hook, "" when allowed.
 
         Layers, cheapest first:
           1. the TCP peer must be loopback -- an external caller can never pass;
@@ -499,6 +521,110 @@ class LLMService:
             if header in request.headers:
                 return "request was forwarded (header %s present)" % header
         return ""
+
+    def _clear_cache_denied_reason(self, request: Request) -> str:
+        """Return why the caller may not clear the cache, "" when allowed."""
+        return self._local_only_denied_reason(request)
+
+    def _check_traffic_forward_access(self, request: Request) -> Optional[JSONResponse]:
+        """Enforce loopback-only permissions for /traffic_forward."""
+        denied_reason = self._local_only_denied_reason(request)
+        if denied_reason:
+            logger.warning(
+                "rejected /traffic_forward from %s: %s",
+                getattr(getattr(request, "client", None), "host", "unknown"),
+                denied_reason,
+            )
+            return JSONResponse(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                content={
+                    "error": {
+                        "message": "traffic forward is restricted to local callers (%s)" % denied_reason,
+                        "type": "forbidden",
+                        "code": http_status.HTTP_403_FORBIDDEN,
+                        "param": None,
+                    }
+                },
+            )
+        return None
+
+    async def get_traffic_forward(self, request: Request) -> Response:
+        """Return current one-way traffic forwarding config and counters (local-only)."""
+        error_resp = self._check_traffic_forward_access(request)
+        if error_resp is not None:
+            return error_resp
+        return JSONResponse(self.traffic_forwarder.snapshot())
+
+    async def configure_traffic_forward(self, request: Request) -> Response:
+        """Configure one-way traffic forwarding for incoming requests (local-only)."""
+        error_resp = self._check_traffic_forward_access(request)
+        if error_resp is not None:
+            return error_resp
+
+        raw_body = await request.body()
+        if not raw_body:
+            return JSONResponse(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                content={
+                    "error": {
+                        "message": "Request body must be a JSON object",
+                        "type": "invalid_request_error",
+                        "code": http_status.HTTP_400_BAD_REQUEST,
+                        "param": None,
+                    }
+                },
+            )
+        try:
+            payload = orjson.loads(raw_body)
+        except orjson.JSONDecodeError as error:
+            return JSONResponse(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                content={
+                    "error": {
+                        "message": "Invalid JSON body: %s" % error,
+                        "type": "invalid_request_error",
+                        "code": http_status.HTTP_400_BAD_REQUEST,
+                        "param": None,
+                    }
+                },
+            )
+
+        try:
+            snapshot = self.traffic_forwarder.configure(payload)
+        except ValueError as error:
+            return JSONResponse(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                content={
+                    "error": {
+                        "message": str(error),
+                        "type": "invalid_request_error",
+                        "code": http_status.HTTP_400_BAD_REQUEST,
+                        "param": None,
+                    }
+                },
+            )
+
+        logger.warning(
+            "traffic forward updated from %s: enabled=%s targets=%s paths=%s sample_rate=%s",
+            getattr(getattr(request, "client", None), "host", "unknown"),
+            snapshot["enabled"],
+            snapshot["targets"],
+            snapshot["paths"],
+            snapshot["sample_rate"],
+        )
+        return JSONResponse(snapshot)
+
+    async def delete_traffic_forward(self, request: Request) -> Response:
+        """Disable one-way traffic forwarding and clear targets (local-only)."""
+        error_resp = self._check_traffic_forward_access(request)
+        if error_resp is not None:
+            return error_resp
+        snapshot = self.traffic_forwarder.disable_and_clear()
+        logger.warning(
+            "traffic forward cleared from %s",
+            getattr(getattr(request, "client", None), "host", "unknown"),
+        )
+        return JSONResponse(snapshot)
 
     async def clear_cache(self, request: Request) -> Response:
         """Drop every reusable KV prefix block of this engine instance.
